@@ -67,10 +67,16 @@ ensure_glorious_build() {
     local tool_cache="${XDG_CACHE_HOME:-$HOME/.cache}/glorious-tools"
     mkdir -p "$tool_cache"
     local stage1
-    stage1=$(ls -lL --time-style=+%s "$G" 2>/dev/null | awk '{ print $5 "-" $6 }')
+    stage1=$(stat -L -c '%s-%Y' "$G" 2>/dev/null || stat -L -f '%z-%m' "$G" 2>/dev/null || true)
     [ -n "$stage1" ] || stage1=none
     local key
-    key=$( { echo "$G $stage1"; find "$root/packages/tools/build" -name '*.glorious' -not -path '*/test/*' | sort | xargs cat; } | sha256sum | cut -c 1-16 )
+    local f
+    key=$( {
+        printf '%s %s\n' "$G" "$stage1"
+        while IFS= read -r f; do
+            cat "$f"
+        done < <(find "$root/packages/tools/build" -name '*.glorious' -not -path '*/test/*' | LC_ALL=C sort)
+    } | sha256sum | cut -c 1-16 )
     local gb="$tool_cache/glorious-build-$key"
     if [ ! -x "$gb" ]; then
         rm -f "$tool_cache"/glorious-build-*
@@ -93,10 +99,11 @@ export GB
 #   KIND \t PATH \t EXTRA
 # Kinds:
 #   check        - `glorious2 check PATH` must exit 0
+#   core         - `glorious2 core PATH -o /dev/null` must exit 0 (front-end + direct lowering)
 #   check_lib    - `glorious2 check PATH --lib` must exit 0
 #   check_fail   - `glorious2 check PATH` must exit non-zero (optional EXTRA substring)
-#   pkg          - `glorious-build --manifest-path DIR check` must exit 0
-#   patch_tool   - check packages/tools/patch via driver symlink workspace
+#   pkg          - `glorious-build --manifest-path DIR check` + `core` lowering on laid-out bins
+#   patch_tool   - core-lower packages/tools/patch via driver symlink workspace
 cat > "$work/worker.sh" <<'WORKER'
 #!/usr/bin/env bash
 set -u
@@ -111,6 +118,13 @@ log="$out_dir/$id.log"
 case "$kind" in
     check)
         if "$GLORIOUS" check "$ROOT_DIR/$target" --library "$GLORIOUS_LIBRARY" >"$log" 2>&1; then
+            printf 'PASS\t%s\t%s\n' "$kind" "$target" > "$out_dir/$id.status"
+        else
+            printf 'FAIL\t%s\t%s\n' "$kind" "$target" > "$out_dir/$id.status"
+        fi
+        ;;
+    core)
+        if "$GLORIOUS" core "$ROOT_DIR/$target" --library "$GLORIOUS_LIBRARY" -o /dev/null >"$log" 2>&1; then
             printf 'PASS\t%s\t%s\n' "$kind" "$target" > "$out_dir/$id.status"
         else
             printf 'FAIL\t%s\t%s\n' "$kind" "$target" > "$out_dir/$id.status"
@@ -151,7 +165,21 @@ case "$kind" in
         if [ -f "$ROOT_DIR/$target/Glorious.lock" ]; then
             had_lock=1
         fi
-        if "$GB" --manifest-path "$ROOT_DIR/$target" --target-dir "$tdir" check >"$log" 2>&1; then
+        pkg_ok=1
+        if ! "$GB" --manifest-path "$ROOT_DIR/$target" --target-dir "$tdir" check >"$log" 2>&1; then
+            pkg_ok=0
+        else
+            for m in "$tdir"/src/*/main.glorious; do
+                [ -f "$m" ] || continue
+                if grep -qE '^(pub )?fn main\(' "$m"; then
+                    if ! "$GLORIOUS" core "$m" --library "$GLORIOUS_LIBRARY" -o /dev/null >>"$log" 2>&1; then
+                        pkg_ok=0
+                        break
+                    fi
+                fi
+            done
+        fi
+        if [ "$pkg_ok" -eq 1 ]; then
             printf 'PASS\t%s\t%s\n' "$kind" "$target" > "$out_dir/$id.status"
         else
             printf 'FAIL\t%s\t%s\n' "$kind" "$target" > "$out_dir/$id.status"
@@ -172,7 +200,7 @@ pub mod stage2;
 pub mod patch;
 fn main() { patch::run_cli() }
 EOF
-        if "$GLORIOUS" check "$pdir/driver.glorious" --library "$GLORIOUS_LIBRARY" >"$log" 2>&1; then
+        if "$GLORIOUS" core "$pdir/driver.glorious" --library "$GLORIOUS_LIBRARY" -o /dev/null >"$log" 2>&1; then
             printf 'PASS\t%s\t%s\n' "$kind" "$target" > "$out_dir/$id.status"
         else
             printf 'FAIL\t%s\t%s\n' "$kind" "$target" > "$out_dir/$id.status"
@@ -208,13 +236,13 @@ done < <(find packages -maxdepth 3 -name "Glorious.toml" | sort)
 
 # Patch tool uses compiler/{front,stage2} driver wiring; gpu_inspect builds standalone
 add_task patch_tool "packages/tools/patch"
-add_task check "packages/tools/gpu_inspect/main.glorious"
+add_task core "packages/tools/gpu_inspect/main.glorious"
 
-# 3. Standalone tools, apps, and package test entrypoints
-add_task check "packages/tools/bindgen/main.glorious"
-add_task check "packages/apps/glorious_grep/main.glorious"
-add_task check "packages/apps/glorious_kv/main.glorious"
-add_task check "packages/apps/glorious_render/main.glorious"
+# 3. Standalone tools, apps, and package test entrypoints (core-lowered to catch direct/E0503 bugs)
+add_task core "packages/tools/bindgen/main.glorious"
+add_task core "packages/apps/glorious_grep/main.glorious"
+add_task core "packages/apps/glorious_kv/main.glorious"
+add_task core "packages/apps/glorious_render/main.glorious"
 add_task check_lib "packages/apps/glorious_render/gpu_kernel.glorious"
 for f in \
     packages/cli/tests.glorious \
@@ -227,7 +255,7 @@ for f in \
     packages/serde/tests.glorious \
     packages/covey/window/tests.glorious \
     packages/covey/ui/tests.glorious; do
-    [ -f "$root/$f" ] && add_task check "$f"
+    [ -f "$root/$f" ] && add_task core "$f"
 done
 [ -f "$root/packages/covey/ui/android_demo.glorious" ] && add_task check_lib "packages/covey/ui/android_demo.glorious"
 

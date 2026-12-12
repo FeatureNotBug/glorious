@@ -414,6 +414,56 @@ else
     fail "errcases_sweep_ceiling ($err_accepted/$err_total exceeded ceiling $MAX_ACCEPTED)"
 fi
 
+# -----------------------------------------------------------------------------
+# 5. Front-end unresolved @label validation
+# -----------------------------------------------------------------------------
+echo "=== [5] Front-end unresolved @label validation ==="
+
+cat > "$work/label_unresolved_return.glorious" <<'EOF'
+fn is_primitive(word: &str) -> Bool {
+    if(word == "i64") { return(true, @nonexistent) };
+    false
+}
+fn main() { let _ = is_primitive("i64"); () }
+EOF
+expect_reject "label_unresolved_return" "$work/label_unresolved_return.glorious" "unknown label \`@nonexistent\`"
+
+cat > "$work/label_unresolved_typo.glorious" <<'EOF'
+fn is_primitive(word: &str) -> Bool {
+    if(word == "i64") { return(true, @is_primitiv) };
+    false
+}
+fn main() { let _ = is_primitive("i64"); () }
+EOF
+expect_reject "label_unresolved_typo_suggestion" "$work/label_unresolved_typo.glorious" "did you mean \`@is_primitive\`?"
+
+cat > "$work/label_unresolved_direct_call.glorious" <<'EOF'
+fn main() { let _ = @nope(1); () }
+EOF
+expect_reject "label_unresolved_direct_call" "$work/label_unresolved_direct_call.glorious" "unknown label \`@nope\`"
+
+cat > "$work/label_unresolved_nested_fn.glorious" <<'EOF'
+fn outer() -> i64 {
+    fn inner() -> i64 { return(1, @outer) }
+    inner()
+}
+fn main() -> i64 { outer() }
+EOF
+expect_reject "label_unresolved_nested_fn_barrier" "$work/label_unresolved_nested_fn.glorious" "unknown label \`@outer\`"
+
+cat > "$work/label_valid_scopes.glorious" <<'EOF'
+fn check_val(x: i64) -> i64 {
+    if(x < 0) { return(-1, @check_val) };
+    let r = @outer: i64 {
+        let f = { y => if(y == 0) { @outer(99) } else { y + 1 } };
+        f(x)
+    };
+    r
+}
+fn main() -> i64 { check_val(5) }
+EOF
+expect_accept "label_valid_fn_scope_and_closure" "$work/label_valid_scopes.glorious"
+
 echo ""
 echo "========================================="
 echo "test-errcases.sh: $passed/$total passed, $failed failed"
