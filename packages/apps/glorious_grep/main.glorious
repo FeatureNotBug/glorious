@@ -154,7 +154,8 @@ fn decode_utf8(bs: &[u8], pos: usize) -> (u32, usize) {
 }
 
 fn is_binary_buffer(data: &[u8]) -> Bool {
-    any_of(data.len()) { i => data[i] == 0u8 }
+    let lim = if(data.len() < 8192usize) { data.len() } else { 8192usize };
+    any_of(lim) { i => data[i] == 0u8 }
 }
 
 fn has_regex_meta(pat: &[u8]) -> Bool {
@@ -170,6 +171,102 @@ fn has_regex_meta(pat: &[u8]) -> Bool {
 // ================================================================
 // Fast-Path Literal Byte Scanner (Zero-Allocation Inner Loop)
 // ================================================================
+
+fn build_horspool_skip(pat: &[u8], ignore_case: Bool) -> Vec<usize> {
+    let m = pat.len();
+    let mut skip: Vec<usize> = Vec::filled(256usize, m);
+    if(m > 1usize) {
+        let mut k = 0usize;
+        while({ k + 1usize < m }) {
+            let shift = m - 1usize - k;
+            let b = pat[k];
+            if(ignore_case) {
+                let lo = ascii_lower(b);
+                skip[lo as usize] = shift;
+                if(lo >= 97u8 and { lo <= 122u8 }) {
+                    skip[(lo - 32u8) as usize] = shift
+                };
+            } else {
+                skip[b as usize] = shift
+            };
+            k = k + 1usize
+        }
+    };
+    skip
+}
+
+fn find_horspool_from(
+    bytes: &[u8],
+    from: usize,
+    pat: &[u8],
+    skip: &[usize],
+    ignore_case: Bool
+) -> Option<usize> {
+    let total = bytes.len();
+    let m = pat.len();
+    if(m == 0usize or { from + m > total } or { skip.len() < 256usize }) {
+        return(None, @find_horspool_from)
+    };
+    let last_idx = m - 1usize;
+    let last_b = if(ignore_case) { ascii_lower(pat[last_idx]) } else { pat[last_idx] };
+    let mut end_pos = from + last_idx;
+    if(not(ignore_case)) {
+        while({ end_pos < total }) {
+            let c = bytes[end_pos];
+            if(c == last_b) {
+                let start = end_pos - last_idx;
+                let mut j = 0usize;
+                let mut ok = true;
+                while({ j < last_idx and { ok } }) {
+                    if(bytes[start + j] != pat[j]) { ok = false };
+                    j = j + 1usize
+                };
+                if(ok) { return(Some(start), @find_horspool_from) };
+            };
+            end_pos = usize::wrapping_add(end_pos, skip[c as usize])
+        }
+    } else {
+        while({ end_pos < total }) {
+            let c = bytes[end_pos];
+            if(ascii_lower(c) == last_b) {
+                let start = end_pos - last_idx;
+                let mut j = 0usize;
+                let mut ok = true;
+                while({ j < last_idx and { ok } }) {
+                    if(ascii_lower(bytes[start + j]) != ascii_lower(pat[j])) { ok = false };
+                    j = j + 1usize
+                };
+                if(ok) { return(Some(start), @find_horspool_from) };
+            };
+            end_pos = usize::wrapping_add(end_pos, skip[c as usize])
+        }
+    };
+    None
+}
+
+fn line_bounds_around(bytes: &[u8], at: usize) -> (usize, usize, usize) {
+    let total = bytes.len();
+    let mut ls = at;
+    while({ ls > 0usize and { bytes[ls - 1usize] != 10u8 } }) {
+        ls = ls - 1usize
+    };
+    let mut end = at;
+    while({ end < total and { bytes[end] != 10u8 } }) {
+        end = end + 1usize
+    };
+    let line_end = if(end > ls and { bytes[end - 1usize] == 13u8 }) { end - 1usize } else { end };
+    (ls, line_end, end)
+}
+
+fn count_newlines_between(bytes: &[u8], from: usize, to: usize) -> usize {
+    let mut n = 0usize;
+    let mut i = from;
+    while({ i < to }) {
+        if(bytes[i] == 10u8) { n = n + 1usize };
+        i = i + 1usize
+    };
+    n
+}
 
 fn find_literal_span(
     buf: &[u8],
@@ -257,7 +354,8 @@ struct NfaRegex {
     closure_off: Vec<usize>,
     closure_len: Vec<usize>,
     closure_pool: Vec<usize>,
-    start_ascii: i32
+    start_ascii: i32,
+    prefix_ascii: Vec<u8>
 }
 
 struct Frag {
@@ -816,6 +914,25 @@ fn compile_nfa(pattern: &str, ignore_case: Bool) -> Result<NfaRegex, String> {
                             insts[i].c_len = closure_len[o1]
                         };
                 };
+                let mut prefix_ascii: Vec<u8> = Vec::new();
+                if(not(ignore_case)) {
+                    let mut pcur = start;
+                    let mut psteps = 0usize;
+                    let mut pgo = true;
+                    while({
+                        pgo and { pcur != NO_NEXT } and { pcur < total } and { psteps < 64usize }
+                    }) {
+                        let pin = insts[pcur];
+                        if(pin.op == OP_LITERAL and { pin.arg < 128u32 } and { pin.arg != 10u32 }
+                            and { pin.arg != 13u32 }) {
+                            Vec::push(&mut prefix_ascii, pin.arg as u8);
+                            pcur = pin.out1;
+                            psteps = psteps + 1usize
+                        } else {
+                            pgo = false
+                        }
+                    }
+                };
                 Ok(NfaRegex {
                     insts: insts,
                     classes: classes,
@@ -824,7 +941,8 @@ fn compile_nfa(pattern: &str, ignore_case: Bool) -> Result<NfaRegex, String> {
                     closure_off: closure_off,
                     closure_len: closure_len,
                     closure_pool: closure_pool,
-                    start_ascii: start_ascii
+                    start_ascii: start_ascii,
+                    prefix_ascii: prefix_ascii
                 })
             }
     }
@@ -1133,6 +1251,90 @@ fn slice_to_string(data: &[u8], start: usize, end: usize) -> String {
         safe }
 }
 
+fn scan_bytes_lit_fast(
+    bytes: &[u8],
+    pat_bytes: &[u8],
+    ignore_case: Bool,
+    stop_on_first: Bool,
+    store_lines: Bool,
+    matches: &mut Vec<MatchLine>
+) -> usize {
+    let total = bytes.len();
+    let skip = build_horspool_skip(pat_bytes, ignore_case);
+    let skip_sl = skip.as_slice();
+    let m = pat_bytes.len();
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    let mut line_no = 1usize;
+    let mut line_counted_to = 0usize;
+    let mut scanning = true;
+    while({ scanning and { pos + m <= total } and { not(stop_on_first and { count > 0usize }) } }) {
+        match(find_horspool_from(bytes, pos, pat_bytes, skip_sl, ignore_case)) {
+            None => scanning = false,
+            Some(hit_at) =>
+                let (ls, line_end, end) = line_bounds_around(bytes, hit_at);
+                count = count + 1usize;
+                if(store_lines) {
+                    line_no = line_no + count_newlines_between(bytes, line_counted_to, ls);
+                    line_counted_to = ls;
+                    Vec::push(matches, MatchLine {
+                        line_no: line_no,
+                        text: slice_to_string(bytes, ls, line_end),
+                        match_start: hit_at - ls,
+                        match_end: hit_at + m - ls
+                    })
+                };
+                pos = if(end < total) { end + 1usize } else { total }
+        }
+    };
+    count
+}
+
+fn scan_bytes_re_prefix(
+    bytes: &[u8],
+    re: &NfaRegex,
+    scratch: &mut NfaScratch,
+    stop_on_first: Bool,
+    store_lines: Bool,
+    matches: &mut Vec<MatchLine>
+) -> usize {
+    let total = bytes.len();
+    let pfx = re.prefix_ascii.as_slice();
+    let skip = build_horspool_skip(pfx, false);
+    let skip_sl = skip.as_slice();
+    let pm = pfx.len();
+    let mut count = 0usize;
+    let mut pos = 0usize;
+    let mut line_no = 1usize;
+    let mut line_counted_to = 0usize;
+    let mut scanning = true;
+    while({
+        scanning and { pos + pm <= total } and { not(stop_on_first and { count > 0usize }) }
+    }) {
+        match(find_horspool_from(bytes, pos, pfx, skip_sl, false)) {
+            None => scanning = false,
+            Some(cand_at) =>
+                let (ls, line_end, end) = line_bounds_around(bytes, cand_at);
+                if(find_nfa_span(re, scratch, bytes, ls, line_end)) {
+                    (ms, me) =>
+                        count = count + 1usize;
+                        if(store_lines) {
+                            line_no = line_no + count_newlines_between(bytes, line_counted_to, ls);
+                            line_counted_to = ls;
+                            Vec::push(matches, MatchLine {
+                                line_no: line_no,
+                                text: slice_to_string(bytes, ls, line_end),
+                                match_start: ms,
+                                match_end: me
+                            })
+                        }
+                };
+                pos = if(end < total) { end + 1usize } else { total }
+        }
+    };
+    count
+}
+
 fn scan_bytes(
     path: String,
     data: &Vec<u8>,
@@ -1147,71 +1349,100 @@ fn scan_bytes(
 ) -> FileResult {
     let bytes = data.as_slice();
     let is_bin = is_binary_buffer(bytes);
-    if(is_bin and { skip_binary }) {
-        FileResult {
-            path: path,
-            matches: Vec::new(),
-            count: 0usize,
-            err_msg: String::new(),
-            is_binary: true,
-            skipped_binary: true
-        }
-    } else {
+    let mut matches: Vec<MatchLine> = Vec::new();
+    let mut count = 0usize;
+    let skipped = is_bin and { skip_binary };
+    if(not(skipped)) {
         let pat_bytes = pat.as_bytes();
-        let mut matches: Vec<MatchLine> = Vec::new();
-        let mut count = 0usize;
         let total = bytes.len();
-        let mut pos = 0usize;
-        let mut line_no = 1usize;
         let stop_on_first = files_with_matches or { is_bin and { not(count_only) } };
         let store_lines = not(count_only) and { not(files_with_matches) } and { not(is_bin) };
-
-        while({ pos < total and { not(stop_on_first and { count > 0usize }) } }) {
-            let mut end = pos;
-            while({ end < total and { bytes[end] != 10u8 } }) {
-                end = end + 1usize
+        let pat_no_nl = pat_bytes.len() > 0usize
+            and {
+                not(any_of(pat_bytes.len()) {
+                    k => pat_bytes[k] == 10u8 or { pat_bytes[k] == 13u8 }
+                })
             };
-            let line_end = if(end > pos and { bytes[end - 1usize] == 13u8 }) { end - 1usize }
-            else { end };
-            let hit = match(compiled) {
-                Some(re) => find_nfa_span(re, scratch, bytes, pos, line_end),
-                None => find_literal_span(bytes, pos, line_end, pat_bytes, ignore_case)
+        let use_lit_fast = compiled.is_none() and { not(invert_match) } and { pat_no_nl };
+        let use_re_prefix = not(invert_match) and { not(ignore_case) }
+            and {
+                match(compiled) {
+                    Some(re) => re.prefix_ascii.len() >= 2usize,
+                    None => false
+                }
             };
-            if(invert_match) {
-                if(hit.is_none()) {
-                    count = count + 1usize;
-                    if(store_lines) {
-                        Vec::push(&mut matches, MatchLine {
-                            line_no: line_no,
-                            text: slice_to_string(bytes, pos, line_end),
-                            match_start: 0usize,
-                            match_end: 0usize
-                        })
-                    };
+        if(use_lit_fast) {
+            count = scan_bytes_lit_fast(
+                bytes,
+                pat_bytes,
+                ignore_case,
+                stop_on_first,
+                store_lines,
+                &mut matches
+            )
+        } else if(use_re_prefix) {
+            count = match(compiled) {
+                None => 0usize,
+                Some(re) =>
+                    scan_bytes_re_prefix(
+                        bytes,
+                        re,
+                        scratch,
+                        stop_on_first,
+                        store_lines,
+                        &mut matches
+                    )
+            }
+        } else {
+            let mut pos = 0usize;
+            let mut line_no = 1usize;
+            while({ pos < total and { not(stop_on_first and { count > 0usize }) } }) {
+                let mut end = pos;
+                while({ end < total and { bytes[end] != 10u8 } }) {
+                    end = end + 1usize
                 };
-            } else {
-                if(hit) { (ms, me) =>
-                    count = count + 1usize;
-                    if(store_lines) {
-                        Vec::push(&mut matches, MatchLine {
-                            line_no: line_no,
-                            text: slice_to_string(bytes, pos, line_end),
-                            match_start: ms,
-                            match_end: me
-                        })
-                    } };
-            };
-            pos = if(end < total) { end + 1usize } else { total };
-            line_no = line_no + 1usize
+                let line_end = if(end > pos and { bytes[end - 1usize] == 13u8 }) { end - 1usize }
+                else { end };
+                let hit = match(compiled) {
+                    Some(re) => find_nfa_span(re, scratch, bytes, pos, line_end),
+                    None => find_literal_span(bytes, pos, line_end, pat_bytes, ignore_case)
+                };
+                if(invert_match) {
+                    if(hit.is_none()) {
+                        count = count + 1usize;
+                        if(store_lines) {
+                            Vec::push(&mut matches, MatchLine {
+                                line_no: line_no,
+                                text: slice_to_string(bytes, pos, line_end),
+                                match_start: 0usize,
+                                match_end: 0usize
+                            })
+                        };
+                    };
+                } else {
+                    if(hit) { (ms, me) =>
+                        count = count + 1usize;
+                        if(store_lines) {
+                            Vec::push(&mut matches, MatchLine {
+                                line_no: line_no,
+                                text: slice_to_string(bytes, pos, line_end),
+                                match_start: ms,
+                                match_end: me
+                            })
+                        } };
+                };
+                pos = if(end < total) { end + 1usize } else { total };
+                line_no = line_no + 1usize
+            }
         };
-        FileResult {
-            path: path,
-            matches: matches,
-            count: count,
-            err_msg: String::new(),
-            is_binary: is_bin,
-            skipped_binary: false
-        }
+    };
+    FileResult {
+        path: path,
+        matches: matches,
+        count: count,
+        err_msg: String::new(),
+        is_binary: is_bin,
+        skipped_binary: skipped
     }
 }
 

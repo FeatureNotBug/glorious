@@ -159,14 +159,86 @@ where F: for<'a, 'b> Fn<(&'a Program, &'b Cx), Output = String>, F: Use<[0, 1]> 
 
 // ---------------------------------------------------------------- obligations & instantiation
 
+fn advance_pend_active(cx: &mut Cx) {
+    if(not(store_speculating(&cx.s))) {
+        while({ cx.pend_active_from < cx.pends.len() and { cx.pends[cx.pend_active_from].done } }) {
+            cx.pend_active_from = cx.pend_active_from + 1
+        }
+    };
+}
+
+fn push_peq(cx: &mut Cx, q: usize, name: usize, ty: usize) -> usize {
+    let idx = cx.peqs.len();
+    TrailVec::push(&mut cx.peqs, (q, name, ty));
+    match(HashMap::get_mut(&mut cx.peq_pends, &q)) {
+        Some(v) =>
+            if(not(any_of(v.len()) { i => v[i] == idx })) { Vec::push(v, idx) };,
+        None => HashMap::insert(&mut cx.peq_pends, q, Vec::from_array([idx])); ()
+    };
+    idx
+}
+
+fn has_active_peq(cx: &Cx, q: usize) -> Bool {
+    match(HashMap::get(&cx.peq_pends, &q)) {
+        None => false,
+        Some(ks) =>
+            any_of(ks.len()) {
+                i =>
+                    let k = ks[i];
+                    k < cx.peqs.len() and { cx.peqs[k].0 == q }
+            }
+    }
+}
+
 fn add_pend(cx: &mut Cx, trait_decl: usize, subject: usize, args: usize, at: usize) -> usize {
+    advance_pend_active(cx);
     let sx = find(&cx.s, subject);
-    (find_idx(cx.pends.len()) {
-        k =>
-            let q = cx.pends[k];
-            q.trait_decl == trait_decl and { same_ty(cx, q.subject, sx) } and { not(q.done) }
-                and { same_args(cx, q.args, args) }
-    }) else {
+    let plen0 = cx.pends.len();
+    let use_idx = plen0 >= 16 or { not(cx.pend_by_trait.is_empty()) };
+    if(use_idx and { cx.pend_by_trait.is_empty() }) {
+        for(cx.pend_active_from..plen0) {
+            k =>
+                let q = cx.pends[k];
+                if(not(q.done)) {
+                    match(HashMap::get_mut(&mut cx.pend_by_trait, &q.trait_decl)) {
+                        Some(v) => Vec::push(v, k),
+                        None =>
+                            HashMap::insert(
+                                &mut cx.pend_by_trait,
+                                q.trait_decl,
+                                Vec::from_array([k])
+                            );
+                            ()
+                    }
+                };
+        }
+    };
+    let hit = if(use_idx) {
+        match(HashMap::get(&cx.pend_by_trait, &trait_decl)) {
+            None => None,
+            Some(ks) =>
+                find_map_n(ks.len()) {
+                    i =>
+                        let k = ks[i];
+                        if(k >= cx.pend_active_from and { k < plen0 }) {
+                            let q = cx.pends[k];
+                            if(q.trait_decl == trait_decl and { not(q.done) }
+                                and { same_ty(cx, q.subject, sx) }
+                                and { same_args(cx, q.args, args) }) { Some(k) } else { None }
+                        } else { None }
+                }
+        }
+    } else {
+        let af = cx.pend_active_from;
+        find_map_n(plen0 - af) {
+            off =>
+                let k = af + off;
+                let q = cx.pends[k];
+                if(q.trait_decl == trait_decl and { not(q.done) } and { same_ty(cx, q.subject, sx) }
+                    and { same_args(cx, q.args, args) }) { Some(k) } else { None }
+        }
+    };
+    hit else {
         let (idx, f, st) = (cx.pends.len(), cx.file, cx.err_stmt);
         TrailVec::push(
             &mut cx.pends,
@@ -180,6 +252,42 @@ fn add_pend(cx: &mut Cx, trait_decl: usize, subject: usize, args: usize, at: usi
                 done: false
             }
         );
+        if(use_idx) {
+            let spec = store_speculating(&cx.s);
+            let active_from = cx.pend_active_from;
+            let plen = cx.pends.len();
+            let need_compact = not(spec)
+                and {
+                    match(HashMap::get(&cx.pend_by_trait, &trait_decl)) {
+                        Some(v) => v.len() > 32,
+                        None => false
+                    }
+                };
+            if(need_compact) {
+                let mut kept: Vec<usize> = Vec::new();
+                if(HashMap::get(&cx.pend_by_trait, &trait_decl)) {
+                    v =>
+                        for(0..v.len()) {
+                            i =>
+                                let k = v[i];
+                                if(k >= active_from and { k < plen }
+                                    and { not(cx.pends[k].done) }) {
+                                    Vec::push(&mut kept, k)
+                                };
+                        }
+                };
+                Vec::push(&mut kept, idx);
+                HashMap::insert(&mut cx.pend_by_trait, trait_decl, kept); ()
+            } else {
+                match(HashMap::get_mut(&mut cx.pend_by_trait, &trait_decl)) {
+                    Some(v) =>
+                        if(not(any_of(v.len()) { i => v[i] == idx })) { Vec::push(v, idx) };,
+                    None =>
+                        HashMap::insert(&mut cx.pend_by_trait, trait_decl, Vec::from_array([idx]));
+                        ()
+                }
+            }
+        };
         idx
     }
 }
@@ -267,14 +375,12 @@ fn assoc_pend(
         let tr_args = map_n(min_u(ti.glen, args.len())) { k => args[k] };
         let (v, a) = (fresh(&mut cx.s), tuple(&mut cx.s, &tr_args));
         let q = add_pend(cx, tr, subject, a, at);
-        let peq_idx = cx.peqs.len();
-        TrailVec::push(&mut cx.peqs, (q, name, v));
+        let peq_idx = push_peq(cx, q, name, v);
         if(args.len() > ti.glen) {
             let gat = map_n(args.len() - ti.glen) { k => args[ti.glen + k] };
             HashMap::insert(&mut cx.peq_gat, peq_idx, gat);
             HashMap::insert(&mut cx.assoc_is_gat, v, true); ()
         };
-        HashMap::insert(&mut cx.peq_pends, q, true);
         let anode = assoc_node(cx, tr, name, subject, args);
         HashMap::insert(&mut cx.assoc_of_var, v, anode);
         v
@@ -363,13 +469,12 @@ fn instantiate_bounds(
                     if(a != NONE) { Vec::push(&mut cx.life_pends, (subject, a, at)) };
                 } else {
                     let q = add_pend(cx, b.trait_decl, subject, a, at);
-                    if(b.eq_len > 0) { HashMap::insert(&mut cx.peq_pends, q, true); () };
                     for(0..b.eq_len) {
                         j =>
                             let (en, et) = cx.eqs[b.eq_start + j];
                             let t1 = subst(&mut cx.s, et, args);
                             let t2 = open(p, cx, t1, at);
-                            TrailVec::push(&mut cx.peqs, (q, en, t2))
+                            let _ = push_peq(cx, q, en, t2); ()
                     }
                 }
             };
@@ -435,18 +540,25 @@ fn any_impl_of<F>(cx: &Cx, tr: usize, f: F) -> Bool where F: Fn<(usize,), Output
 fn impl_could_ro(cx: &Cx, i: usize, q: usize) -> Bool {
     let (im, pq) = (cx.impls[i], cx.pends[q]);
     could(&cx.s, im.self_ty, pq.subject) and { could(&cx.s, im.args, pq.args) } and {
-        im.eq_len == 0 or { HashMap::get(&cx.peq_pends, &q).is_none() } or {
-            all_of(cx.peqs.len()) {
-                k =>
-                    let (qq, name, ty) = cx.peqs[k];
-                    qq != q
-                        or {
-                            all_of(im.eq_len) {
-                                j =>
-                                    let (en, et) = cx.eqs[im.eq_start + j];
-                                    en != name or { could(&cx.s, et, ty) }
+        im.eq_len == 0 or {
+            match(HashMap::get(&cx.peq_pends, &q)) {
+                None => true,
+                Some(ks) =>
+                    all_of(ks.len()) {
+                        ki =>
+                            let k = ks[ki];
+                            k >= cx.peqs.len() or {
+                                let (qq, name, ty) = cx.peqs[k];
+                                qq != q
+                                    or {
+                                        all_of(im.eq_len) {
+                                            j =>
+                                                let (en, et) = cx.eqs[im.eq_start + j];
+                                                en != name or { could(&cx.s, et, ty) }
+                                        }
+                                    }
                             }
-                        }
+                    }
             }
         }
     }
@@ -577,32 +689,41 @@ fn apply_impl(p: &Program, cx: &mut Cx, i: usize, q: usize) {
         fail(cx, pq.file, pq.at, msg);
         cx.err_stmt = prev
     };
-    if(im.eq_len > 0 and { HashMap::get(&cx.peq_pends, &q).is_some() }) {
-        let mut k = 0;
-        while({ cx.peqs.len() > k }) {
-            let (qq, name, ty) = cx.peqs[k];
-            if(qq == q) {
-                for(0..im.eq_len) {
-                    j =>
-                        let (en, et) = cx.eqs[im.eq_start + j];
-                        if(en == name) {
-                            let t_et = subst(&mut cx.s, et, &args);
-                            let o = open(p, cx, t_et, pq.at);
-                            if(not(store_speculating(&cx.s))) {
-                                HashMap::insert(&mut cx.assoc_resolved, ty, o);
-                                ()
-                            };
-                            if(not(unify(&mut cx.s, o, ty))) {
-                                cx.trial_failed = true;
-                                if(not(store_speculating(&cx.s))) {
-                                    report_assoc_mismatch(p, cx, pq, name, ty, o)
-                                };
+    if(im.eq_len > 0) {
+        let ks_opt = match(HashMap::get(&cx.peq_pends, &q)) {
+            Some(v) => Some(clone(v)),
+            None => None
+        };
+        if(ks_opt) {
+            ks =>
+                for(0..ks.len()) {
+                    ki =>
+                        let k = ks[ki];
+                        if(k < cx.peqs.len()) {
+                            let (qq, name, ty) = cx.peqs[k];
+                            if(qq == q) {
+                                for(0..im.eq_len) {
+                                    j =>
+                                        let (en, et) = cx.eqs[im.eq_start + j];
+                                        if(en == name) {
+                                            let t_et = subst(&mut cx.s, et, &args);
+                                            let o = open(p, cx, t_et, pq.at);
+                                            if(not(store_speculating(&cx.s))) {
+                                                HashMap::insert(&mut cx.assoc_resolved, ty, o);
+                                                ()
+                                            };
+                                            if(not(unify(&mut cx.s, o, ty))) {
+                                                cx.trial_failed = true;
+                                                if(not(store_speculating(&cx.s))) {
+                                                    report_assoc_mismatch(p, cx, pq, name, ty, o)
+                                                };
+                                            };
+                                        };
+                                }
                             };
                         };
                 }
-            };
-            k = k + 1
-        }
+        };
     };
     instantiate_bounds(p, cx, im.bstart, im.blen, &args, pq.at, true)
 }
@@ -630,42 +751,65 @@ fn meet_assumed(p: &Program, cx: &mut Cx, q: usize) -> Bool {
                 };
             };
             mark_pend_done(cx, q);
-            for(0..cx.peqs.len()) {
-                k =>
-                    let (qq, name, ty) = cx.peqs[k];
-                    if(qq == q) {
-                        let mut said = false;
-                        for(0..b.eq_len) {
-                            j =>
-                                let (en, et) = cx.eqs[b.eq_start + j];
-                                if(en == name) {
-                                    said = true;
-                                    if(not(store_speculating(&cx.s))) {
-                                        HashMap::insert(&mut cx.assoc_resolved, ty, et);
-                                        ()
+            let ks_opt = match(HashMap::get(&cx.peq_pends, &q)) {
+                Some(v) => Some(clone(v)),
+                None => None
+            };
+            if(ks_opt) {
+                ks =>
+                    for(0..ks.len()) {
+                        ki =>
+                            let k = ks[ki];
+                            if(k < cx.peqs.len()) {
+                                let (qq, name, ty) = cx.peqs[k];
+                                if(qq == q) {
+                                    let mut said = false;
+                                    for(0..b.eq_len) {
+                                        j =>
+                                            let (en, et) = cx.eqs[b.eq_start + j];
+                                            if(en == name) {
+                                                said = true;
+                                                if(not(store_speculating(&cx.s))) {
+                                                    HashMap::insert(&mut cx.assoc_resolved, ty, et);
+                                                    ()
+                                                };
+                                                if(not(unify(&mut cx.s, et, ty))) {
+                                                    cx.trial_failed = true;
+                                                    if(not(store_speculating(&cx.s))) {
+                                                        report_assoc_mismatch(
+                                                            p,
+                                                            cx,
+                                                            pq,
+                                                            name,
+                                                            ty,
+                                                            et
+                                                        )
+                                                    };
+                                                };
+                                            };
                                     };
-                                    if(not(unify(&mut cx.s, et, ty))) {
-                                        cx.trial_failed = true;
-                                        if(not(store_speculating(&cx.s))) {
-                                            report_assoc_mismatch(p, cx, pq, name, ty, et)
+                                    if(not(said)) {
+                                        let gat = match(HashMap::get(&cx.peq_gat, &k)) {
+                                            Some(gv) => clone(gv),
+                                            None => Vec::new()
+                                        };
+                                        let a = assoc_node(
+                                            cx,
+                                            pq.trait_decl,
+                                            name,
+                                            pq.subject,
+                                            &gat
+                                        );
+                                        if(not(unify(&mut cx.s, a, ty))) {
+                                            cx.trial_failed = true;
+                                            if(not(store_speculating(&cx.s))) {
+                                                report_assoc_mismatch(p, cx, pq, name, ty, a)
+                                            };
                                         };
                                     };
                                 };
-                        };
-                        if(not(said)) {
-                            let gat = match(HashMap::get(&cx.peq_gat, &k)) {
-                                Some(gv) => clone(gv),
-                                None => Vec::new()
                             };
-                            let a = assoc_node(cx, pq.trait_decl, name, pq.subject, &gat);
-                            if(not(unify(&mut cx.s, a, ty))) {
-                                cx.trial_failed = true;
-                                if(not(store_speculating(&cx.s))) {
-                                    report_assoc_mismatch(p, cx, pq, name, ty, a)
-                                };
-                            };
-                        };
-                    };
+                    }
             };
             true
     }
@@ -675,15 +819,17 @@ pub fn solve(p: &Program, cx: &mut Cx, last: Bool) {
     let (mut moved, mut rounds) = (true, 0);
     while({ moved and { rounds < 128 } }) {
         moved = false; rounds = rounds + 1;
-        let (mut q, end) = (0, cx.pends.len());
+        advance_pend_active(cx);
+        let (mut q, end) = (cx.pend_active_from, cx.pends.len());
         while({ q < end }) {
             if(not(cx.pends[q].done) and { step(p, cx, q, last) }) { moved = true };
             q = q + 1
         }
     };
+    advance_pend_active(cx);
     if(moved and { rounds >= 128 }) {
         let mut last_unsolved = NONE;
-        for(0..cx.pends.len()) {
+        for(cx.pend_active_from..cx.pends.len()) {
             q =>
                 if(not(cx.pends[q].done)) { mark_pend_done(cx, q); last_unsolved = q };
         };
@@ -1021,7 +1167,7 @@ fn solved_pend_record(cx: &mut Cx, key: (usize, i64), sx: usize, ax: usize) {
 fn step(p: &Program, cx: &mut Cx, q: usize, last: Bool) -> Bool {
     let sx = find(&cx.s, cx.pends[q].subject); let sk = cx.s.nodes[sx].k;
     let ax = find(&cx.s, cx.pends[q].args);
-    let no_peq = HashMap::get(&cx.peq_pends, &q).is_none();
+    let no_peq = not(has_active_peq(cx, q));
     let memo_key = pend_memo_key(cx, cx.pends[q].trait_decl, sx, ax);
     if(not(store_speculating(&cx.s)) and { no_peq }
         and { solved_pend_hit(cx, &memo_key, sx, ax) }) { mark_pend_done(cx, q); true }
@@ -4738,6 +4884,8 @@ fn reset_body_cx(cx: &mut Cx, file: usize, module: usize) {
     cx.module = module;
     cx.locals = HashMap::new();
     cx.pends = TrailVec::new();
+    cx.pend_by_trait = HashMap::new();
+    cx.pend_active_from = 0;
     cx.peqs = TrailVec::new();
     cx.peq_pends = HashMap::new();
     cx.peq_gat = HashMap::new();
@@ -4785,7 +4933,7 @@ fn solve_body_pends(p: &Program, cx: &mut Cx) {
         fuel = fuel - 1; solve(p, cx, false);
         let mut moved = run_projs(p, cx);
         if(not(moved)) {
-            for(0..cx.pends.len()) {
+            for(cx.pend_active_from..cx.pends.len()) {
                 q =>
                     if(not(cx.pends[q].done) and { self_defaults(p, cx, q, false, NONE) }) {
                         moved = true
