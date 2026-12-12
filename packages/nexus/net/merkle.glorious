@@ -1,0 +1,828 @@
+// Tier 1 Persistent World State for `nexus_net`: Ed25519-signed `CellOp`s stored
+// per spatial cell as a content-addressed SHA-256 Merkle chunk.
+//
+//   - Real Ed25519 (RFC 8032) signing & verification + SHA-256 from `iroh::crypto`.
+//   - Canonical op order `(lamport_ts, op_hash)`; domain-separated binary Merkle
+//     tree (`0x00 || leaf`, `0x01 || left || right`), odd nodes promoted.
+//   - Parcel ACLs: genesis claims by the world authority, owner transfer, writer
+//     lists, public-build parcels where only the placer may move/remove a prop.
+//   - Merkle delta sync: `(cell, root, known hashes)` -> missing signed ops, each
+//     one re-verified (forged signatures and wrong-owner ops are rejected).
+//   - `packages/db` WAL-KV adapter (`Storage` effect: in-memory for WASM/tests,
+//     real filesystem natively); loading re-verifies every op and the root.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat};
+use iroh::crypto::{sha256, ed25519_public, ed25519_sign, ed25519_verify, ct_eq, slice_bytes,
+    push_bytes, push_be32, push_be64, load_be32, load_be64, to_hex};
+use db::{WalKv, Tx, Storage, DbError};
+use super::wire::{CellCoord, CellOp, CellOpKind, encode_cell_op_unsigned, encode_cell_op,
+    decode_cell_op_at, cell_op_hash, clone_cell_op, MerkleSyncReq, MerkleSyncResp, push_i32_be,
+    load_i32_be};
+
+// ---------------------------------------------------------------- Identity & Signing
+
+pub struct NodeKeypair {
+    pub seed: Vec<u8>,
+    pub public: Vec<u8>
+}
+
+impl NodeKeypair {
+    pub fn from_seed(seed32: &Vec<u8>) -> NodeKeypair {
+        let seed = slice_bytes(seed32, 0usize, 32usize);
+        let public = ed25519_public(&seed);
+        NodeKeypair { seed: seed, public: public }
+    }
+
+    // Deterministic test/dev identity: seed = SHA-256(label).
+    pub fn from_label(label: &str) -> NodeKeypair {
+        let b = label.as_bytes();
+        let mut v: Vec<u8> = Vec::with_capacity(b.len());
+        for(0..b.len()) { i => Vec::push(&mut v, b[i]) };
+        NodeKeypair::from_seed(&sha256(&v))
+    }
+
+    // 64-bit short id used by compact Tier 2 messages.
+    pub fn short_id(self: &Self) -> u64 { load_be64(&self.public, 0usize) }
+
+    pub fn clone_public(self: &Self) -> Vec<u8> { slice_bytes(&self.public, 0usize, 32usize) }
+}
+
+pub fn sign_cell_op(
+    kp: &NodeKeypair,
+    world_id: u64,
+    cell: CellCoord,
+    parcel_id: u32,
+    lamport_ts: u64,
+    kind: CellOpKind
+) -> CellOp {
+    let mut op = CellOp {
+        world_id: world_id,
+        cell: cell,
+        parcel_id: parcel_id,
+        lamport_ts: lamport_ts,
+        author_pubkey: kp.clone_public(),
+        kind: kind,
+        signature: Vec::new()
+    };
+    let msg = encode_cell_op_unsigned(&op);
+    op.signature = ed25519_sign(&kp.seed, &msg);
+    op
+}
+
+pub fn verify_cell_op_signature(op: &CellOp) -> Bool {
+    if(op.author_pubkey.len() != 32usize or { op.signature.len() != 64usize }) {
+        return(false, @verify_cell_op_signature)
+    };
+    let msg = encode_cell_op_unsigned(op);
+    ed25519_verify(&op.author_pubkey, &msg, &op.signature)
+}
+
+// ---------------------------------------------------------------- Materialised Cell State
+
+pub enum OpReject {
+    BadSignature,
+    WrongWorld,
+    WrongCell,
+    Duplicate,
+    Unauthorized,
+    UnknownParcel,
+    UnknownProp,
+    PropExists,
+    Malformed
+}
+
+impl OpReject {
+    pub fn code(self: &Self) -> u8 {
+        match(self) {
+            OpReject::BadSignature => 1u8,
+            OpReject::WrongWorld => 2u8,
+            OpReject::WrongCell => 3u8,
+            OpReject::Duplicate => 4u8,
+            OpReject::Unauthorized => 5u8,
+            OpReject::UnknownParcel => 6u8,
+            OpReject::UnknownProp => 7u8,
+            OpReject::PropExists => 8u8,
+            OpReject::Malformed => 9u8
+        }
+    }
+
+    pub fn describe(self: &Self) -> String {
+        let s = match(self) {
+            OpReject::BadSignature => "forged or corrupt Ed25519 signature",
+            OpReject::WrongWorld => "op belongs to another world",
+            OpReject::WrongCell => "op belongs to another cell",
+            OpReject::Duplicate => "op already stored",
+            OpReject::Unauthorized => "author is not authorised on this parcel",
+            OpReject::UnknownParcel => "parcel has no ACL yet",
+            OpReject::UnknownProp => "prop does not exist",
+            OpReject::PropExists => "prop id already placed",
+            OpReject::Malformed => "malformed op"
+        };
+        String::from(s)
+    }
+}
+
+pub struct PropState {
+    pub prop_id: u64,
+    pub parcel_id: u32,
+    pub placer: Vec<u8>,
+    pub asset_hash: Vec<u8>,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub scale: Vec3,
+    pub last_ts: u64
+}
+
+pub struct ParcelState {
+    pub parcel_id: u32,
+    pub owner: Vec<u8>,
+    pub writers: Vec<Vec<u8>>,
+    pub public_build: Bool,
+    pub script_hash: Vec<u8>,
+    pub entry_symbol: String
+}
+
+fn clone_bytes(v: &Vec<u8>) -> Vec<u8> { slice_bytes(v, 0usize, v.len()) }
+
+fn hash_lt(a: &Vec<u8>, b: &Vec<u8>) -> Bool {
+    for(0..a.len()) {
+        i =>
+            if(a[i] < b[i]) { return(true, @hash_lt) };
+            if(a[i] > b[i]) { return(false, @hash_lt) };
+    };
+    false
+}
+
+pub struct CellStore {
+    pub world_id: u64,
+    pub cell: CellCoord,
+    // World authority public key: the only key allowed to make genesis parcel claims.
+    pub authority: Vec<u8>,
+    // Accepted ops in canonical `(lamport_ts, op_hash)` order + their hashes.
+    pub ops: Vec<CellOp>,
+    pub op_hashes: Vec<Vec<u8>>,
+    pub props: Vec<PropState>,
+    pub parcels: Vec<ParcelState>,
+    pub rejected: usize,
+    pub max_lamport: u64
+}
+
+pub struct SyncReport {
+    pub accepted: usize,
+    pub duplicates: usize,
+    pub bad_signatures: usize,
+    pub unauthorized: usize,
+    pub other_rejects: usize
+}
+
+impl SyncReport {
+    pub fn new() -> SyncReport {
+        SyncReport {
+            accepted: 0usize,
+            duplicates: 0usize,
+            bad_signatures: 0usize,
+            unauthorized: 0usize,
+            other_rejects: 0usize
+        }
+    }
+
+    pub fn note(self: &mut Self, r: &Result<Vec<u8>, OpReject>) {
+        match(r) {
+            Ok(_) => self.accepted = self.accepted + 1usize,
+            Err(OpReject::Duplicate) => self.duplicates = self.duplicates + 1usize,
+            Err(OpReject::BadSignature) => self.bad_signatures = self.bad_signatures + 1usize,
+            Err(OpReject::Unauthorized) => self.unauthorized = self.unauthorized + 1usize,
+            Err(_) => self.other_rejects = self.other_rejects + 1usize
+        }
+    }
+}
+
+impl CellStore {
+    pub fn new(world_id: u64, cell: CellCoord, authority: &Vec<u8>) -> CellStore {
+        CellStore {
+            world_id: world_id,
+            cell: cell,
+            authority: clone_bytes(authority),
+            ops: Vec::new(),
+            op_hashes: Vec::new(),
+            props: Vec::new(),
+            parcels: Vec::new(),
+            rejected: 0usize,
+            max_lamport: 0u64
+        }
+    }
+
+    pub fn op_count(self: &Self) -> usize { self.ops.len() }
+
+    pub fn next_lamport(self: &Self) -> u64 { self.max_lamport + 1u64 }
+
+    pub fn contains_hash(self: &Self, h: &Vec<u8>) -> Bool {
+        for(0..self.op_hashes.len()) {
+            i =>
+                if(ct_eq(&self.op_hashes[i], h)) { return(true, @contains_hash) };
+        };
+        false
+    }
+
+    pub fn find_prop(self: &Self, prop_id: u64) -> Option<usize> {
+        for(0..self.props.len()) {
+            i =>
+                if(self.props[i].prop_id == prop_id) { return(Some(i), @find_prop) };
+        };
+        None
+    }
+
+    pub fn find_parcel(self: &Self, parcel_id: u32) -> Option<usize> {
+        for(0..self.parcels.len()) {
+            i =>
+                if(self.parcels[i].parcel_id == parcel_id) { return(Some(i), @find_parcel) };
+        };
+        None
+    }
+
+    pub fn can_write(self: &Self, parcel_idx: usize, author: &Vec<u8>) -> Bool {
+        let p = &self.parcels[parcel_idx];
+        if(ct_eq(&p.owner, author)) { return(true, @can_write) };
+        for(0..p.writers.len()) {
+            i =>
+                if(ct_eq(&p.writers[i], author)) { return(true, @can_write) };
+        };
+        false
+    }
+
+    // Parcel ACL enforcement against the current materialised state.
+    pub fn authorize(self: &Self, op: &CellOp) -> Result<(), OpReject> {
+        let author = &op.author_pubkey;
+        match(&op.kind) {
+            CellOpKind::SetParcelAcl { parcel_id, owner_pubkey, writers, public_build: _ } =>
+                if(*parcel_id != op.parcel_id or { owner_pubkey.len() != 32usize }) {
+                    return(Err(OpReject::Malformed), @authorize)
+                };
+                for(0..writers.len()) {
+                    i =>
+                        if(writers[i].len() != 32usize) {
+                            return(Err(OpReject::Malformed), @authorize)
+                        };
+                };
+                match(self.find_parcel(op.parcel_id)) {
+                    Some(pi) =>
+                        if(ct_eq(&self.parcels[pi].owner, author)) { Ok(()) } else {
+                            Err(OpReject::Unauthorized)
+                        },
+                    None =>
+                        if(ct_eq(&self.authority, author)) { Ok(()) } else {
+                            Err(OpReject::Unauthorized)
+                        }
+                },
+            CellOpKind::SetParcelScript { parcel_id, script_hash: _, entry_symbol: _ } =>
+                if(*parcel_id != op.parcel_id) { return(Err(OpReject::Malformed), @authorize) };
+                let pi = self.find_parcel(op.parcel_id) else {
+                    return(Err(OpReject::UnknownParcel), @authorize)
+                };
+                if(self.can_write(pi, author)) { Ok(()) } else { Err(OpReject::Unauthorized) },
+            CellOpKind::PlaceProp { prop_id, asset_hash: _, pos: _, rot: _, scale: _ } =>
+                let pi = self.find_parcel(op.parcel_id) else {
+                    return(Err(OpReject::UnknownParcel), @authorize)
+                };
+                if(self.find_prop(*prop_id).is_some()) {
+                    return(Err(OpReject::PropExists), @authorize)
+                };
+                if(self.can_write(pi, author) or { self.parcels[pi].public_build }) { Ok(()) }
+                else {
+                    Err(OpReject::Unauthorized)
+                },
+            CellOpKind::MoveProp { prop_id, pos: _, rot: _, scale: _ } =>
+                self.authorize_prop_edit(op, *prop_id),
+            CellOpKind::RemoveProp { prop_id } => self.authorize_prop_edit(op, *prop_id)
+        }
+    }
+
+    fn authorize_prop_edit(self: &Self, op: &CellOp, prop_id: u64) -> Result<(), OpReject> {
+        let pr = self.find_prop(prop_id) else {
+            return(Err(OpReject::UnknownProp), @authorize_prop_edit)
+        };
+        if(self.props[pr].parcel_id != op.parcel_id) {
+            return(Err(OpReject::Unauthorized), @authorize_prop_edit)
+        };
+        let pi = self.find_parcel(op.parcel_id) else {
+            return(Err(OpReject::UnknownParcel), @authorize_prop_edit)
+        };
+        let author = &op.author_pubkey;
+        if(self.can_write(pi, author)) { return(Ok(()), @authorize_prop_edit) };
+        if(self.parcels[pi].public_build and { ct_eq(&self.props[pr].placer, author) }) {
+            Ok(())
+        } else {
+            Err(OpReject::Unauthorized)
+        }
+    }
+
+    // Apply an already-authorised op to the materialised state.
+    fn materialize(self: &mut Self, op: &CellOp) {
+        if(op.lamport_ts > self.max_lamport) { self.max_lamport = op.lamport_ts };
+        match(&op.kind) {
+            CellOpKind::SetParcelAcl { parcel_id, owner_pubkey, writers, public_build } =>
+                let mut ws: Vec<Vec<u8>> = Vec::with_capacity(writers.len());
+                for(0..writers.len()) { i => Vec::push(&mut ws, clone_bytes(&writers[i])) };
+                match(self.find_parcel(*parcel_id)) {
+                    Some(pi) =>
+                        self.parcels[pi].owner = clone_bytes(owner_pubkey);
+                        self.parcels[pi].writers = ws;
+                        self.parcels[pi].public_build = *public_build,
+                    None =>
+                        Vec::push(
+                            &mut self.parcels,
+                            ParcelState {
+                                parcel_id: *parcel_id,
+                                owner: clone_bytes(owner_pubkey),
+                                writers: ws,
+                                public_build: *public_build,
+                                script_hash: Vec::new(),
+                                entry_symbol: String::new()
+                            }
+                        )
+                },
+            CellOpKind::SetParcelScript { parcel_id, script_hash, entry_symbol } =>
+                if(self.find_parcel(*parcel_id)) {
+                    pi =>
+                        self.parcels[pi].script_hash = clone_bytes(script_hash);
+                        self.parcels[pi].entry_symbol = String::from(entry_symbol.as_str())
+                };,
+            CellOpKind::PlaceProp { prop_id, asset_hash, pos, rot, scale } =>
+                Vec::push(
+                    &mut self.props,
+                    PropState {
+                        prop_id: *prop_id,
+                        parcel_id: op.parcel_id,
+                        placer: clone_bytes(&op.author_pubkey),
+                        asset_hash: clone_bytes(asset_hash),
+                        pos: *pos,
+                        rot: *rot,
+                        scale: *scale,
+                        last_ts: op.lamport_ts
+                    }
+                ),
+            CellOpKind::MoveProp { prop_id, pos, rot, scale } =>
+                if(self.find_prop(*prop_id)) {
+                    pr =>
+                        self.props[pr].pos = *pos;
+                        self.props[pr].rot = *rot;
+                        self.props[pr].scale = *scale;
+                        self.props[pr].last_ts = op.lamport_ts
+                };,
+            CellOpKind::RemoveProp { prop_id } =>
+                if(self.find_prop(*prop_id)) { pr => discard(Vec::remove(&mut self.props, pr)) };
+        }
+    }
+
+    // Rebuild the materialised state from the canonical op log; ops that are no
+    // longer authorised in canonical order are dropped (they can be re-delivered
+    // by a later Merkle sync once their causal predecessors arrive).
+    fn replay(self: &mut Self) -> usize {
+        let old_ops = replace(&mut self.ops, Vec::new());
+        let old_hashes = replace(&mut self.op_hashes, Vec::new());
+        self.props = Vec::new();
+        self.parcels = Vec::new();
+        self.max_lamport = 0u64;
+        let mut dropped = 0usize;
+        for(0..old_ops.len()) {
+            i =>
+                let op = &old_ops[i];
+                if(self.authorize(op).is_ok()) {
+                    self.materialize(op);
+                    Vec::push(&mut self.ops, clone_cell_op(op));
+                    Vec::push(&mut self.op_hashes, clone_bytes(&old_hashes[i]))
+                } else {
+                    dropped = dropped + 1usize
+                };
+        };
+        dropped
+    }
+
+    // Verify (world, cell, Ed25519 signature, de-dup, ACL) and store one op.
+    pub fn apply_op(self: &mut Self, op: &CellOp) -> Result<Vec<u8>, OpReject> {
+        let r = self.apply_op_inner(op);
+        if(r.is_err()) { self.rejected = self.rejected + 1usize };
+        r
+    }
+
+    fn apply_op_inner(self: &mut Self, op: &CellOp) -> Result<Vec<u8>, OpReject> {
+        if(op.world_id != self.world_id) { return(Err(OpReject::WrongWorld), @apply_op_inner) };
+        if(not(op.cell == self.cell)) { return(Err(OpReject::WrongCell), @apply_op_inner) };
+        if(not(verify_cell_op_signature(op))) {
+            return(Err(OpReject::BadSignature), @apply_op_inner)
+        };
+        let h = cell_op_hash(op);
+        if(self.contains_hash(&h)) { return(Err(OpReject::Duplicate), @apply_op_inner) };
+        // Canonical insertion point.
+        let mut at = self.ops.len();
+        let mut k = 0usize;
+        while({ k < self.ops.len() and { at == self.ops.len() } }) {
+            let o = &self.ops[k];
+            if(op.lamport_ts < o.lamport_ts
+                or { op.lamport_ts == o.lamport_ts and { hash_lt(&h, &self.op_hashes[k]) } }) {
+                at = k
+            };
+            k = k + 1usize
+        };
+        if(at == self.ops.len()) {
+            // Fast path: appended at the tip, check against current state.
+            match(self.authorize(op)) {
+                Err(e) => return(Err(e), @apply_op_inner),
+                Ok(_) => ()
+            };
+            self.materialize(op);
+            Vec::push(&mut self.ops, clone_cell_op(op));
+            Vec::push(&mut self.op_hashes, clone_bytes(&h));
+            Ok(h)
+        } else {
+            // Out-of-order arrival: insert and replay the canonical log.
+            Vec::insert(&mut self.ops, at, clone_cell_op(op));
+            Vec::insert(&mut self.op_hashes, at, clone_bytes(&h));
+            discard(self.replay());
+            if(self.contains_hash(&h)) { Ok(h) } else { Err(OpReject::Unauthorized) }
+        }
+    }
+
+    pub fn merkle_root(self: &Self) -> Vec<u8> { merkle_root_of(&self.op_hashes) }
+
+    // ------------------------------------------------ Merkle delta sync
+
+    pub fn build_sync_req(self: &Self) -> MerkleSyncReq {
+        let mut known: Vec<Vec<u8>> = Vec::with_capacity(self.op_hashes.len());
+        for(0..self.op_hashes.len()) {
+            i => Vec::push(&mut known, clone_bytes(&self.op_hashes[i]))
+        };
+        MerkleSyncReq { cell: self.cell, merkle_root: self.merkle_root(), known_op_hashes: known }
+    }
+
+    // Ops the requester lacks (none when the roots already agree).
+    pub fn answer_sync_req(self: &Self, req: &MerkleSyncReq) -> MerkleSyncResp {
+        let root = self.merkle_root();
+        let mut missing: Vec<CellOp> = Vec::new();
+        if(req.cell == self.cell and { not(ct_eq(&root, &req.merkle_root)) }) {
+            for(0..self.ops.len()) {
+                i =>
+                    let mut known = false;
+                    for(0..req.known_op_hashes.len()) {
+                        j =>
+                            if(not(known)
+                                and { ct_eq(&req.known_op_hashes[j], &self.op_hashes[i]) }) {
+                                known = true
+                            };
+                    };
+                    if(not(known)) { Vec::push(&mut missing, clone_cell_op(&self.ops[i])) };
+            };
+        };
+        MerkleSyncResp { cell: self.cell, merkle_root: root, missing_ops: missing }
+    }
+
+    // Apply every pulled op (each one cryptographically re-verified).
+    pub fn apply_sync_resp(self: &mut Self, resp: &MerkleSyncResp) -> SyncReport {
+        let mut rep = SyncReport::new();
+        if(not(resp.cell == self.cell)) { return(rep, @apply_sync_resp) };
+        for(0..resp.missing_ops.len()) {
+            i =>
+                let r = self.apply_op(&resp.missing_ops[i]);
+                rep.note(&r)
+        };
+        rep
+    }
+}
+
+// ---------------------------------------------------------------- Merkle Tree
+
+pub fn merkle_empty_root() -> Vec<u8> {
+    let b = "nexus:merkle:empty".as_bytes();
+    let mut v: Vec<u8> = Vec::with_capacity(b.len());
+    for(0..b.len()) { i => Vec::push(&mut v, b[i]) };
+    sha256(&v)
+}
+
+pub fn merkle_leaf(op_hash: &Vec<u8>) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(33usize);
+    Vec::push(&mut v, 0u8);
+    push_bytes(&mut v, op_hash);
+    sha256(&v)
+}
+
+pub fn merkle_node(l: &Vec<u8>, r: &Vec<u8>) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(65usize);
+    Vec::push(&mut v, 1u8);
+    push_bytes(&mut v, l);
+    push_bytes(&mut v, r);
+    sha256(&v)
+}
+
+pub fn merkle_root_of(op_hashes: &Vec<Vec<u8>>) -> Vec<u8> {
+    if(op_hashes.len() == 0usize) { return(merkle_empty_root(), @merkle_root_of) };
+    let mut level: Vec<Vec<u8>> = Vec::with_capacity(op_hashes.len());
+    for(0..op_hashes.len()) { i => Vec::push(&mut level, merkle_leaf(&op_hashes[i])) };
+    while({ level.len() > 1usize }) {
+        let mut next: Vec<Vec<u8>> = Vec::with_capacity((level.len() + 1usize) / 2usize);
+        let mut i = 0usize;
+        while({ i < level.len() }) {
+            if(i + 1usize < level.len()) {
+                Vec::push(&mut next, merkle_node(&level[i], &level[i + 1usize]))
+            } else {
+                Vec::push(&mut next, clone_bytes(&level[i]))
+            };
+            i = i + 2usize
+        };
+        level = next
+    };
+    clone_bytes(&level[0usize])
+}
+
+// Inclusion proof for leaf `index`: sibling hashes bottom-up, with `true` where
+// the sibling sits on the right.
+pub fn merkle_proof(op_hashes: &Vec<Vec<u8>>, index: usize) -> Vec<(Vec<u8>, Bool)> {
+    let mut proof: Vec<(Vec<u8>, Bool)> = Vec::new();
+    if(index >= op_hashes.len()) { return(proof, @merkle_proof) };
+    let mut level: Vec<Vec<u8>> = Vec::with_capacity(op_hashes.len());
+    for(0..op_hashes.len()) { i => Vec::push(&mut level, merkle_leaf(&op_hashes[i])) };
+    let mut idx = index;
+    while({ level.len() > 1usize }) {
+        if(idx % 2usize == 0usize) {
+            if(idx + 1usize < level.len()) {
+                Vec::push(&mut proof, (clone_bytes(&level[idx + 1usize]), true))
+            };
+        } else {
+            Vec::push(&mut proof, (clone_bytes(&level[idx - 1usize]), false))
+        };
+        let mut next: Vec<Vec<u8>> = Vec::with_capacity((level.len() + 1usize) / 2usize);
+        let mut i = 0usize;
+        while({ i < level.len() }) {
+            if(i + 1usize < level.len()) {
+                Vec::push(&mut next, merkle_node(&level[i], &level[i + 1usize]))
+            } else {
+                Vec::push(&mut next, clone_bytes(&level[i]))
+            };
+            i = i + 2usize
+        };
+        level = next;
+        idx = idx / 2usize
+    };
+    proof
+}
+
+pub fn verify_merkle_proof(
+    op_hash: &Vec<u8>,
+    proof: &Vec<(Vec<u8>, Bool)>,
+    root: &Vec<u8>
+) -> Bool {
+    let mut acc = merkle_leaf(op_hash);
+    for(0..proof.len()) {
+        i =>
+            let step = &proof[i];
+            let sib = &step.0;
+            let right = step.1;
+            acc = if(right) { merkle_node(&acc, sib) } else { merkle_node(sib, &acc) }
+    };
+    ct_eq(&acc, root)
+}
+
+// ---------------------------------------------------------------- Content-Addressed Cell Chunk
+
+const CHUNK_MAGIC: u32 = 0x4e584331u32; // "NXC1"
+
+pub fn encode_cell_chunk(store: &CellStore) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(64usize + store.ops.len() * 200usize);
+    push_be32(&mut out, CHUNK_MAGIC);
+    push_be64(&mut out, store.world_id);
+    push_i32_be(&mut out, store.cell.cx);
+    push_i32_be(&mut out, store.cell.cz);
+    push_bytes(&mut out, &store.merkle_root());
+    push_be32(&mut out, store.ops.len() as u32);
+    for(0..store.ops.len()) {
+        i =>
+            let b = encode_cell_op(&store.ops[i]);
+            push_be32(&mut out, b.len() as u32);
+            push_bytes(&mut out, &b)
+    };
+    out
+}
+
+// The chunk's content address.
+pub fn chunk_content_id(chunk: &Vec<u8>) -> Vec<u8> { sha256(chunk) }
+
+pub enum ChunkError {
+    Truncated,
+    BadMagic,
+    BadOp,
+    Rejected(OpReject),
+    RootMismatch
+}
+
+// Decode a chunk, re-verifying every op signature + ACL, and the Merkle root.
+pub fn decode_cell_chunk(chunk: &Vec<u8>, authority: &Vec<u8>) -> Result<CellStore, ChunkError> {
+    if(chunk.len() < 56usize) { return(Err(ChunkError::Truncated), @decode_cell_chunk) };
+    if(load_be32(chunk, 0usize) != CHUNK_MAGIC) {
+        return(Err(ChunkError::BadMagic), @decode_cell_chunk)
+    };
+    let world_id = load_be64(chunk, 4usize);
+    let cx = load_i32_be(chunk, 12usize);
+    let cz = load_i32_be(chunk, 16usize);
+    let root = slice_bytes(chunk, 20usize, 32usize);
+    let count = load_be32(chunk, 52usize) as usize;
+    let mut store = CellStore::new(world_id, CellCoord::new(cx, cz), authority);
+    let mut pos = 56usize;
+    for(0..count) {
+        _ =>
+            if(pos + 4usize > chunk.len()) {
+                return(Err(ChunkError::Truncated), @decode_cell_chunk)
+            };
+            let olen = load_be32(chunk, pos) as usize;
+            pos = pos + 4usize;
+            if(pos + olen > chunk.len()) { return(Err(ChunkError::Truncated), @decode_cell_chunk) };
+            let ob = slice_bytes(chunk, pos, olen);
+            pos = pos + olen;
+            let op = match(decode_cell_op_at(&ob, 0usize)) {
+                Some((o, _)) => o,
+                None => return(Err(ChunkError::BadOp), @decode_cell_chunk)
+            };
+            match(store.apply_op(&op)) {
+                Ok(_) => (),
+                Err(e) => return(Err(ChunkError::Rejected(e)), @decode_cell_chunk)
+            }
+    };
+    if(not(ct_eq(&store.merkle_root(), &root))) {
+        return(Err(ChunkError::RootMismatch), @decode_cell_chunk)
+    };
+    Ok(store)
+}
+
+// ---------------------------------------------------------------- Multi-Cell World Store
+
+pub struct WorldStore {
+    pub world_id: u64,
+    pub authority: Vec<u8>,
+    pub cells: Vec<CellStore>
+}
+
+impl WorldStore {
+    pub fn new(world_id: u64, authority: &Vec<u8>) -> WorldStore {
+        WorldStore { world_id: world_id, authority: clone_bytes(authority), cells: Vec::new() }
+    }
+
+    pub fn find_cell(self: &Self, c: CellCoord) -> Option<usize> {
+        for(0..self.cells.len()) {
+            i =>
+                if(self.cells[i].cell == c) { return(Some(i), @find_cell) };
+        };
+        None
+    }
+
+    // Index of the cell's store, created empty on first use.
+    pub fn cell_index(self: &mut Self, c: CellCoord) -> usize {
+        self.find_cell(c) else {
+            Vec::push(&mut self.cells, CellStore::new(self.world_id, c, &self.authority));
+            self.cells.len() - 1usize
+        }
+    }
+
+    pub fn apply_op(self: &mut Self, op: &CellOp) -> Result<Vec<u8>, OpReject> {
+        if(op.world_id != self.world_id) { return(Err(OpReject::WrongWorld), @apply_op) };
+        let ci = self.cell_index(op.cell);
+        self.cells[ci].apply_op(op)
+    }
+
+    pub fn root_of(self: &Self, c: CellCoord) -> Vec<u8> {
+        match(self.find_cell(c)) {
+            Some(i) => self.cells[i].merkle_root(),
+            None => merkle_empty_root()
+        }
+    }
+
+    pub fn total_props(self: &Self) -> usize {
+        let mut n = 0usize;
+        for(0..self.cells.len()) { i => n = n + self.cells[i].props.len() };
+        n
+    }
+}
+
+// ---------------------------------------------------------------- `packages/db` WAL-KV Adapter
+
+fn cell_key_hex(world_id: u64, c: CellCoord) -> String {
+    let mut b: Vec<u8> = Vec::with_capacity(16usize);
+    push_be64(&mut b, world_id);
+    push_i32_be(&mut b, c.cx);
+    push_i32_be(&mut b, c.cz);
+    to_hex(&b)
+}
+
+pub fn cell_chunk_key(world_id: u64, c: CellCoord) -> String {
+    String::from("nexus/cell/") + cell_key_hex(world_id, c).as_str() + "/chunk"
+}
+
+pub fn cell_root_key(world_id: u64, c: CellCoord) -> String {
+    String::from("nexus/cell/") + cell_key_hex(world_id, c).as_str() + "/root"
+}
+
+pub fn world_index_key(world_id: u64) -> String {
+    let mut b: Vec<u8> = Vec::with_capacity(8usize);
+    push_be64(&mut b, world_id);
+    String::from("nexus/world/") + to_hex(&b).as_str() + "/cells"
+}
+
+fn encode_cell_index(cells: &Vec<CellCoord>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(4usize + cells.len() * 8usize);
+    push_be32(&mut out, cells.len() as u32);
+    for(0..cells.len()) {
+        i =>
+            push_i32_be(&mut out, cells[i].cx);
+            push_i32_be(&mut out, cells[i].cz)
+    };
+    out
+}
+
+fn decode_cell_index(b: &Vec<u8>) -> Vec<CellCoord> {
+    let mut out: Vec<CellCoord> = Vec::new();
+    if(b.len() < 4usize) { return(out, @decode_cell_index) };
+    let n = load_be32(b, 0usize) as usize;
+    if(b.len() < 4usize + n * 8usize) { return(out, @decode_cell_index) };
+    for(0..n) {
+        i =>
+            let o = 4usize + i * 8usize;
+            Vec::push(&mut out, CellCoord::new(load_i32_be(b, o), load_i32_be(b, o + 4usize)))
+    };
+    out
+}
+
+// Atomically persist one cell chunk + root + world cell index in one linear Tx.
+pub fn persist_cell(db: &mut WalKv, store: &CellStore) -> Result<u64, DbError> / {Storage} {
+    let chunk = encode_cell_chunk(store);
+    let root = store.merkle_root();
+    let ikey = world_index_key(store.world_id);
+    let mut cells = match(WalKv::get(db, ikey.as_str())) {
+        Some(b) => decode_cell_index(&b),
+        None => Vec::new()
+    };
+    let mut present = false;
+    for(0..cells.len()) { i => if(cells[i] == store.cell) { present = true }; };
+    if(not(present)) { Vec::push(&mut cells, store.cell) };
+    let idx = encode_cell_index(&cells);
+    let mut tx = WalKv::begin(db);
+    Tx::put(&mut tx, cell_chunk_key(store.world_id, store.cell).as_str(), Vec::as_slice(&chunk));
+    Tx::put(&mut tx, cell_root_key(store.world_id, store.cell).as_str(), Vec::as_slice(&root));
+    Tx::put(&mut tx, ikey.as_str(), Vec::as_slice(&idx));
+    Tx::commit(tx, db)
+}
+
+pub fn persist_world(db: &mut WalKv, world: &WorldStore) -> Result<usize, DbError> / {Storage} {
+    for(0..world.cells.len()) {
+        i =>
+            match(persist_cell(db, &world.cells[i])) {
+                Ok(_) => (),
+                Err(e) => return(Err(e), @persist_world)
+            }
+    };
+    Ok(world.cells.len())
+}
+
+pub enum LoadError {
+    Missing,
+    Corrupt(ChunkError),
+    RootMismatch
+}
+
+// Load + fully re-verify one cell (never trusts disk contents).
+pub fn load_cell(
+    db: &WalKv,
+    world_id: u64,
+    c: CellCoord,
+    authority: &Vec<u8>
+) -> Result<CellStore, LoadError> {
+    let chunk = WalKv::get(db, cell_chunk_key(world_id, c).as_str()) else {
+        return(Err(LoadError::Missing), @load_cell)
+    };
+    let store = decode_cell_chunk(&chunk, authority) else {
+        e => return(Err(LoadError::Corrupt(e)), @load_cell)
+    };
+    if(WalKv::get(db, cell_root_key(world_id, c).as_str())) {
+        r =>
+            if(not(ct_eq(&r, &store.merkle_root()))) {
+                return(Err(LoadError::RootMismatch), @load_cell)
+            };
+    };
+    if(store.world_id != world_id or { not(store.cell == c) }) {
+        return(Err(LoadError::RootMismatch), @load_cell)
+    };
+    Ok(store)
+}
+
+pub fn load_world(db: &WalKv, world_id: u64, authority: &Vec<u8>) -> Result<WorldStore, LoadError> {
+    let mut w = WorldStore::new(world_id, authority);
+    let cells = match(WalKv::get(db, world_index_key(world_id).as_str())) {
+        Some(b) => decode_cell_index(&b),
+        None => Vec::new()
+    };
+    for(0..cells.len()) {
+        i =>
+            match(load_cell(db, world_id, cells[i], authority)) {
+                Ok(s) => Vec::push(&mut w.cells, s),
+                Err(e) => return(Err(e), @load_world)
+            }
+    };
+    Ok(w)
+}

@@ -1,0 +1,1421 @@
+// `nexus_net` verification suite (CPU-only, Native LLVM + WASM):
+//   1. Wire round-trips & size budgets (`AvatarPose` <= 64 B, `CrowdLodEntry` <= 16 B).
+//   2. Spatial cells, topic ids, interest windows with look-ahead, quadtree paths.
+//   3. Tier 1: Ed25519-signed ops, parcel ACLs, forged-signature / wrong-owner /
+//      tampered-op rejection, Merkle roots + proofs, delta sync, chunks, `db` WAL.
+//   4. Two peers over QUIC through the simulated Iroh relay walking seamlessly across
+//      a cell boundary with smooth interpolation, dead-reckoning, anti-spoofing, and
+//      prop kinematics.
+//   5. Lighthouse persistence: A places -> Lighthouse pins & persists to `db` ->
+//      A disconnects -> Lighthouse restarts from WAL -> B joins & Merkle-syncs the
+//      verified prop; Mallory's forged and wrong-owner ops are rejected over QUIC.
+//   6. Lighthouse crowd LOD fan-out over Iroh relay + QUIC.
+//   7. 10,000-avatar crowd plaza stress test: nearest-24 full rate, quantized quadtree
+//      LOD batches, aggregation, full decode verification, and bounded bandwidth.
+
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+use std::vec::{Vec};
+
+use covey_math::{Vec3, Quat, PI, HALF_PI, abs_f32, angle_diff};
+use iroh::crypto::{sha256, ct_eq, slice_bytes};
+use db::{WalKv, Tx, Storage, MemStorage, with_mem_storage};
+use nexus_net::wire::{CellCoord, AvatarPose, PropKinematics, CrowdLodEntry, CrowdLodBatch,
+    CellAnnounce, CellOp, CellOpKind, MerkleSyncReq, MerkleSyncResp, NexusWireMsg,
+    encode_avatar_pose, decode_avatar_pose, encode_prop_kinematics, decode_prop_kinematics,
+    encode_crowd_lod_entry, load_crowd_lod_entry, encode_crowd_lod_batch, decode_crowd_lod_batch,
+    encode_cell_announce, decode_cell_announce, encode_cell_op, decode_cell_op, cell_op_hash,
+    encode_merkle_sync_req, decode_merkle_sync_req, encode_merkle_sync_resp,
+    decode_merkle_sync_resp, encode_cell_op_push, decode_wire_msg, quantize_angle_u16,
+    dequantize_angle_u16, AVATAR_POSE_WIRE_BYTES, PROP_KINEMATICS_WIRE_BYTES,
+    CROWD_LOD_ENTRY_WIRE_BYTES, CROWD_LOD_HEADER_WIRE_BYTES, CELL_ANNOUNCE_WIRE_BYTES,
+    POSE_FLAG_GROUNDED, POSE_FLAG_SPEAKING};
+use nexus_net::spatial::{world_to_cell, neighbor_cells, cell_topic_id, InterestWindow, CrowdAvatar,
+    default_crowd_config, plan_crowd_for_viewer, naive_full_mesh_bytes_per_sec,
+    uplink_bytes_per_sec, horizontal_dist_sq, quad_path_child, quad_path_depth, quad_path_quadrant,
+    crowd_mode, CrowdMode, PEER_DOWNLINK_BUDGET_BYTES_PER_SEC, DEFAULT_NEAR_K};
+use nexus_net::merkle::{NodeKeypair, sign_cell_op, verify_cell_op_signature, OpReject, CellStore,
+    WorldStore, merkle_root_of, merkle_proof, verify_merkle_proof, merkle_empty_root,
+    encode_cell_chunk, decode_cell_chunk, chunk_content_id, persist_world, load_world, load_cell,
+    cell_chunk_key, LoadError};
+use nexus_net::session::{NetTransport, MockRelayNet, run_mock_relay, NexusNetSession, net_sleep_ms,
+    INTERP_DELAY_MS};
+
+// ---------------------------------------------------------------- Harness
+
+struct TestStats {
+    passed: i64,
+    failed: i64
+}
+
+fn check(st: &mut TestStats, name: &str, cond: Bool) / {Console} {
+    if(cond) {
+        st.passed = st.passed + 1;
+        println(("  PASS  " + name).as_str())
+    } else {
+        st.failed = st.failed + 1;
+        eprintln(("  FAIL  " + name).as_str())
+    }
+}
+
+fn near(a: f32, b: f32, eps: f32) -> Bool { abs_f32(a - b) <= eps }
+
+fn near3(a: Vec3, b: Vec3, eps: f32) -> Bool {
+    near(a.x, b.x, eps) and { near(a.y, b.y, eps) } and { near(a.z, b.z, eps) }
+}
+
+fn bytes_of(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut v: Vec<u8> = Vec::with_capacity(b.len());
+    for(0..b.len()) { i => Vec::push(&mut v, b[i]) };
+    v
+}
+
+fn is_err_code(r: &Result<Vec<u8>, OpReject>, code: u8) -> Bool {
+    match(r) { Ok(_) => false, Err(e) => e.code() == code }
+}
+
+const R_BAD_SIG: u8 = 1u8;
+const R_WRONG_WORLD: u8 = 2u8;
+const R_WRONG_CELL: u8 = 3u8;
+const R_DUPLICATE: u8 = 4u8;
+const R_UNAUTHORIZED: u8 = 5u8;
+const R_UNKNOWN_PARCEL: u8 = 6u8;
+
+const WORLD: u64 = 0x6e657875735f7731u64;
+
+// ---------------------------------------------------------------- 1. Wire
+
+fn test_wire(st: &mut TestStats) / {Console} {
+    println("[1] wire codecs & size budgets");
+    let pose = AvatarPose {
+        node_id: 0x0102030405060708u64,
+        seq: 77u32,
+        timestamp_ms: 123456u32,
+        pos: Vec3::new(63.25f32, 1.75f32, -12.5f32),
+        yaw: 2.5f32,
+        head_pitch: -0.4f32,
+        vel: Vec3::new(4.0f32, -0.5f32, 1.25f32),
+        flags: POSE_FLAG_GROUNDED + POSE_FLAG_SPEAKING,
+        anim_state: 513u16,
+        vrm_hash: 0xdeadbeefcafef00du64
+    };
+    let pb = encode_avatar_pose(&pose);
+    check(
+        st,
+        "avatar_pose_wire_is_49_bytes_within_64_budget",
+        pb.len() == AVATAR_POSE_WIRE_BYTES and { pb.len() <= 64usize }
+    );
+    let pd = decode_avatar_pose(&pb);
+    let pose_ok = match(pd) {
+        Some(p) =>
+            p.node_id == pose.node_id and { p.seq == 77u32 } and { p.timestamp_ms == 123456u32 }
+                and { near3(p.pos, pose.pos, 0.0f32) } and { near3(p.vel, pose.vel, 0.002f32) }
+                and { near(angle_diff(p.yaw, pose.yaw), 0.0f32, 0.0001f32) }
+                and { near(p.head_pitch, pose.head_pitch, 0.007f32) } and { p.flags == 3u8 }
+                and { p.anim_state == 513u16 } and { p.vrm_hash == pose.vrm_hash },
+        None => false
+    };
+    check(st, "avatar_pose_roundtrip_quantized_within_tolerance", pose_ok);
+    let short = slice_bytes(&pb, 0usize, 40usize);
+    check(st, "avatar_pose_truncated_rejected", decode_avatar_pose(&short).is_none());
+    let wrapped = dequantize_angle_u16(quantize_angle_u16(1.5f32 * PI));
+    check(
+        st,
+        "yaw_quantizer_wraps_to_minus_pi_over_2",
+        near(wrapped, 0.0f32 - HALF_PI, 0.0002f32)
+    );
+
+    let rot = Quat::from_axis_angle(Vec3::new(0.3f32, 0.9f32, -0.2f32).normalize(), 2.1f32);
+    let kin = PropKinematics {
+        entity_id: 991u64,
+        lease_peer: 0x1111u64,
+        seq: 5u32,
+        timestamp_ms: 999u32,
+        pos: Vec3::new(10.0f32, 2.0f32, 30.0f32),
+        rot: rot,
+        vel: Vec3::new(0.0f32, -9.8f32, 0.0f32)
+    };
+    let kb = encode_prop_kinematics(&kin);
+    check(st, "prop_kinematics_wire_is_47_bytes", kb.len() == PROP_KINEMATICS_WIRE_BYTES);
+    let kin_ok = match(decode_prop_kinematics(&kb)) {
+        Some(k) =>
+            k.entity_id == 991u64 and { k.lease_peer == 0x1111u64 }
+                and { near3(k.pos, kin.pos, 0.0f32) } and { abs_f32(k.rot.dot(rot)) > 0.9995f32 }
+                and { near3(k.vel, kin.vel, 0.002f32) },
+        None => false
+    };
+    check(st, "prop_kinematics_smallest_three_quat_roundtrip", kin_ok);
+
+    let e = CrowdLodEntry {
+        peer_short: 0xabcdef01u32,
+        local_x: 12.34f32,
+        local_y: 3.5f32,
+        local_z: 60.01f32,
+        yaw: -1.0f32,
+        anim_state: 9u8,
+        flags: 2u8
+    };
+    let eb = encode_crowd_lod_entry(&e);
+    check(
+        st,
+        "crowd_lod_entry_is_12_bytes_within_16_budget",
+        eb.len() == CROWD_LOD_ENTRY_WIRE_BYTES and { eb.len() <= 16usize }
+    );
+    let ed = load_crowd_lod_entry(&eb, 0usize);
+    check(
+        st,
+        "crowd_lod_entry_roundtrip_quantized",
+        ed.peer_short == e.peer_short and { near(ed.local_x, e.local_x, 0.001f32) }
+            and { near(ed.local_y, e.local_y, 0.01f32) }
+            and { near(ed.local_z, e.local_z, 0.001f32) }
+            and { near(angle_diff(ed.yaw, e.yaw), 0.0f32, 0.0125f32) } and { ed.anim_state == 9u8 }
+            and { ed.flags == 2u8 }
+    );
+    let mut entries: Vec<CrowdLodEntry> = Vec::new();
+    for(0..40) {
+        i =>
+            Vec::push(
+                &mut entries,
+                CrowdLodEntry {
+                    peer_short: i as u32,
+                    local_x: (i as f32) * 1.5f32,
+                    local_y: 0.0f32,
+                    local_z: 63.0f32 - (i as f32),
+                    yaw: 0.1f32 * (i as f32),
+                    anim_state: (i % 32) as u8,
+                    flags: 0u8
+                }
+            )
+    };
+    let batch = CrowdLodBatch {
+        cell: CellCoord::new(-3i32, 7i32),
+        quadrant_path: quad_path_child(quad_path_child(0u16, 2u32), 1u32),
+        tick: 42u32,
+        entries: entries
+    };
+    let bb = encode_crowd_lod_batch(&batch);
+    check(
+        st,
+        "crowd_lod_batch_size_is_header_plus_12n",
+        bb.len() == CROWD_LOD_HEADER_WIRE_BYTES + 40usize * CROWD_LOD_ENTRY_WIRE_BYTES
+    );
+    let batch_ok = match(decode_crowd_lod_batch(&bb)) {
+        Some(b) =>
+            b.cell == batch.cell and { b.quadrant_path == batch.quadrant_path }
+                and { b.tick == 42u32 } and { b.entries.len() == 40usize }
+                and { b.entries[39usize].peer_short == 39u32 }
+                and { near(b.entries[39usize].local_x, 58.5f32, 0.001f32) }
+                and { near(b.entries[39usize].local_z, 24.0f32, 0.001f32) },
+        None => false
+    };
+    check(st, "crowd_lod_batch_roundtrip", batch_ok);
+
+    let kp = NodeKeypair::from_label("wire-announce");
+    let ann = CellAnnounce {
+        node_id: kp.clone_public(),
+        cell: CellCoord::new(5i32, -9i32),
+        is_lighthouse: true,
+        vrm_hash: 77u64
+    };
+    let ab = encode_cell_announce(&ann);
+    let ann_ok = match(decode_cell_announce(&ab)) {
+        Some(a) =>
+            ct_eq(&a.node_id, &ann.node_id) and { a.cell == ann.cell } and { a.is_lighthouse }
+                and { a.vrm_hash == 77u64 },
+        None => false
+    };
+    check(
+        st,
+        "cell_announce_50_bytes_roundtrip",
+        ab.len() == CELL_ANNOUNCE_WIRE_BYTES and { ann_ok }
+    );
+
+    // Tier 1 ops: every kind round-trips byte-exactly with its signature.
+    let c = CellCoord::new(0i32, 0i32);
+    let mut kinds: Vec<CellOpKind> = Vec::new();
+    Vec::push(
+        &mut kinds,
+        CellOpKind::PlaceProp {
+            prop_id: 1u64,
+            asset_hash: sha256(&bytes_of("chair.glb")),
+            pos: Vec3::new(1.0f32, 0.0f32, 2.0f32),
+            rot: Quat::IDENTITY,
+            scale: Vec3::ONE
+        }
+    );
+    Vec::push(
+        &mut kinds,
+        CellOpKind::MoveProp {
+            prop_id: 1u64,
+            pos: Vec3::new(3.0f32, 0.0f32, 4.0f32),
+            rot: rot,
+            scale: Vec3::splat(2.0f32)
+        }
+    );
+    Vec::push(&mut kinds, CellOpKind::RemoveProp { prop_id: 1u64 });
+    Vec::push(
+        &mut kinds,
+        CellOpKind::SetParcelScript {
+            parcel_id: 7u32,
+            script_hash: sha256(&bytes_of("door.wasm")),
+            entry_symbol: String::from("on_touch")
+        }
+    );
+    let mut writers: Vec<Vec<u8>> = Vec::new();
+    Vec::push(&mut writers, NodeKeypair::from_label("w1").clone_public());
+    Vec::push(
+        &mut kinds,
+        CellOpKind::SetParcelAcl {
+            parcel_id: 7u32,
+            owner_pubkey: kp.clone_public(),
+            writers: writers,
+            public_build: true
+        }
+    );
+    let mut all_rt = true;
+    let mut ts = 1u64;
+    let mut ops: Vec<CellOp> = Vec::new();
+    while({ kinds.len() > 0usize }) {
+        if(Vec::remove(&mut kinds, 0usize)) {
+            k =>
+                let op = sign_cell_op(&kp, WORLD, c, 7u32, ts, k);
+                ts = ts + 1u64;
+                let enc = encode_cell_op(&op);
+                match(decode_cell_op(&enc)) {
+                    Some(back) =>
+                        if(not(ct_eq(&encode_cell_op(&back), &enc))
+                            or { not(verify_cell_op_signature(&back)) }) {
+                            all_rt = false
+                        };,
+                    None => all_rt = false
+                };
+                Vec::push(&mut ops, op)
+        };
+    };
+    check(st, "cell_op_all_five_kinds_roundtrip_and_verify", all_rt);
+    let mut hashes: Vec<Vec<u8>> = Vec::new();
+    for(0..ops.len()) { i => Vec::push(&mut hashes, cell_op_hash(&ops[i])) };
+    let req = MerkleSyncReq {
+        cell: c,
+        merkle_root: merkle_root_of(&hashes),
+        known_op_hashes: hashes
+    };
+    let rb = encode_merkle_sync_req(&req);
+    let req_ok = match(decode_merkle_sync_req(&rb)) {
+        Some(r) =>
+            r.cell == c and { ct_eq(&r.merkle_root, &req.merkle_root) }
+                and { r.known_op_hashes.len() == 5usize }
+                and { ct_eq(&r.known_op_hashes[4usize], &req.known_op_hashes[4usize]) },
+        None => false
+    };
+    check(st, "merkle_sync_req_roundtrip", req_ok);
+    let resp = MerkleSyncResp {
+        cell: c,
+        merkle_root: merkle_root_of(&req.known_op_hashes),
+        missing_ops: ops
+    };
+    let sb = encode_merkle_sync_resp(&resp);
+    let resp_ok = match(decode_merkle_sync_resp(&sb)) {
+        Some(r) =>
+            let mut same = r.missing_ops.len() == 5usize;
+            for(0..r.missing_ops.len()) {
+                i =>
+                    if(not(ct_eq(&cell_op_hash(&r.missing_ops[i]), &req.known_op_hashes[i]))) {
+                        same = false
+                    };
+            };
+            same,
+        None => false
+    };
+    check(st, "merkle_sync_resp_roundtrip_preserves_op_hashes", resp_ok);
+    let dispatch_ok = match(decode_wire_msg(&pb)) {
+        Some(NexusWireMsg::AvatarPose(_)) => true,
+        _ => false
+    } and {
+        match(decode_wire_msg(&bb)) { Some(NexusWireMsg::CrowdLodBatch(_)) => true, _ => false }
+    } and {
+        match(decode_wire_msg(&sb)) { Some(NexusWireMsg::MerkleSyncResp(_)) => true, _ => false }
+    } and { decode_wire_msg(&bytes_of("\u{7f}junk")).is_none() };
+    check(st, "wire_envelope_dispatch_by_tag", dispatch_ok)
+}
+
+// ---------------------------------------------------------------- 2. Spatial
+
+fn test_spatial(st: &mut TestStats) / {Console} {
+    println("[2] spatial cells, topics, interest windows");
+    check(
+        st,
+        "world_to_cell_floor_semantics",
+        world_to_cell(Vec3::new(63.9f32, 0.0f32, 0.0f32)) == CellCoord::new(0i32, 0i32)
+            and { world_to_cell(Vec3::new(64.0f32, 0.0f32, 0.0f32)) == CellCoord::new(1i32, 0i32) }
+            and {
+                world_to_cell(Vec3::new(-0.1f32, 0.0f32, -64.0f32)) == CellCoord::new(-1i32, -1i32)
+            }
+            and {
+                world_to_cell(Vec3::new(-64.1f32, 0.0f32, 128.0f32)) == CellCoord::new(-2i32, 2i32)
+            }
+    );
+    let nb = neighbor_cells(CellCoord::new(4i32, -2i32));
+    let mut uniq = nb.len() == 9usize and { nb[0usize] == CellCoord::new(4i32, -2i32) };
+    for(0..nb.len()) {
+        i =>
+            for(0..nb.len()) { j => if(i != j and { nb[i] == nb[j] }) { uniq = false }; }
+    };
+    check(st, "neighbor_cells_center_plus_8_unique", uniq);
+    let t1 = cell_topic_id(WORLD, CellCoord::new(1i32, 2i32));
+    let t2 = cell_topic_id(WORLD, CellCoord::new(1i32, 2i32));
+    let t3 = cell_topic_id(WORLD, CellCoord::new(2i32, 1i32));
+    let t4 = cell_topic_id(WORLD + 1u64, CellCoord::new(1i32, 2i32));
+    check(
+        st,
+        "cell_topic_id_32_bytes_deterministic_and_distinct",
+        t1.len() == 32usize and { ct_eq(&t1, &t2) } and { not(ct_eq(&t1, &t3)) }
+            and { not(ct_eq(&t1, &t4)) }
+    );
+
+    let mut w = InterestWindow::new(WORLD, 1.0f32);
+    let d0 = w.update(Vec3::new(32.0f32, 0.0f32, 32.0f32), Vec3::ZERO);
+    check(
+        st,
+        "interest_join_subscribes_3x3",
+        d0.subscribe.len() == 9usize and { d0.unsubscribe.len() == 0usize }
+    );
+    let d1 = w.update(Vec3::new(33.0f32, 0.0f32, 32.0f32), Vec3::ZERO);
+    check(st, "interest_stable_inside_cell", d1.is_empty());
+    let d2 = w.update(Vec3::new(58.0f32, 0.0f32, 32.0f32), Vec3::new(10.0f32, 0.0f32, 0.0f32));
+    let mut pre = d2.subscribe.len() == 3usize and { d2.unsubscribe.len() == 0usize }
+        and { w.subscribed.len() == 12usize };
+    for(0..d2.subscribe.len()) { i => if(d2.subscribe[i].cx != 2i32) { pre = false }; };
+    check(st, "interest_velocity_lookahead_presubscribes_next_column", pre);
+    let d3 = w.update(Vec3::new(70.0f32, 0.0f32, 32.0f32), Vec3::ZERO);
+    let mut clean = d3.subscribe.len() == 0usize and { d3.unsubscribe.len() == 3usize }
+        and { w.subscribed.len() == 9usize } and { w.center == CellCoord::new(1i32, 0i32) };
+    for(0..d3.unsubscribe.len()) { i => if(d3.unsubscribe[i].cx != -1i32) { clean = false }; };
+    check(st, "interest_clean_unsubscribe_after_crossing", clean);
+    check(
+        st,
+        "interest_topics_match_subscriptions",
+        w.topics().len() == 9usize
+            and { ct_eq(&w.topics()[0usize], &cell_topic_id(WORLD, CellCoord::new(1i32, 0i32))) }
+    );
+
+    let p = quad_path_child(quad_path_child(quad_path_child(0u16, 3u32), 0u32), 2u32);
+    check(
+        st,
+        "quadtree_path_encoding",
+        quad_path_depth(p) == 3u32 and { quad_path_quadrant(p, 0u32) == 3u32 }
+            and { quad_path_quadrant(p, 1u32) == 0u32 } and { quad_path_quadrant(p, 2u32) == 2u32 }
+    );
+    let cfg = default_crowd_config();
+    check(
+        st,
+        "crowd_mode_threshold_32",
+        match(crowd_mode(32usize, &cfg)) { CrowdMode::DirectMesh => true, _ => false }
+            and { match(crowd_mode(33usize, &cfg)) { CrowdMode::Subdivided => true, _ => false } }
+    )
+}
+
+// ---------------------------------------------------------------- 3. Tier 1 Merkle + crypto
+
+fn acl_kind(
+    parcel: u32,
+    owner: &NodeKeypair,
+    writers: Vec<Vec<u8>>,
+    public_build: Bool
+) -> CellOpKind {
+    CellOpKind::SetParcelAcl {
+        parcel_id: parcel,
+        owner_pubkey: owner.clone_public(),
+        writers: writers,
+        public_build: public_build
+    }
+}
+
+fn place_kind(prop_id: u64, x: f32, z: f32) -> CellOpKind {
+    CellOpKind::PlaceProp {
+        prop_id: prop_id,
+        asset_hash: sha256(&bytes_of("lamp.glb")),
+        pos: Vec3::new(x, 0.0f32, z),
+        rot: Quat::IDENTITY,
+        scale: Vec3::ONE
+    }
+}
+
+fn test_merkle(st: &mut TestStats) / {Console} {
+    println("[3] Tier 1 signed ops, ACLs, Merkle sync, chunks, db persistence");
+    let authority = NodeKeypair::from_label("world-authority");
+    let alice = NodeKeypair::from_label("alice");
+    let bob = NodeKeypair::from_label("bob");
+    let mallory = NodeKeypair::from_label("mallory");
+    let c = CellCoord::new(0i32, 0i32);
+    let mut s = CellStore::new(WORLD, c, &authority.public);
+    check(st, "empty_cell_has_empty_merkle_root", ct_eq(&s.merkle_root(), &merkle_empty_root()));
+
+    // Genesis claim must come from the world authority.
+    let steal_genesis = sign_cell_op(
+        &mallory,
+        WORLD,
+        c,
+        7u32,
+        1u64,
+        acl_kind(7u32, &mallory, Vec::new(), false)
+    );
+    check(
+        st,
+        "genesis_parcel_claim_by_non_authority_rejected",
+        is_err_code(&s.apply_op(&steal_genesis), R_UNAUTHORIZED)
+    );
+    let early_place = sign_cell_op(&alice, WORLD, c, 7u32, 1u64, place_kind(50u64, 1.0f32, 1.0f32));
+    check(
+        st,
+        "place_before_parcel_exists_rejected",
+        is_err_code(&s.apply_op(&early_place), R_UNKNOWN_PARCEL)
+    );
+    let genesis = sign_cell_op(
+        &authority,
+        WORLD,
+        c,
+        7u32,
+        1u64,
+        acl_kind(7u32, &alice, Vec::new(), false)
+    );
+    check(st, "authority_genesis_acl_accepted", s.apply_op(&genesis).is_ok());
+    let place = sign_cell_op(&alice, WORLD, c, 7u32, 2u64, place_kind(1001u64, 10.0f32, 12.0f32));
+    check(
+        st,
+        "owner_signed_place_prop_accepted",
+        s.apply_op(&place).is_ok() and { s.find_prop(1001u64).is_some() }
+    );
+    check(st, "duplicate_op_rejected", is_err_code(&s.apply_op(&place), R_DUPLICATE));
+
+    // Forged signature: author field claims Alice, signature made by Mallory.
+    let mut forged = sign_cell_op(
+        &mallory,
+        WORLD,
+        c,
+        7u32,
+        3u64,
+        place_kind(666u64, 5.0f32, 5.0f32)
+    );
+    forged.author_pubkey = alice.clone_public();
+    check(
+        st,
+        "forged_signature_claiming_owner_rejected",
+        not(verify_cell_op_signature(&forged)) and { is_err_code(&s.apply_op(&forged), R_BAD_SIG) }
+    );
+    // Tampered payload after signing.
+    let mut tampered = sign_cell_op(
+        &alice,
+        WORLD,
+        c,
+        7u32,
+        3u64,
+        place_kind(1002u64, 1.0f32, 1.0f32)
+    );
+    tampered.kind = place_kind(1002u64, 40.0f32, 40.0f32);
+    check(
+        st,
+        "tampered_op_after_signing_rejected",
+        is_err_code(&s.apply_op(&tampered), R_BAD_SIG)
+    );
+    let mut bitflip = sign_cell_op(
+        &alice,
+        WORLD,
+        c,
+        7u32,
+        3u64,
+        place_kind(1003u64, 1.0f32, 1.0f32)
+    );
+    bitflip.signature[5usize] = bitflip.signature[5usize] + 1u8;
+    check(st, "bitflipped_signature_rejected", is_err_code(&s.apply_op(&bitflip), R_BAD_SIG));
+    // Wrong owner: validly signed by Mallory but she has no rights on parcel 7.
+    let wrong_owner = sign_cell_op(
+        &mallory,
+        WORLD,
+        c,
+        7u32,
+        3u64,
+        place_kind(667u64, 2.0f32, 2.0f32)
+    );
+    check(
+        st,
+        "wrong_owner_place_rejected",
+        verify_cell_op_signature(&wrong_owner)
+            and { is_err_code(&s.apply_op(&wrong_owner), R_UNAUTHORIZED) }
+    );
+    let steal = sign_cell_op(
+        &mallory,
+        WORLD,
+        c,
+        7u32,
+        3u64,
+        acl_kind(7u32, &mallory, Vec::new(), true)
+    );
+    check(
+        st,
+        "parcel_takeover_by_non_owner_rejected",
+        is_err_code(&s.apply_op(&steal), R_UNAUTHORIZED)
+    );
+    let rm = sign_cell_op(
+        &mallory,
+        WORLD,
+        c,
+        7u32,
+        3u64,
+        CellOpKind::RemoveProp { prop_id: 1001u64 }
+    );
+    check(
+        st,
+        "remove_by_non_owner_rejected",
+        is_err_code(&s.apply_op(&rm), R_UNAUTHORIZED) and { s.find_prop(1001u64).is_some() }
+    );
+    let other_world = sign_cell_op(
+        &alice,
+        WORLD + 9u64,
+        c,
+        7u32,
+        3u64,
+        place_kind(5u64, 1.0f32, 1.0f32)
+    );
+    let other_cell = sign_cell_op(
+        &alice,
+        WORLD,
+        CellCoord::new(1i32, 0i32),
+        7u32,
+        3u64,
+        place_kind(5u64, 1.0f32, 1.0f32)
+    );
+    check(
+        st,
+        "wrong_world_and_wrong_cell_rejected",
+        is_err_code(&s.apply_op(&other_world), R_WRONG_WORLD)
+            and { is_err_code(&s.apply_op(&other_cell), R_WRONG_CELL) }
+    );
+
+    // Owner grants Bob writer rights; Bob may now build and move.
+    let mut ws: Vec<Vec<u8>> = Vec::new();
+    Vec::push(&mut ws, bob.clone_public());
+    let grant = sign_cell_op(&alice, WORLD, c, 7u32, 4u64, acl_kind(7u32, &alice, ws, false));
+    let bob_place = sign_cell_op(&bob, WORLD, c, 7u32, 5u64, place_kind(2001u64, 20.0f32, 20.0f32));
+    let bob_move = sign_cell_op(
+        &bob,
+        WORLD,
+        c,
+        7u32,
+        6u64,
+        CellOpKind::MoveProp {
+            prop_id: 1001u64,
+            pos: Vec3::new(11.0f32, 0.0f32, 13.0f32),
+            rot: Quat::IDENTITY,
+            scale: Vec3::ONE
+        }
+    );
+    let script = sign_cell_op(
+        &alice,
+        WORLD,
+        c,
+        7u32,
+        7u64,
+        CellOpKind::SetParcelScript {
+            parcel_id: 7u32,
+            script_hash: sha256(&bytes_of("door.wasm")),
+            entry_symbol: String::from("on_enter")
+        }
+    );
+    check(
+        st,
+        "writer_grant_then_writer_place_move_and_script",
+        s.apply_op(&grant).is_ok() and { s.apply_op(&bob_place).is_ok() }
+            and { s.apply_op(&bob_move).is_ok() } and { s.apply_op(&script).is_ok() }
+            and {
+                match(s.find_prop(1001u64)) {
+                    Some(i) => near3(s.props[i].pos, Vec3::new(11.0f32, 0.0f32, 13.0f32), 0.0f32),
+                    None => false
+                }
+            }
+            and {
+                match(s.find_parcel(7u32)) {
+                    Some(i) => s.parcels[i].entry_symbol.as_str() == "on_enter",
+                    None => false
+                }
+            }
+    );
+
+    // Public-build parcel: anyone places, only the placer (or owner) edits.
+    let pub_parcel = sign_cell_op(
+        &authority,
+        WORLD,
+        c,
+        9u32,
+        8u64,
+        acl_kind(9u32, &bob, Vec::new(), true)
+    );
+    let m_place = sign_cell_op(
+        &mallory,
+        WORLD,
+        c,
+        9u32,
+        9u64,
+        place_kind(3001u64, 30.0f32, 30.0f32)
+    );
+    let a_rm = sign_cell_op(
+        &alice,
+        WORLD,
+        c,
+        9u32,
+        10u64,
+        CellOpKind::RemoveProp { prop_id: 3001u64 }
+    );
+    let m_rm = sign_cell_op(
+        &mallory,
+        WORLD,
+        c,
+        9u32,
+        11u64,
+        CellOpKind::RemoveProp { prop_id: 3001u64 }
+    );
+    check(
+        st,
+        "public_build_parcel_placer_only_edits",
+        s.apply_op(&pub_parcel).is_ok() and { s.apply_op(&m_place).is_ok() }
+            and { is_err_code(&s.apply_op(&a_rm), R_UNAUTHORIZED) }
+            and { s.apply_op(&m_rm).is_ok() } and { s.find_prop(3001u64).is_none() }
+    );
+    let accepted = s.op_count();
+
+    // Merkle proofs for every op.
+    let root = s.merkle_root();
+    let mut proofs_ok = true;
+    for(0..s.op_hashes.len()) {
+        i =>
+            let pr = merkle_proof(&s.op_hashes, i);
+            if(not(verify_merkle_proof(&s.op_hashes[i], &pr, &root))) { proofs_ok = false };
+    };
+    let bad_proof = verify_merkle_proof(
+        &cell_op_hash(&forged),
+        &merkle_proof(&s.op_hashes, 0usize),
+        &root
+    );
+    check(
+        st,
+        "merkle_inclusion_proofs_verify_and_reject_foreign_leaf",
+        proofs_ok and { not(bad_proof) } and { accepted == 9usize }
+    );
+
+    // Delta sync into an empty replica; then a 1-op incremental diff.
+    let mut r = CellStore::new(WORLD, c, &authority.public);
+    let req = r.build_sync_req();
+    let resp = s.answer_sync_req(&req);
+    let rep = r.apply_sync_resp(&resp);
+    check(
+        st,
+        "merkle_delta_sync_full_pull_converges",
+        resp.missing_ops.len() == accepted and { rep.accepted == accepted }
+            and { ct_eq(&r.merkle_root(), &s.merkle_root()) } and { r.props.len() == s.props.len() }
+    );
+    let more = sign_cell_op(&alice, WORLD, c, 7u32, 20u64, place_kind(1005u64, 3.0f32, 3.0f32));
+    discard(s.apply_op(&more));
+    let resp2 = s.answer_sync_req(&r.build_sync_req());
+    let rep2 = r.apply_sync_resp(&resp2);
+    let in_sync = s.answer_sync_req(&r.build_sync_req());
+    check(
+        st,
+        "merkle_delta_sync_incremental_single_op",
+        resp2.missing_ops.len() == 1usize and { rep2.accepted == 1usize }
+            and { ct_eq(&r.merkle_root(), &s.merkle_root()) }
+            and { in_sync.missing_ops.len() == 0usize }
+    );
+
+    // Forged ops smuggled inside a sync response are rejected one by one.
+    let mut evil: Vec<CellOp> = Vec::new();
+    Vec::push(&mut evil, forged);
+    Vec::push(&mut evil, wrong_owner);
+    Vec::push(&mut evil, tampered);
+    let evil_resp = MerkleSyncResp {
+        cell: c,
+        merkle_root: sha256(&bytes_of("lies")),
+        missing_ops: evil
+    };
+    let root_before = r.merkle_root();
+    let erep = r.apply_sync_resp(&evil_resp);
+    check(
+        st,
+        "forged_ops_in_sync_response_rejected",
+        erep.accepted == 0usize and { erep.bad_signatures == 2usize }
+            and { erep.unauthorized == 1usize } and { ct_eq(&r.merkle_root(), &root_before) }
+    );
+
+    // Out-of-order arrival converges to the same canonical root.
+    let mut o = CellStore::new(WORLD, c, &authority.public);
+    let n = s.ops.len();
+    let mut idx = n;
+    while({ idx > 0usize }) { idx = idx - 1usize; discard(o.apply_op(&s.ops[idx])) };
+    let resp3 = s.answer_sync_req(&o.build_sync_req());
+    discard(o.apply_sync_resp(&resp3));
+    let resp4 = s.answer_sync_req(&o.build_sync_req());
+    discard(o.apply_sync_resp(&resp4));
+    check(
+        st,
+        "reverse_order_delivery_plus_resync_converges",
+        ct_eq(&o.merkle_root(), &s.merkle_root())
+    );
+
+    // Content-addressed chunk round trip + corruption detection.
+    let chunk = encode_cell_chunk(&s);
+    let cid = chunk_content_id(&chunk);
+    let chunk_ok = match(decode_cell_chunk(&chunk, &authority.public)) {
+        Ok(back) =>
+            ct_eq(&back.merkle_root(), &s.merkle_root()) and { back.props.len() == s.props.len() },
+        Err(_) => false
+    };
+    let mut bad_chunk = slice_bytes(&chunk, 0usize, chunk.len());
+    let last = bad_chunk.len() - 10usize;
+    bad_chunk[last] = bad_chunk[last] + 1u8;
+    check(
+        st,
+        "cell_chunk_roundtrip_and_tamper_detection",
+        chunk_ok and { cid.len() == 32usize }
+            and { decode_cell_chunk(&bad_chunk, &authority.public).is_err() }
+            and { not(ct_eq(&chunk_content_id(&bad_chunk), &cid)) }
+    );
+
+    // packages/db WAL KV: persist, "crash", reopen, re-verify.
+    let mut world = WorldStore::new(WORLD, &authority.public);
+    for(0..s.ops.len()) { i => discard(world.apply_op(&s.ops[i])) };
+    let far_cell = CellCoord::new(-2i32, 3i32);
+    let g2 = sign_cell_op(
+        &authority,
+        WORLD,
+        far_cell,
+        1u32,
+        1u64,
+        acl_kind(1u32, &bob, Vec::new(), false)
+    );
+    discard(world.apply_op(&g2));
+    let mut mem = MemStorage::new();
+    let wrote = with_mem_storage(&mut mem, fn() -> Bool / {Storage} {
+        match(WalKv::open("mem://nexus-world.wal")) {
+            Err(_) => false,
+            Ok(opened) =>
+                let mut kv = opened;
+                persist_world(&mut kv, &world).is_ok()
+        }
+    });
+    let (reloaded, roots_match, tamper_caught) = with_mem_storage(&mut mem, fn() -> (
+        Bool,
+        Bool,
+        Bool
+    ) / {Storage} {
+        match(WalKv::open("mem://nexus-world.wal")) {
+            Err(_) => (false, false, false),
+            Ok(opened) =>
+                let mut kv = opened;
+                let (ok, same) = match(load_world(&kv, WORLD, &authority.public)) {
+                    Ok(w2) =>
+                        (
+                            w2.cells.len() == 2usize,
+                            ct_eq(&w2.root_of(c), &world.root_of(c))
+                                and { ct_eq(&w2.root_of(far_cell), &world.root_of(far_cell)) }
+                                and { w2.total_props() == world.total_props() }
+                        ),
+                    Err(_) => (false, false)
+                };
+                // Overwrite the stored chunk with a tampered copy: loading must refuse it.
+                let mut tx = WalKv::begin(&mut kv);
+                Tx::put(&mut tx, cell_chunk_key(WORLD, c).as_str(), Vec::as_slice(&bad_chunk));
+                let committed = Tx::commit(tx, &mut kv).is_ok();
+                let caught = committed and {
+                    match(load_cell(&kv, WORLD, c, &authority.public)) {
+                        Err(LoadError::Corrupt(_)) => true,
+                        _ => false
+                    }
+                };
+                (ok, same, caught)
+        }
+    });
+    check(st, "db_wal_persist_reopen_reverify_world", wrote and { reloaded } and { roots_match });
+    check(st, "db_tampered_chunk_refused_on_load", tamper_caught)
+}
+
+// ---------------------------------------------------------------- 4. Live Relay Walk & Interpolation
+
+fn test_relay_walk_and_interp(st: &mut TestStats) / {Console} {
+    println("[4] 2 peers over Iroh relay + QUIC walking across cell boundary");
+    let authority = NodeKeypair::from_label("walk-auth");
+    let kp_a = NodeKeypair::from_label("walker-alice");
+    let kp_b = NodeKeypair::from_label("observer-bob");
+    let a_id = kp_a.clone_public();
+    let b_id = kp_b.clone_public();
+
+    let mut net = MockRelayNet::new();
+    net.register(&a_id);
+    net.register(&b_id);
+
+    let mut a = NexusNetSession::new(kp_a, WORLD, &authority.public);
+    let mut b = NexusNetSession::new(kp_b, WORLD, &authority.public);
+    a.vrm_hash = 0xaaaa1111u64;
+    b.vrm_hash = 0xbbbb2222u64;
+    a.set_local_pose(Vec3::new(56.0f32, 0.0f32, 32.0f32), Vec3::ZERO, 0.0f32, 0.0f32);
+    b.set_local_pose(Vec3::new(64.0f32, 0.0f32, 34.0f32), Vec3::ZERO, PI, 0.0f32);
+    a.add_bootstrap_peer(&b_id);
+    b.add_bootstrap_peer(&a_id);
+
+    let (
+        auth_ok,
+        crossed_ok,
+        smooth_ok,
+        dead_reckon_ok,
+        spoof_ok,
+        kin_ok
+    ) = run_mock_relay(&mut net, fn() -> (Bool, Bool, Bool, Bool, Bool, Bool) / {NetTransport} {
+        // Complete mutual TLS 1.3 + Ed25519 QUIC handshake over the Iroh relay.
+        for(0..25) {
+            _ =>
+                a.tick();
+                b.tick();
+                net_sleep_ms(30i64)
+        };
+        let authed = a.is_authenticated_with(&b_id) and { b.is_authenticated_with(&a_id) };
+
+        // Walk Alice at 4.0 m/s along +X across x = 64.0 (from cell (0,0) to (1,0)).
+        let walk_vel = Vec3::new(4.0f32, 0.0f32, 0.0f32);
+        let mut x = 56.0f32;
+        let mut prev_rx = 0.0f32;
+        let mut has_prev = false;
+        let mut max_step_jump = 0.0f32;
+        let mut max_err = 0.0f32;
+        let mut interp_samples = 0usize;
+        let mut saw_before_border = false;
+        let mut saw_after_border = false;
+
+        for(0..80) {
+            step =>
+                let dt_s = 0.05f32;
+                x = x + walk_vel.x * dt_s;
+                let yaw = 0.25f32 + (step as f32) * 0.01f32;
+                a.set_local_pose(Vec3::new(x, 0.0f32, 32.0f32), walk_vel, yaw, 0.1f32);
+                a.tick();
+                b.tick();
+                if(b.remote_render(a.short_id)) {
+                    s =>
+                        if(step >= 6) {
+                            // Ground-truth X at (now - INTERP_DELAY_MS).
+                            let expected_x = x
+                                - walk_vel.x * ((INTERP_DELAY_MS as f32) / 1000.0f32);
+                            let err = abs_f32(s.pos.x - expected_x);
+                            if(err > max_err) { max_err = err };
+                            if(has_prev) {
+                                let dx = s.pos.x - prev_rx;
+                                if(dx < -0.001f32) { max_step_jump = 999.0f32 };
+                                if(abs_f32(dx - 0.2f32) > max_step_jump) {
+                                    max_step_jump = abs_f32(dx - 0.2f32)
+                                };
+                            };
+                            prev_rx = s.pos.x;
+                            has_prev = true;
+                            interp_samples = interp_samples + 1usize;
+                            if(s.pos.x < 64.0f32) { saw_before_border = true };
+                            if(s.pos.x > 64.0f32) { saw_after_border = true };
+                        };
+                };
+                net_sleep_ms(50i64)
+        };
+        let crossed = a.current_cell() == CellCoord::new(1i32, 0i32)
+            and { a.stats.handoffs >= 1usize }
+            and { a.interest.is_subscribed(CellCoord::new(2i32, 0i32)) }
+            and { not(a.interest.is_subscribed(CellCoord::new(-1i32, 0i32))) };
+        let smooth = interp_samples >= 60usize and { saw_before_border } and { saw_after_border }
+            and { max_err < 0.35f32 } and { max_step_jump < 0.15f32 };
+
+        // Dead-reckoning clamp: stop ticking Alice, advance Bob 600 ms -> extrapolates
+        // at most MAX_EXTRAPOLATE_MS (250 ms = 1.0 m at 4 m/s), never drifts forever.
+        let pos_before_gap = match(b.remote_render(a.short_id)) {
+            Some(s) => s.pos.x,
+            None => 0.0f32
+        };
+        for(0..12) {
+            _ =>
+                b.tick();
+                net_sleep_ms(50i64)
+        };
+        let pos_after_gap = match(b.remote_render(a.short_id)) {
+            Some(s) => s.pos.x,
+            None => 0.0f32
+        };
+        let dr_delta = pos_after_gap - pos_before_gap;
+        let dr_ok = dr_delta > 0.5f32 and { dr_delta <= 1.6f32 };
+
+        // Anti-spoofing: Alice sends an AvatarPose claiming Bob's short_id.
+        let spoof = AvatarPose {
+            node_id: b.short_id,
+            seq: 9999u32,
+            timestamp_ms: 999999u32,
+            pos: Vec3::new(64.0f32, 0.0f32, 34.0f32),
+            yaw: 0.0f32,
+            head_pitch: 0.0f32,
+            vel: Vec3::ZERO,
+            flags: 0u8,
+            anim_state: 0u16,
+            vrm_hash: 0u64
+        };
+        discard(a.send_raw_tier2(&b_id, &encode_avatar_pose(&spoof)));
+
+        // Prop kinematics: valid lease accepted, spoofed lease rejected.
+        let good_kin = PropKinematics {
+            entity_id: 501u64,
+            lease_peer: a.short_id,
+            seq: 1u32,
+            timestamp_ms: 5000u32,
+            pos: Vec3::new(65.0f32, 1.0f32, 33.0f32),
+            rot: Quat::IDENTITY,
+            vel: Vec3::new(1.0f32, 0.0f32, 0.0f32)
+        };
+        let bad_kin = PropKinematics {
+            entity_id: 502u64,
+            lease_peer: b.short_id,
+            seq: 1u32,
+            timestamp_ms: 5000u32,
+            pos: Vec3::new(65.0f32, 1.0f32, 33.0f32),
+            rot: Quat::IDENTITY,
+            vel: Vec3::ZERO
+        };
+        a.send_prop_kinematics(&good_kin);
+        discard(a.send_raw_tier2(&b_id, &encode_prop_kinematics(&bad_kin)));
+        for(0..6) {
+            _ =>
+                a.tick();
+                b.tick();
+                net_sleep_ms(30i64)
+        };
+        let spoof_rejected = b.stats.poses_spoofed >= 1usize;
+        let kin_checked = b.prop_kinematics(501u64).is_some()
+            and { b.prop_kinematics(502u64).is_none() }
+            and { b.stats.kinematics_rejected >= 1usize };
+        (authed, crossed, smooth, dr_ok, spoof_rejected, kin_checked)
+    });
+
+    check(
+        st,
+        "relay_quic_mutual_ed25519_auth",
+        auth_ok and { net.relay.relayed_packets > 20usize }
+    );
+    check(st, "seamless_cell_boundary_handoff_0_0_to_1_0", crossed_ok);
+    check(st, "remote_avatar_smooth_hermite_interp_across_border", smooth_ok);
+    check(st, "remote_avatar_bounded_dead_reckoning", dead_reckon_ok);
+    check(st, "tier2_spoofed_node_id_pose_rejected", spoof_ok);
+    check(st, "tier2_prop_kinematics_lease_enforced", kin_ok)
+}
+
+// ---------------------------------------------------------------- 5. Lighthouse Persistence + Mallory
+
+fn test_lighthouse_persistence_and_security(st: &mut TestStats) / {Console} {
+    println("[5] Lighthouse persistence, offline handoff, and forged-op rejection");
+    let authority = NodeKeypair::from_label("lh-authority");
+    let kp_lh = NodeKeypair::from_label("lighthouse-east");
+    let kp_lh_reboot = NodeKeypair::from_label("lighthouse-east");
+    let kp_a = NodeKeypair::from_label("builder-alice");
+    let kp_b = NodeKeypair::from_label("visitor-bob");
+    let kp_m = NodeKeypair::from_label("attacker-mallory");
+    let lh_id = kp_lh.clone_public();
+    let a_id = kp_a.clone_public();
+    let b_id = kp_b.clone_public();
+    let m_id = kp_m.clone_public();
+    let c0 = CellCoord::new(0i32, 0i32);
+
+    let mut net = MockRelayNet::new();
+    net.register(&lh_id);
+    net.register(&a_id);
+    net.register(&b_id);
+    net.register(&m_id);
+
+    // Phase 1: Lighthouse pins 3x3 around (0,0); authority grants parcel 42 to Alice.
+    let mut lh = NexusNetSession::new_lighthouse(kp_lh, WORLD, &authority.public, c0, 1i32);
+    let genesis = sign_cell_op(
+        &authority,
+        WORLD,
+        c0,
+        42u32,
+        1u64,
+        acl_kind(42u32, &kp_a, Vec::new(), false)
+    );
+    let genesis_ok = lh.store.apply_op(&genesis).is_ok();
+
+    let mut alice = NexusNetSession::new(kp_a, WORLD, &authority.public);
+    alice.set_local_pose(Vec3::new(16.0f32, 0.0f32, 20.0f32), Vec3::ZERO, 0.0f32, 0.0f32);
+    alice.add_bootstrap_peer(&lh_id);
+
+    let (alice_synced_acl, alice_placed, lh_pinned_prop) = run_mock_relay(&mut net, fn() -> (
+        Bool,
+        Bool,
+        Bool
+    ) / {NetTransport} {
+        for(0..35) {
+            _ =>
+                alice.tick();
+                lh.tick();
+                net_sleep_ms(30i64)
+        };
+        let has_acl = match(alice.store.find_cell(c0)) {
+            Some(ci) => alice.store.cells[ci].find_parcel(42u32).is_some(),
+            None => false
+        };
+        let asset = sha256(&bytes_of("fountain.glb"));
+        let p_ok = alice
+            .place_prop(42u32, 777u64, &asset, Vec3::new(18.0f32, 0.0f32, 22.0f32), Quat::IDENTITY)
+            .is_ok();
+        let m_ok = alice
+            .move_prop(c0, 42u32, 777u64, Vec3::new(19.5f32, 0.0f32, 22.5f32), Quat::IDENTITY)
+            .is_ok();
+        for(0..25) {
+            _ =>
+                alice.tick();
+                lh.tick();
+                net_sleep_ms(30i64)
+        };
+        let pinned = match(lh.store.find_cell(c0)) {
+            Some(ci) =>
+                match(lh.store.cells[ci].find_prop(777u64)) {
+                    Some(pi) =>
+                        near3(
+                            lh.store.cells[ci].props[pi].pos,
+                            Vec3::new(19.5f32, 0.0f32, 22.5f32),
+                            0.0f32
+                        ),
+                    None => false
+                },
+            None => false
+        };
+        // Alice disconnects and goes completely offline!
+        alice.disconnect();
+        (has_acl, p_ok and { m_ok }, pinned)
+    });
+    let expected_root = lh.store.root_of(c0);
+    net.set_offline(&a_id);
+    check(
+        st,
+        "phase1_alice_places_prop_and_lighthouse_pins",
+        genesis_ok and { alice_synced_acl } and { alice_placed } and { lh_pinned_prop }
+    );
+
+    // Phase 2: Persist Lighthouse world to `db::WalKv`, reboot Lighthouse from WAL.
+    let mut disk = MemStorage::new();
+    let persisted = with_mem_storage(&mut disk, fn() -> Bool / {Storage} {
+        match(WalKv::open("mem://lighthouse.wal")) {
+            Err(_) => false,
+            Ok(opened) =>
+                let mut kv = opened;
+                persist_world(&mut kv, &lh.store).is_ok()
+        }
+    });
+    let mut lh2 = NexusNetSession::new_lighthouse(kp_lh_reboot, WORLD, &authority.public, c0, 1i32);
+    lh2.epoch = 1u64;
+    let reloaded = with_mem_storage(&mut disk, fn() -> Bool / {Storage} {
+        match(WalKv::open("mem://lighthouse.wal")) {
+            Err(_) => false,
+            Ok(kv) =>
+                match(load_world(&kv, WORLD, &authority.public)) {
+                    Ok(w) =>
+                        lh2.store = w;
+                        ct_eq(&lh2.store.root_of(c0), &expected_root),
+                    Err(_) => false
+                }
+        }
+    });
+    check(st, "phase2_lighthouse_persists_and_reboots_from_wal", persisted and { reloaded });
+
+    // Phase 3: Bob joins AFTER Alice is offline -> syncs verified prop by Merkle diff;
+    // Mallory attacks the Lighthouse over QUIC with forged + wrong-owner ops.
+    let mut bob = NexusNetSession::new(kp_b, WORLD, &authority.public);
+    bob.epoch = 1u64;
+    bob.set_local_pose(Vec3::new(20.0f32, 0.0f32, 24.0f32), Vec3::ZERO, 0.0f32, 0.0f32);
+    bob.add_bootstrap_peer(&lh_id);
+
+    let mut mallory = NexusNetSession::new(kp_m, WORLD, &authority.public);
+    mallory.epoch = 1u64;
+    mallory.set_local_pose(Vec3::new(25.0f32, 0.0f32, 25.0f32), Vec3::ZERO, 0.0f32, 0.0f32);
+    mallory.add_bootstrap_peer(&lh_id);
+
+    let (bob_synced, mallory_blocked, bob_clean) = run_mock_relay(&mut net, fn() -> (
+        Bool,
+        Bool,
+        Bool
+    ) / {NetTransport} {
+        for(0..40) {
+            _ =>
+                bob.tick();
+                mallory.tick();
+                lh2.tick();
+                net_sleep_ms(30i64)
+        };
+        // Mallory crafts: (a) forged signature claiming Alice; (b) wrong-owner delete.
+        let mut forged = sign_cell_op(
+            &mallory.keypair,
+            WORLD,
+            c0,
+            42u32,
+            99u64,
+            place_kind(666u64, 1.0f32, 1.0f32)
+        );
+        forged.author_pubkey = slice_bytes(&a_id, 0usize, 32usize);
+        let wrong_owner = sign_cell_op(
+            &mallory.keypair,
+            WORLD,
+            c0,
+            42u32,
+            100u64,
+            CellOpKind::RemoveProp { prop_id: 777u64 }
+        );
+        discard(mallory.send_raw_tier1(&lh_id, &encode_cell_op_push(&forged)));
+        discard(mallory.send_raw_tier1(&lh_id, &encode_cell_op_push(&wrong_owner)));
+        for(0..25) {
+            _ =>
+                mallory.tick();
+                lh2.tick();
+                bob.tick();
+                net_sleep_ms(30i64)
+        };
+        let synced = match(bob.store.find_cell(c0)) {
+            Some(ci) =>
+                ct_eq(&bob.store.cells[ci].merkle_root(), &expected_root) and {
+                    match(bob.store.cells[ci].find_prop(777u64)) {
+                        Some(pi) =>
+                            near3(
+                                bob.store.cells[ci].props[pi].pos,
+                                Vec3::new(19.5f32, 0.0f32, 22.5f32),
+                                0.0f32
+                            ),
+                        None => false
+                    }
+                },
+            None => false
+        };
+        let blocked = lh2.stats.bad_signatures >= 1usize and { lh2.stats.unauthorized >= 1usize }
+            and { ct_eq(&lh2.store.root_of(c0), &expected_root) };
+        let clean = match(bob.store.find_cell(c0)) {
+            Some(ci) =>
+                bob.store.cells[ci].find_prop(666u64).is_none()
+                    and { bob.store.cells[ci].find_prop(777u64).is_some() },
+            None => false
+        };
+        (synced, blocked, clean)
+    });
+    check(st, "phase3_bob_joins_after_alice_offline_and_merkle_syncs_prop", bob_synced);
+    check(
+        st,
+        "phase3_mallory_forged_and_wrong_owner_ops_rejected_over_quic",
+        mallory_blocked and { bob_clean }
+    )
+}
+
+// ---------------------------------------------------------------- 6. Lighthouse Crowd Fan-Out
+
+fn test_lighthouse_crowd_fanout(st: &mut TestStats) / {Console} {
+    println("[6] Lighthouse quantized crowd LOD fan-out over QUIC");
+    let authority = NodeKeypair::from_label("lod-auth");
+    let kp_lh = NodeKeypair::from_label("lod-lighthouse");
+    let kp_v = NodeKeypair::from_label("lod-viewer");
+    let lh_id = kp_lh.clone_public();
+    let v_id = kp_v.clone_public();
+    let c0 = CellCoord::new(0i32, 0i32);
+
+    let mut net = MockRelayNet::new();
+    net.register(&lh_id);
+    net.register(&v_id);
+
+    let mut lh = NexusNetSession::new_lighthouse(kp_lh, WORLD, &authority.public, c0, 1i32);
+    let mut viewer = NexusNetSession::new(kp_v, WORLD, &authority.public);
+    viewer.set_local_pose(Vec3::new(32.0f32, 0.0f32, 32.0f32), Vec3::ZERO, 0.0f32, 0.0f32);
+    viewer.add_bootstrap_peer(&lh_id);
+
+    // Seed 64 crowd avatars in cell (0,0) on the Lighthouse (> mesh_threshold = 32).
+    for(0..64) {
+        i =>
+            let gx = (i % 8) as f32;
+            let gz = (i / 8) as f32;
+            let p = AvatarPose {
+                node_id: 10000u64 + (i as u64),
+                seq: 1u32,
+                timestamp_ms: 1000u32,
+                pos: Vec3::new(4.0f32 + gx * 7.5f32, 0.0f32, 4.0f32 + gz * 7.5f32),
+                yaw: 0.5f32,
+                head_pitch: 0.0f32,
+                vel: Vec3::ZERO,
+                flags: 0u8,
+                anim_state: (i % 16) as u16,
+                vrm_hash: 0u64
+            };
+            lh.lighthouse_ingest_pose(&p, 1000i64)
+    };
+
+    let ok = run_mock_relay(&mut net, fn() -> Bool / {NetTransport} {
+        for(0..45) {
+            _ =>
+                viewer.tick();
+                lh.tick();
+                net_sleep_ms(50i64)
+        };
+        lh.stats.lod_batches_sent >= 1usize and { viewer.stats.lod_batches_recv >= 1usize }
+            and { viewer.stats.lod_entries_recv >= 40usize }
+    });
+    check(st, "lighthouse_lod_batches_delivered_over_quic", ok)
+}
+
+// ---------------------------------------------------------------- 7. 10,000-Avatar Plaza Stress Test
+
+fn test_10k_crowd_plaza(st: &mut TestStats) / {Console} {
+    println("[7] 10,000-avatar crowd plaza stress test");
+    let total = 10000usize;
+    let mut avatars: Vec<CrowdAvatar> = Vec::with_capacity(total);
+    let viewer_id = 1u64;
+    let viewer_pos = Vec3::new(32.0f32, 0.0f32, 32.0f32);
+
+    // Deterministic 10,000-avatar plaza across the 3x3 region (-64..128 in X & Z):
+    //   - Avatar 0: viewer at (32, 0, 32)
+    //   - Avatars 1..2000: dense concert cluster inside cell (0,0) (0..64 x 0..64)
+    //   - Avatars 2000..10000: packed plaza across all 9 cells (-64..128 x -64..128)
+    Vec::push(
+        &mut avatars,
+        CrowdAvatar {
+            node_id: viewer_id,
+            pos: viewer_pos,
+            yaw: 0.0f32,
+            anim_state: 0u8,
+            flags: 0u8
+        }
+    );
+    let mut rng = 123456789u64;
+    for(1..total) {
+        i =>
+            // LCG (mod 2^31) for fast deterministic pseudo-random distribution.
+            rng = (rng * 1103515245u64 + 12345u64) % 2147483648u64;
+            let rx = ((rng % 10000u64) as f32) / 10000.0f32;
+            rng = (rng * 1103515245u64 + 12345u64) % 2147483648u64;
+            let rz = ((rng % 10000u64) as f32) / 10000.0f32;
+            let (x, z) = if(i < 2000usize) {
+                (0.5f32 + rx * 63.0f32, 0.5f32 + rz * 63.0f32)
+            } else {
+                (-63.5f32 + rx * 191.0f32, -63.5f32 + rz * 191.0f32)
+            };
+            Vec::push(
+                &mut avatars,
+                CrowdAvatar {
+                    node_id: (i as u64) + 1u64,
+                    pos: Vec3::new(x, 0.0f32, z),
+                    yaw: (rx - 0.5f32) * 6.0f32,
+                    anim_state: (i % 16) as u8,
+                    flags: (i % 4) as u8
+                }
+            )
+    };
+
+    let window = neighbor_cells(world_to_cell(viewer_pos));
+    let cfg = default_crowd_config();
+    let plan = plan_crowd_for_viewer(viewer_id, viewer_pos, &window, &avatars, &cfg, 7u32);
+
+    check(
+        st,
+        "plaza_10k_all_9999_others_in_window_and_crowded",
+        avatars.len() == 10000usize and { plan.selection.window_population == 9999usize }
+            and { plan.selection.crowded }
+    );
+    check(
+        st,
+        "plaza_10k_nearest_24_on_full_rate_p2p",
+        plan.selection.full.len() == DEFAULT_NEAR_K
+            and { plan.bandwidth.full_streams == DEFAULT_NEAR_K }
+    );
+
+    // Verify strict distance ordering: max(full) <= min(lod) and max(lod) <= min(agg).
+    let mut max_full_d2 = 0.0f32;
+    for(0..plan.selection.full.len()) {
+        i =>
+            let d2 = horizontal_dist_sq(avatars[plan.selection.full[i]].pos, viewer_pos);
+            if(d2 > max_full_d2) { max_full_d2 = d2 };
+    };
+    let mut min_lod_d2 = 1.0e30f32;
+    let mut max_lod_d2 = 0.0f32;
+    for(0..plan.selection.lod.len()) {
+        i =>
+            let d2 = horizontal_dist_sq(avatars[plan.selection.lod[i]].pos, viewer_pos);
+            if(d2 < min_lod_d2) { min_lod_d2 = d2 };
+            if(d2 > max_lod_d2) { max_lod_d2 = d2 };
+    };
+    let mut min_agg_d2 = 1.0e30f32;
+    for(0..plan.selection.aggregated.len()) {
+        i =>
+            let d2 = horizontal_dist_sq(avatars[plan.selection.aggregated[i]].pos, viewer_pos);
+            if(d2 < min_agg_d2) { min_agg_d2 = d2 };
+    };
+    check(
+        st,
+        "plaza_10k_strict_nearest_tier_ordering",
+        plan.selection.lod.len() > 0usize and { plan.selection.aggregated.len() > 8000usize }
+            and { max_full_d2 <= min_lod_d2 } and { max_lod_d2 <= min_agg_d2 }
+    );
+    check(
+        st,
+        "plaza_10k_quadtree_subdivided_hierarchically",
+        plan.leaves > 100usize and { plan.max_leaf_depth >= 3u32 }
+    );
+
+    // Every generated LOD batch must wire-encode & decode cleanly within <= 16B/entry.
+    let mut all_batches_ok = plan.batches.len() > 0usize;
+    for(0..plan.batches.len()) {
+        i =>
+            let sb = &plan.batches[i];
+            let enc = encode_crowd_lod_batch(&sb.batch);
+            if(enc.len() != sb.wire_bytes) { all_batches_ok = false };
+            let expected = CROWD_LOD_HEADER_WIRE_BYTES
+                + sb.batch.entries.len() * CROWD_LOD_ENTRY_WIRE_BYTES;
+            if(enc.len() != expected) { all_batches_ok = false };
+            match(decode_crowd_lod_batch(&enc)) {
+                Some(dec) =>
+                    if(dec.entries.len() != sb.batch.entries.len()
+                        or { not(dec.cell == sb.batch.cell) }) {
+                        all_batches_ok = false
+                    };,
+                None => all_batches_ok = false
+            }
+    };
+    check(st, "plaza_10k_all_lod_batches_wire_roundtrip", all_batches_ok);
+    check(
+        st,
+        "plaza_10k_all_9999_avatars_represented",
+        plan.bandwidth.represented_avatars == 9999usize
+            and { plan.bandwidth.lod_entries == plan.selection.lod.len() }
+            and { plan.bandwidth.aggregate_entries > 0usize }
+    );
+
+    let naive_bps = naive_full_mesh_bytes_per_sec(total);
+    let actual_bps = plan.bandwidth.bytes_per_sec;
+    let up_bps = uplink_bytes_per_sec(DEFAULT_NEAR_K);
+    println(("    10k plaza: full=" + plan.bandwidth.full_streams + " lod="
+        + plan.bandwidth.lod_entries + " agg_leaves=" + plan.bandwidth.aggregate_entries
+        + " (representing " + plan.bandwidth.represented_avatars + " peers)").as_str());
+    println(("    10k plaza bandwidth: downlink=" + actual_bps + " B/s (budget "
+        + PEER_DOWNLINK_BUDGET_BYTES_PER_SEC + " B/s), uplink=" + up_bps + " B/s, naive_mesh="
+        + naive_bps + " B/s (" + (naive_bps / actual_bps) + "x reduction)").as_str());
+    check(
+        st,
+        "plaza_10k_bounded_downlink_and_uplink_over_100x_reduction",
+        actual_bps > 0usize and { actual_bps <= PEER_DOWNLINK_BUDGET_BYTES_PER_SEC }
+            and { up_bps <= PEER_DOWNLINK_BUDGET_BYTES_PER_SEC }
+            and { naive_bps / actual_bps >= 100usize }
+    )
+}
+
+fn main() {
+    run_host() {
+        println("=== nexus_net verification suite ===");
+        let mut st = TestStats { passed: 0, failed: 0 };
+        test_wire(&mut st);
+        test_spatial(&mut st);
+        test_merkle(&mut st);
+        test_relay_walk_and_interp(&mut st);
+        test_lighthouse_persistence_and_security(&mut st);
+        test_lighthouse_crowd_fanout(&mut st);
+        test_10k_crowd_plaza(&mut st);
+        println(("NEXUS_NET SUITE: " + st.passed + " passed, " + st.failed + " failed").as_str());
+        if(st.failed != 0) { exit(1i32) };
+    }
+}
