@@ -19,7 +19,7 @@ use nexus_physics::{PhysicsWorld, RigidBody, Shape, CharacterController, Charact
 use nexus_render::{RenderVertex, Texture2D, Material, MeshData, DirectionalLight, PointLight,
     SkyConfig, CameraUniforms, SceneDrawList, SoftwareRenderer, RenderTarget, make_box,
     make_uv_sphere, make_plane};
-use nexus_net::{CellCoord, CellOpKind, NodeKeypair, MockRelayNet, NexusNetSession, run_mock_relay,
+use nexus_net::{CellCoord, CellOpKind, NodeKeypair, MockRelayNet, NexusNetSession, NetTransport,
     world_to_cell};
 use super::synth_vrm::{synthesize_default_vrm_glb};
 use super::hud::{HudTelemetry, draw_hud_overlay};
@@ -37,7 +37,7 @@ pub fn hash_bytes_u64(bytes: &Vec<u8>) -> u64 {
     h
 }
 
-fn hash_bytes_32(seed: u64) -> Vec<u8> {
+pub fn hash_bytes_32(seed: u64) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::with_capacity(32);
     let mut x = seed ^ 73856093u64;
     for(0..32) {
@@ -610,8 +610,34 @@ pub struct NexusApp {
     pub pending_relay_tx: Vec<Vec<u8>>
 }
 
+fn load_or_synth_avatar(
+    sc: &mut SceneDrawList,
+    opt: Option<&Vec<u8>>,
+    nm: &str,
+    r: f32,
+    g: f32,
+    b: f32
+) -> VrmAvatar {
+    if(opt) {
+        bytes => if(VrmAvatar::from_bytes(bytes, sc)) { av => return(av, @load_or_synth_avatar) };
+    };
+    let fb = synthesize_default_vrm_glb(nm, r, g, b);
+    VrmAvatar::from_bytes(&fb, sc)
+    else { e => abort((String::from("builtin VRM failed: ") + e.as_str()).as_str()) }
+}
+
 impl NexusApp {
     pub fn new(width: u32, height: u32) -> NexusApp {
+        NexusApp::new_configured(width, height, None, None, 10usize)
+    }
+
+    pub fn new_configured(
+        width: u32,
+        height: u32,
+        local_vrm_opt: Option<&Vec<u8>>,
+        bot_vrm_opt: Option<&Vec<u8>>,
+        handshake_steps: usize
+    ) -> NexusApp {
         let w = if(width < 64u32) { 64u32 } else { width };
         let h = if(height < 48u32) { 48u32 } else { height };
 
@@ -641,17 +667,24 @@ impl NexusApp {
             1.15f32
         ));
 
-        // Build procedural fallback VRM 1.0 avatars so Nexus works immediately with zero files.
-        let local_glb = synthesize_default_vrm_glb("NexusPilot", 0.24f32, 0.62f32, 0.96f32);
-        let bot_glb = synthesize_default_vrm_glb("PlazaBot", 0.96f32, 0.48f32, 0.28f32);
-        let local_avatar = VrmAvatar::from_bytes(&local_glb, &mut scene)
-        else {
-            e => abort((String::from("builtin local VRM synthesis failed: ") + e.as_str()).as_str())
-        };
-        let bot_avatar = VrmAvatar::from_bytes(&bot_glb, &mut scene)
-        else {
-            e => abort((String::from("builtin bot VRM synthesis failed: ") + e.as_str()).as_str())
-        };
+        // Use caller-provided `.vrm` bytes directly when available; otherwise synthesize
+        // procedural fallback VRM 1.0 avatars so Nexus works immediately with zero files.
+        let local_avatar = load_or_synth_avatar(
+            &mut scene,
+            local_vrm_opt,
+            "NexusPilot",
+            0.24f32,
+            0.62f32,
+            0.96f32
+        );
+        let bot_avatar = load_or_synth_avatar(
+            &mut scene,
+            bot_vrm_opt,
+            "PlazaBot",
+            0.96f32,
+            0.48f32,
+            0.28f32
+        );
 
         // ---- Build Starter Nexus Plaza (Physics BVH + Render Meshes) ----
         let mut phys = PhysicsWorld::new();
@@ -1050,7 +1083,7 @@ impl NexusApp {
         app.hud.vrm_springs = vrm_springs;
 
         // Complete initial QUIC/TLS 1.3 handshake between local peer & plaza bot.
-        for(0..10) { _ => app.pump_net(16i64) };
+        for(0..handshake_steps) { _ => app.pump_net(16i64) };
         app
     }
 
@@ -1065,10 +1098,16 @@ impl NexusApp {
         };
     }
 
-    // Hot-swap the local avatar from ANY real `.vrm` 0.x or 1.0 byte buffer!
+    // Hot-swap the local avatar from ANY real `.vrm` 0.x or 1.0 byte buffer,
+    // preserving active locomotion phase/velocity continuity.
     pub fn load_vrm_bytes(self: &mut Self, bytes: &Vec<u8>) -> Result<String, String> {
-        let avatar = VrmAvatar::from_bytes(bytes, &mut self.scene)
+        let mut avatar = VrmAvatar::from_bytes(bytes, &mut self.scene)
         else { e => @load_vrm_bytes(Err(e)) };
+        avatar.locomotion.phase = self.local_avatar.locomotion.phase;
+        avatar.locomotion.speed = self.local_avatar.locomotion.speed;
+        avatar.locomotion.air = self.local_avatar.locomotion.air;
+        avatar.locomotion.last_time = self.local_avatar.locomotion.last_time;
+        avatar.locomotion.started = self.local_avatar.locomotion.started;
         let label = clone(&avatar.name) + " (VRM " + avatar.version_tag.as_str() + ", "
             + avatar.triangle_count.to_string().as_str() + " tris)";
         self.local_session.vrm_hash = avatar.vrm_hash;
@@ -1079,34 +1118,77 @@ impl NexusApp {
 
     // Hot-swap the remote bot peer's avatar from real `.vrm` bytes.
     pub fn load_bot_vrm_bytes(self: &mut Self, bytes: &Vec<u8>) -> Result<String, String> {
-        let avatar = VrmAvatar::from_bytes(bytes, &mut self.scene)
+        let mut avatar = VrmAvatar::from_bytes(bytes, &mut self.scene)
         else { e => @load_bot_vrm_bytes(Err(e)) };
+        avatar.locomotion.phase = self.bot_avatar.locomotion.phase;
+        avatar.locomotion.last_time = self.bot_avatar.locomotion.last_time;
+        avatar.locomotion.started = self.bot_avatar.locomotion.started;
         let label = clone(&avatar.name);
         self.bot_session.vrm_hash = avatar.vrm_hash;
         self.bot_avatar = avatar;
         Ok(label)
     }
 
-    // Advance simulated P2P Iroh QUIC network by `dt_ms` milliseconds.
+    // Advance simulated P2P Iroh QUIC network by `dt_ms` milliseconds and record outgoing
+    // local Iroh relay frames into `pending_relay_tx` for WebSocket relay forwarding.
     pub fn pump_net(self: &mut Self, dt_ms: i64) {
         let step_ms = if(dt_ms < 1i64) { 1i64 } else { dt_ms };
         self.relay.clock_ms = self.relay.clock_ms + step_ms;
         let ls = &mut self.local_session;
         let bs = &mut self.bot_session;
+        let relay = &mut self.relay;
+        let tx_out = &mut self.pending_relay_tx;
         let bot_on = self.bot_enabled;
-        run_mock_relay(&mut self.relay, fn() {
+        let local_id_len = ls.node_id.len();
+        let mut local_id_copy: Vec<u8> = Vec::with_capacity(local_id_len);
+        for(0..local_id_len) { i => Vec::push(&mut local_id_copy, ls.node_id[i]) };
+        handle {
             ls.tick();
             if(bot_on) { bs.tick() };
             ls.tick()
-        })
+        } {
+            v => v,
+            net_send(src, frame) => {
+                let mut is_local = src.len() == local_id_copy.len();
+                if(is_local) {
+                    for(0..src.len()) {
+                        i => if(src[i] != local_id_copy[i]) { is_local = false };
+                    }
+                };
+                if(is_local and { tx_out.len() < 16usize }) {
+                    let mut dup: Vec<u8> = Vec::with_capacity(frame.len());
+                    for(0..frame.len()) { i => Vec::push(&mut dup, frame[i]) };
+                    Vec::push(tx_out, dup)
+                };
+                relay.deliver(&src, &frame)
+            },
+            net_recv(node) => relay.poll(&node),
+            net_now_ms() => relay.clock_ms,
+            net_sleep_ms(ms) => relay.clock_ms = relay.clock_ms + ms
+        }
     }
 
-    // Spawn a persistent Ed25519-signed Tier 1 prop in front of the avatar and sync over QUIC.
-    pub fn spawn_signed_prop(self: &mut Self) -> Bool {
-        let fwd = self.camera.flat_forward();
-        let pos = self.character.position + fwd.scale(2.2f32) + Vec3::new(0.0f32, 0.9f32, 0.0f32);
+    // Drain outgoing Iroh relay frames as length-prefixed (`u32 LE` + payload) wire bytes
+    // for external relay transports (e.g. WebSocket `/nexus/net_tx.bin` in `nexus-web`).
+    pub fn drain_relay_tx_bytes(self: &mut Self) -> Vec<u8> {
+        let frames = replace(&mut self.pending_relay_tx, Vec::new());
+        let mut out: Vec<u8> = Vec::new();
+        for(0..frames.len()) {
+            i =>
+                let f = &frames[i];
+                let flen = f.len() as u32;
+                Vec::push(&mut out, (flen & 255u32) as u8);
+                Vec::push(&mut out, ((flen >> 8u32) & 255u32) as u8);
+                Vec::push(&mut out, ((flen >> 16u32) & 255u32) as u8);
+                Vec::push(&mut out, ((flen >> 24u32) & 255u32) as u8);
+                for(0..f.len()) { k => Vec::push(&mut out, f[k]) }
+        };
+        out
+    }
+
+    // Ensure public-build parcel 1 exists in the spatial cell under `pos`.
+    pub fn ensure_parcel_for_pos(self: &mut Self, pos: Vec3) {
         let cell = world_to_cell(pos);
-        // Ensure public-build parcel 1 exists in `cell` so building works in every spatial cell!
         let ci = self.local_session.store.cell_index(cell);
         if(self.local_session.store.cells[ci].find_parcel(1u32).is_none()) {
             let acl_kind = CellOpKind::SetParcelAcl {
@@ -1117,6 +1199,13 @@ impl NexusApp {
             };
             let _ = self.local_session.sign_and_push(cell, 1u32, acl_kind);
         };
+    }
+
+    // Spawn a persistent Ed25519-signed Tier 1 prop in front of the avatar and sync over QUIC.
+    pub fn spawn_signed_prop(self: &mut Self) -> Bool {
+        let fwd = self.camera.flat_forward();
+        let pos = self.character.position + fwd.scale(2.2f32) + Vec3::new(0.0f32, 0.9f32, 0.0f32);
+        self.ensure_parcel_for_pos(pos);
         let prop_id = self.next_prop_id;
         self.next_prop_id = self.next_prop_id + 1u64;
         let asset_hash = hash_bytes_32(prop_id);

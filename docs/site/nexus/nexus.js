@@ -558,11 +558,20 @@ async function bootBrowserApp() {
       const device = await adapter.requestDevice();
       const m1 = device.createShaderModule({ code: wgsl });
       const info1 = await m1.getCompilationInfo();
-      const errs = info1.messages.filter((m) => m.type === "error");
+      const errs = info1.messages
+        .filter((m) => m.type === "error")
+        .map((e) => `scene.wgsl:${e.lineNum}: ${e.message}`);
+      if (skin.length > 0) {
+        const m2 = device.createShaderModule({ code: skin });
+        const info2 = await m2.getCompilationInfo();
+        for (const e of info2.messages.filter((m) => m.type === "error")) {
+          errs.push(`skinning.wgsl:${e.lineNum}: ${e.message}`);
+        }
+      }
       if (errs.length === 0) {
         webgpuResult.textContent = `WebGPU validated scene.wgsl (${wgsl.length} B) + skinning.wgsl (${skin.length} B) with 0 errors!`;
       } else {
-        webgpuResult.textContent = `WGSL errors: ${errs.map((e) => e.message).join("; ")}`;
+        webgpuResult.textContent = `WGSL errors: ${errs.join("; ")}`;
       }
     } catch (err) {
       webgpuResult.textContent = `WebGPU check: ${err.message}`;
@@ -625,6 +634,25 @@ async function bootBrowserApp() {
         }
         const img = new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength), viewW, viewH);
         ctx.putImageData(img, 0, 0);
+      }
+
+      // Forward outgoing length-prefixed Iroh relay frames over active WebSocket when open
+      const netTx = host.fs.get("/nexus/net_tx.bin");
+      if (relayWs && relayWs.readyState === WebSocket.OPEN && netTx && netTx.byteLength >= 4) {
+        const tdv = new DataView(netTx.buffer, netTx.byteOffset, netTx.byteLength);
+        let off = 0;
+        let sentCount = 0;
+        while (off + 4 <= netTx.byteLength) {
+          const flen = tdv.getUint32(off, true);
+          off += 4;
+          if (flen === 0 || off + flen > netTx.byteLength) break;
+          relayWs.send(netTx.subarray(off, off + flen));
+          off += flen;
+          sentCount++;
+        }
+        if (sentCount > 0) {
+          relayStatus.textContent = `Relay Connected (tx ${sentCount} frames)`;
+        }
       }
 
       const hudRaw = host.fs.get("/nexus/hud.json");
