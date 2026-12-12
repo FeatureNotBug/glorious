@@ -472,13 +472,8 @@ uint64_t glo_intr_next_power_of_two_u64(uint64_t x) {
 }
 
 /* Portable symbol address getter for per-thread TLS destructor (Linux, macOS, Android, Windows).
- * Declared weak on ELF/Mach-O so Stage 0 C99 bootstrap seeds (which predate `glo3_tls_dtor`)
- * link cleanly while Stage 1/2 builds resolve the strong definition in `mem.glorious`. */
-#if defined(__GNUC__) && !defined(_WIN32)
-extern void glo3_tls_dtor(void *p) __attribute__((weak));
-#else
+ * Resolves the definition exported by `compiler/runtime/mem/mem.glorious`. */
 extern void glo3_tls_dtor(void *p);
-#endif
 void *glo3_addr_tls_dtor(void) {
     return (void *)&glo3_tls_dtor;
 }
@@ -515,18 +510,10 @@ void *glo3_addr_tls_dtor(void) {
 #  define GLO_UNLIKELY(x) (x)
 #endif
 
-#if defined(__GNUC__) && !defined(_WIN32)
-extern void glo3_wrong_msg(const uint8_t *msg, size_t len) __attribute__((weak));
-#else
 extern void glo3_wrong_msg(const uint8_t *msg, size_t len);
-#endif
 
 static void glo_alloc_panic_msg(const char *msg, size_t len) {
-#if defined(__GNUC__) && !defined(_WIN32)
-    if (glo3_wrong_msg != NULL) {
-        glo3_wrong_msg((const uint8_t *)msg, len);
-    }
-#endif
+    glo3_wrong_msg((const uint8_t *)msg, len);
     fprintf(stderr, "panic: %.*s\n", (int)len, msg);
     fflush(stderr);
     exit(2);

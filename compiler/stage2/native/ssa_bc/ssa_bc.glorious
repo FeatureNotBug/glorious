@@ -6764,10 +6764,8 @@ pub fn plan_ssa_bc_shards(
     let nf = p.fns.len();
     let mut is_live = Vec::filled(nf, false);
     for(0..nf) { fi => if(get_bool(&pm.reach, fi)) { is_live[fi] = true }; };
-    let pm_ref = &pm;
-    let (pm_has_main, pm_entry) = (pm_ref.has_main, pm_ref.entry);
-    if(not(lib_mode) and { pm_has_main } and { pm_entry != NO } and { pm_entry < nf }) {
-        is_live[pm_entry] = true
+    if(not(lib_mode) and { pm.has_main } and { pm.entry != NO } and { pm.entry < nf }) {
+        is_live[pm.entry] = true
     };
     let mut is_exp_core = Vec::filled(nf, false);
     for(0..p.exports.len()) {
@@ -6798,651 +6796,651 @@ pub fn plan_ssa_bc_shards(
     let multi_user = has_multi_user_mods(&p.names);
     if(n_shards <= 1 or { n_live < 24 }
         or { not(multi_user) and { opt_level >= 2 } and { total_terms < 30000 } }) {
-        finish_single_shard_plan(p, pm, lib_mode, raw_exports, inline_small, target, opt_level)
+        return(
+            finish_single_shard_plan(p, pm, lib_mode, raw_exports, inline_small, target, opt_level),
+            @plan_ssa_bc_shards
+        )
+    };
+    let st = prepare_full_prog_state(p, pm, lib_mode, raw_exports, inline_small);
+    let tp2 = monotonic();
+    let st_r: &FullProgState = &st;
+    let (st_has_main, st_entry) = (st_r.pm.has_main, st_r.pm.entry);
+    let (triple, datalayout) = target_bc_meta(target);
+    // Build Core reference graph & address-taken / p2i / handle-label flags in ONE parallel pass!
+    let par = os_available_parallelism() > 1i64;
+    let scan_res = if(par and { n_live >= 128 }) {
+        scan_core_fns_par(0, n_live, &live_core, p, st_r, &is_live)
     } else {
-        let st = prepare_full_prog_state(p, pm, lib_mode, raw_exports, inline_small);
-        let tp2 = monotonic();
-        let st_r: &FullProgState = &st;
-        let (st_has_main, st_entry) = (st_r.pm.has_main, st_r.pm.entry);
-        let (triple, datalayout) = target_bc_meta(target);
-        // Build Core reference graph & address-taken / p2i / handle-label flags in ONE parallel pass!
-        let par = os_available_parallelism() > 1i64;
-        let scan_res = if(par and { n_live >= 128 }) {
-            scan_core_fns_par(0, n_live, &live_core, p, st_r, &is_live)
-        } else {
-            map_n(n_live) { li => scan_one_core_fn(p, st_r, &is_live, live_core[li]) }
+        map_n(n_live) { li => scan_one_core_fn(p, st_r, &is_live, live_core[li]) }
+    };
+    let mut core_edges: Vec<Vec<usize>> = map_n(nf) { _ => Vec::new() };
+    let mut core_addr_fns = Vec::filled(nf, false);
+    let mut core_p2i = Vec::filled(nf, false);
+    let mut core_has_hl = Vec::filled(nf, false);
+    let mut scan_res = scan_res;
+    Vec::reverse(&mut scan_res);
+    while({ scan_res.len() > 0 }) {
+        if(Vec::pop(&mut scan_res)) {
+            (fi, p2i, hl, edges, addrs) =>
+                core_p2i[fi] = p2i;
+                core_has_hl[fi] = hl;
+                core_edges[fi] = edges;
+                for(0..addrs.len()) { k => core_addr_fns[addrs[k]] = true }
         };
-        let mut core_edges: Vec<Vec<usize>> = map_n(nf) { _ => Vec::new() };
-        let mut core_addr_fns = Vec::filled(nf, false);
-        let mut core_p2i = Vec::filled(nf, false);
-        let mut core_has_hl = Vec::filled(nf, false);
-        let mut scan_res = scan_res;
-        Vec::reverse(&mut scan_res);
-        while({ scan_res.len() > 0 }) {
-            if(Vec::pop(&mut scan_res)) {
-                (fi, p2i, hl, edges, addrs) =>
-                    core_p2i[fi] = p2i;
-                    core_has_hl[fi] = hl;
-                    core_edges[fi] = edges;
-                    for(0..addrs.len()) { k => core_addr_fns[addrs[k]] = true }
-            };
-        };
-        // Classify every live Core function by module & owner function (BFS for `%` synthetic helpers).
-        let mut owner_mod: Vec<String> = map_n(nf) { _ => String::new() };
-        let mut owner_fn: Vec<String> = map_n(nf) { _ => String::new() };
-        let mut bfs: Vec<usize> = Vec::with_capacity(n_live);
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                if(is_exp_core[fi]
-                    or { not(lib_mode) and { st_has_main } and { fi == st_entry } }) {
-                    owner_mod[fi] = String::from("__exp");
-                    owner_fn[fi] = if(fi < p.names.len() and { not(p.names[fi].is_empty()) }) {
-                        clone(&p.names[fi])
-                    } else { "__exp_" + fi };
-                    Vec::push(&mut bfs, fi)
-                } else if(fi < p.names.len() and { not(p.names[fi].is_empty()) }) {
-                    let nm = p.names[fi].as_str();
-                    if(nm.as_bytes()[0] == 37u8) {
-                        if(nm.starts_with("%drop_glue_") or { nm.starts_with("%drop_fn_") }
-                            or { nm.starts_with("%drop_arr_") }
-                            or { nm.starts_with("%drop_resump_") }) {
-                            owner_mod[fi] = String::from("__drop");
-                            owner_fn[fi] = String::from(nm);
-                            Vec::push(&mut bfs, fi)
-                        } else if(nm.starts_with("%reflect_")) {
-                            owner_mod[fi] = String::from("__reflect");
-                            owner_fn[fi] = String::from(nm);
-                            Vec::push(&mut bfs, fi)
-                        } else { if(nm == "%entry") {
-                            owner_mod[fi] = String::from("__root");
-                            owner_fn[fi] = String::from(nm);
-                            Vec::push(&mut bfs, fi)
-                        }; }
-                    } else {
-                        let mk = mod_key_of(nm);
-                        owner_mod[fi] = if(mk.is_empty()) { String::from("__root") } else { mk };
+    };
+    // Classify every live Core function by module & owner function (BFS for `%` synthetic helpers).
+    let mut owner_mod: Vec<String> = map_n(nf) { _ => String::new() };
+    let mut owner_fn: Vec<String> = map_n(nf) { _ => String::new() };
+    let mut bfs: Vec<usize> = Vec::with_capacity(n_live);
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            if(is_exp_core[fi] or { not(lib_mode) and { st_has_main } and { fi == st_entry } }) {
+                owner_mod[fi] = String::from("__exp");
+                owner_fn[fi] = if(fi < p.names.len() and { not(p.names[fi].is_empty()) }) {
+                    clone(&p.names[fi])
+                } else { "__exp_" + fi };
+                Vec::push(&mut bfs, fi)
+            } else if(fi < p.names.len() and { not(p.names[fi].is_empty()) }) {
+                let nm = p.names[fi].as_str();
+                if(nm.as_bytes()[0] == 37u8) {
+                    if(nm.starts_with("%drop_glue_") or { nm.starts_with("%drop_fn_") }
+                        or { nm.starts_with("%drop_arr_") }
+                        or { nm.starts_with("%drop_resump_") }) {
+                        owner_mod[fi] = String::from("__drop");
                         owner_fn[fi] = String::from(nm);
                         Vec::push(&mut bfs, fi)
-                    }
-                } else { () }
-        };
-        let mut qi = 0usize;
-        while({ qi < bfs.len() }) {
-            let u = bfs[qi]; qi = qi + 1;
-            let es = &core_edges[u];
-            for(0..es.len()) {
-                i =>
-                    let v = es[i];
-                    if(owner_mod[v].is_empty() and { not(is_exp_core[v]) }) {
-                        owner_mod[v] = clone(&owner_mod[u]);
-                        owner_fn[v] = clone(&owner_fn[u]);
-                        Vec::push(&mut bfs, v)
-                    };
-            }
-        };
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                if(owner_mod[fi].is_empty()) {
-                    owner_mod[fi] = String::from("__root");
-                    owner_fn[fi] = "__fn_" + fi
-                };
-        };
-        // Split mega-modules (>1600 Core terms) stably into ~1200-term sub-shards by owner_fn hash.
-        let mut raw_w: Vec<usize> = Vec::new();
-        let mut raw_idx: HashMap<String, usize> = HashMap::new();
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                if(owner_mod[fi].as_str() != "__exp") {
-                    let w = core_terms[fi] + 4;
-                    match(HashMap::get(&raw_idx, &owner_mod[fi])) {
-                        Some(mi) => raw_w[*mi] = raw_w[*mi] + w,
-                        None =>
-                            let mi = raw_w.len();
-                            HashMap::insert(&mut raw_idx, clone(&owner_mod[fi]), mi);
-                            Vec::push(&mut raw_w, w)
-                    }
-                };
-        };
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                if(owner_mod[fi].as_str() != "__exp") {
-                    if(HashMap::get(&raw_idx, &owner_mod[fi])) {
-                        mi =>
-                            let tot_m = raw_w[*mi];
-                            if(tot_m > 1600) {
-                                let k_raw = (tot_m + 1199) / 1200;
-                                let k = if(k_raw > n_shards) { n_shards } else { k_raw };
-                                if(k > 1) {
-                                    let sub = hash_mod_key(owner_fn[fi].as_str()) % k;
-                                    owner_mod[fi] = owner_mod[fi].as_str() + "#" + sub
-                                };
-                            };
-                    };
-                };
-        };
-        let mut mod_list: Vec<String> = Vec::new();
-        let mut mod_w: Vec<usize> = Vec::new();
-        let mut mod_idx: HashMap<String, usize> = HashMap::new();
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                if(owner_mod[fi].as_str() != "__exp" and { owner_mod[fi].as_str() != "__root" }) {
-                    let w = core_terms[fi] + 4;
-                    match(HashMap::get(&mod_idx, &owner_mod[fi])) {
-                        Some(mi) => mod_w[*mi] = mod_w[*mi] + w,
-                        None =>
-                            let mi = mod_list.len();
-                            HashMap::insert(&mut mod_idx, clone(&owner_mod[fi]), mi);
-                            Vec::push(&mut mod_list, clone(&owner_mod[fi]));
-                            Vec::push(&mut mod_w, w)
-                    }
-                };
-        };
-        let mut big_mods: Vec<String> = Vec::new();
-        let mut has_small_mod = false;
-        for(0..mod_list.len()) {
-            mi =>
-                if(mod_w[mi] >= 25) { Vec::push(&mut big_mods, clone(&mod_list[mi])) }
-                else { has_small_mod = true }
-        };
-        let eff = if(big_mods.len() >= 2) {
-            let want_m = 1usize + (if(has_small_mod) { 1usize } else { 0usize }) + big_mods.len();
-            let cap = if(want_m < n_shards) { want_m } else { n_shards };
-            if(cap > n_live) { n_live } else { cap }
-        } else {
-            let want = total_terms / 600;
-            if(n_live < 48 or { want <= 1 }) { 1usize }
-            else {
-                let cap = if(want < n_shards) { want } else { n_shards };
-                if(cap > n_live) { n_live } else { cap }
-            }
-        };
-        if(eff <= 1) {
-            let all_need = clone(&is_live);
-            let no_lazy: Vec<Bool> = Vec::new();
-            let no_sh: Vec<usize> = Vec::new();
-            let dummy_syms = map_n(nf) { _ => String::new() };
-            let sel = lower_selective_to_ssa(
-                p,
-                &st,
-                &live_core,
-                &all_need,
-                &no_lazy,
-                &no_sh,
-                &no_lazy,
-                &dummy_syms,
-                &core_p2i,
-                &core_addr_fns,
-                true
-            ) else { e => return(Err(e), @plan_ssa_bc_shards) };
-            let mut sp = sel.sp;
-            if(opt_level > 0) { opt_sprog_for_llvm(&mut sp) };
-            let mut shs = emit_sprog_bc_shards_full(&sp, &p.names, 1, target, opt_level);
-            let bc = if(shs.len() > 0) { replace(&mut shs[0], Vec::new()) } else { Vec::new() };
-            return(
-                Ok(CoreShardPlan {
-                    single_shard: true,
-                    single_bc: bc,
-                    single_sp: Some(sp),
-                    st: None,
-                    triple: clone(&triple),
-                    datalayout: clone(&datalayout),
-                    opt_level: opt_level,
-                    live_core: Vec::new(),
-                    core_edges: Vec::new(),
-                    core_syms: Vec::new(),
-                    core_p2i: Vec::new(),
-                    core_addr_fns: Vec::new(), ext_ref_core: Vec::new(), pure_leaf_core: Vec::new(),
-                    might_inline: Vec::new(),
-                    shard_of_core: Vec::new(),
-                    shard_core_fns: Vec::new(),
-                    shard_hashes: Vec::new(),
-                    prep_ms: 0i64, state_ms: 0i64, hash_ms: 0i64
-                }),
-                @plan_ssa_bc_shards
-            )
-        };
-        let mut shard_core_fns: Vec<Vec<usize>> = map_n(eff) { _ => Vec::new() };
-        let mut shard_of_core: Vec<usize> = Vec::filled(nf, 0usize);
-        if(big_mods.len() >= 2) {
-            let nm = big_mods.len();
-            let mut step = nm / 2;
-            while({ step > 0 }) {
-                for(step..nm) {
-                    i =>
-                        let tmp = clone(&big_mods[i]);
-                        let mut j = i;
-                        while({
-                            j >= step and { str_lt_bc(tmp.as_str(), big_mods[j - step].as_str()) }
-                        }) {
-                            big_mods[j] = clone(&big_mods[j - step]);
-                            j = j - step
-                        };
-                        big_mods[j] = tmp
-                };
-                step = step / 2
-            };
-            let small_slot = if(has_small_mod and { eff >= 3 }) { 1usize } else { 0usize };
-            let first_big = if(small_slot == 1) { 2usize } else { 1usize };
-            let n_big_slots = if(eff > first_big) { eff - first_big } else { 1usize };
-            let mut big_shard: HashMap<String, usize> = HashMap::new();
-            for(0..big_mods.len()) {
-                bi =>
-                    let s = if(big_mods.len() <= n_big_slots) {
-                        first_big + bi
-                    } else {
-                        first_big + (hash_mod_key(big_mods[bi].as_str()) % n_big_slots)
-                    };
-                    HashMap::insert(&mut big_shard, clone(&big_mods[bi]), s); ()
-            };
-            for(0..n_live) {
-                li =>
-                    let fi = live_core[li];
-                    let target_s = if(owner_mod[fi].as_str() == "__exp"
-                        or { owner_mod[fi].as_str() == "__root" }) {
-                        0usize
-                    } else {
-                        match(HashMap::get(&big_shard, &owner_mod[fi])) {
-                            Some(s) => *s,
-                            None => small_slot
-                        }
-                    };
-                    shard_of_core[fi] = target_s;
-                    Vec::push(&mut shard_core_fns[target_s], fi)
-            }
-        } else {
-            let n_code_slots = eff - 1;
-            for(0..n_live) {
-                li =>
-                    let fi = live_core[li];
-                    let target_s = if(owner_mod[fi].as_str() == "__exp") {
-                        0usize
-                    } else {
-                        1usize + (hash_mod_key(owner_fn[fi].as_str()) % n_code_slots)
-                    };
-                    shard_of_core[fi] = target_s;
-                    Vec::push(&mut shard_core_fns[target_s], fi)
-            }
-        };
-        // Drop any empty non-zero shards so eff == non-empty shard count.
-        let mut packed_shards: Vec<Vec<usize>> = Vec::with_capacity(eff);
-        for(0..eff) {
-            si =>
-                if(si == 0 or { shard_core_fns[si].len() > 0 }) {
-                    let new_si = packed_shards.len();
-                    let bk = replace(&mut shard_core_fns[si], Vec::new());
-                    for(0..bk.len()) { k => shard_of_core[bk[k]] = new_si };
-                    Vec::push(&mut packed_shards, bk)
-                };
-        };
-        let eff2 = packed_shards.len();
-        // Compute structural layout & static hashes, and ONLY compute per-fn struct hashes for `%` synthetics or duplicate-named fns!
-        let lay_hashes = compute_all_lay_hashes(p, &st_r.pm.box_by_text, &st_r.box_shift);
-        let static_hashes = compute_all_static_hashes(p);
-        let mut name_cnt: HashMap<String, usize> = HashMap::new();
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                if(fi < p.names.len() and { not(p.names[fi].is_empty()) }
-                    and { p.names[fi].as_bytes()[0] != 37u8 }) {
-                    let c = match(HashMap::get(&name_cnt, &p.names[fi])) {
-                        Some(v) => *v + 1usize,
-                        None => 1usize
-                    };
-                    HashMap::insert(&mut name_cnt, clone(&p.names[fi]), c); ()
-                };
-        };
-        let mut need_struct_list: Vec<usize> = Vec::new();
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                let is_named = fi < p.names.len() and { not(p.names[fi].is_empty()) }
-                    and { p.names[fi].as_bytes()[0] != 37u8 };
-                let is_dup = is_named
-                    and {
-                        match(HashMap::get(&name_cnt, &p.names[fi])) {
-                            Some(v) => *v > 1usize,
-                            None => false
-                        }
-                    };
-                if(not(is_named) or { is_dup }) { Vec::push(&mut need_struct_list, fi) };
-        };
-        let struct_pairs = if(par and { need_struct_list.len() >= 128 }) {
-            hash_core_structs_par(
-                0,
-                need_struct_list.len(),
-                &need_struct_list,
-                p,
-                &lay_hashes,
-                &static_hashes
-            )
-        } else {
-            map_n(need_struct_list.len()) {
-                k =>
-                    let fi = need_struct_list[k];
-                    (fi, hash_core_fn_struct(p, &lay_hashes, &static_hashes, fi))
-            }
-        };
-        let mut struct_hashes: Vec<(i64, i64)> = Vec::filled(nf, (0i64, 0i64));
-        for(0..struct_pairs.len()) { i => struct_hashes[struct_pairs[i].0] = struct_pairs[i].1 };
-        // Assign stable decimal symbol names (`__glo_fn_<digits>`, unique & independent of `fi` index!).
-        let mut base_keys: Vec<String> = map_n(nf) { _ => String::new() };
-        let mut base_cnt: HashMap<String, usize> = HashMap::new();
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                let bk = if(fi < p.names.len() and { not(p.names[fi].is_empty()) }
-                    and { p.names[fi].as_bytes()[0] != 37u8 }) {
-                    clone(&p.names[fi])
+                    } else if(nm.starts_with("%reflect_")) {
+                        owner_mod[fi] = String::from("__reflect");
+                        owner_fn[fi] = String::from(nm);
+                        Vec::push(&mut bfs, fi)
+                    } else { if(nm == "%entry") {
+                        owner_mod[fi] = String::from("__root");
+                        owner_fn[fi] = String::from(nm);
+                        Vec::push(&mut bfs, fi)
+                    }; }
                 } else {
-                    let nm = if(fi < p.names.len()) { p.names[fi].as_str() } else { "" };
-                    owner_fn[fi].as_str() + "|" + nm + "|" + ch_hex(struct_hashes[fi]).as_str()
+                    let mk = mod_key_of(nm);
+                    owner_mod[fi] = if(mk.is_empty()) { String::from("__root") } else { mk };
+                    owner_fn[fi] = String::from(nm);
+                    Vec::push(&mut bfs, fi)
+                }
+            } else { () }
+    };
+    let mut qi = 0usize;
+    while({ qi < bfs.len() }) {
+        let u = bfs[qi]; qi = qi + 1;
+        let es = &core_edges[u];
+        for(0..es.len()) {
+            i =>
+                let v = es[i];
+                if(owner_mod[v].is_empty() and { not(is_exp_core[v]) }) {
+                    owner_mod[v] = clone(&owner_mod[u]);
+                    owner_fn[v] = clone(&owner_fn[u]);
+                    Vec::push(&mut bfs, v)
                 };
-                let c = match(HashMap::get(&base_cnt, &bk)) {
+        }
+    };
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            if(owner_mod[fi].is_empty()) {
+                owner_mod[fi] = String::from("__root");
+                owner_fn[fi] = "__fn_" + fi
+            };
+    };
+    // Split mega-modules (>1600 Core terms) stably into ~1200-term sub-shards by owner_fn hash.
+    let mut raw_w: Vec<usize> = Vec::new();
+    let mut raw_idx: HashMap<String, usize> = HashMap::new();
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            if(owner_mod[fi].as_str() != "__exp") {
+                let w = core_terms[fi] + 4;
+                match(HashMap::get(&raw_idx, &owner_mod[fi])) {
+                    Some(mi) => raw_w[*mi] = raw_w[*mi] + w,
+                    None =>
+                        let mi = raw_w.len();
+                        HashMap::insert(&mut raw_idx, clone(&owner_mod[fi]), mi);
+                        Vec::push(&mut raw_w, w)
+                }
+            };
+    };
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            if(owner_mod[fi].as_str() != "__exp") {
+                if(HashMap::get(&raw_idx, &owner_mod[fi])) {
+                    mi =>
+                        let tot_m = raw_w[*mi];
+                        if(tot_m > 1600) {
+                            let k_raw = (tot_m + 1199) / 1200;
+                            let k = if(k_raw > n_shards) { n_shards } else { k_raw };
+                            if(k > 1) {
+                                let sub = hash_mod_key(owner_fn[fi].as_str()) % k;
+                                owner_mod[fi] = owner_mod[fi].as_str() + "#" + sub
+                            };
+                        };
+                };
+            };
+    };
+    let mut mod_list: Vec<String> = Vec::new();
+    let mut mod_w: Vec<usize> = Vec::new();
+    let mut mod_idx: HashMap<String, usize> = HashMap::new();
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            if(owner_mod[fi].as_str() != "__exp" and { owner_mod[fi].as_str() != "__root" }) {
+                let w = core_terms[fi] + 4;
+                match(HashMap::get(&mod_idx, &owner_mod[fi])) {
+                    Some(mi) => mod_w[*mi] = mod_w[*mi] + w,
+                    None =>
+                        let mi = mod_list.len();
+                        HashMap::insert(&mut mod_idx, clone(&owner_mod[fi]), mi);
+                        Vec::push(&mut mod_list, clone(&owner_mod[fi]));
+                        Vec::push(&mut mod_w, w)
+                }
+            };
+    };
+    let mut big_mods: Vec<String> = Vec::new();
+    let mut has_small_mod = false;
+    for(0..mod_list.len()) {
+        mi =>
+            if(mod_w[mi] >= 25) { Vec::push(&mut big_mods, clone(&mod_list[mi])) }
+            else { has_small_mod = true }
+    };
+    let eff = if(big_mods.len() >= 2) {
+        let want_m = 1usize + (if(has_small_mod) { 1usize } else { 0usize }) + big_mods.len();
+        let cap = if(want_m < n_shards) { want_m } else { n_shards };
+        if(cap > n_live) { n_live } else { cap }
+    } else {
+        let want = total_terms / 600;
+        if(n_live < 48 or { want <= 1 }) { 1usize }
+        else {
+            let cap = if(want < n_shards) { want } else { n_shards };
+            if(cap > n_live) { n_live } else { cap }
+        }
+    };
+    if(eff <= 1) {
+        let all_need = clone(&is_live);
+        let no_lazy: Vec<Bool> = Vec::new();
+        let no_sh: Vec<usize> = Vec::new();
+        let dummy_syms = map_n(nf) { _ => String::new() };
+        let sel = lower_selective_to_ssa(
+            p,
+            &st,
+            &live_core,
+            &all_need,
+            &no_lazy,
+            &no_sh,
+            &no_lazy,
+            &dummy_syms,
+            &core_p2i,
+            &core_addr_fns,
+            true
+        ) else { e => return(Err(e), @plan_ssa_bc_shards) };
+        let mut sp = sel.sp;
+        if(opt_level > 0) { opt_sprog_for_llvm(&mut sp) };
+        let mut shs = emit_sprog_bc_shards_full(&sp, &p.names, 1, target, opt_level);
+        let bc = if(shs.len() > 0) { replace(&mut shs[0], Vec::new()) } else { Vec::new() };
+        return(
+            Ok(CoreShardPlan {
+                single_shard: true,
+                single_bc: bc,
+                single_sp: Some(sp),
+                st: None,
+                triple: triple,
+                datalayout: datalayout,
+                opt_level: opt_level,
+                live_core: Vec::new(),
+                core_edges: Vec::new(),
+                core_syms: Vec::new(),
+                core_p2i: Vec::new(),
+                core_addr_fns: Vec::new(), ext_ref_core: Vec::new(), pure_leaf_core: Vec::new(),
+                might_inline: Vec::new(),
+                shard_of_core: Vec::new(),
+                shard_core_fns: Vec::new(),
+                shard_hashes: Vec::new(),
+                prep_ms: 0i64, state_ms: 0i64, hash_ms: 0i64
+            }),
+            @plan_ssa_bc_shards
+        )
+    };
+    let mut shard_core_fns: Vec<Vec<usize>> = map_n(eff) { _ => Vec::new() };
+    let mut shard_of_core: Vec<usize> = Vec::filled(nf, 0usize);
+    if(big_mods.len() >= 2) {
+        let nm = big_mods.len();
+        let mut step = nm / 2;
+        while({ step > 0 }) {
+            for(step..nm) {
+                i =>
+                    let tmp = clone(&big_mods[i]);
+                    let mut j = i;
+                    while({
+                        j >= step and { str_lt_bc(tmp.as_str(), big_mods[j - step].as_str()) }
+                    }) {
+                        big_mods[j] = clone(&big_mods[j - step]);
+                        j = j - step
+                    };
+                    big_mods[j] = tmp
+            };
+            step = step / 2
+        };
+        let small_slot = if(has_small_mod and { eff >= 3 }) { 1usize } else { 0usize };
+        let first_big = if(small_slot == 1) { 2usize } else { 1usize };
+        let n_big_slots = if(eff > first_big) { eff - first_big } else { 1usize };
+        let mut big_shard: HashMap<String, usize> = HashMap::new();
+        for(0..big_mods.len()) {
+            bi =>
+                let s = if(big_mods.len() <= n_big_slots) {
+                    first_big + bi
+                } else {
+                    first_big + (hash_mod_key(big_mods[bi].as_str()) % n_big_slots)
+                };
+                HashMap::insert(&mut big_shard, clone(&big_mods[bi]), s); ()
+        };
+        for(0..n_live) {
+            li =>
+                let fi = live_core[li];
+                let target_s = if(owner_mod[fi].as_str() == "__exp"
+                    or { owner_mod[fi].as_str() == "__root" }) {
+                    0usize
+                } else {
+                    match(HashMap::get(&big_shard, &owner_mod[fi])) {
+                        Some(s) => *s,
+                        None => small_slot
+                    }
+                };
+                shard_of_core[fi] = target_s;
+                Vec::push(&mut shard_core_fns[target_s], fi)
+        }
+    } else {
+        let n_code_slots = eff - 1;
+        for(0..n_live) {
+            li =>
+                let fi = live_core[li];
+                let target_s = if(owner_mod[fi].as_str() == "__exp") {
+                    0usize
+                } else {
+                    1usize + (hash_mod_key(owner_fn[fi].as_str()) % n_code_slots)
+                };
+                shard_of_core[fi] = target_s;
+                Vec::push(&mut shard_core_fns[target_s], fi)
+        }
+    };
+    // Drop any empty non-zero shards so eff == non-empty shard count.
+    let mut packed_shards: Vec<Vec<usize>> = Vec::with_capacity(eff);
+    for(0..eff) {
+        si =>
+            if(si == 0 or { shard_core_fns[si].len() > 0 }) {
+                let new_si = packed_shards.len();
+                let bk = replace(&mut shard_core_fns[si], Vec::new());
+                for(0..bk.len()) { k => shard_of_core[bk[k]] = new_si };
+                Vec::push(&mut packed_shards, bk)
+            };
+    };
+    let eff2 = packed_shards.len();
+    // Compute structural layout & static hashes, and ONLY compute per-fn struct hashes for `%` synthetics or duplicate-named fns!
+    let lay_hashes = compute_all_lay_hashes(p, &st_r.pm.box_by_text, &st_r.box_shift);
+    let static_hashes = compute_all_static_hashes(p);
+    let mut name_cnt: HashMap<String, usize> = HashMap::new();
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            if(fi < p.names.len() and { not(p.names[fi].is_empty()) }
+                and { p.names[fi].as_bytes()[0] != 37u8 }) {
+                let c = match(HashMap::get(&name_cnt, &p.names[fi])) {
                     Some(v) => *v + 1usize,
                     None => 1usize
                 };
-                HashMap::insert(&mut base_cnt, clone(&bk), c);
-                base_keys[fi] = bk
-        };
-        let mut core_syms: Vec<String> = map_n(nf) { _ => String::new() };
-        let mut used_syms: HashMap<String, usize> = HashMap::new();
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                let dup = match(HashMap::get(&base_cnt, &base_keys[fi])) {
-                    Some(c) => *c > 1usize,
-                    None => false
+                HashMap::insert(&mut name_cnt, clone(&p.names[fi]), c); ()
+            };
+    };
+    let mut need_struct_list: Vec<usize> = Vec::new();
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            let is_named = fi < p.names.len() and { not(p.names[fi].is_empty()) }
+                and { p.names[fi].as_bytes()[0] != 37u8 };
+            let is_dup = is_named
+                and {
+                    match(HashMap::get(&name_cnt, &p.names[fi])) {
+                        Some(v) => *v > 1usize,
+                        None => false
+                    }
                 };
-                let ukey = if(dup) {
-                    base_keys[fi].as_str() + "#" + ch_hex(struct_hashes[fi]).as_str()
-                } else { clone(&base_keys[fi]) };
-                let s0 = stable_sym_digits(ukey.as_str());
-                let sym = match(HashMap::get(&used_syms, &s0)) {
-                    None => HashMap::insert(&mut used_syms, clone(&s0), 1usize); s0,
-                    Some(c) =>
-                        let nxt = *c + 1usize;
-                        HashMap::insert(&mut used_syms, clone(&s0), nxt);
-                        s0.as_str() + nxt
-                };
-                core_syms[fi] = sym
-        };
-        for(0..eff2) { si => sort_core_by_sym(&core_syms, &mut packed_shards[si]) };
-        // Compute cross-shard visibility (`ext_ref_core`), `pure_leaf_core`, and `might_inline`.
-        let mut ext_ref_core = Vec::filled(nf, false);
-        let mut pure_leaf_core = Vec::filled(nf, false);
-        let mut might_inline = Vec::filled(nf, false);
-        let mut in_deg = Vec::filled(nf, 0usize);
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                let sk = shard_of_core[fi];
-                let es = &core_edges[fi];
-                for(0..es.len()) {
-                    j =>
-                        let cid = es[j];
-                        in_deg[cid] = in_deg[cid] + 1;
-                        if(shard_of_core[cid] != sk) { ext_ref_core[cid] = true };
-                }
-        };
-        // Root-shard references (`entry`, `exports`, `drops`, `rel.owned_list`, `addr_fns`) need external linkage if in non-zero shard.
-        if(not(lib_mode) and { st_has_main } and { st_entry != NO } and { st_entry < nf }) {
-            ext_ref_core[st_entry] = true
-        };
-        for(0..p.exports.len()) {
+            if(not(is_named) or { is_dup }) { Vec::push(&mut need_struct_list, fi) };
+    };
+    let struct_pairs = if(par and { need_struct_list.len() >= 128 }) {
+        hash_core_structs_par(
+            0,
+            need_struct_list.len(),
+            &need_struct_list,
+            p,
+            &lay_hashes,
+            &static_hashes
+        )
+    } else {
+        map_n(need_struct_list.len()) {
             k =>
-                if(p.exports[k].export_kind == EXP_C and { p.exports[k].fn_id < nf }) {
-                    ext_ref_core[p.exports[k].fn_id] = true
-                };
-        };
-        for(0..p.drops.len()) {
-            k =>
-                let (fun, d) = p.drops[k];
-                if(fun < nf and { core_addr_fns[fun] }) {
-                    ext_ref_core[fun] = true;
-                    if(d != NO and { d < nf }) { ext_ref_core[d] = true };
-                };
-        };
-        for(0..st_r.g.rel.owned_list.len()) {
-            k =>
-                let fun = st_r.g.rel.owned_list[k].0;
-                if(fun < nf and { core_addr_fns[fun] }) { ext_ref_core[fun] = true };
-        };
-        if(any_of(p.tms.len()) {
-            ti => match(p.tms[ti]) { Tm::Host(9, _, _) => true, _ => false }
-        }) {
-            for(0..nf) {
-                fi =>
-                    if(core_addr_fns[fi] and { fi < p.names.len() }
-                        and { not(p.names[fi].is_empty()) }
-                        and { not(p.names[fi].as_str().starts_with("%")) }) {
-                        ext_ref_core[fi] = true
-                    };
-            }
-        };
-        let core_avail_lim = if(opt_level == 0) { 0usize }
-        else if(eff2 <= 8) { 24usize } else { 12usize };
-        let user_leaf_lim = if(opt_level == 0) { 0usize }
-        else if(eff2 <= 8) { 16usize } else { 8usize };
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                let ih = match(sig_of(p, fi)) {
-                    Some(sg) => int_and(sg.inline_hint, 3usize),
-                    None => 0usize
-                };
-                let cold = get_bool(&st_r.g.cold, fi);
-                let is_std_m = is_stdlib_mod(owner_mod[fi].as_str());
-                let sk_f = shard_of_core[fi];
-                let is_leaf_core = all_of(core_edges[fi].len()) {
-                    j =>
-                        let c = core_edges[fi][j];
-                        shard_of_core[c] == sk_f
-                            and {
-                                c >= p.names.len() or { p.names[c].is_empty() }
-                                    or { p.names[c].as_bytes()[0] == 37u8 }
-                            }
-                };
-                let want_avail = if(opt_level == 0) {
-                    ih == INLINE_ALWAYS and { core_terms[fi] <= 16 }
-                } else {
-                    (is_std_m and { core_terms[fi] <= core_avail_lim })
-                        or { is_leaf_core and { core_terms[fi] <= user_leaf_lim } }
-                        or { is_std_m and { in_deg[fi] == 1 } and { core_terms[fi] <= 24 } }
-                        or { ih == INLINE_ALWAYS and { core_terms[fi] <= 64 } }
-                };
-                if(not(is_exp_core[fi]) and { not(core_addr_fns[fi]) } and { not(core_has_hl[fi]) }
-                    and { ih != INLINE_NEVER } and { not(cold) } and { want_avail }) {
-                    pure_leaf_core[fi] = true
-                };
-                let has_clo_or_cap = match(sig_of(p, fi)) {
-                    Some(sg) =>
-                        sg.caps.len > 0 or { any_of(sg.params.len) {
-                            i =>
-                                let l = p.laids[sg.params.start + i].lay;
-                                l < p.lays.len()
-                                    and {
-                                        match(p.lays[l]) {
-                                            Lay::Callable => true,
-                                            Lay::Held => true,
-                                            _ => false
-                                        }
-                                    }
-                        } },
-                    None => false
-                };
-                // Cross-shard inlining in `ssa::full` is restricted to `#[inline(always)]` and `force_lbl` (`has_clo_or_cap`),
-                // plus LLVM `available_externally` for `pure_leaf_core` — keeping intra-shard `%` helpers `LINK_INTERNAL`!
-                if(pure_leaf_core[fi] or { ih == INLINE_ALWAYS } or { has_clo_or_cap }) {
-                    might_inline[fi] = true
-                };
-        };
-        // Transitively mark callees of ONLY cross-shard-visible (`ext_ref_core`) inlineable functions as `ext_ref_core`
-        // so intra-shard `%` helpers stay `LINK_INTERNAL` and can be dead-stripped / skipped cleanly!
-        let mut ext_q: Vec<usize> = Vec::new();
-        let mut ext_vis = Vec::filled(nf, false);
-        for(0..n_live) {
-            li =>
-                let fi = live_core[li];
-                if(ext_ref_core[fi] and { might_inline[fi] or { pure_leaf_core[fi] } }) {
-                    ext_vis[fi] = true;
-                    Vec::push(&mut ext_q, fi)
-                };
-        };
-        let mut eqi = 0usize;
-        while({ eqi < ext_q.len() }) {
-            let u = ext_q[eqi]; eqi = eqi + 1;
-            let es = &core_edges[u];
+                let fi = need_struct_list[k];
+                (fi, hash_core_fn_struct(p, &lay_hashes, &static_hashes, fi))
+        }
+    };
+    let mut struct_hashes: Vec<(i64, i64)> = Vec::filled(nf, (0i64, 0i64));
+    for(0..struct_pairs.len()) { i => struct_hashes[struct_pairs[i].0] = struct_pairs[i].1 };
+    // Assign stable decimal symbol names (`__glo_fn_<digits>`, unique & independent of `fi` index!).
+    let mut base_keys: Vec<String> = map_n(nf) { _ => String::new() };
+    let mut base_cnt: HashMap<String, usize> = HashMap::new();
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            let bk = if(fi < p.names.len() and { not(p.names[fi].is_empty()) }
+                and { p.names[fi].as_bytes()[0] != 37u8 }) {
+                clone(&p.names[fi])
+            } else {
+                let nm = if(fi < p.names.len()) { p.names[fi].as_str() } else { "" };
+                owner_fn[fi].as_str() + "|" + nm + "|" + ch_hex(struct_hashes[fi]).as_str()
+            };
+            let c = match(HashMap::get(&base_cnt, &bk)) {
+                Some(v) => *v + 1usize,
+                None => 1usize
+            };
+            HashMap::insert(&mut base_cnt, clone(&bk), c);
+            base_keys[fi] = bk
+    };
+    let mut core_syms: Vec<String> = map_n(nf) { _ => String::new() };
+    let mut used_syms: HashMap<String, usize> = HashMap::new();
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            let dup = match(HashMap::get(&base_cnt, &base_keys[fi])) {
+                Some(c) => *c > 1usize,
+                None => false
+            };
+            let ukey = if(dup) {
+                base_keys[fi].as_str() + "#" + ch_hex(struct_hashes[fi]).as_str()
+            } else { clone(&base_keys[fi]) };
+            let s0 = stable_sym_digits(ukey.as_str());
+            let sym = match(HashMap::get(&used_syms, &s0)) {
+                None => HashMap::insert(&mut used_syms, clone(&s0), 1usize); s0,
+                Some(c) =>
+                    let nxt = *c + 1usize;
+                    HashMap::insert(&mut used_syms, clone(&s0), nxt);
+                    s0.as_str() + nxt
+            };
+            core_syms[fi] = sym
+    };
+    for(0..eff2) { si => sort_core_by_sym(&core_syms, &mut packed_shards[si]) };
+    // Compute cross-shard visibility (`ext_ref_core`), `pure_leaf_core`, and `might_inline`.
+    let mut ext_ref_core = Vec::filled(nf, false);
+    let mut pure_leaf_core = Vec::filled(nf, false);
+    let mut might_inline = Vec::filled(nf, false);
+    let mut in_deg = Vec::filled(nf, 0usize);
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            let sk = shard_of_core[fi];
+            let es = &core_edges[fi];
             for(0..es.len()) {
                 j =>
                     let cid = es[j];
-                    if(cid < nf) {
-                        ext_ref_core[cid] = true;
-                        if(not(ext_vis[cid]) and { might_inline[cid] or { pure_leaf_core[cid] } }) {
-                            ext_vis[cid] = true;
-                            Vec::push(&mut ext_q, cid)
-                        };
+                    in_deg[cid] = in_deg[cid] + 1;
+                    if(shard_of_core[cid] != sk) { ext_ref_core[cid] = true };
+            }
+    };
+    // Root-shard references (`entry`, `exports`, `drops`, `rel.owned_list`, `addr_fns`) need external linkage if in non-zero shard.
+    if(not(lib_mode) and { st_has_main } and { st_entry != NO } and { st_entry < nf }) {
+        ext_ref_core[st_entry] = true
+    };
+    for(0..p.exports.len()) {
+        k =>
+            if(p.exports[k].export_kind == EXP_C and { p.exports[k].fn_id < nf }) {
+                ext_ref_core[p.exports[k].fn_id] = true
+            };
+    };
+    for(0..p.drops.len()) {
+        k =>
+            let (fun, d) = p.drops[k];
+            if(fun < nf and { core_addr_fns[fun] }) {
+                ext_ref_core[fun] = true;
+                if(d != NO and { d < nf }) { ext_ref_core[d] = true };
+            };
+    };
+    for(0..st_r.g.rel.owned_list.len()) {
+        k =>
+            let fun = st_r.g.rel.owned_list[k].0;
+            if(fun < nf and { core_addr_fns[fun] }) { ext_ref_core[fun] = true };
+    };
+    if(any_of(p.tms.len()) {
+        ti => match(p.tms[ti]) { Tm::Host(9, _, _) => true, _ => false }
+    }) {
+        for(0..nf) {
+            fi =>
+                if(core_addr_fns[fi] and { fi < p.names.len() } and { not(p.names[fi].is_empty()) }
+                    and { not(p.names[fi].as_str().starts_with("%")) }) {
+                    ext_ref_core[fi] = true
+                };
+        }
+    };
+    let core_avail_lim = if(opt_level == 0) { 0usize }
+    else if(eff2 <= 8) { 24usize } else { 12usize };
+    let user_leaf_lim = if(opt_level == 0) { 0usize }
+    else if(eff2 <= 8) { 16usize } else { 8usize };
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            let ih = match(sig_of(p, fi)) {
+                Some(sg) => int_and(sg.inline_hint, 3usize),
+                None => 0usize
+            };
+            let cold = get_bool(&st_r.g.cold, fi);
+            let is_std_m = is_stdlib_mod(owner_mod[fi].as_str());
+            let sk_f = shard_of_core[fi];
+            let is_leaf_core = all_of(core_edges[fi].len()) {
+                j =>
+                    let c = core_edges[fi][j];
+                    shard_of_core[c] == sk_f
+                        and {
+                            c >= p.names.len() or { p.names[c].is_empty() }
+                                or { p.names[c].as_bytes()[0] == 37u8 }
+                        }
+            };
+            let want_avail = if(opt_level == 0) {
+                ih == INLINE_ALWAYS and { core_terms[fi] <= 16 }
+            } else {
+                (is_std_m and { core_terms[fi] <= core_avail_lim })
+                    or { is_leaf_core and { core_terms[fi] <= user_leaf_lim } }
+                    or { is_std_m and { in_deg[fi] == 1 } and { core_terms[fi] <= 24 } }
+                    or { ih == INLINE_ALWAYS and { core_terms[fi] <= 64 } }
+            };
+            if(not(is_exp_core[fi]) and { not(core_addr_fns[fi]) } and { not(core_has_hl[fi]) }
+                and { ih != INLINE_NEVER } and { not(cold) } and { want_avail }) {
+                pure_leaf_core[fi] = true
+            };
+            let has_clo_or_cap = match(sig_of(p, fi)) {
+                Some(sg) =>
+                    sg.caps.len > 0 or { any_of(sg.params.len) {
+                        i =>
+                            let l = p.laids[sg.params.start + i].lay;
+                            l < p.lays.len()
+                                and {
+                                    match(p.lays[l]) {
+                                        Lay::Callable => true,
+                                        Lay::Held => true,
+                                        _ => false
+                                    }
+                                }
+                    } },
+                None => false
+            };
+            // Cross-shard inlining in `ssa::full` is restricted to `#[inline(always)]` and `force_lbl` (`has_clo_or_cap`),
+            // plus LLVM `available_externally` for `pure_leaf_core` — keeping intra-shard `%` helpers `LINK_INTERNAL`!
+            if(pure_leaf_core[fi] or { ih == INLINE_ALWAYS } or { has_clo_or_cap }) {
+                might_inline[fi] = true
+            };
+    };
+    // Transitively mark callees of ONLY cross-shard-visible (`ext_ref_core`) inlineable functions as `ext_ref_core`
+    // so intra-shard `%` helpers stay `LINK_INTERNAL` and can be dead-stripped / skipped cleanly!
+    let mut ext_q: Vec<usize> = Vec::new();
+    let mut ext_vis = Vec::filled(nf, false);
+    for(0..n_live) {
+        li =>
+            let fi = live_core[li];
+            if(ext_ref_core[fi] and { might_inline[fi] or { pure_leaf_core[fi] } }) {
+                ext_vis[fi] = true;
+                Vec::push(&mut ext_q, fi)
+            };
+    };
+    let mut eqi = 0usize;
+    while({ eqi < ext_q.len() }) {
+        let u = ext_q[eqi]; eqi = eqi + 1;
+        let es = &core_edges[u];
+        for(0..es.len()) {
+            j =>
+                let cid = es[j];
+                if(cid < nf) {
+                    ext_ref_core[cid] = true;
+                    if(not(ext_vis[cid]) and { might_inline[cid] or { pure_leaf_core[cid] } }) {
+                        ext_vis[cid] = true;
+                        Vec::push(&mut ext_q, cid)
                     };
-            }
-        };
-        // Compute ABI & body hashes in parallel, then parallel per-shard Core-IR fingerprints!
-        let abi_pairs = if(par and { n_live >= 128 }) {
-            hash_core_abis_par(
-                0,
-                n_live,
-                &live_core,
-                p,
-                st_r,
-                &lay_hashes,
-                &core_syms,
-                &ext_ref_core,
-                &pure_leaf_core,
-                &core_p2i,
-                &core_addr_fns
-            )
-        } else {
-            map_n(n_live) {
-                k =>
-                    let fi = live_core[k];
-                    (
-                        fi,
-                        hash_core_fn_abi(
-                            p,
-                            st_r,
-                            &lay_hashes,
-                            &core_syms,
-                            &ext_ref_core,
-                            &pure_leaf_core,
-                            &core_p2i,
-                            &core_addr_fns,
-                            fi
-                        )
-                    )
-            }
-        };
-        let mut abi_hashes: Vec<(i64, i64)> = Vec::filled(nf, (0i64, 0i64));
-        for(0..abi_pairs.len()) { i => abi_hashes[abi_pairs[i].0] = abi_pairs[i].1 };
-        let body_pairs = if(par and { n_live >= 128 }) {
-            hash_core_bodies_par(
-                0,
-                n_live,
-                &live_core,
-                p,
-                st_r,
-                &lay_hashes,
-                &static_hashes,
-                &core_syms,
-                &abi_hashes
-            )
-        } else {
-            map_n(n_live) {
-                k =>
-                    let fi = live_core[k];
-                    (
-                        fi,
-                        hash_core_fn_body(
-                            p,
-                            st_r,
-                            &lay_hashes,
-                            &static_hashes,
-                            &core_syms,
-                            &abi_hashes,
-                            fi
-                        )
-                    )
-            }
-        };
-        let mut body_hashes: Vec<(i64, i64)> = Vec::filled(nf, (0i64, 0i64));
-        for(0..body_pairs.len()) { i => body_hashes[body_pairs[i].0] = body_pairs[i].1 };
-        let shard_hashes = if(par and { eff2 >= 2 }) {
-            hash_core_shards_par(
-                0,
-                eff2,
-                p,
-                st_r,
-                &lay_hashes,
-                &packed_shards,
-                &core_syms,
-                &abi_hashes,
-                &body_hashes,
-                &core_edges,
-                &might_inline,
-                &core_has_hl,
-                &core_addr_fns,
-                triple.as_str(),
-                datalayout.as_str(),
-                opt_level,
-                cache_tag
-            )
-        } else {
-            map_n(eff2) {
-                si =>
-                    hash_one_core_shard(
-                        si,
+                };
+        }
+    };
+    // Compute ABI & body hashes in parallel, then parallel per-shard Core-IR fingerprints!
+    let abi_pairs = if(par and { n_live >= 128 }) {
+        hash_core_abis_par(
+            0,
+            n_live,
+            &live_core,
+            p,
+            st_r,
+            &lay_hashes,
+            &core_syms,
+            &ext_ref_core,
+            &pure_leaf_core,
+            &core_p2i,
+            &core_addr_fns
+        )
+    } else {
+        map_n(n_live) {
+            k =>
+                let fi = live_core[k];
+                (
+                    fi,
+                    hash_core_fn_abi(
                         p,
                         st_r,
                         &lay_hashes,
-                        &packed_shards[si],
+                        &core_syms,
+                        &ext_ref_core,
+                        &pure_leaf_core,
+                        &core_p2i,
+                        &core_addr_fns,
+                        fi
+                    )
+                )
+        }
+    };
+    let mut abi_hashes: Vec<(i64, i64)> = Vec::filled(nf, (0i64, 0i64));
+    for(0..abi_pairs.len()) { i => abi_hashes[abi_pairs[i].0] = abi_pairs[i].1 };
+    let body_pairs = if(par and { n_live >= 128 }) {
+        hash_core_bodies_par(
+            0,
+            n_live,
+            &live_core,
+            p,
+            st_r,
+            &lay_hashes,
+            &static_hashes,
+            &core_syms,
+            &abi_hashes
+        )
+    } else {
+        map_n(n_live) {
+            k =>
+                let fi = live_core[k];
+                (
+                    fi,
+                    hash_core_fn_body(
+                        p,
+                        st_r,
+                        &lay_hashes,
+                        &static_hashes,
                         &core_syms,
                         &abi_hashes,
-                        &body_hashes,
-                        &core_edges,
-                        &might_inline,
-                        &core_has_hl,
-                        &core_addr_fns,
-                        triple.as_str(),
-                        datalayout.as_str(),
-                        opt_level,
-                        cache_tag
+                        fi
                     )
-            }
-        };
-        let tp3 = monotonic();
-        Ok(CoreShardPlan {
-            single_shard: false,
-            single_bc: Vec::new(),
-            single_sp: None,
-            st: Some(st),
-            triple: triple,
-            datalayout: datalayout,
-            opt_level: opt_level,
-            live_core: live_core, core_edges: core_edges, core_syms: core_syms, core_p2i: core_p2i,
-            core_addr_fns: core_addr_fns,
-            ext_ref_core: ext_ref_core,
-            pure_leaf_core: pure_leaf_core,
-            might_inline: might_inline,
-            shard_of_core: shard_of_core,
-            shard_core_fns: packed_shards,
-            shard_hashes: shard_hashes,
-            prep_ms: (tp1 - tp0) / 1000000,
-            state_ms: (tp2 - tp1) / 1000000,
-            hash_ms: (tp3 - tp2) / 1000000
-        })
-    }
+                )
+        }
+    };
+    let mut body_hashes: Vec<(i64, i64)> = Vec::filled(nf, (0i64, 0i64));
+    for(0..body_pairs.len()) { i => body_hashes[body_pairs[i].0] = body_pairs[i].1 };
+    let shard_hashes = if(par and { eff2 >= 2 }) {
+        hash_core_shards_par(
+            0,
+            eff2,
+            p,
+            st_r,
+            &lay_hashes,
+            &packed_shards,
+            &core_syms,
+            &abi_hashes,
+            &body_hashes,
+            &core_edges,
+            &might_inline,
+            &core_has_hl,
+            &core_addr_fns,
+            triple.as_str(),
+            datalayout.as_str(),
+            opt_level,
+            cache_tag
+        )
+    } else {
+        map_n(eff2) {
+            si =>
+                hash_one_core_shard(
+                    si,
+                    p,
+                    st_r,
+                    &lay_hashes,
+                    &packed_shards[si],
+                    &core_syms,
+                    &abi_hashes,
+                    &body_hashes,
+                    &core_edges,
+                    &might_inline,
+                    &core_has_hl,
+                    &core_addr_fns,
+                    triple.as_str(),
+                    datalayout.as_str(),
+                    opt_level,
+                    cache_tag
+                )
+        }
+    };
+    let tp3 = monotonic();
+    Ok(CoreShardPlan {
+        single_shard: false,
+        single_bc: Vec::new(),
+        single_sp: None,
+        st: Some(st),
+        triple: triple,
+        datalayout: datalayout,
+        opt_level: opt_level,
+        live_core: live_core, core_edges: core_edges, core_syms: core_syms, core_p2i: core_p2i,
+        core_addr_fns: core_addr_fns,
+        ext_ref_core: ext_ref_core,
+        pure_leaf_core: pure_leaf_core,
+        might_inline: might_inline,
+        shard_of_core: shard_of_core,
+        shard_core_fns: packed_shards,
+        shard_hashes: shard_hashes,
+        prep_ms: (tp1 - tp0) / 1000000,
+        state_ms: (tp2 - tp1) / 1000000,
+        hash_ms: (tp3 - tp2) / 1000000
+    })
 }
 
 fn emit_dirty_bc_par(
