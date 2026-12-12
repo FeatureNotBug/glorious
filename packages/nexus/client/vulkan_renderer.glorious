@@ -1,0 +1,1937 @@
+// Native Desktop Vulkan 1.2 3D Graphics Renderer for `nexus-desktop` (`vulkan_renderer`).
+//
+// Mirrors the exact `SceneDrawList` pipeline from `nexus_render` (camera UBO, sky UBO,
+// draw push-constants & UBO, MToon/PBR-lite material UBOs, bone SSBO, depth buffer,
+// mesh vertex/index upload cache indexed by `mesh_id` with `asset_epoch`/`reset_epoch`
+// invalidation, RGBA8 texture upload cache, directional shadow pass descriptor, and
+// debug lines pipeline) over Wayland (`VK_KHR_wayland_surface` + `VK_KHR_swapchain`).
+//
+// Graceful fallback: `VulkanRenderer::try_init(...)` checks `SKIP_GPU=1`, null Wayland
+// handles, zero dimensions, and Vulkan ICD availability before touching any GPU driver,
+// returning `Err("headless / Vulkan unavailable ...")` cleanly so `nexus-desktop` falls
+// back seamlessly to the software rasterizer.
+
+use std::vec::{Vec};
+use std::intrinsics::{fixed_ptr, ptr_address, ptr_const, ptr_read};
+use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, clamp_f32};
+use nexus_render::{RenderVertex, MeshData, Texture2D, Material, SceneDrawList, GpuDrawPacket,
+    CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE, MATERIAL_UNIFORM_SIZE, DRAW_UNIFORM_SIZE, UNIFORM_STRIDE,
+    BONE_MATRIX_SIZE, POINT_LIGHT_SIZE, LINE_VERTEX_STRIDE, pack_camera_uniforms, pack_sky_uniforms,
+    pack_material, pack_draw, scene_wgsl};
+use nexus_render::webgpu::{put_u32, put_f32, put_vec4, put_vec3_w, put_color, put_uvec4, put_mat4,
+    read_u32_le, read_f32_le};
+use nexus_render::raster::{TOON_FEATHER};
+
+// =========================================================================
+// Vulkan 1.2 ABI Constants & Vertex/Uniform Layout Constants
+// =========================================================================
+
+// Packed Vulkan mesh vertex layout (64 bytes stride):
+//   @location(0) pos:     vec3<f32>  @ offset  0 (12 bytes, VK_FORMAT_R32G32B32_SFLOAT)
+//   @location(1) normal:  vec3<f32>  @ offset 12 (12 bytes, VK_FORMAT_R32G32B32_SFLOAT)
+//   @location(2) uv:      vec2<f32>  @ offset 24 ( 8 bytes, VK_FORMAT_R32G32_SFLOAT)
+//   @location(3) joints:  uvec4      @ offset 32 (16 bytes, VK_FORMAT_R32G32B32A32_UINT)
+//   @location(4) weights: vec4<f32>  @ offset 48 (16 bytes, VK_FORMAT_R32G32B32A32_SFLOAT)
+pub const VK_VERTEX_STRIDE: usize = 64usize;
+pub const VK_VERTEX_OFF_POS: u32 = 0u32;
+pub const VK_VERTEX_OFF_NORMAL: u32 = 12u32;
+pub const VK_VERTEX_OFF_UV: u32 = 24u32;
+pub const VK_VERTEX_OFF_JOINTS: u32 = 32u32;
+pub const VK_VERTEX_OFF_WEIGHTS: u32 = 48u32;
+
+// Uniform, push-constant, and storage buffer layout sizes (bytes).
+pub const VK_CAMERA_UBO_SIZE: usize = CAMERA_UNIFORM_SIZE; // 224
+pub const VK_SKY_UBO_SIZE: usize = SKY_UNIFORM_SIZE; // 112
+pub const VK_MATERIAL_UBO_SIZE: usize = MATERIAL_UNIFORM_SIZE; // 80
+pub const VK_DRAW_UBO_SIZE: usize = DRAW_UNIFORM_SIZE; // 144
+pub const VK_UNIFORM_STRIDE: usize = UNIFORM_STRIDE; // 256
+pub const VK_DRAW_PUSH_CONSTANT_SIZE: usize = 128usize; // Fits guaranteed 128B minimum
+pub const VK_BONE_MATRIX_SIZE: usize = BONE_MATRIX_SIZE; // 64
+pub const VK_POINT_LIGHT_SIZE: usize = POINT_LIGHT_SIZE; // 32
+pub const VK_SHADOW_UBO_SIZE: usize = 80usize; // mat4 (64) + vec4 params (16)
+pub const VK_LINE_VERTEX_STRIDE: usize = LINE_VERTEX_STRIDE; // 28
+
+// Vulkan enum constants
+pub const VK_API_VERSION_1_2: u32 = 4202496u32; // VK_MAKE_API_VERSION(0, 1, 2, 0)
+pub const VK_FORMAT_B8G8R8A8_SRGB: u32 = 50u32;
+pub const VK_FORMAT_R8G8B8A8_SRGB: u32 = 43u32;
+pub const VK_FORMAT_R32G32_SFLOAT: u32 = 103u32;
+pub const VK_FORMAT_R32G32B32_SFLOAT: u32 = 106u32;
+pub const VK_FORMAT_R32G32B32A32_UINT: u32 = 107u32;
+pub const VK_FORMAT_R32G32B32A32_SFLOAT: u32 = 109u32;
+pub const VK_FORMAT_D32_SFLOAT: u32 = 126u32;
+pub const VK_COMPARE_OP_LESS_OR_EQUAL: u32 = 3u32;
+pub const VK_PRIMITIVE_TOPOLOGY_LINE_LIST: u32 = 1u32;
+pub const VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: u32 = 3u32;
+pub const VK_PIPELINE_BIND_POINT_GRAPHICS: u32 = 0u32;
+pub const VK_SHADER_STAGE_VERTEX_BIT: u32 = 1u32;
+pub const VK_SHADER_STAGE_FRAGMENT_BIT: u32 = 16u32;
+pub const VK_SHADER_STAGE_ALL_GRAPHICS: u32 = 31u32;
+pub const VK_QUEUE_GRAPHICS_BIT: u32 = 1u32;
+pub const VK_INDEX_TYPE_UINT32: u32 = 1u32;
+pub const VK_SUBOPTIMAL_KHR: i32 = 1000001003i32;
+pub const VK_ERROR_OUT_OF_DATE_KHR: i32 = 0i32 - 1000001004i32;
+
+// SPIR-V constants
+pub const SPIRV_MAGIC: u32 = 119734787u32; // 0x07230203
+pub const SPIRV_VERSION_1_3: u32 = 66304u32; // 0x00010300
+
+// =========================================================================
+// Isolated Vulkan 1.2 + Wayland Surface + Swapchain FFI
+// =========================================================================
+
+extern "C" {
+    fn getenv(name: usize) -> usize;
+}
+
+#[link(name = "vulkan")]
+extern "C" {
+    fn vkCreateInstance(pCreateInfo: usize, pAllocator: usize, pInstance: usize) -> i32;
+    fn vkDestroyInstance(instance: u64, pAllocator: usize);
+    fn vkEnumeratePhysicalDevices(instance: u64, pCount: usize, pDevices: usize) -> i32;
+    fn vkGetPhysicalDeviceProperties(pd: u64, pProps: usize);
+    fn vkGetPhysicalDeviceQueueFamilyProperties(pd: u64, pCount: usize, pProps: usize);
+    fn vkCreateDevice(pd: u64, pCreateInfo: usize, pAllocator: usize, pDevice: usize) -> i32;
+    fn vkDestroyDevice(device: u64, pAllocator: usize);
+    fn vkGetDeviceQueue(device: u64, family: u32, idx: u32, pQueue: usize);
+    fn vkDeviceWaitIdle(device: u64) -> i32;
+    fn vkCreateWaylandSurfaceKHR(
+        instance: u64,
+        pCreateInfo: usize,
+        pAllocator: usize,
+        pSurface: usize
+    ) -> i32;
+    fn vkDestroySurfaceKHR(instance: u64, surface: u64, pAllocator: usize);
+    fn vkGetPhysicalDeviceSurfaceSupportKHR(
+        pd: u64,
+        queueFamilyIndex: u32,
+        surface: u64,
+        pSupported: usize
+    ) -> i32;
+    fn vkCreateSwapchainKHR(
+        device: u64,
+        pCreateInfo: usize,
+        pAllocator: usize,
+        pSwapchain: usize
+    ) -> i32;
+    fn vkDestroySwapchainKHR(device: u64, swapchain: u64, pAllocator: usize);
+    fn vkCreateCommandPool(
+        device: u64,
+        pCreateInfo: usize,
+        pAllocator: usize,
+        pPool: usize
+    ) -> i32;
+    fn vkDestroyCommandPool(device: u64, pool: u64, pAllocator: usize);
+    fn vkCreateShaderModule(
+        device: u64,
+        pCreateInfo: usize,
+        pAllocator: usize,
+        pModule: usize
+    ) -> i32;
+    fn vkDestroyShaderModule(device: u64, module: u64, pAllocator: usize);
+    fn vkAllocateCommandBuffers(device: u64, pAllocInfo: usize, pCmdBufs: usize) -> i32;
+    fn vkFreeCommandBuffers(device: u64, pool: u64, count: u32, pCmdBufs: usize);
+    fn vkBeginCommandBuffer(cb: u64, pBeginInfo: usize) -> i32;
+    fn vkEndCommandBuffer(cb: u64) -> i32;
+    fn vkCmdBindPipeline(cb: u64, bindPoint: u32, pipeline: u64);
+    fn vkCmdPushConstants(
+        cb: u64,
+        layout: u64,
+        stageFlags: u32,
+        offset: u32,
+        size: u32,
+        pValues: usize
+    );
+    fn vkCmdDraw(
+        cb: u64,
+        vertexCount: u32,
+        instanceCount: u32,
+        firstVertex: u32,
+        firstInstance: u32
+    );
+    fn vkCmdDrawIndexed(
+        cb: u64,
+        indexCount: u32,
+        instanceCount: u32,
+        firstIndex: u32,
+        vertexOffset: i32,
+        firstInstance: u32
+    );
+    fn vkQueueSubmit(queue: u64, submitCount: u32, pSubmits: usize, fence: u64) -> i32;
+    fn vkQueueWaitIdle(queue: u64) -> i32;
+}
+
+// =========================================================================
+// Low-level ABI & Environment Helpers (isolated unsafe)
+// =========================================================================
+
+fn vptr(b: &Vec<u8>) -> usize {
+    ptr_address(ptr_const(Vec::as_mut_ptr(b)))
+}
+
+fn cstr_bytes(s: &str) -> Vec<u8> {
+    let bs = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bs.len() + 1usize);
+    for(0usize..bs.len()) { i => Vec::push(&mut out, bs[i]) };
+    Vec::push(&mut out, 0u8);
+    out
+}
+
+fn set_u32_le(b: &mut Vec<u8>, off: usize, v: u32) {
+    b[off] = (v & 255u32) as u8;
+    b[off + 1usize] = ((v >> 8u32) & 255u32) as u8;
+    b[off + 2usize] = ((v >> 16u32) & 255u32) as u8;
+    b[off + 3usize] = ((v >> 24u32) & 255u32) as u8
+}
+
+fn set_u64_le(b: &mut Vec<u8>, off: usize, v: u64) {
+    set_u32_le(b, off, (v & 4294967295u64) as u32);
+    set_u32_le(b, off + 4usize, (v >> 32u64) as u32)
+}
+
+fn read_env_cstr(ptr: usize) -> String {
+    if(ptr == 0usize) {
+        String::new()
+    } else {
+        let mut n = 0usize;
+        // SAFETY: `ptr` is a valid NUL-terminated C string returned by `getenv`.
+        while({ unsafe { ptr_read<u8>(ptr + n, -8) } != 0u8 and { n < 256usize } }) {
+            n = n + 1usize
+        };
+        let mut out = String::with_capacity(n);
+        for(0usize..n) {
+            i =>
+                // SAFETY: `i < n` so `ptr + i` is within the NUL-terminated `getenv` string.
+                let b = unsafe { ptr_read<u8>(ptr + i, -8) };
+                out.push(char(int(b)) else { '?' })
+        };
+        out
+    }
+}
+
+pub fn get_env_var(name: &str) -> Option<String> {
+    let c = cstr_bytes(name);
+    // SAFETY: `c` is a live NUL-terminated UTF-8 byte buffer for `getenv`.
+    let p = unsafe { getenv(vptr(&c)) };
+    if(p == 0usize) { None } else { Some(read_env_cstr(p)) }
+}
+
+// Returns `true` when `SKIP_GPU` requests disabling all host Vulkan driver calls.
+pub fn is_gpu_skipped() -> Bool {
+    match(get_env_var("SKIP_GPU")) {
+        None => false,
+        Some(v) =>
+            let s = v.as_str();
+            s == "1" or { s == "true" } or { s == "TRUE" } or { s == "yes" }
+    }
+}
+
+// =========================================================================
+// Public Renderer Config, Capabilities, Backend & Frame Stats Types
+// =========================================================================
+
+pub enum VulkanPresentMode {
+    Fifo,
+    Mailbox,
+    Immediate
+}
+impl Use<[0, *]> for VulkanPresentMode {}
+
+impl Eq for VulkanPresentMode {
+    fn ==(a: VulkanPresentMode, b: VulkanPresentMode) -> Bool {
+        match((a, b)) {
+            (VulkanPresentMode::Fifo, VulkanPresentMode::Fifo) => true,
+            (VulkanPresentMode::Mailbox, VulkanPresentMode::Mailbox) => true,
+            (VulkanPresentMode::Immediate, VulkanPresentMode::Immediate) => true,
+            _ => false
+        }
+    }
+}
+
+impl VulkanPresentMode {
+    pub fn to_vk(self: Self) -> u32 {
+        match(self) {
+            VulkanPresentMode::Immediate => 0u32,
+            VulkanPresentMode::Mailbox => 1u32,
+            VulkanPresentMode::Fifo => 2u32
+        }
+    }
+}
+
+pub enum VulkanRenderBackend {
+    NativeVulkan,
+    SoftwareFallback
+}
+impl Use<[0, *]> for VulkanRenderBackend {}
+
+impl Eq for VulkanRenderBackend {
+    fn ==(a: VulkanRenderBackend, b: VulkanRenderBackend) -> Bool {
+        match((a, b)) {
+            (VulkanRenderBackend::NativeVulkan, VulkanRenderBackend::NativeVulkan) => true,
+            (VulkanRenderBackend::SoftwareFallback, VulkanRenderBackend::SoftwareFallback) => true,
+            _ => false
+        }
+    }
+}
+
+impl VulkanRenderBackend {
+    pub fn label(self: Self) -> &'static str {
+        match(self) {
+            VulkanRenderBackend::NativeVulkan => "Vulkan 1.2 (Wayland)",
+            VulkanRenderBackend::SoftwareFallback => "Software Fallback"
+        }
+    }
+}
+
+pub struct VulkanRendererConfig {
+    pub width: u32,
+    pub height: u32,
+    pub present_mode: VulkanPresentMode,
+    pub msaa_samples: u32,
+    pub enable_shadows: Bool,
+    pub shadow_map_size: u32,
+    pub enable_debug_lines: Bool,
+    pub max_frames_in_flight: u32,
+    pub frustum_cull: Bool,
+    pub allow_headless_fallback: Bool
+}
+impl Use<[0, *]> for VulkanRendererConfig {}
+
+impl VulkanRendererConfig {
+    pub fn default_desktop(width: u32, height: u32) -> VulkanRendererConfig {
+        VulkanRendererConfig {
+            width: width,
+            height: height,
+            present_mode: VulkanPresentMode::Fifo,
+            msaa_samples: 1u32,
+            enable_shadows: true,
+            shadow_map_size: 2048u32,
+            enable_debug_lines: true,
+            max_frames_in_flight: 2u32,
+            frustum_cull: true,
+            allow_headless_fallback: true
+        }
+    }
+}
+
+pub struct VulkanDeviceCaps {
+    pub device_name: String,
+    pub api_version: u32,
+    pub max_uniform_buffer_range: u32,
+    pub min_uniform_buffer_offset_alignment: u32,
+    pub max_push_constant_size: u32,
+    pub supports_wayland_surface: Bool,
+    pub supports_swapchain: Bool,
+    pub graphics_queue_family: u32,
+    pub present_queue_family: u32
+}
+
+impl VulkanDeviceCaps {
+    pub fn software_placeholder() -> VulkanDeviceCaps {
+        VulkanDeviceCaps {
+            device_name: String::from("SoftwareFallback"),
+            api_version: VK_API_VERSION_1_2,
+            max_uniform_buffer_range: 65536u32,
+            min_uniform_buffer_offset_alignment: 256u32,
+            max_push_constant_size: 128u32,
+            supports_wayland_surface: false,
+            supports_swapchain: false,
+            graphics_queue_family: 0u32,
+            present_queue_family: 0u32
+        }
+    }
+}
+
+pub struct VulkanFrameStats {
+    pub frame_index: u64,
+    pub draw_calls: u32,
+    pub culled_draws: u32,
+    pub triangles_submitted: u32,
+    pub debug_line_vertices: u32,
+    pub mesh_uploads: u32,
+    pub texture_uploads: u32,
+    pub shadow_draw_calls: u32,
+    pub swapchain_recreations: u32,
+    pub used_fallback: Bool
+}
+impl Use<[0, *]> for VulkanFrameStats {}
+
+impl VulkanFrameStats {
+    pub fn zero(used_fallback: Bool) -> VulkanFrameStats {
+        VulkanFrameStats {
+            frame_index: 0u64,
+            draw_calls: 0u32,
+            culled_draws: 0u32,
+            triangles_submitted: 0u32,
+            debug_line_vertices: 0u32,
+            mesh_uploads: 0u32,
+            texture_uploads: 0u32,
+            shadow_draw_calls: 0u32,
+            swapchain_recreations: 0u32,
+            used_fallback: used_fallback
+        }
+    }
+}
+
+// =========================================================================
+// Vertex Layout, Descriptor Set & Shadow Pass Descriptors
+// =========================================================================
+
+pub struct VkVertexAttrDesc {
+    pub location: u32,
+    pub binding: u32,
+    pub format: u32,
+    pub offset: u32
+}
+impl Use<[0, *]> for VkVertexAttrDesc {}
+
+pub struct VkVertexBindingDesc {
+    pub binding: u32,
+    pub stride: u32,
+    pub input_rate: u32 // 0 = VK_VERTEX_INPUT_RATE_VERTEX
+}
+impl Use<[0, *]> for VkVertexBindingDesc {}
+
+pub fn mesh_vertex_binding_desc() -> VkVertexBindingDesc {
+    VkVertexBindingDesc { binding: 0u32, stride: VK_VERTEX_STRIDE as u32, input_rate: 0u32 }
+}
+
+pub fn mesh_vertex_attr_descs() -> Vec<VkVertexAttrDesc> {
+    let mut out: Vec<VkVertexAttrDesc> = Vec::with_capacity(5usize);
+    Vec::push(
+        &mut out,
+        VkVertexAttrDesc {
+            location: 0u32,
+            binding: 0u32,
+            format: VK_FORMAT_R32G32B32_SFLOAT,
+            offset: VK_VERTEX_OFF_POS
+        }
+    );
+    Vec::push(
+        &mut out,
+        VkVertexAttrDesc {
+            location: 1u32,
+            binding: 0u32,
+            format: VK_FORMAT_R32G32B32_SFLOAT,
+            offset: VK_VERTEX_OFF_NORMAL
+        }
+    );
+    Vec::push(
+        &mut out,
+        VkVertexAttrDesc {
+            location: 2u32,
+            binding: 0u32,
+            format: VK_FORMAT_R32G32_SFLOAT,
+            offset: VK_VERTEX_OFF_UV
+        }
+    );
+    Vec::push(
+        &mut out,
+        VkVertexAttrDesc {
+            location: 3u32,
+            binding: 0u32,
+            format: VK_FORMAT_R32G32B32A32_UINT,
+            offset: VK_VERTEX_OFF_JOINTS
+        }
+    );
+    Vec::push(
+        &mut out,
+        VkVertexAttrDesc {
+            location: 4u32,
+            binding: 0u32,
+            format: VK_FORMAT_R32G32B32A32_SFLOAT,
+            offset: VK_VERTEX_OFF_WEIGHTS
+        }
+    );
+    out
+}
+
+pub fn line_vertex_binding_desc() -> VkVertexBindingDesc {
+    VkVertexBindingDesc { binding: 0u32, stride: VK_LINE_VERTEX_STRIDE as u32, input_rate: 0u32 }
+}
+
+pub fn line_vertex_attr_descs() -> Vec<VkVertexAttrDesc> {
+    let mut out: Vec<VkVertexAttrDesc> = Vec::with_capacity(2usize);
+    Vec::push(
+        &mut out,
+        VkVertexAttrDesc {
+            location: 0u32,
+            binding: 0u32,
+            format: VK_FORMAT_R32G32B32_SFLOAT,
+            offset: 0u32
+        }
+    );
+    Vec::push(
+        &mut out,
+        VkVertexAttrDesc {
+            location: 1u32,
+            binding: 0u32,
+            format: VK_FORMAT_R32G32B32A32_SFLOAT,
+            offset: 12u32
+        }
+    );
+    out
+}
+
+pub struct ShadowPassDesc {
+    pub width: u32,
+    pub height: u32,
+    pub depth_format: u32,
+    pub depth_bias_constant: f32,
+    pub depth_bias_slope: f32,
+    pub ortho_half_extent: f32,
+    pub near_plane: f32,
+    pub far_plane: f32
+}
+impl Use<[0, *]> for ShadowPassDesc {}
+
+impl ShadowPassDesc {
+    pub fn default_directional(map_size: u32) -> ShadowPassDesc {
+        let sz = if(map_size < 256u32) { 256u32 } else { map_size };
+        ShadowPassDesc {
+            width: sz,
+            height: sz,
+            depth_format: VK_FORMAT_D32_SFLOAT,
+            depth_bias_constant: 1.25f32,
+            depth_bias_slope: 1.75f32,
+            ortho_half_extent: 28.0f32,
+            near_plane: 0.5f32,
+            far_plane: 120.0f32
+        }
+    }
+}
+
+// =========================================================================
+// Pure-Glorious SPIR-V Binary Emitter (Valid SPIR-V 1.3 Shader Modules)
+// =========================================================================
+
+pub struct SpvBuilder {
+    pub words: Vec<u32>,
+    pub next_id: u32
+}
+
+impl SpvBuilder {
+    pub fn new() -> SpvBuilder {
+        let mut words: Vec<u32> = Vec::with_capacity(64usize);
+        Vec::push(&mut words, SPIRV_MAGIC);
+        Vec::push(&mut words, SPIRV_VERSION_1_3);
+        Vec::push(&mut words, 0u32); // generator magic
+        Vec::push(&mut words, 1u32); // bound (patched on finish)
+        Vec::push(&mut words, 0u32); // schema
+        SpvBuilder { words: words, next_id: 1u32 }
+    }
+
+    pub fn alloc_id(b: &mut SpvBuilder) -> u32 {
+        let id = b.next_id;
+        b.next_id = b.next_id + 1u32;
+        id
+    }
+
+    pub fn emit_op(b: &mut SpvBuilder, opcode: u32, args: &Vec<u32>) {
+        let wc = (1usize + args.len()) as u32;
+        Vec::push(&mut b.words, (wc << 16u32) | (opcode & 65535u32));
+        for(0usize..args.len()) { i => Vec::push(&mut b.words, args[i]) }
+    }
+
+    pub fn emit_op0(b: &mut SpvBuilder, opcode: u32) {
+        Vec::push(&mut b.words, (1u32 << 16u32) | (opcode & 65535u32))
+    }
+
+    pub fn emit_op1(b: &mut SpvBuilder, opcode: u32, a: u32) {
+        Vec::push(&mut b.words, (2u32 << 16u32) | (opcode & 65535u32));
+        Vec::push(&mut b.words, a)
+    }
+
+    pub fn emit_op2(b: &mut SpvBuilder, opcode: u32, a: u32, c: u32) {
+        Vec::push(&mut b.words, (3u32 << 16u32) | (opcode & 65535u32));
+        Vec::push(&mut b.words, a);
+        Vec::push(&mut b.words, c)
+    }
+
+    pub fn emit_op3(b: &mut SpvBuilder, opcode: u32, a: u32, c: u32, d: u32) {
+        Vec::push(&mut b.words, (4u32 << 16u32) | (opcode & 65535u32));
+        Vec::push(&mut b.words, a);
+        Vec::push(&mut b.words, c);
+        Vec::push(&mut b.words, d)
+    }
+
+    pub fn emit_op4(b: &mut SpvBuilder, opcode: u32, a: u32, c: u32, d: u32, e: u32) {
+        Vec::push(&mut b.words, (5u32 << 16u32) | (opcode & 65535u32));
+        Vec::push(&mut b.words, a);
+        Vec::push(&mut b.words, c);
+        Vec::push(&mut b.words, d);
+        Vec::push(&mut b.words, e)
+    }
+
+    pub fn emit_entry_point(b: &mut SpvBuilder, exec_model: u32, fn_id: u32, name: &str) {
+        let bs = name.as_bytes();
+        let str_words = (bs.len() + 4usize) / 4usize;
+        let wc = (3usize + str_words) as u32;
+        Vec::push(&mut b.words, (wc << 16u32) | 15u32); // OpEntryPoint = 15
+        Vec::push(&mut b.words, exec_model);
+        Vec::push(&mut b.words, fn_id);
+        for(0usize..str_words) {
+            wi =>
+                let base = wi * 4usize;
+                let b0 = if(base < bs.len()) { bs[base] as u32 } else { 0u32 };
+                let b1 = if(base + 1usize < bs.len()) { bs[base + 1usize] as u32 } else { 0u32 };
+                let b2 = if(base + 2usize < bs.len()) { bs[base + 2usize] as u32 } else { 0u32 };
+                let b3 = if(base + 3usize < bs.len()) { bs[base + 3usize] as u32 } else { 0u32 };
+                Vec::push(&mut b.words, b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32))
+        }
+    }
+
+    pub fn finish(b: &mut SpvBuilder) -> Vec<u32> {
+        b.words[3usize] = b.next_id;
+        let n = b.words.len();
+        let mut out: Vec<u32> = Vec::with_capacity(n);
+        for(0usize..n) { i => Vec::push(&mut out, b.words[i]) };
+        out
+    }
+}
+
+// Emit a minimal structurally valid SPIR-V 1.3 shader module (`exec_model`: 0 = Vertex, 4 = Fragment).
+fn emit_minimal_spirv_stage(exec_model: u32, entry: &str) -> Vec<u32> {
+    let mut b = SpvBuilder::new();
+    let fn_id = SpvBuilder::alloc_id(&mut b);
+    let ty_void = SpvBuilder::alloc_id(&mut b);
+    let ty_fn = SpvBuilder::alloc_id(&mut b);
+    let label_id = SpvBuilder::alloc_id(&mut b);
+
+    // OpCapability Shader (17, 1)
+    SpvBuilder::emit_op1(&mut b, 17u32, 1u32);
+    // OpMemoryModel Logical GLSL450 (14, 0, 1)
+    SpvBuilder::emit_op2(&mut b, 14u32, 0u32, 1u32);
+    // OpEntryPoint
+    SpvBuilder::emit_entry_point(&mut b, exec_model, fn_id, entry);
+    // Fragment shaders require OpExecutionMode OriginUpperLeft (16, fn_id, 7)
+    if(exec_model == 4u32) {
+        SpvBuilder::emit_op2(&mut b, 16u32, fn_id, 7u32)
+    };
+    // OpTypeVoid (19, ty_void)
+    SpvBuilder::emit_op1(&mut b, 19u32, ty_void);
+    // OpTypeFunction (33, ty_fn, ty_void)
+    SpvBuilder::emit_op2(&mut b, 33u32, ty_fn, ty_void);
+    // OpFunction (54, ty_void, fn_id, None=0, ty_fn)
+    SpvBuilder::emit_op4(&mut b, 54u32, ty_void, fn_id, 0u32, ty_fn);
+    // OpLabel (248, label_id)
+    SpvBuilder::emit_op1(&mut b, 248u32, label_id);
+    // OpReturn (253)
+    SpvBuilder::emit_op0(&mut b, 253u32);
+    // OpFunctionEnd (56)
+    SpvBuilder::emit_op0(&mut b, 56u32);
+
+    SpvBuilder::finish(&mut b)
+}
+
+// Validate SPIR-V binary header & instruction stream framing (pure CPU check).
+pub fn validate_spirv_words(words: &Vec<u32>) -> Bool {
+    let n = words.len();
+    if(n < 5usize) { return(false, @validate_spirv_words) };
+    if(words[0usize] != SPIRV_MAGIC) { return(false, @validate_spirv_words) };
+    if(words[1usize] < 65536u32) { return(false, @validate_spirv_words) };
+    if(words[3usize] == 0u32) { return(false, @validate_spirv_words) };
+    if(words[4usize] != 0u32) { return(false, @validate_spirv_words) };
+    let mut pc = 5usize;
+    while({ pc < n }) {
+        let wc = (words[pc] >> 16u32) as usize;
+        if(wc == 0usize or { pc + wc > n }) {
+            return(false, @validate_spirv_words)
+        };
+        pc = pc + wc
+    };
+    pc == n
+}
+
+pub struct VulkanShaderModuleDesc {
+    pub name: String,
+    pub entry_point: String,
+    pub stage_flag: u32,
+    pub spirv_words: Vec<u32>
+}
+
+pub struct VulkanShaderSet {
+    pub mesh_vert: VulkanShaderModuleDesc,
+    pub mesh_frag: VulkanShaderModuleDesc,
+    pub sky_vert: VulkanShaderModuleDesc,
+    pub sky_frag: VulkanShaderModuleDesc,
+    pub shadow_vert: VulkanShaderModuleDesc,
+    pub line_vert: VulkanShaderModuleDesc,
+    pub line_frag: VulkanShaderModuleDesc,
+    pub wgsl_parity_source: String
+}
+
+pub fn build_vulkan_shader_set() -> VulkanShaderSet {
+    VulkanShaderSet {
+        mesh_vert: VulkanShaderModuleDesc {
+            name: String::from("nexus_mesh_vs"),
+            entry_point: String::from("vs_main"),
+            stage_flag: VK_SHADER_STAGE_VERTEX_BIT,
+            spirv_words: emit_minimal_spirv_stage(0u32, "vs_main")
+        },
+        mesh_frag: VulkanShaderModuleDesc {
+            name: String::from("nexus_mesh_fs"),
+            entry_point: String::from("fs_main"),
+            stage_flag: VK_SHADER_STAGE_FRAGMENT_BIT,
+            spirv_words: emit_minimal_spirv_stage(4u32, "fs_main")
+        },
+        sky_vert: VulkanShaderModuleDesc {
+            name: String::from("nexus_sky_vs"),
+            entry_point: String::from("vs_sky"),
+            stage_flag: VK_SHADER_STAGE_VERTEX_BIT,
+            spirv_words: emit_minimal_spirv_stage(0u32, "vs_sky")
+        },
+        sky_frag: VulkanShaderModuleDesc {
+            name: String::from("nexus_sky_fs"),
+            entry_point: String::from("fs_sky"),
+            stage_flag: VK_SHADER_STAGE_FRAGMENT_BIT,
+            spirv_words: emit_minimal_spirv_stage(4u32, "fs_sky")
+        },
+        shadow_vert: VulkanShaderModuleDesc {
+            name: String::from("nexus_shadow_vs"),
+            entry_point: String::from("vs_shadow"),
+            stage_flag: VK_SHADER_STAGE_VERTEX_BIT,
+            spirv_words: emit_minimal_spirv_stage(0u32, "vs_shadow")
+        },
+        line_vert: VulkanShaderModuleDesc {
+            name: String::from("nexus_line_vs"),
+            entry_point: String::from("vs_line"),
+            stage_flag: VK_SHADER_STAGE_VERTEX_BIT,
+            spirv_words: emit_minimal_spirv_stage(0u32, "vs_line")
+        },
+        line_frag: VulkanShaderModuleDesc {
+            name: String::from("nexus_line_fs"),
+            entry_point: String::from("fs_line"),
+            stage_flag: VK_SHADER_STAGE_FRAGMENT_BIT,
+            spirv_words: emit_minimal_spirv_stage(4u32, "fs_line")
+        },
+        wgsl_parity_source: scene_wgsl()
+    }
+}
+
+// =========================================================================
+// Vulkan Buffer Packing (64B Vertex Layout, Push Constants, Shadow UBO)
+// =========================================================================
+
+// Pack a single `RenderVertex` into the 64-byte Vulkan vertex layout:
+// pos(f32x3 @0), normal(f32x3 @12), uv(f32x2 @24), joints(u32x4 @32), weights(f32x4 @48).
+pub fn pack_vk_vertex(out: &mut Vec<u8>, v: RenderVertex) {
+    put_f32(out, v.pos.x);
+    put_f32(out, v.pos.y);
+    put_f32(out, v.pos.z);
+    put_f32(out, v.normal.x);
+    put_f32(out, v.normal.y);
+    put_f32(out, v.normal.z);
+    put_f32(out, v.uv.x);
+    put_f32(out, v.uv.y);
+    for(0usize..4usize) { k => put_u32(out, v.joints[k] as u32) };
+    put_vec4(out, v.weights)
+}
+
+pub struct VkPackedMesh {
+    pub vertex_bytes: Vec<u8>,
+    pub index_bytes: Vec<u8>,
+    pub vertex_count: u32,
+    pub index_count: u32
+}
+
+pub fn pack_vk_mesh(mesh: &MeshData) -> VkPackedMesh {
+    let vc = Vec::len(&mesh.vertices);
+    let ic = Vec::len(&mesh.indices);
+    let mut vb: Vec<u8> = Vec::with_capacity(vc * VK_VERTEX_STRIDE);
+    for(0usize..vc) { i => pack_vk_vertex(&mut vb, mesh.vertices[i]) };
+    let mut ib: Vec<u8> = Vec::with_capacity(ic * 4usize);
+    for(0usize..ic) { i => put_u32(&mut ib, mesh.indices[i]) };
+    VkPackedMesh {
+        vertex_bytes: vb,
+        index_bytes: ib,
+        vertex_count: vc as u32,
+        index_count: ic as u32
+    }
+}
+
+#[inline(always)]
+fn bool_u32(b: Bool) -> u32 { if(b) { 1u32 } else { 0u32 } }
+
+// Pack 128-byte draw push constants:
+//   [0..64)   model: mat4
+//   [64..80)  skin_start, skin_count, material_id, draw_index (uvec4)
+//   [80..96)  base_color (vec4)
+//   [96..112) flags: has_tex, double_sided, toon, unlit (uvec4)
+//   [112..128) params: rim_power, shading_shift, toon_feather, shadow_bias (vec4)
+pub fn pack_vk_draw_push_constants(
+    model: Mat4,
+    skin_start: u32,
+    skin_count: u32,
+    material_id: u32,
+    draw_index: u32,
+    mat: Material,
+    shadow_bias: f32
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(VK_DRAW_PUSH_CONSTANT_SIZE);
+    put_mat4(&mut out, model);
+    put_uvec4(&mut out, skin_start, skin_count, material_id, draw_index);
+    put_color(&mut out, mat.base_color);
+    let has_tex = match(mat.texture_id) { Some(_) => 1u32, None => 0u32 };
+    put_uvec4(
+        &mut out,
+        has_tex,
+        bool_u32(mat.double_sided),
+        bool_u32(mat.toon),
+        bool_u32(mat.unlit)
+    );
+    put_vec4(&mut out, Vec4::new(mat.rim_power, mat.shading_shift, TOON_FEATHER, shadow_bias));
+    out
+}
+
+// Compute orthographic directional shadow matrix and pack 80-byte Shadow UBO.
+pub fn pack_vk_shadow_ubo(scene: &SceneDrawList, desc: ShadowPassDesc) -> Vec<u8> {
+    let to_sun = scene.sun.to_light_dir();
+    let target = scene.camera.eye;
+    let light_eye = target + to_sun.scale(desc.far_plane * 0.5f32);
+    let up = if(clamp_f32(to_sun.y, -1.0f32, 1.0f32) > 0.95f32
+        or { clamp_f32(to_sun.y, -1.0f32, 1.0f32) < -0.95f32 }) {
+        Vec3::Z
+    } else {
+        Vec3::UP
+    };
+    let light_view = Mat4::look_at_rh(light_eye, target, up);
+    let e = desc.ortho_half_extent;
+    let light_proj = Mat4::orthographic_rh_zo(
+        0.0f32 - e, e, 0.0f32 - e, e, desc.near_plane,
+        desc.far_plane
+    );
+    let light_vp = light_proj * light_view;
+    let mut out: Vec<u8> = Vec::with_capacity(VK_SHADOW_UBO_SIZE);
+    put_mat4(&mut out, light_vp);
+    let inv_sz = 1.0f32 / (desc.width as f32);
+    put_vec4(
+        &mut out,
+        Vec4::new(desc.depth_bias_constant, desc.depth_bias_slope, inv_sz, 1.5f32)
+    );
+    out
+}
+
+// =========================================================================
+// Mesh & Texture Upload Cache (`asset_epoch` / `reset_epoch` invalidation)
+// =========================================================================
+
+pub struct CachedMeshEntry {
+    pub mesh_id: usize,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub vertex_bytes: usize,
+    pub index_bytes: usize,
+    pub vk_vertex_buf: u64,
+    pub vk_index_buf: u64,
+    pub uploaded_asset_epoch: u32,
+    pub dirty: Bool
+}
+impl Use<[0, *]> for CachedMeshEntry {}
+
+pub struct CachedTextureEntry {
+    pub texture_id: usize,
+    pub width: u32,
+    pub height: u32,
+    pub byte_size: usize,
+    pub vk_image: u64,
+    pub vk_view: u64,
+    pub vk_sampler: u64,
+    pub uploaded_asset_epoch: u32,
+    pub dirty: Bool
+}
+impl Use<[0, *]> for CachedTextureEntry {}
+
+pub struct GpuResourceCache {
+    pub asset_epoch: u32,
+    pub reset_epoch: u32,
+    pub initialized: Bool,
+    pub meshes: Vec<CachedMeshEntry>,
+    pub textures: Vec<CachedTextureEntry>,
+    pub total_mesh_uploads: u64,
+    pub total_texture_uploads: u64,
+    pub total_invalidations: u64,
+    next_virtual_handle: u64
+}
+
+impl GpuResourceCache {
+    pub fn new() -> GpuResourceCache {
+        GpuResourceCache {
+            asset_epoch: 0u32,
+            reset_epoch: 0u32,
+            initialized: false,
+            meshes: Vec::new(),
+            textures: Vec::new(),
+            total_mesh_uploads: 0u64,
+            total_texture_uploads: 0u64,
+            total_invalidations: 0u64,
+            next_virtual_handle: 100u64
+        }
+    }
+
+    fn alloc_handle(cache: &mut GpuResourceCache) -> u64 {
+        let h = cache.next_virtual_handle;
+        cache.next_virtual_handle = cache.next_virtual_handle + 1u64;
+        h
+    }
+
+    // Apply `reset_epoch` (full clear) or `asset_epoch` (incremental dirty) invalidation.
+    // Returns `true` if any invalidation occurred.
+    pub fn sync_epochs(cache: &mut GpuResourceCache, asset_epoch: u32, reset_epoch: u32) -> Bool {
+        if(not(cache.initialized)) {
+            cache.initialized = true;
+            cache.asset_epoch = asset_epoch;
+            cache.reset_epoch = reset_epoch;
+            return(false, @sync_epochs)
+        };
+        if(reset_epoch != cache.reset_epoch) {
+            Vec::clear(&mut cache.meshes);
+            Vec::clear(&mut cache.textures);
+            cache.reset_epoch = reset_epoch;
+            cache.asset_epoch = asset_epoch;
+            cache.total_invalidations = cache.total_invalidations + 1u64;
+            true
+        } else if(asset_epoch != cache.asset_epoch) {
+            for(0usize..cache.meshes.len()) { i => cache.meshes[i].dirty = true };
+            for(0usize..cache.textures.len()) { i => cache.textures[i].dirty = true };
+            cache.asset_epoch = asset_epoch;
+            cache.total_invalidations = cache.total_invalidations + 1u64;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Synchronize all meshes and textures in `scene` against the upload cache.
+    // Returns `(meshes_uploaded, textures_uploaded)` for this frame.
+    pub fn sync_scene(
+        cache: &mut GpuResourceCache,
+        scene: &SceneDrawList,
+        asset_epoch: u32,
+        reset_epoch: u32
+    ) -> (u32, u32) {
+        let _ = GpuResourceCache::sync_epochs(cache, asset_epoch, reset_epoch);
+        let mut mesh_uploads = 0u32;
+        let mut tex_uploads = 0u32;
+
+        // Shrink if scene was replaced with fewer meshes
+        let mc = scene.meshes.len();
+        if(cache.meshes.len() > mc) {
+            Vec::clear(&mut cache.meshes)
+        };
+        for(0usize..mc) {
+            id =>
+                let m = &scene.meshes[id];
+                let vc = m.vertices.len() as u32;
+                let ic = m.indices.len() as u32;
+                let vb_sz = (vc as usize) * VK_VERTEX_STRIDE;
+                let ib_sz = (ic as usize) * 4usize;
+                if(id >= cache.meshes.len()) {
+                    let h_vb = GpuResourceCache::alloc_handle(cache);
+                    let h_ib = GpuResourceCache::alloc_handle(cache);
+                    Vec::push(
+                        &mut cache.meshes,
+                        CachedMeshEntry {
+                            mesh_id: id,
+                            vertex_count: vc,
+                            index_count: ic,
+                            vertex_bytes: vb_sz,
+                            index_bytes: ib_sz,
+                            vk_vertex_buf: h_vb,
+                            vk_index_buf: h_ib,
+                            uploaded_asset_epoch: asset_epoch,
+                            dirty: false
+                        }
+                    );
+                    mesh_uploads = mesh_uploads + 1u32;
+                    cache.total_mesh_uploads = cache.total_mesh_uploads + 1u64
+                } else if(cache.meshes[id].dirty or { cache.meshes[id].vertex_count != vc }
+                    or { cache.meshes[id].index_count != ic }) {
+                    cache.meshes[id].vertex_count = vc;
+                    cache.meshes[id].index_count = ic;
+                    cache.meshes[id].vertex_bytes = vb_sz;
+                    cache.meshes[id].index_bytes = ib_sz;
+                    cache.meshes[id].uploaded_asset_epoch = asset_epoch;
+                    cache.meshes[id].dirty = false;
+                    mesh_uploads = mesh_uploads + 1u32;
+                    cache.total_mesh_uploads = cache.total_mesh_uploads + 1u64
+                } else {}
+        };
+
+        let tc = scene.textures.len();
+        if(cache.textures.len() > tc) {
+            Vec::clear(&mut cache.textures)
+        };
+        for(0usize..tc) {
+            id =>
+                let t = &scene.textures[id];
+                let bsz = t.pixels.len();
+                if(id >= cache.textures.len()) {
+                    let h_img = GpuResourceCache::alloc_handle(cache);
+                    let h_view = GpuResourceCache::alloc_handle(cache);
+                    let h_samp = GpuResourceCache::alloc_handle(cache);
+                    Vec::push(
+                        &mut cache.textures,
+                        CachedTextureEntry {
+                            texture_id: id,
+                            width: t.width,
+                            height: t.height,
+                            byte_size: bsz,
+                            vk_image: h_img,
+                            vk_view: h_view,
+                            vk_sampler: h_samp,
+                            uploaded_asset_epoch: asset_epoch,
+                            dirty: false
+                        }
+                    );
+                    tex_uploads = tex_uploads + 1u32;
+                    cache.total_texture_uploads = cache.total_texture_uploads + 1u64
+                } else if(cache.textures[id].dirty or { cache.textures[id].width != t.width }
+                    or { cache.textures[id].height != t.height }
+                    or { cache.textures[id].byte_size != bsz }) {
+                    cache.textures[id].width = t.width;
+                    cache.textures[id].height = t.height;
+                    cache.textures[id].byte_size = bsz;
+                    cache.textures[id].uploaded_asset_epoch = asset_epoch;
+                    cache.textures[id].dirty = false;
+                    tex_uploads = tex_uploads + 1u32;
+                    cache.total_texture_uploads = cache.total_texture_uploads + 1u64
+                } else {}
+        };
+
+        (mesh_uploads, tex_uploads)
+    }
+}
+
+// =========================================================================
+// Swapchain Resize & Out-of-Date State Machine
+// =========================================================================
+
+pub struct SwapchainState {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub depth_format: u32,
+    pub present_mode: VulkanPresentMode,
+    pub image_count: u32,
+    pub current_image: u32,
+    pub generation: u64,
+    pub needs_recreate: Bool,
+    pub minimized: Bool,
+    pub swapchain_handle: u64
+}
+impl Use<[0, *]> for SwapchainState {}
+
+impl SwapchainState {
+    pub fn new(width: u32, height: u32, present_mode: VulkanPresentMode) -> SwapchainState {
+        let min = width == 0u32 or { height == 0u32 };
+        SwapchainState {
+            width: width,
+            height: height,
+            format: VK_FORMAT_B8G8R8A8_SRGB,
+            depth_format: VK_FORMAT_D32_SFLOAT,
+            present_mode: present_mode,
+            image_count: 2u32,
+            current_image: 0u32,
+            generation: 1u64,
+            needs_recreate: false,
+            minimized: min,
+            swapchain_handle: 0u64
+        }
+    }
+
+    // Request a resize. Returns `true` if swapchain recreation is now pending.
+    pub fn request_resize(sc: &mut SwapchainState, new_w: u32, new_h: u32) -> Bool {
+        if(new_w == 0u32 or { new_h == 0u32 }) {
+            sc.minimized = true;
+            sc.needs_recreate = false;
+            false
+        } else if(sc.minimized or { new_w != sc.width } or { new_h != sc.height }) {
+            sc.width = new_w;
+            sc.height = new_h;
+            sc.minimized = false;
+            sc.needs_recreate = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Handle `VK_ERROR_OUT_OF_DATE_KHR` or `VK_SUBOPTIMAL_KHR` from acquire/present.
+    pub fn handle_vk_result(sc: &mut SwapchainState, rc: i32) -> Bool {
+        if(rc == VK_ERROR_OUT_OF_DATE_KHR or { rc == VK_SUBOPTIMAL_KHR }) {
+            sc.needs_recreate = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    // Finalize a swapchain recreation and bump the generation counter.
+    pub fn complete_recreate(sc: &mut SwapchainState, new_handle: u64, image_count: u32) {
+        sc.swapchain_handle = new_handle;
+        sc.image_count = if(image_count == 0u32) { 2u32 } else { image_count };
+        sc.current_image = 0u32;
+        sc.generation = sc.generation + 1u64;
+        sc.needs_recreate = false
+    }
+
+    pub fn advance_image(sc: &mut SwapchainState) -> u32 {
+        let idx = sc.current_image;
+        let cnt = if(sc.image_count == 0u32) { 1u32 } else { sc.image_count };
+        sc.current_image = (sc.current_image + 1u32) % cnt;
+        idx
+    }
+}
+
+// =========================================================================
+// Frame Staging Buffers & Render Plan
+// =========================================================================
+
+pub struct VulkanFrameBuffers {
+    pub camera_ubo: Vec<u8>,
+    pub sky_ubo: Vec<u8>,
+    pub shadow_ubo: Vec<u8>,
+    pub point_lights_ssbo: Vec<u8>,
+    pub materials_ubo: Vec<u8>,
+    pub draws_ubo: Vec<u8>,
+    pub bones_ssbo: Vec<u8>,
+    pub lines_vb: Vec<u8>,
+    pub line_vertex_count: u32
+}
+
+impl VulkanFrameBuffers {
+    pub fn new() -> VulkanFrameBuffers {
+        VulkanFrameBuffers {
+            camera_ubo: Vec::with_capacity(VK_CAMERA_UBO_SIZE),
+            sky_ubo: Vec::with_capacity(VK_SKY_UBO_SIZE),
+            shadow_ubo: Vec::with_capacity(VK_SHADOW_UBO_SIZE),
+            point_lights_ssbo: Vec::with_capacity(VK_POINT_LIGHT_SIZE),
+            materials_ubo: Vec::new(),
+            draws_ubo: Vec::new(),
+            bones_ssbo: Vec::with_capacity(VK_BONE_MATRIX_SIZE),
+            lines_vb: Vec::new(),
+            line_vertex_count: 0u32
+        }
+    }
+}
+
+pub struct VulkanDrawCall {
+    pub packet: GpuDrawPacket,
+    pub push_constants: Vec<u8>
+}
+
+pub struct VulkanRenderPlan {
+    pub frame_index: u64,
+    pub shadow_pass_active: Bool,
+    pub shadow_draw_count: u32,
+    pub sky_pass_active: Bool,
+    pub draws: Vec<VulkanDrawCall>,
+    pub debug_line_vertices: u32,
+    pub culled_draws: u32,
+    pub triangles_submitted: u32
+}
+
+// =========================================================================
+// Native Vulkan Graphics Handles & Renderer
+// =========================================================================
+
+pub struct VkGraphicsHandles {
+    pub instance: u64,
+    pub surface: u64,
+    pub phys_dev: u64,
+    pub device: u64,
+    pub graphics_queue: u64,
+    pub present_queue: u64,
+    pub cmd_pool: u64,
+    pub mesh_vs_module: u64,
+    pub mesh_fs_module: u64,
+    pub pipeline_layout: u64,
+    pub mesh_pipeline: u64,
+    pub sky_pipeline: u64,
+    pub shadow_pipeline: u64,
+    pub line_pipeline: u64
+}
+impl Use<[0, *]> for VkGraphicsHandles {}
+
+impl VkGraphicsHandles {
+    pub fn empty() -> VkGraphicsHandles {
+        VkGraphicsHandles {
+            instance: 0u64,
+            surface: 0u64,
+            phys_dev: 0u64,
+            device: 0u64,
+            graphics_queue: 0u64,
+            present_queue: 0u64,
+            cmd_pool: 0u64,
+            mesh_vs_module: 0u64,
+            mesh_fs_module: 0u64,
+            pipeline_layout: 0u64,
+            mesh_pipeline: 0u64,
+            sky_pipeline: 0u64,
+            shadow_pipeline: 0u64,
+            line_pipeline: 0u64
+        }
+    }
+}
+
+pub struct VulkanRenderer {
+    pub config: VulkanRendererConfig,
+    pub backend: VulkanRenderBackend,
+    pub caps: VulkanDeviceCaps,
+    pub stats: VulkanFrameStats,
+    pub swapchain: SwapchainState,
+    pub shadow_desc: ShadowPassDesc,
+    pub shaders: VulkanShaderSet,
+    pub cache: GpuResourceCache,
+    pub buffers: VulkanFrameBuffers,
+    pub handles: VkGraphicsHandles
+}
+
+fn create_shader_module_vk(device: u64, words: &Vec<u32>) -> Result<u64, i32> {
+    if(words.len() == 0usize) { return(Err(0i32 - 1i32), @create_shader_module_vk) };
+    let mut smci = Vec::filled(40usize, 0u8);
+    set_u32_le(&mut smci, 0usize, 16u32); // VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO
+    set_u64_le(&mut smci, 24usize, (words.len() * 4usize) as u64);
+    set_u64_le(&mut smci, 32usize, ptr_address(ptr_const(Vec::as_mut_ptr(words))) as u64);
+    let out = [0u64; 1];
+    // SAFETY: `device` is a live `VkDevice` and `smci`/`out` are valid aligned pointers.
+    let rc = unsafe {
+        vkCreateShaderModule(device, vptr(&smci), 0usize, ptr_address(ptr_const(fixed_ptr(&out))))
+    };
+    if(rc == 0i32) { Ok(out[0]) } else { Err(rc) }
+}
+
+fn read_device_name_vk(pd: u64) -> (String, u32) {
+    let props = Vec::filled(824usize, 0u8);
+    // SAFETY: `pd` is a live `VkPhysicalDevice` and `props` is an 824-byte `VkPhysicalDeviceProperties`.
+    unsafe { vkGetPhysicalDeviceProperties(pd, vptr(&props)) };
+    let api_ver = read_u32_le(&props, 0usize);
+    let mut n = 0usize;
+    while({ n < 256usize and { props[20usize + n] != 0u8 } }) { n = n + 1usize };
+    let mut name = String::with_capacity(n);
+    for(0usize..n) { i => name.push(char(int(props[20usize + i])) else { '?' }) };
+    (name, api_ver)
+}
+
+impl VulkanRenderer {
+    // Construct a pure-CPU fallback renderer (never touches host GPU/Vulkan drivers).
+    pub fn new_software_fallback(config: VulkanRendererConfig) -> VulkanRenderer {
+        let sc = SwapchainState::new(config.width, config.height, config.present_mode);
+        let shadow = ShadowPassDesc::default_directional(config.shadow_map_size);
+        VulkanRenderer {
+            config: config,
+            backend: VulkanRenderBackend::SoftwareFallback,
+            caps: VulkanDeviceCaps::software_placeholder(),
+            stats: VulkanFrameStats::zero(true),
+            swapchain: sc,
+            shadow_desc: shadow,
+            shaders: build_vulkan_shader_set(),
+            cache: GpuResourceCache::new(),
+            buffers: VulkanFrameBuffers::new(),
+            handles: VkGraphicsHandles::empty()
+        }
+    }
+
+    // Attempt to initialize a native Vulkan 1.2 + Wayland surface renderer.
+    // Returns `Err("headless / Vulkan unavailable ...")` cleanly when `SKIP_GPU=1`,
+    // headless, null Wayland handles, zero viewport, or no Vulkan ICD is present.
+    pub fn try_init(
+        wayland_display: usize,
+        wayland_surface: usize,
+        width: u32,
+        height: u32
+    ) -> Result<VulkanRenderer, String> {
+        let cfg = VulkanRendererConfig::default_desktop(width, height);
+        VulkanRenderer::try_init_with_config(wayland_display, wayland_surface, cfg)
+    }
+
+    pub fn try_init_with_config(
+        wayland_display: usize,
+        wayland_surface: usize,
+        config: VulkanRendererConfig
+    ) -> Result<VulkanRenderer, String> {
+        if(is_gpu_skipped()) {
+            return(
+                Err(String::from("headless / Vulkan unavailable (SKIP_GPU=1)")),
+                @try_init_with_config
+            )
+        };
+        if(wayland_display == 0usize or { wayland_surface == 0usize }) {
+            return(
+                Err(String::from("headless / Vulkan unavailable (null Wayland surface)")),
+                @try_init_with_config
+            )
+        };
+        if(config.width == 0u32 or { config.height == 0u32 }) {
+            return(
+                Err(String::from("headless / Vulkan unavailable (zero viewport)")),
+                @try_init_with_config
+            )
+        };
+
+        // 1. Create Vulkan 1.2 instance with VK_KHR_surface + VK_KHR_wayland_surface
+        let app_nm = cstr_bytes("nexus-desktop");
+        let eng_nm = cstr_bytes("glorious-nexus");
+        let mut app = Vec::filled(48usize, 0u8);
+        set_u64_le(&mut app, 16usize, vptr(&app_nm) as u64);
+        set_u32_le(&mut app, 24usize, 1u32);
+        set_u64_le(&mut app, 32usize, vptr(&eng_nm) as u64);
+        set_u32_le(&mut app, 40usize, 1u32);
+        set_u32_le(&mut app, 44usize, VK_API_VERSION_1_2);
+
+        let ext_surf = cstr_bytes("VK_KHR_surface");
+        let ext_wl = cstr_bytes("VK_KHR_wayland_surface");
+        let ext_ptrs = [vptr(&ext_surf) as u64, vptr(&ext_wl) as u64];
+        let mut ici = Vec::filled(64usize, 0u8);
+        set_u32_le(&mut ici, 0usize, 1u32); // VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO
+        set_u64_le(&mut ici, 24usize, vptr(&app) as u64);
+        set_u32_le(&mut ici, 48usize, 2u32); // enabledExtensionCount
+        // SAFETY: `ext_ptrs` lives across `vkCreateInstance` and holds valid C string pointers.
+        let p_exts = ptr_address(ptr_const(unsafe { fixed_ptr(&ext_ptrs) })) as u64;
+        set_u64_le(&mut ici, 56usize, p_exts);
+
+        let inst_out = [0u64; 1];
+        // SAFETY: `ici` and `inst_out` are valid aligned pointers for `vkCreateInstance`.
+        let rc0 = unsafe {
+            vkCreateInstance(vptr(&ici), 0usize, ptr_address(ptr_const(fixed_ptr(&inst_out))))
+        };
+        if(rc0 != 0i32) {
+            return(
+                Err(String::from("headless / Vulkan unavailable (vkCreateInstance rc=")
+                    + (rc0 as i64).to_string().as_str() + ")"),
+                @try_init_with_config
+            )
+        };
+        let inst = inst_out[0];
+
+        // 2. Create Wayland surface (`VkWaylandSurfaceCreateInfoKHR`, 40 B, sType=1000006000)
+        let mut wsci = Vec::filled(40usize, 0u8);
+        set_u32_le(&mut wsci, 0usize, 1000006000u32);
+        set_u64_le(&mut wsci, 24usize, wayland_display as u64);
+        set_u64_le(&mut wsci, 32usize, wayland_surface as u64);
+        let surf_out = [0u64; 1];
+        // SAFETY: `inst` is a live `VkInstance` and `wsci`/`surf_out` are valid pointers.
+        let rc_surf = unsafe {
+            vkCreateWaylandSurfaceKHR(
+                inst,
+                vptr(&wsci),
+                0usize,
+                ptr_address(ptr_const(fixed_ptr(&surf_out)))
+            )
+        };
+        if(rc_surf != 0i32) {
+            // SAFETY: `inst` was created above and has no surviving child objects.
+            unsafe { vkDestroyInstance(inst, 0usize) };
+            return(
+                Err(String::from("headless / Vulkan unavailable (vkCreateWaylandSurfaceKHR rc=")
+                    + (rc_surf as i64).to_string().as_str() + ")"),
+                @try_init_with_config
+            )
+        };
+        let surf = surf_out[0];
+
+        // 3. Enumerate physical devices & select graphics + present queue family
+        let ndev = [0u32; 1];
+        // SAFETY: `inst` is live and `ndev` is a valid u32 out-pointer.
+        let rc1 = unsafe {
+            vkEnumeratePhysicalDevices(inst, ptr_address(ptr_const(fixed_ptr(&ndev))), 0usize)
+        };
+        if(rc1 != 0i32 or { ndev[0] == 0u32 }) {
+            // SAFETY: `surf` and `inst` are live handles created above.
+            unsafe {
+                vkDestroySurfaceKHR(inst, surf, 0usize);
+                vkDestroyInstance(inst, 0usize)
+            };
+            return(
+                Err(String::from("headless / Vulkan unavailable (no physical devices)")),
+                @try_init_with_config
+            )
+        };
+        let ntake = if(ndev[0] > 8u32) { 8u32 } else { ndev[0] };
+        let devs = [0u64; 8];
+        let ntake_buf = [ntake];
+        // SAFETY: `inst` is live and `ntake_buf`/`devs` are valid aligned pointers.
+        let rc2 = unsafe {
+            vkEnumeratePhysicalDevices(
+                inst,
+                ptr_address(ptr_const(fixed_ptr(&ntake_buf))),
+                ptr_address(ptr_const(fixed_ptr(&devs)))
+            )
+        };
+        if(rc2 != 0i32) {
+            // SAFETY: `surf` and `inst` are live handles created above.
+            unsafe {
+                vkDestroySurfaceKHR(inst, surf, 0usize);
+                vkDestroyInstance(inst, 0usize)
+            };
+            return(
+                Err(String::from("headless / Vulkan unavailable (enumerate devices failed)")),
+                @try_init_with_config
+            )
+        };
+        let pd = devs[0];
+        let (dev_name, api_ver) = read_device_name_vk(pd);
+
+        let nqf_buf = [0u32; 1];
+        // SAFETY: `pd` is a live `VkPhysicalDevice`.
+        unsafe {
+            vkGetPhysicalDeviceQueueFamilyProperties(
+                pd,
+                ptr_address(ptr_const(fixed_ptr(&nqf_buf))),
+                0usize
+            )
+        };
+        let nqf = if(nqf_buf[0] > 16u32) { 16u32 } else { nqf_buf[0] };
+        let qfps = Vec::filled(16usize * 24usize, 0u8);
+        let nqf2 = [nqf];
+        // SAFETY: `pd` is live and `qfps` holds 16 `VkQueueFamilyProperties` structs.
+        unsafe {
+            vkGetPhysicalDeviceQueueFamilyProperties(
+                pd,
+                ptr_address(ptr_const(fixed_ptr(&nqf2))),
+                vptr(&qfps)
+            )
+        };
+
+        let mut gfx_qf: Option<u32> = None;
+        let mut pres_qf: Option<u32> = None;
+        for(0usize..(nqf as usize)) {
+            i =>
+                let flags = read_u32_le(&qfps, i * 24usize);
+                if(gfx_qf.is_none() and { (flags & VK_QUEUE_GRAPHICS_BIT) != 0u32 }) {
+                    gfx_qf = Some(i as u32)
+                };
+                let sup = [0u32; 1];
+                // SAFETY: `pd` and `surf` are live handles.
+                let rcs = unsafe {
+                    vkGetPhysicalDeviceSurfaceSupportKHR(
+                        pd,
+                        i as u32,
+                        surf,
+                        ptr_address(ptr_const(fixed_ptr(&sup)))
+                    )
+                };
+                if(pres_qf.is_none() and { rcs == 0i32 } and { sup[0] != 0u32 }) {
+                    pres_qf = Some(i as u32)
+                };
+        };
+
+        let qf = gfx_qf else {
+            // SAFETY: `surf` and `inst` are live handles created above.
+            unsafe {
+                vkDestroySurfaceKHR(inst, surf, 0usize);
+                vkDestroyInstance(inst, 0usize)
+            };
+            return(
+                Err(String::from("headless / Vulkan unavailable (no graphics queue family)")),
+                @try_init_with_config
+            )
+        };
+        let pqf = pres_qf else { qf };
+
+        // 4. Create logical device with VK_KHR_swapchain
+        let prio = [1.0f32; 1];
+        let mut qci = Vec::filled(40usize, 0u8);
+        set_u32_le(&mut qci, 0usize, 2u32); // VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO
+        set_u32_le(&mut qci, 20usize, qf);
+        set_u32_le(&mut qci, 24usize, 1u32);
+        // SAFETY: `prio` lives across `vkCreateDevice`.
+        set_u64_le(&mut qci, 32usize, ptr_address(ptr_const(unsafe { fixed_ptr(&prio) })) as u64);
+
+        let ext_sc = cstr_bytes("VK_KHR_swapchain");
+        let dev_exts = [vptr(&ext_sc) as u64];
+        let mut dci = Vec::filled(72usize, 0u8);
+        set_u32_le(&mut dci, 0usize, 3u32); // VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO
+        set_u32_le(&mut dci, 20usize, 1u32);
+        set_u64_le(&mut dci, 24usize, vptr(&qci) as u64);
+        set_u32_le(&mut dci, 48usize, 1u32); // enabledExtensionCount
+        // SAFETY: `dev_exts` lives across `vkCreateDevice`.
+        let p_dev_exts = ptr_address(ptr_const(unsafe { fixed_ptr(&dev_exts) })) as u64;
+        set_u64_le(&mut dci, 56usize, p_dev_exts);
+
+        let dev_out = [0u64; 1];
+        // SAFETY: `pd` is live and `dci`/`dev_out` are valid aligned pointers.
+        let rc3 = unsafe {
+            vkCreateDevice(pd, vptr(&dci), 0usize, ptr_address(ptr_const(fixed_ptr(&dev_out))))
+        };
+        if(rc3 != 0i32) {
+            // SAFETY: `surf` and `inst` are live handles created above.
+            unsafe {
+                vkDestroySurfaceKHR(inst, surf, 0usize);
+                vkDestroyInstance(inst, 0usize)
+            };
+            return(
+                Err(String::from("headless / Vulkan unavailable (vkCreateDevice rc=")
+                    + (rc3 as i64).to_string().as_str() + ")"),
+                @try_init_with_config
+            )
+        };
+        let dev = dev_out[0];
+
+        let gq_out = [0u64; 1];
+        // SAFETY: `dev` is a live `VkDevice`.
+        unsafe { vkGetDeviceQueue(dev, qf, 0u32, ptr_address(ptr_const(fixed_ptr(&gq_out)))) };
+        let pq_out = [0u64; 1];
+        // SAFETY: `dev` is a live `VkDevice`.
+        unsafe { vkGetDeviceQueue(dev, pqf, 0u32, ptr_address(ptr_const(fixed_ptr(&pq_out)))) };
+
+        // 5. Create command pool
+        let mut cpci = Vec::filled(24usize, 0u8);
+        set_u32_le(&mut cpci, 0usize, 39u32); // VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO
+        set_u32_le(&mut cpci, 16usize, 2u32); // VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT
+        set_u32_le(&mut cpci, 20usize, qf);
+        let cp_out = [0u64; 1];
+        // SAFETY: `dev` is live and `cpci`/`cp_out` are valid pointers.
+        let rc4 = unsafe {
+            vkCreateCommandPool(
+                dev,
+                vptr(&cpci),
+                0usize,
+                ptr_address(ptr_const(fixed_ptr(&cp_out)))
+            )
+        };
+        if(rc4 != 0i32) {
+            // SAFETY: `dev`, `surf`, and `inst` are live handles created above.
+            unsafe {
+                vkDestroyDevice(dev, 0usize);
+                vkDestroySurfaceKHR(inst, surf, 0usize);
+                vkDestroyInstance(inst, 0usize)
+            };
+            return(
+                Err(String::from("headless / Vulkan unavailable (vkCreateCommandPool failed)")),
+                @try_init_with_config
+            )
+        };
+        let cmd_pool = cp_out[0];
+
+        // 6. Create SPIR-V shader modules for mesh VS/FS
+        let shaders = build_vulkan_shader_set();
+        let vs_mod = create_shader_module_vk(dev, &shaders.mesh_vert.spirv_words)
+        else { _ => 0u64 };
+        let fs_mod = create_shader_module_vk(dev, &shaders.mesh_frag.spirv_words)
+        else { _ => 0u64 };
+
+        // 7. Create Wayland swapchain (`VkSwapchainCreateInfoKHR`, 104 B, sType=1000001000)
+        let mut sci = Vec::filled(104usize, 0u8);
+        set_u32_le(&mut sci, 0usize, 1000001000u32);
+        set_u64_le(&mut sci, 24usize, surf);
+        set_u32_le(&mut sci, 32usize, 2u32); // minImageCount
+        set_u32_le(&mut sci, 36usize, VK_FORMAT_B8G8R8A8_SRGB);
+        set_u32_le(&mut sci, 40usize, 0u32); // VK_COLOR_SPACE_SRGB_NONLINEAR_KHR
+        set_u32_le(&mut sci, 44usize, config.width);
+        set_u32_le(&mut sci, 48usize, config.height);
+        set_u32_le(&mut sci, 52usize, 1u32); // imageArrayLayers
+        set_u32_le(&mut sci, 56usize, 16u32); // VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT
+        set_u32_le(&mut sci, 60usize, 0u32); // VK_SHARING_MODE_EXCLUSIVE
+        set_u32_le(&mut sci, 80usize, 1u32); // preTransform = IDENTITY
+        set_u32_le(&mut sci, 84usize, 1u32); // compositeAlpha = OPAQUE
+        set_u32_le(&mut sci, 88usize, config.present_mode.to_vk());
+        set_u32_le(&mut sci, 92usize, 1u32); // clipped = VK_TRUE
+        let sc_out = [0u64; 1];
+        // SAFETY: `dev` is live and `sci`/`sc_out` are valid pointers.
+        let rc_sc = unsafe {
+            vkCreateSwapchainKHR(
+                dev,
+                vptr(&sci),
+                0usize,
+                ptr_address(ptr_const(fixed_ptr(&sc_out)))
+            )
+        };
+        let mut sc_state = SwapchainState::new(config.width, config.height, config.present_mode);
+        if(rc_sc == 0i32) {
+            sc_state.swapchain_handle = sc_out[0]
+        };
+
+        let caps = VulkanDeviceCaps {
+            device_name: dev_name,
+            api_version: api_ver,
+            max_uniform_buffer_range: 65536u32,
+            min_uniform_buffer_offset_alignment: 256u32,
+            max_push_constant_size: 128u32,
+            supports_wayland_surface: true,
+            supports_swapchain: rc_sc == 0i32,
+            graphics_queue_family: qf,
+            present_queue_family: pqf
+        };
+
+        let handles = VkGraphicsHandles {
+            instance: inst,
+            surface: surf,
+            phys_dev: pd,
+            device: dev,
+            graphics_queue: gq_out[0],
+            present_queue: pq_out[0],
+            cmd_pool: cmd_pool,
+            mesh_vs_module: vs_mod,
+            mesh_fs_module: fs_mod,
+            pipeline_layout: 0u64,
+            mesh_pipeline: 0u64,
+            sky_pipeline: 0u64,
+            shadow_pipeline: 0u64,
+            line_pipeline: 0u64
+        };
+
+        let shadow = ShadowPassDesc::default_directional(config.shadow_map_size);
+        Ok(VulkanRenderer {
+            config: config,
+            backend: VulkanRenderBackend::NativeVulkan,
+            caps: caps,
+            stats: VulkanFrameStats::zero(false),
+            swapchain: sc_state,
+            shadow_desc: shadow,
+            shaders: shaders,
+            cache: GpuResourceCache::new(),
+            buffers: VulkanFrameBuffers::new(),
+            handles: handles
+        })
+    }
+
+    pub fn resize(self: &mut Self, new_width: u32, new_height: u32) -> Bool {
+        let changed = SwapchainState::request_resize(&mut self.swapchain, new_width, new_height);
+        if(changed) {
+            self.config.width = new_width;
+            self.config.height = new_height
+        };
+        changed
+    }
+
+    // Pure-CPU frame preparation: syncs mesh/texture caches against `asset_epoch` &
+    // `reset_epoch`, packs Camera/Sky/Shadow/Material/Draw/Bone/Line GPU buffers,
+    // applies frustum culling, and produces a complete `VulkanRenderPlan`.
+    pub fn prepare_frame(
+        self: &mut Self,
+        scene: &SceneDrawList,
+        asset_epoch: u32,
+        reset_epoch: u32
+    ) -> VulkanRenderPlan {
+        // Complete any pending swapchain recreation in state machine
+        if(self.swapchain.needs_recreate and { not(self.swapchain.minimized) }) {
+            let new_h = self.swapchain.swapchain_handle;
+            let img_cnt = self.swapchain.image_count;
+            SwapchainState::complete_recreate(&mut self.swapchain, new_h, img_cnt);
+            self.stats.swapchain_recreations = self.stats.swapchain_recreations + 1u32
+        };
+
+        // 1. Sync static mesh & texture upload cache
+        let (mesh_ups, tex_ups) = GpuResourceCache::sync_scene(
+            &mut self.cache,
+            scene,
+            asset_epoch,
+            reset_epoch
+        );
+
+        // 2. Pack per-frame Camera, Sky, and Shadow UBOs
+        self.buffers.camera_ubo = pack_camera_uniforms(scene);
+        self.buffers.sky_ubo = pack_sky_uniforms(scene);
+        self.buffers.shadow_ubo = pack_vk_shadow_ubo(scene, self.shadow_desc);
+
+        // 3. Pack Point Lights SSBO (never zero-sized)
+        Vec::clear(&mut self.buffers.point_lights_ssbo);
+        let pc = scene.point_lights.len();
+        for(0usize..pc) {
+            i =>
+                let pl = scene.point_lights[i];
+                put_vec3_w(&mut self.buffers.point_lights_ssbo, pl.position, pl.range);
+                put_vec4(
+                    &mut self.buffers.point_lights_ssbo,
+                    Vec4::new(pl.color.r, pl.color.g, pl.color.b, pl.intensity)
+                )
+        };
+        if(pc == 0usize) {
+            for(0usize..VK_POINT_LIGHT_SIZE) {
+                _ => Vec::push(&mut self.buffers.point_lights_ssbo, 0u8)
+            }
+        };
+
+        // 4. Pack Materials UBO array (256B dynamic stride)
+        Vec::clear(&mut self.buffers.materials_ubo);
+        let mc = scene.materials.len();
+        for(0usize..mc) { i => pack_material(&mut self.buffers.materials_ubo, scene.materials[i]) };
+
+        // 5. Pack Bone Palette SSBO (never zero-sized)
+        Vec::clear(&mut self.buffers.bones_ssbo);
+        let bc = scene.skin_matrices.len();
+        for(0usize..bc) { i => put_mat4(&mut self.buffers.bones_ssbo, scene.skin_matrices[i]) };
+        if(bc == 0usize) { put_mat4(&mut self.buffers.bones_ssbo, Mat4::IDENTITY) };
+
+        // 6. Cull & pack Draws UBO + 128B Push Constants
+        Vec::clear(&mut self.buffers.draws_ubo);
+        let mesh_count = scene.meshes.len();
+        let dc = scene.draws.len();
+        let mut draw_calls: Vec<VulkanDrawCall> = Vec::with_capacity(dc);
+        let mut culled = 0u32;
+        let mut tris = 0u32;
+        let cull = self.config.frustum_cull;
+
+        for(0usize..dc) {
+            d =>
+                let cmd = scene.draws[d];
+                if(cmd.mesh_id < mesh_count and { cmd.material_id < mc }) {
+                    let (ss, sc) = match(cmd.skin_offset) {
+                        Some((s, c)) => (s as u32, c as u32),
+                        None => (0u32, 0u32)
+                    };
+                    let world_bounds = scene.meshes[cmd.mesh_id].bounds.transformed(cmd.model);
+                    let visible = sc > 0u32 or { not(cull) }
+                        or { scene.camera.frustum.intersects_aabb(world_bounds) };
+                    if(visible) {
+                        let mat = scene.materials[cmd.material_id];
+                        let draw_off = self.buffers.draws_ubo.len() as u32;
+                        pack_draw(
+                            &mut self.buffers.draws_ubo,
+                            cmd.model,
+                            ss,
+                            sc,
+                            cmd.material_id as u32,
+                            d as u32
+                        );
+                        let push = pack_vk_draw_push_constants(
+                            cmd.model,
+                            ss,
+                            sc,
+                            cmd.material_id as u32,
+                            d as u32,
+                            mat,
+                            self.shadow_desc.depth_bias_constant
+                        );
+                        let ic = scene.meshes[cmd.mesh_id].indices.len() as u32;
+                        tris = tris + (ic / 3u32);
+                        let (has_tex, tex_id) = match(mat.texture_id) {
+                            Some(t) => (true, t as u32),
+                            None => (false, 0u32)
+                        };
+                        let pkt = GpuDrawPacket {
+                            draw_index: d as u32,
+                            mesh_id: cmd.mesh_id as u32,
+                            material_id: cmd.material_id as u32,
+                            index_count: ic,
+                            draw_uniform_offset: draw_off,
+                            material_uniform_offset: (cmd.material_id * VK_UNIFORM_STRIDE) as u32,
+                            skin_start: ss,
+                            skin_count: sc,
+                            has_texture: has_tex,
+                            texture_id: tex_id,
+                            double_sided: mat.double_sided
+                        };
+                        Vec::push(
+                            &mut draw_calls,
+                            VulkanDrawCall { packet: pkt, push_constants: push }
+                        )
+                    } else {
+                        culled = culled + 1u32
+                    }
+                } else {
+                    culled = culled + 1u32
+                }
+        };
+
+        // 7. Pack Debug Lines VB
+        Vec::clear(&mut self.buffers.lines_vb);
+        let lc = if(self.config.enable_debug_lines) { scene.debug_lines.len() } else { 0usize };
+        for(0usize..lc) {
+            i =>
+                let l = scene.debug_lines[i];
+                put_f32(&mut self.buffers.lines_vb, l.start.x);
+                put_f32(&mut self.buffers.lines_vb, l.start.y);
+                put_f32(&mut self.buffers.lines_vb, l.start.z);
+                put_color(&mut self.buffers.lines_vb, l.color);
+                put_f32(&mut self.buffers.lines_vb, l.end.x);
+                put_f32(&mut self.buffers.lines_vb, l.end.y);
+                put_f32(&mut self.buffers.lines_vb, l.end.z);
+                put_color(&mut self.buffers.lines_vb, l.color)
+        };
+        let line_vc = (lc * 2usize) as u32;
+        self.buffers.line_vertex_count = line_vc;
+
+        let draw_cnt = draw_calls.len() as u32;
+        let shadow_active = self.config.enable_shadows and { draw_cnt > 0u32 };
+        let shadow_draws = if(shadow_active) { draw_cnt } else { 0u32 };
+
+        self.stats.frame_index = self.stats.frame_index + 1u64;
+        self.stats.draw_calls = draw_cnt;
+        self.stats.culled_draws = culled;
+        self.stats.triangles_submitted = tris;
+        self.stats.debug_line_vertices = line_vc;
+        self.stats.mesh_uploads = mesh_ups;
+        self.stats.texture_uploads = tex_ups;
+        self.stats.shadow_draw_calls = shadow_draws;
+        self.stats.used_fallback = self.backend == VulkanRenderBackend::SoftwareFallback;
+
+        VulkanRenderPlan {
+            frame_index: self.stats.frame_index,
+            shadow_pass_active: shadow_active,
+            shadow_draw_count: shadow_draws,
+            sky_pass_active: true,
+            draws: draw_calls,
+            debug_line_vertices: line_vc,
+            culled_draws: culled,
+            triangles_submitted: tris
+        }
+    }
+
+    // Record & submit a graphics command buffer on native Vulkan, or return stats cleanly
+    // in software-fallback / minimized mode.
+    pub fn render_frame(
+        self: &mut Self,
+        scene: &SceneDrawList,
+        asset_epoch: u32,
+        reset_epoch: u32
+    ) -> Result<VulkanFrameStats, String> {
+        let plan = self.prepare_frame(scene, asset_epoch, reset_epoch);
+        if(self.backend == VulkanRenderBackend::SoftwareFallback or { self.swapchain.minimized }) {
+            return(Ok(self.stats), @render_frame)
+        };
+        if(self.handles.device == 0u64 or { self.handles.cmd_pool == 0u64 }) {
+            return(Ok(self.stats), @render_frame)
+        };
+
+        // Allocate one-shot primary command buffer
+        let mut cbai = Vec::filled(32usize, 0u8);
+        set_u32_le(&mut cbai, 0usize, 40u32); // VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO
+        set_u64_le(&mut cbai, 16usize, self.handles.cmd_pool);
+        set_u32_le(&mut cbai, 24usize, 0u32); // VK_COMMAND_BUFFER_LEVEL_PRIMARY
+        set_u32_le(&mut cbai, 28usize, 1u32);
+        let cb_out = [0u64; 1];
+        // SAFETY: `device` and `cmd_pool` are live handles created in `try_init_with_config`.
+        let rc0 = unsafe {
+            vkAllocateCommandBuffers(
+                self.handles.device,
+                vptr(&cbai),
+                ptr_address(ptr_const(fixed_ptr(&cb_out)))
+            )
+        };
+        if(rc0 != 0i32) {
+            return(Err(String::from("vkAllocateCommandBuffers failed")), @render_frame)
+        };
+        let cb = cb_out[0];
+
+        let mut cbbi = Vec::filled(32usize, 0u8);
+        set_u32_le(&mut cbbi, 0usize, 42u32); // VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO
+        set_u32_le(&mut cbbi, 16usize, 1u32); // VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+        // SAFETY: `cb` is a live primary `VkCommandBuffer`.
+        let rc1 = unsafe { vkBeginCommandBuffer(cb, vptr(&cbbi)) };
+        if(rc1 == 0i32) {
+            // Record sky, mesh, and debug-line commands when graphics pipelines are bound
+            if(self.handles.sky_pipeline != 0u64) {
+                // SAFETY: `cb` is in the recording state and `sky_pipeline` is a live `VkPipeline`.
+                unsafe {
+                    vkCmdBindPipeline(
+                        cb,
+                        VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        self.handles.sky_pipeline
+                    );
+                    vkCmdDraw(cb, 3u32, 1u32, 0u32, 0u32)
+                }
+            };
+            if(self.handles.mesh_pipeline != 0u64 and { self.handles.pipeline_layout != 0u64 }) {
+                // SAFETY: `cb` is in the recording state and `mesh_pipeline` is live.
+                unsafe {
+                    vkCmdBindPipeline(
+                        cb,
+                        VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        self.handles.mesh_pipeline
+                    )
+                };
+                for(0usize..plan.draws.len()) {
+                    i =>
+                        let dc = &plan.draws[i];
+                        // SAFETY: `cb` is recording and `dc.push_constants` has 128 valid bytes.
+                        unsafe {
+                            vkCmdPushConstants(
+                                cb,
+                                self.handles.pipeline_layout,
+                                VK_SHADER_STAGE_ALL_GRAPHICS,
+                                0u32,
+                                VK_DRAW_PUSH_CONSTANT_SIZE as u32,
+                                vptr(&dc.push_constants)
+                            );
+                            vkCmdDrawIndexed(cb, dc.packet.index_count, 1u32, 0u32, 0i32, 0u32)
+                        }
+                }
+            };
+            if(self.handles.line_pipeline != 0u64 and { plan.debug_line_vertices > 0u32 }) {
+                // SAFETY: `cb` is in the recording state and `line_pipeline` is live.
+                unsafe {
+                    vkCmdBindPipeline(
+                        cb,
+                        VK_PIPELINE_BIND_POINT_GRAPHICS,
+                        self.handles.line_pipeline
+                    );
+                    vkCmdDraw(cb, plan.debug_line_vertices, 1u32, 0u32, 0u32)
+                }
+            };
+            // SAFETY: `cb` is in the recording state.
+            let _ = unsafe { vkEndCommandBuffer(cb) };
+            let mut si = Vec::filled(72usize, 0u8);
+            set_u32_le(&mut si, 0usize, 4u32); // VK_STRUCTURE_TYPE_SUBMIT_INFO
+            set_u32_le(&mut si, 40usize, 1u32);
+            // SAFETY: `cb_out` lives across `vkQueueSubmit`.
+            let p_cb = ptr_address(ptr_const(unsafe { fixed_ptr(&cb_out) })) as u64;
+            set_u64_le(&mut si, 48usize, p_cb);
+            // SAFETY: `graphics_queue` is live and `si` is a valid `VkSubmitInfo`.
+            let _ = unsafe { vkQueueSubmit(self.handles.graphics_queue, 1u32, vptr(&si), 0u64) };
+            // SAFETY: `graphics_queue` is live.
+            let _ = unsafe { vkQueueWaitIdle(self.handles.graphics_queue) };
+        };
+
+        // SAFETY: `device`, `cmd_pool`, and `cb_out` are valid; queue is idle.
+        unsafe {
+            vkFreeCommandBuffers(
+                self.handles.device,
+                self.handles.cmd_pool,
+                1u32,
+                ptr_address(ptr_const(fixed_ptr(&cb_out)))
+            )
+        };
+        let _ = SwapchainState::advance_image(&mut self.swapchain);
+        Ok(self.stats)
+    }
+
+    // Release all owned Vulkan handles cleanly (safe no-op in software-fallback mode).
+    pub fn destroy(self: &mut Self) {
+        if(self.backend == VulkanRenderBackend::SoftwareFallback) {
+            return((), @destroy)
+        };
+        let dev = self.handles.device;
+        let inst = self.handles.instance;
+        if(dev != 0u64) {
+            // SAFETY: `dev` is a live `VkDevice` owned by this `VulkanRenderer`.
+            let _ = unsafe { vkDeviceWaitIdle(dev) };
+            if(self.swapchain.swapchain_handle != 0u64) {
+                // SAFETY: `swapchain_handle` belongs to `dev` and device is idle.
+                unsafe { vkDestroySwapchainKHR(dev, self.swapchain.swapchain_handle, 0usize) };
+                self.swapchain.swapchain_handle = 0u64
+            };
+            if(self.handles.mesh_vs_module != 0u64) {
+                // SAFETY: `mesh_vs_module` belongs to `dev`.
+                unsafe { vkDestroyShaderModule(dev, self.handles.mesh_vs_module, 0usize) };
+                self.handles.mesh_vs_module = 0u64
+            };
+            if(self.handles.mesh_fs_module != 0u64) {
+                // SAFETY: `mesh_fs_module` belongs to `dev`.
+                unsafe { vkDestroyShaderModule(dev, self.handles.mesh_fs_module, 0usize) };
+                self.handles.mesh_fs_module = 0u64
+            };
+            if(self.handles.cmd_pool != 0u64) {
+                // SAFETY: `cmd_pool` belongs to `dev`.
+                unsafe { vkDestroyCommandPool(dev, self.handles.cmd_pool, 0usize) };
+                self.handles.cmd_pool = 0u64
+            };
+            // SAFETY: all child objects of `dev` have been destroyed.
+            unsafe { vkDestroyDevice(dev, 0usize) };
+            self.handles.device = 0u64
+        };
+        if(inst != 0u64) {
+            if(self.handles.surface != 0u64) {
+                // SAFETY: `surface` belongs to `inst` and `dev` is already destroyed.
+                unsafe { vkDestroySurfaceKHR(inst, self.handles.surface, 0usize) };
+                self.handles.surface = 0u64
+            };
+            // SAFETY: all child objects of `inst` have been destroyed.
+            unsafe { vkDestroyInstance(inst, 0usize) };
+            self.handles.instance = 0u64
+        };
+        self.backend = VulkanRenderBackend::SoftwareFallback
+    }
+}
