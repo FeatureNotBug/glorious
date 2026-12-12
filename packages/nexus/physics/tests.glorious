@@ -1,0 +1,1170 @@
+// Rigorous end-to-end tests for `nexus_physics`: BVH queries vs brute force, closest-point
+// helpers, contact generation, restitution bounces, a 3-box stack resting for 120 steps, dropped
+// stacks settling & sleeping, momentum/spin transfer, triangle-mesh resting contacts, ray picking
+// & throwing, the capsule character controller (walk, ramp, stairs, steep slide, wall slide, jump,
+// coyote time, jump buffer, crouch, prop pushing) and the spring-arm camera rig.
+
+use std::vec::{Vec};
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+
+use covey_math::{Vec3, Vec4, Quat, Transform, AABB, Ray, Triangle, Sphere, abs_f32, sqrt_f32,
+    sin_cos, to_radians, tan};
+use nexus_physics::{WorldBvh, Contact, closest_point_on_triangle, segment_triangle_closest,
+    sphere_triangle_contact, capsule_aabb_contact, PhysicsWorld, RigidBody, Shape, collide_shapes,
+    CharacterController, CharacterInput, CameraRig};
+
+const DT: f32 = 0.016666668f32;
+
+fn f2s(x: f32) -> String {
+    let a = abs_f32(x);
+    let whole = a as i64;
+    let frac = ((a - whole as f32) * 10000.0f32) as i64;
+    let mut s = String::new();
+    if(x < 0.0f32) { s.push_str("-"); };
+    s.push_str(whole.to_string().as_str());
+    s.push_str(".");
+    if(frac < 1000) { s.push_str("0"); };
+    if(frac < 100) { s.push_str("0"); };
+    if(frac < 10) { s.push_str("0"); };
+    s.push_str(frac.to_string().as_str());
+    s
+}
+
+fn v2s(v: Vec3) -> String {
+    "(" + f2s(v.x).as_str() + ", " + f2s(v.y).as_str() + ", " + f2s(v.z).as_str() + ")"
+}
+
+fn check(cond: Bool, label: &str) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label);
+        exit(1);
+    };
+}
+
+fn check_s(cond: Bool, label: String) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label.as_str());
+        exit(1);
+    };
+}
+
+fn check_near(got: f32, want: f32, eps: f32, label: &str) / Console + Process {
+    if(abs_f32(got - want) > eps) {
+        eprintln("FAIL: " + label + " got " + f2s(got).as_str() + " want " + f2s(want).as_str());
+        exit(1);
+    };
+}
+
+fn check_vec(got: Vec3, want: Vec3, eps: f32, label: &str) / Console + Process {
+    if(not(got.approx_eq(want, eps))) {
+        eprintln("FAIL: " + label + " got " + v2s(got).as_str() + " want " + v2s(want).as_str());
+        exit(1);
+    };
+}
+
+fn floor_world() -> PhysicsWorld {
+    let mut w = PhysicsWorld::new();
+    let _f = w.statics.add_aabb(AABB::new(
+        Vec3::new(-50.0f32, -1.0f32, -50.0f32),
+        Vec3::new(50.0f32, 0.0f32, 50.0f32)
+    ));
+    w.build_statics();
+    w
+}
+
+fn v3(x: f32, y: f32, z: f32) -> Vec3 { Vec3::new(x, y, z) }
+
+// Tiny deterministic LCG for randomized-but-reproducible query tests.
+fn lcg(state: &mut u64) -> f32 {
+    *state = (*state * 48271u64) % 2147483647u64;
+    (*state as f32) / 2147483647.0f32
+}
+
+// =========================================================================
+// BVH & geometry helpers
+// =========================================================================
+
+fn test_bvh() / Console + Process {
+    let mut w = WorldBvh::new();
+    // 12x12 grid of pillars + a sloped triangle roof + a floor quad.
+    for(0..12) {
+        i =>
+            for(0..12) {
+                j =>
+                    let x = (i as f32) * 3.0f32 - 18.0f32;
+                    let z = (j as f32) * 3.0f32 - 18.0f32;
+                    let h = 1.0f32 + ((i * 7 + j * 3) % 5) as f32;
+                    let _p = w.add_aabb_tagged(
+                        AABB::new(v3(x, 0.0f32, z), v3(x + 1.0f32, h, z + 1.0f32)),
+                        (i * 12 + j) as u32
+                    );
+            };
+    };
+    w.add_quad_tagged(
+        v3(-30.0f32, 0.0f32, -30.0f32), v3(-30.0f32, 0.0f32, 30.0f32), v3(30.0f32, 0.0f32, 30.0f32),
+        v3(30.0f32, 0.0f32, -30.0f32), 999u32
+    );
+    w.add_quad_tagged(
+        v3(-30.0f32, 10.0f32, -30.0f32),
+        v3(-30.0f32, 14.0f32, 30.0f32),
+        v3(30.0f32, 14.0f32, 30.0f32),
+        v3(30.0f32, 10.0f32, -30.0f32), 777u32
+    );
+    // Linear reference before build (raycast falls back to brute force while unbuilt).
+    let mut seed = 12345u64;
+    let mut rays: Vec<Ray> = Vec::new();
+    let mut lens: Vec<f32> = Vec::new();
+    let mut ref_hits: Vec<f32> = Vec::new();
+    let mut ref_prims: Vec<usize> = Vec::new();
+    for(0..400) {
+        _k =>
+            let o = v3(
+                lcg(&mut seed) * 40.0f32 - 20.0f32,
+                lcg(&mut seed) * 9.0f32 + 0.5f32,
+                lcg(&mut seed) * 40.0f32 - 20.0f32
+            );
+            let d = v3(lcg(&mut seed) - 0.5f32, lcg(&mut seed) - 0.5f32, lcg(&mut seed) - 0.5f32);
+            let r = Ray::new(o, d.normalize_or(Vec3::DOWN));
+            let len = 5.0f32 + lcg(&mut seed) * 40.0f32;
+            match(w.raycast(r, len)) {
+                Some(h) => {
+                    Vec::push(&mut ref_hits, h.t);
+                    Vec::push(&mut ref_prims, h.prim_index);
+                },
+                None => {
+                    Vec::push(&mut ref_hits, -1.0f32);
+                    Vec::push(&mut ref_prims, 0);
+                }
+            };
+            Vec::push(&mut rays, r);
+            Vec::push(&mut lens, len);
+    };
+    let mut ref_queries: Vec<Vec<usize>> = Vec::new();
+    let mut boxes: Vec<AABB> = Vec::new();
+    for(0..60) {
+        _k =>
+            let c = v3(
+                lcg(&mut seed) * 40.0f32 - 20.0f32,
+                lcg(&mut seed) * 12.0f32,
+                lcg(&mut seed) * 40.0f32 - 20.0f32
+            );
+            let b = AABB::from_center_half_extents(c, v3(
+                0.2f32 + lcg(&mut seed) * 3.0f32, 0.2f32 + lcg(&mut seed) * 2.0f32,
+                0.2f32 + lcg(&mut seed) * 3.0f32
+            ));
+            Vec::push(&mut ref_queries, w.query_aabb(b));
+            Vec::push(&mut boxes, b);
+    };
+    w.build();
+    check(w.primitive_count() == 148, "bvh primitive count");
+    let mut hit_count: usize = 0;
+    for(0..rays.len()) {
+        k =>
+            let got = w.raycast(rays[k], lens[k]);
+            match(got) {
+                Some(h) => {
+                    hit_count = hit_count + 1;
+                    check(ref_hits[k] >= 0.0f32, "bvh ray hit where brute force missed");
+                    check_near(h.t, ref_hits[k], 0.0001f32, "bvh ray t matches brute force");
+                    check(
+                        h.prim_index == ref_prims[k] or { abs_f32(h.t - ref_hits[k]) < 0.0001f32 },
+                        "bvh ray prim"
+                    );
+                    check(abs_f32(h.normal.length() - 1.0f32) < 0.001f32, "bvh ray normal unit");
+                    check(
+                        h.t == 0.0f32 or { h.normal.dot(rays[k].dir) <= 0.0001f32 },
+                        "bvh ray normal faces ray"
+                    );
+                },
+                None => check(ref_hits[k] < 0.0f32, "bvh ray missed where brute force hit")
+            };
+    };
+    check(hit_count > 100, "bvh enough ray hits exercised");
+    for(0..boxes.len()) {
+        k =>
+            let got = w.query_aabb(boxes[k]);
+            let want = &ref_queries[k];
+            check(got.len() == want.len(), "bvh query_aabb count matches brute force");
+            for(0..want.len()) {
+                a =>
+                    let mut present = false;
+                    for(0..got.len()) { b => if(got[b] == want[a]) { present = true; }; };
+                    check(present, "bvh query_aabb contains brute-force index");
+            };
+    };
+    // Known hits: straight down onto pillar (0,0) top; onto the floor quad between pillars; the roof.
+    let top = w.raycast(Ray::new(v3(-17.5f32, 20.0f32, -17.5f32), Vec3::DOWN), 100.0f32) else {
+        check(false, "pillar ray");
+        return((), @test_bvh)
+    };
+    check(top.t > 5.0f32, "roof occludes pillar from above");
+    check(top.tag == 777u32, "first hit from above is the roof");
+    let pillar = w.raycast(Ray::new(v3(-17.5f32, 9.0f32, -17.5f32), Vec3::DOWN), 100.0f32) else {
+        check(false, "pillar ray 2");
+        return((), @test_bvh)
+    };
+    check(pillar.tag == 0u32, "pillar (0,0) tag");
+    check_near(pillar.point.y, 1.0f32, 0.0001f32, "pillar (0,0) top height");
+    check_vec(pillar.normal, Vec3::UP, 0.0001f32, "pillar normal up");
+    let ground = w.raycast(Ray::new(v3(-16.0f32, 5.0f32, -16.0f32), Vec3::DOWN), 100.0f32) else {
+        check(false, "floor ray");
+        return((), @test_bvh)
+    };
+    check(ground.tag == 999u32, "floor quad tag");
+    check_near(ground.t, 5.0f32, 0.0001f32, "floor quad distance");
+    check(
+        w.raycast(Ray::new(v3(-16.0f32, 5.0f32, -16.0f32), Vec3::UP), 4.0f32).is_none(),
+        "max_t limits ray"
+    );
+    let side = w.raycast(Ray::new(v3(-20.0f32, 0.5f32, -17.5f32), Vec3::X), 100.0f32) else {
+        check(false, "side ray");
+        return((), @test_bvh)
+    };
+    check_near(side.t, 2.0f32, 0.0001f32, "side ray hits pillar face");
+    check_vec(side.normal, v3(-1.0f32, 0.0f32, 0.0f32), 0.0001f32, "side face normal");
+    let q = w.query_aabb(AABB::new(v3(-17.9f32, 0.5f32, -17.9f32), v3(-17.1f32, 0.6f32, -17.1f32)));
+    check(q.len() == 1, "tight query hits exactly the pillar");
+    check(w.primitive(q[0]).tag == 0u32, "tight query pillar tag");
+    println("ok: bvh raycast + query_aabb (400 rays, 60 boxes vs brute force)");
+}
+
+fn test_geometry_helpers() / Console + Process {
+    let tri = Triangle::new(
+        v3(0.0f32, 0.0f32, 0.0f32),
+        v3(2.0f32, 0.0f32, 0.0f32),
+        v3(0.0f32, 0.0f32, 2.0f32)
+    );
+    check_vec(
+        closest_point_on_triangle(v3(0.5f32, 3.0f32, 0.5f32), tri),
+        v3(0.5f32, 0.0f32, 0.5f32),
+        0.00001f32,
+        "cpt face"
+    );
+    check_vec(
+        closest_point_on_triangle(v3(-1.0f32, 1.0f32, -1.0f32), tri),
+        v3(0.0f32, 0.0f32, 0.0f32),
+        0.00001f32,
+        "cpt vertex a"
+    );
+    check_vec(
+        closest_point_on_triangle(v3(3.0f32, 0.0f32, -1.0f32), tri),
+        v3(2.0f32, 0.0f32, 0.0f32),
+        0.00001f32,
+        "cpt vertex b"
+    );
+    check_vec(
+        closest_point_on_triangle(v3(1.0f32, 0.0f32, -1.0f32), tri),
+        v3(1.0f32, 0.0f32, 0.0f32),
+        0.00001f32,
+        "cpt edge ab"
+    );
+    check_vec(
+        closest_point_on_triangle(v3(2.0f32, 0.0f32, 2.0f32), tri),
+        v3(1.0f32, 0.0f32, 1.0f32),
+        0.00001f32,
+        "cpt edge bc"
+    );
+    // Segment crossing the face → zero distance at the crossing.
+    let (sp, tp) = segment_triangle_closest(
+        v3(0.5f32, -1.0f32, 0.5f32),
+        v3(0.5f32, 1.0f32, 0.5f32),
+        tri
+    );
+    check(sp.distance(tp) < 0.0001f32, "segment pierces triangle");
+    check_vec(tp, v3(0.5f32, 0.0f32, 0.5f32), 0.0001f32, "segment pierce point");
+    // Segment passing beside the hypotenuse edge.
+    let (sp2, tp2) = segment_triangle_closest(
+        v3(2.0f32, -1.0f32, 2.0f32),
+        v3(2.0f32, 1.0f32, 2.0f32),
+        tri
+    );
+    check_near(sp2.distance(tp2), sqrt_f32(2.0f32), 0.0001f32, "segment-edge distance");
+    match(sphere_triangle_contact(v3(0.5f32, 0.3f32, 0.5f32), 0.5f32, tri)) {
+        Some(c) => {
+            check_near(c.depth, 0.2f32, 0.0001f32, "sphere-tri depth");
+            check_vec(c.normal, Vec3::UP, 0.0001f32, "sphere-tri normal");
+        },
+        None => check(false, "sphere-tri contact")
+    };
+    match(capsule_aabb_contact(
+        v3(-1.0f32, 0.4f32, 0.0f32), v3(1.0f32, 0.4f32, 0.0f32), 0.5f32,
+        AABB::new(v3(-5.0f32, -1.0f32, -5.0f32), v3(5.0f32, 0.0f32, 5.0f32))
+    )) {
+        Some(c) => {
+            check_near(c.depth, 0.1f32, 0.0005f32, "capsule-aabb depth");
+            check_vec(c.normal, Vec3::UP, 0.0001f32, "capsule-aabb normal");
+        },
+        None => check(false, "capsule-aabb contact")
+    };
+    // Narrow-phase pairs (normals from B toward A).
+    let mut out: Vec<Contact> = Vec::new();
+    collide_shapes(
+        Shape::Box(Vec3::splat(0.5f32)), Transform::from_translation(v3(0.0f32, 0.95f32, 0.0f32)),
+        Shape::Box(Vec3::splat(0.5f32)), Transform::from_translation(Vec3::ZERO), &mut out
+    );
+    check(out.len() >= 4, "box-box face manifold has >= 4 points");
+    for(0..out.len()) {
+        k =>
+            check_vec(out[k].normal, Vec3::UP, 0.0001f32, "box-box normal B->A");
+            check_near(out[k].depth, 0.05f32, 0.0001f32, "box-box depth");
+    };
+    // Rotated box (45° yaw) on a box: clipped octagon manifold.
+    Vec::clear(&mut out);
+    collide_shapes(
+        Shape::Box(Vec3::splat(0.5f32)),
+        Transform::from_trs(
+            v3(0.0f32, 0.98f32, 0.0f32),
+            Quat::from_rotation_y(0.785398f32),
+            Vec3::ONE
+        ),
+        Shape::Box(Vec3::splat(0.5f32)), Transform::from_translation(Vec3::ZERO), &mut out
+    );
+    check(out.len() == 8, "rotated box-box clips to 8 points");
+    for(0..out.len()) {
+        k =>
+            check(
+                abs_f32(out[k].point.x) <= 0.5001f32 and { abs_f32(out[k].point.z) <= 0.5001f32 },
+                "clipped inside ref face"
+            );
+    };
+    // Edge-edge: box rotated 45° about Z and X resting edge-first.
+    Vec::clear(&mut out);
+    let q_edge = Quat::from_rotation_x(0.785398f32) * Quat::from_rotation_z(0.785398f32);
+    collide_shapes(
+        Shape::Box(Vec3::splat(0.5f32)),
+        Transform::from_trs(v3(0.0f32, 1.1f32, 0.0f32), q_edge, Vec3::ONE),
+        Shape::Box(Vec3::splat(0.5f32)), Transform::from_translation(Vec3::ZERO), &mut out
+    );
+    check(out.len() >= 1, "tilted box touches box");
+    check(out[0].normal.y > 0.7f32, "tilted box normal points up toward A");
+    Vec::clear(&mut out);
+    collide_shapes(
+        Shape::Capsule(0.25f32, 0.5f32),
+        Transform::from_trs(
+            v3(0.0f32, 0.4f32, 0.0f32),
+            Quat::from_rotation_z(1.5707963f32), Vec3::ONE
+        ),
+        Shape::Capsule(0.25f32, 0.5f32),
+        Transform::from_trs(Vec3::ZERO, Quat::from_rotation_x(1.5707963f32), Vec3::ONE), &mut out
+    );
+    check(out.len() >= 1, "crossed capsules touch");
+    check_near(out[0].depth, 0.1f32, 0.0005f32, "capsule-capsule depth");
+    check_vec(out[0].normal, Vec3::UP, 0.001f32, "capsule-capsule normal");
+    Vec::clear(&mut out);
+    collide_shapes(
+        Shape::Sphere(0.5f32), Transform::from_translation(v3(0.0f32, 0.0f32, 0.9f32)),
+        Shape::Box(v3(1.0f32, 1.0f32, 0.5f32)), Transform::from_translation(Vec3::ZERO), &mut out
+    );
+    check(out.len() == 1, "sphere-box contact");
+    check_near(out[0].depth, 0.1f32, 0.0001f32, "sphere-box depth");
+    check_vec(out[0].normal, Vec3::Z, 0.0001f32, "sphere-box normal");
+    Vec::clear(&mut out);
+    collide_shapes(
+        Shape::Box(v3(1.0f32, 1.0f32, 0.5f32)), Transform::from_translation(Vec3::ZERO),
+        Shape::Sphere(0.5f32), Transform::from_translation(v3(0.0f32, 0.0f32, 0.9f32)), &mut out
+    );
+    check_vec(out[0].normal, v3(0.0f32, 0.0f32, -1.0f32), 0.0001f32, "box-sphere flipped normal");
+    Vec::clear(&mut out);
+    collide_shapes(
+        Shape::Sphere(0.3f32), Transform::from_translation(v3(0.5f32, 0.0f32, 0.0f32)),
+        Shape::Capsule(0.3f32, 1.0f32), Transform::from_translation(Vec3::ZERO), &mut out
+    );
+    check(out.len() == 1, "sphere-capsule contact");
+    check_near(out[0].depth, 0.1f32, 0.0001f32, "sphere-capsule depth");
+    check_vec(out[0].normal, Vec3::X, 0.0001f32, "sphere-capsule normal");
+    println("ok: closest points, segment/triangle, narrow-phase manifolds (SAT + clipping)");
+}
+
+// =========================================================================
+// Rigid bodies
+// =========================================================================
+
+fn bounce_peak(e: f32) -> (f32, f32) {
+    let mut w = floor_world();
+    w.allow_sleep = false;
+    let s = w.add_body(RigidBody::dynamic(Shape::Sphere(0.5f32), v3(0.0f32, 3.5f32, 0.0f32), 1.0f32)
+        .with_restitution(e)
+        .with_damping(0.0f32, 0.0f32));
+    let mut bounced = false;
+    let mut peak = 0.0f32;
+    let mut lowest = 100.0f32;
+    let mut prev_vy = 0.0f32;
+    for(0..240) {
+        _i =>
+            w.step(DT);
+            let b = w.body(s);
+            let y = b.position().y;
+            if(y < lowest) { lowest = y; };
+            if(not(bounced) and { prev_vy < -1.0f32 }
+                and { b.linear_velocity.y > 0.0f32 - 0.5f32 }) { bounced = true; };
+            if(bounced and { y - 0.5f32 > peak }) { peak = y - 0.5f32; };
+            prev_vy = b.linear_velocity.y;
+    };
+    (peak, lowest)
+}
+
+fn test_sphere_bounce() / Console + Process {
+    let (peak, lowest) = bounce_peak(0.8f32);
+    // Ideal: 0.8^2 * 3.0 m = 1.92 m.
+    check_s(
+        peak > 1.6f32 and { peak < 2.3f32 },
+        "e=0.8 bounce peak ~1.92 m, got " + f2s(peak).as_str()
+    );
+    check_s(
+        lowest > 0.35f32,
+        "bouncy sphere never tunnels into floor, lowest " + f2s(lowest).as_str()
+    );
+    let (dead_peak, dead_low) = bounce_peak(0.0f32);
+    check_s(dead_peak < 0.05f32, "e=0 sphere does not bounce, got " + f2s(dead_peak).as_str());
+    check_s(
+        dead_low > 0.35f32,
+        "dead sphere never tunnels into floor, lowest " + f2s(dead_low).as_str()
+    );
+    println("ok: sphere bounce with restitution (peak " + f2s(peak).as_str() + " m, e=0 peak "
+        + f2s(dead_peak).as_str() + ")");
+}
+
+fn test_box_stack() / Console + Process {
+    let mut w = floor_world();
+    w.allow_sleep = false;
+    let h = Vec3::splat(0.5f32);
+    let ids = [
+        w.add_body(RigidBody::dynamic(Shape::Box(h), v3(0.0f32, 0.5f32, 0.0f32), 1.0f32)),
+        w.add_body(RigidBody::dynamic(Shape::Box(h), v3(0.0f32, 1.5f32, 0.0f32), 1.0f32)),
+        w.add_body(RigidBody::dynamic(Shape::Box(h), v3(0.0f32, 2.5f32, 0.0f32), 1.0f32))
+    ];
+    let mut max_speed = 0.0f32;
+    for(0..120) {
+        _i =>
+            w.step(DT);
+            for(0..3) {
+                k =>
+                    let b = w.body(ids[k]);
+                    let sp = b.linear_velocity.length() + b.angular_velocity.length();
+                    if(sp > max_speed) { max_speed = sp; };
+                    check(b.position().y > 0.45f32 + (k as f32), "stack box never sinks/tunnels");
+            };
+    };
+    check(w.step_count == 120u64, "120 steps executed");
+    check_s(
+        max_speed < 0.2f32,
+        "stack never jitters/explodes, peak speed " + f2s(max_speed).as_str()
+    );
+    for(0..3) {
+        k =>
+            let b = w.body(ids[k]);
+            let want_y = 0.5f32 + (k as f32);
+            check_near(b.position().y, want_y, 0.02f32, "stack box height");
+            check(
+                abs_f32(b.position().x) < 0.02f32 and { abs_f32(b.position().z) < 0.02f32 },
+                "stack box stays centered"
+            );
+            check(b.rotation().mul_vec3(Vec3::UP).y > 0.9995f32, "stack box stays upright");
+            check(b.linear_velocity.length() < 0.05f32, "stack box at rest");
+    };
+    check(w.contact_count() >= 12, "stack keeps multi-point manifolds");
+    println("ok: 3-box stack rests 120 steps (peak speed " + f2s(max_speed).as_str() + ", top y "
+        + f2s(w.body(ids[2]).position().y).as_str() + ")");
+}
+
+fn test_dropped_stack_sleeps() / Console + Process {
+    let mut w = floor_world();
+    let ids = [
+        w.add_body(RigidBody::dynamic(
+            Shape::Box(v3(0.6f32, 0.3f32, 0.6f32)),
+            v3(0.0f32, 0.5f32, 0.0f32),
+            3.0f32
+        )),
+        w.add_body(RigidBody::dynamic(
+            Shape::Box(v3(0.5f32, 0.3f32, 0.5f32)),
+            v3(0.05f32, 1.3f32, 0.0f32),
+            2.0f32
+        ).with_rotation(Quat::from_rotation_y(0.4f32))),
+        w.add_body(RigidBody::dynamic(
+            Shape::Box(v3(0.4f32, 0.3f32, 0.4f32)),
+            v3(-0.05f32, 2.1f32, 0.03f32),
+            1.0f32
+        ).with_rotation(Quat::from_rotation_y(-0.3f32)))
+    ];
+    let want = [0.3f32, 0.9f32, 1.5f32];
+    for(0..360) { _i => w.step(DT) };
+    for(0..3) {
+        k =>
+            let b = w.body(ids[k]);
+            check_near(b.position().y, want[k], 0.03f32, "dropped stack settles at height");
+            check(b.rotation().mul_vec3(Vec3::UP).y > 0.995f32, "dropped stack box lands flat");
+            check_s(
+                b.sleeping,
+                "settled stack box falls asleep, v=" + v2s(b.linear_velocity).as_str() + " w="
+                    + v2s(b.angular_velocity).as_str() + " t=" + f2s(b.sleep_timer).as_str()
+            );
+    };
+    // Waking: fling a sphere into the stack.
+    let ball = w.add_body(RigidBody::dynamic(
+        Shape::Sphere(0.2f32),
+        v3(-4.0f32, 0.3f32, 0.0f32),
+        5.0f32
+    ).with_velocity(v3(12.0f32, 0.0f32, 0.0f32)));
+    for(0..60) { _i => w.step(DT) };
+    check(
+        w.body(ids[0]).position().x > 0.05f32 or { not(w.body(ids[0]).sleeping) },
+        "impact wakes & shoves bottom box"
+    );
+    check(
+        w.body(ball).position().x < w.body(ids[0]).position().x,
+        "ball stays behind box it shoved (no tunneling)"
+    );
+    println("ok: dropped rotated stack settles flat, sleeps, and wakes on impact");
+}
+
+fn test_box_sphere_spin() / Console + Process {
+    let mut w = PhysicsWorld::new();
+    w.gravity = Vec3::ZERO;
+    w.allow_sleep = false;
+    let bx = w.add_body(RigidBody::dynamic(Shape::Box(Vec3::splat(0.5f32)), Vec3::ZERO, 2.0f32)
+        .with_restitution(0.5f32)
+        .with_damping(0.0f32, 0.0f32)
+        .with_friction(0.4f32));
+    let sp = w.add_body(RigidBody::dynamic(
+            Shape::Sphere(0.25f32),
+            v3(-3.0f32, 0.3f32, 0.0f32),
+            1.0f32
+        )
+        .with_velocity(v3(6.0f32, 0.0f32, 0.0f32))
+        .with_restitution(0.5f32)
+        .with_damping(0.0f32, 0.0f32));
+    let p0 = w.total_momentum();
+    let e0 = w.body(bx).kinetic_energy() + w.body(sp).kinetic_energy();
+    for(0..60) { _i => w.step(DT) };
+    let p1 = w.total_momentum();
+    let e1 = w.body(bx).kinetic_energy() + w.body(sp).kinetic_energy();
+    let b = w.body(bx);
+    let s = w.body(sp);
+    check_vec(p1, p0, 0.03f32, "linear momentum conserved through impact");
+    check_s(
+        b.linear_velocity.x > 1.0f32,
+        "box gains forward velocity, got " + f2s(b.linear_velocity.x).as_str()
+    );
+    check(s.linear_velocity.x < 3.0f32, "sphere slows after impact");
+    check_s(
+        b.angular_velocity.z < -0.3f32,
+        "off-center hit spins box about -Z, got " + v2s(b.angular_velocity).as_str()
+    );
+    check(e1 <= e0 * 1.001f32, "impact never creates energy");
+    check(e1 > e0 * 0.4f32, "restitution keeps most energy");
+    check(b.position().x > 0.5f32, "box moved");
+    println("ok: sphere->box momentum transfer + spin (box v " + v2s(b.linear_velocity).as_str()
+        + ", w " + v2s(b.angular_velocity).as_str() + ")");
+}
+
+fn test_triangle_world_resting() / Console + Process {
+    let mut w = PhysicsWorld::new();
+    w.allow_sleep = false;
+    w.statics.add_quad(
+        v3(-20.0f32, 0.0f32, -20.0f32), v3(-20.0f32, 0.0f32, 20.0f32), v3(20.0f32, 0.0f32, 20.0f32),
+        v3(20.0f32, 0.0f32, -20.0f32)
+    );
+    w.build_statics();
+    let bx = w.add_body(RigidBody::dynamic(
+        Shape::Box(v3(0.4f32, 0.25f32, 0.3f32)),
+        v3(-3.0f32, 0.5f32, 0.0f32),
+        2.0f32
+    ));
+    let ball = w.add_body(RigidBody::dynamic(
+        Shape::Sphere(0.35f32),
+        v3(0.0f32, 1.0f32, 0.0f32),
+        1.0f32
+    ));
+    let cap = w.add_body(RigidBody::dynamic(
+        Shape::Capsule(0.2f32, 0.5f32),
+        v3(3.0f32, 0.6f32, 0.0f32),
+        1.5f32
+    ).with_rotation(Quat::from_rotation_z(1.5707963f32)));
+    let stand = w.add_body(RigidBody::dynamic(
+        Shape::Capsule(0.2f32, 0.3f32),
+        v3(6.0f32, 0.6f32, 0.0f32),
+        1.0f32
+    ));
+    for(0..240) { _i => w.step(DT) };
+    check_near(w.body(bx).position().y, 0.25f32, 0.02f32, "box rests on triangle floor");
+    check_near(w.body(ball).position().y, 0.35f32, 0.02f32, "sphere rests on triangle floor");
+    check_near(w.body(cap).position().y, 0.2f32, 0.02f32, "lying capsule rests on triangle floor");
+    check(
+        abs_f32(w.body(cap).rotation().mul_vec3(Vec3::Y).y) < 0.05f32,
+        "lying capsule stays lying"
+    );
+    check_near(w.body(stand).position().y, 0.5f32, 0.03f32, "standing capsule rests on its cap");
+    check(w.body(bx).linear_velocity.length() < 0.05f32, "box on triangles at rest");
+    check(w.body(ball).linear_velocity.length() < 0.05f32, "sphere on triangles at rest");
+    check(w.body(cap).linear_velocity.length() < 0.05f32, "capsule on triangles at rest");
+    // A heavy box sliding onto a triangle ramp is stopped by friction-less? No: friction stops it.
+    let slider = w.add_body(RigidBody::dynamic(
+        Shape::Box(Vec3::splat(0.3f32)),
+        v3(0.0f32, 0.3f32, 5.0f32),
+        1.0f32
+    ).with_velocity(v3(0.0f32, 0.0f32, 4.0f32)));
+    for(0..180) { _i => w.step(DT) };
+    let sl = w.body(slider);
+    check(
+        sl.position().z > 5.5f32 and { sl.position().z < 9.0f32 },
+        "friction decelerates sliding box"
+    );
+    check(sl.linear_velocity.length() < 0.05f32, "friction brings slider to rest");
+    check_near(sl.position().y, 0.3f32, 0.03f32, "slider stays on triangle floor");
+    println("ok: box/sphere/capsules rest on triangle mesh; Coulomb friction stops slider at z "
+        + f2s(sl.position().z).as_str());
+}
+
+fn test_raycast_and_throw() / Console + Process {
+    let mut w = floor_world();
+    let bx = w.add_body(RigidBody::dynamic(
+        Shape::Box(Vec3::splat(0.5f32)),
+        v3(0.0f32, 0.5f32, -5.0f32),
+        2.0f32
+    ));
+    let ball = w.add_body(RigidBody::dynamic(
+        Shape::Sphere(0.5f32),
+        v3(0.0f32, 0.5f32, -9.0f32),
+        1.0f32
+    ));
+    let cap = w.add_body(RigidBody::dynamic(
+        Shape::Capsule(0.3f32, 0.6f32),
+        v3(4.0f32, 0.9f32, 0.0f32),
+        1.0f32
+    ));
+    let eye = v3(0.0f32, 0.5f32, 0.0f32);
+    match(w.raycast_bodies(Ray::new(eye, Vec3::FORWARD), 100.0f32)) {
+        Some(h) => {
+            check(h.body == bx, "ray picks nearest body (box)");
+            check_near(h.t, 4.5f32, 0.0001f32, "ray-box distance");
+            check_vec(h.normal, Vec3::Z, 0.0001f32, "ray-box normal");
+        },
+        None => check(false, "ray should hit box")
+    };
+    match(w.raycast_bodies(Ray::new(v3(0.0f32, 0.9f32, 0.0f32), Vec3::X), 100.0f32)) {
+        Some(h) => {
+            check(h.body == cap, "ray hits capsule");
+            check_near(h.t, 3.7f32, 0.001f32, "ray-capsule distance");
+        },
+        None => check(false, "ray should hit capsule")
+    };
+    check(w.raycast_bodies(Ray::new(eye, Vec3::UP), 100.0f32).is_none(), "ray up misses bodies");
+    // Throw the box: impulse above its center adds forward velocity and top-spin.
+    let aim = Ray::new(v3(0.0f32, 0.8f32, 0.0f32), Vec3::FORWARD);
+    let thrown = w.grab_and_throw(aim, 50.0f32, v3(0.0f32, 4.0f32, -10.0f32)) else {
+        check(false, "grab_and_throw hits");
+        return((), @test_raycast_and_throw)
+    };
+    check(thrown == bx, "grab_and_throw picks box");
+    let b = w.body(bx);
+    check_vec(
+        b.linear_velocity,
+        v3(0.0f32, 2.0f32, -5.0f32),
+        0.0001f32,
+        "throw linear impulse J/m"
+    );
+    check_s(
+        b.angular_velocity.x < -1.0f32,
+        "throw above center adds spin, got " + v2s(b.angular_velocity).as_str()
+    );
+    for(0..240) { _i => w.step(DT) };
+    let landed = w.body(bx);
+    check(landed.position().z < -6.0f32, "thrown box flew forward");
+    check(landed.position().y > 0.45f32, "thrown box lands on floor (no tunneling)");
+    check(w.body(ball).position().y > 0.45f32, "ball still on floor");
+    // Grab spring: drag the ball up to a target point.
+    let g = w.begin_grab(Ray::new(v3(0.0f32, 0.5f32, -3.0f32), Vec3::FORWARD), 50.0f32) else {
+        check(false, "begin_grab");
+        return((), @test_raycast_and_throw)
+    };
+    check(g.body == ball or { g.body == bx }, "grabbed a dynamic body");
+    let drag = Ray::new(v3(0.0f32, 2.0f32, -3.0f32), Vec3::FORWARD);
+    for(0..120) {
+        _i =>
+            w.drive_grab(g, drag, 10.0f32, DT);
+            w.step(DT);
+    };
+    let held = w.body(g.body);
+    let gp = held.position() + held.rotation().mul_vec3(g.local_point);
+    check(gp.distance(drag.at(g.distance)) < 0.25f32, "grab spring holds point at target");
+    w.release_grab(g, Vec3::FORWARD, 8.0f32);
+    check(w.body(g.body).linear_velocity.z < -6.0f32, "release throws forward");
+    println("ok: raycast_bodies, grab_and_throw, grab spring & release");
+}
+
+fn test_kinematic_pushes() / Console + Process {
+    let mut w = floor_world();
+    let pusher = w.add_body(RigidBody::kinematic(
+        Shape::Box(v3(0.2f32, 0.5f32, 1.0f32)),
+        v3(-2.0f32, 0.5f32, 0.0f32)
+    ).with_velocity(v3(2.0f32, 0.0f32, 0.0f32)));
+    let crate_ = w.add_body(RigidBody::dynamic(
+        Shape::Box(Vec3::splat(0.4f32)),
+        v3(0.0f32, 0.4f32, 0.0f32),
+        1.0f32
+    ));
+    for(0..90) { _i => w.step(DT) };
+    check_near(w.body(pusher).position().x, 1.0f32, 0.01f32, "kinematic moves by velocity");
+    check(w.body(crate_).position().x > 1.4f32, "kinematic pushes dynamic crate ahead");
+    check(
+        w.body(crate_).position().x - w.body(pusher).position().x > 0.55f32,
+        "crate not penetrated by kinematic"
+    );
+    println("ok: kinematic body pushes dynamic crate");
+}
+
+// =========================================================================
+// Character controller
+// =========================================================================
+
+fn run_char(
+    c: &mut CharacterController,
+    w: &mut PhysicsWorld,
+    input: CharacterInput,
+    frames: usize
+) {
+    for(0..frames) {
+        _i =>
+            c.update(input, DT, w);
+            w.step(DT);
+    };
+}
+
+fn test_character_walk() / Console + Process {
+    let mut w = floor_world();
+    let mut c = CharacterController::new(v3(0.0f32, 0.05f32, 0.0f32));
+    run_char(&mut c, &mut w, CharacterInput::idle(), 10);
+    check(c.grounded, "character lands & grounds on floor");
+    check_near(c.position.y, 0.0f32, 0.01f32, "character feet on floor");
+    let mut min_y = 10.0f32;
+    let mut max_y = -10.0f32;
+    for(0..120) {
+        _i =>
+            c.update(CharacterInput::walk(Vec3::X), DT, &mut w);
+            check(c.grounded, "stays grounded while walking");
+            if(c.position.y < min_y) { min_y = c.position.y; };
+            if(c.position.y > max_y) { max_y = c.position.y; };
+    };
+    check(max_y - min_y < 0.01f32, "walking on flat floor has no vertical jitter");
+    // 2 s at 4 m/s, minus the 0.1 s acceleration ramp.
+    check_s(
+        c.position.x > 7.5f32 and { c.position.x < 8.1f32 },
+        "walk distance ~8 m, got " + f2s(c.position.x).as_str()
+    );
+    check_near(c.horizontal_speed(), 4.0f32, 0.01f32, "walk speed");
+    run_char(&mut c, &mut w, CharacterInput::walk(Vec3::X).with_sprint(true), 30);
+    check_near(c.horizontal_speed(), 7.0f32, 0.01f32, "sprint speed");
+    run_char(&mut c, &mut w, CharacterInput::idle(), 30);
+    check(c.horizontal_speed() < 0.01f32, "stops when input released");
+    println("ok: character walks on floor (x " + f2s(c.position.x).as_str() + ")");
+}
+
+fn test_character_ramp_and_stairs() / Console + Process {
+    // 20° ramp from x=2 to x=6 up to a platform.
+    let mut w = floor_world();
+    let rise = 4.0f32 * tan(to_radians(20.0f32));
+    w.statics.add_quad(
+        v3(2.0f32, 0.0f32, -3.0f32), v3(2.0f32, 0.0f32, 3.0f32), v3(6.0f32, rise, 3.0f32),
+        v3(6.0f32, rise, -3.0f32)
+    );
+    let _p = w.statics.add_aabb(AABB::new(v3(6.0f32, 0.0f32, -3.0f32), v3(12.0f32, rise, 3.0f32)));
+    w.build_statics();
+    let mut c = CharacterController::new(v3(0.0f32, 0.0f32, 0.0f32));
+    let mut ungrounded: usize = 0;
+    for(0..150) {
+        _i =>
+            c.update(CharacterInput::walk(Vec3::X), DT, &mut w);
+            if(not(c.grounded)) { ungrounded = ungrounded + 1; };
+    };
+    check_s(
+        c.position.x > 8.0f32,
+        "walked up the ramp onto the platform, x " + f2s(c.position.x).as_str()
+    );
+    check_near(c.position.y, rise, 0.02f32, "standing on platform height");
+    check(ungrounded <= 2, "stays grounded on the ramp");
+    // Walk back down: ground snapping keeps contact.
+    let mut down_air: usize = 0;
+    for(0..150) {
+        _i =>
+            c.update(CharacterInput::walk(v3(-1.0f32, 0.0f32, 0.0f32)), DT, &mut w);
+            if(not(c.grounded)) { down_air = down_air + 1; };
+    };
+    check(
+        c.position.x < 1.0f32 and { abs_f32(c.position.y) < 0.02f32 },
+        "walked back down the ramp"
+    );
+    check(down_air <= 2, "ground snap keeps contact walking downhill");
+
+    // Staircase: 5 steps of 0.2 m, 0.4 m deep.
+    let mut s = floor_world();
+    for(0..5) {
+        i =>
+            let x0 = 2.0f32 + 0.4f32 * (i as f32);
+            let _st = s.statics.add_aabb(AABB::new(
+                v3(x0, 0.0f32, -2.0f32),
+                v3(10.0f32, 0.2f32 * ((i + 1) as f32), 2.0f32)
+            ));
+    };
+    s.build_statics();
+    let mut c2 = CharacterController::new(Vec3::ZERO);
+    let mut steps: usize = 0;
+    for(0..150) {
+        _i =>
+            c2.update(CharacterInput::walk(Vec3::X), DT, &mut s);
+            if(c2.stepped_up) { steps = steps + 1; };
+    };
+    check_s(c2.position.x > 5.0f32, "climbed the stairs, x " + f2s(c2.position.x).as_str());
+    check_near(c2.position.y, 1.0f32, 0.02f32, "on top stair");
+    check(steps >= 5, "auto step-up fired per stair");
+    check(c2.grounded, "grounded on top stair");
+    // A 0.5 m ledge is too tall to step.
+    let mut t = floor_world();
+    let _ledge = t.statics.add_aabb(AABB::new(
+        v3(2.0f32, 0.0f32, -2.0f32),
+        v3(4.0f32, 0.5f32, 2.0f32)
+    ));
+    t.build_statics();
+    let mut c3 = CharacterController::new(Vec3::ZERO);
+    run_char(&mut c3, &mut t, CharacterInput::walk(Vec3::X), 90);
+    check(
+        c3.position.x < 1.71f32 and { c3.position.y < 0.01f32 },
+        "0.5 m ledge blocks (taller than step_height)"
+    );
+    println("ok: character climbs 20° ramp (rise " + f2s(rise).as_str()
+        + "), walks down, climbs 5 stairs (top y " + f2s(c2.position.y).as_str() + ", "
+        + steps.to_string().as_str() + " step-ups)");
+}
+
+fn test_character_steep_slope() / Console + Process {
+    let mut w = floor_world();
+    // 60° slope rising along +x from x=0.
+    let top = 3.0f32 * tan(to_radians(60.0f32));
+    w.statics.add_quad(
+        v3(0.0f32, 0.0f32, -3.0f32), v3(0.0f32, 0.0f32, 3.0f32), v3(3.0f32, top, 3.0f32),
+        v3(3.0f32, top, -3.0f32)
+    );
+    w.build_statics();
+    let mut c = CharacterController::new(v3(
+        2.0f32,
+        2.0f32 * tan(to_radians(60.0f32)) + 0.3f32,
+        0.0f32
+    ));
+    let start = c.position;
+    let mut steep_seen = false;
+    for(0..120) {
+        _i =>
+            c.update(CharacterInput::idle(), DT, &mut w);
+            if(c.on_steep_slope) { steep_seen = true; };
+    };
+    check(steep_seen, "detected steep slope contact");
+    check_s(
+        c.position.y < start.y - 2.0f32,
+        "slid down the cliff, y " + f2s(c.position.y).as_str()
+    );
+    check(c.position.x < start.x - 1.0f32, "slid away from the slope top");
+    // Trying to walk up from the bottom fails.
+    let mut c2 = CharacterController::new(v3(-1.0f32, 0.0f32, 0.0f32));
+    run_char(&mut c2, &mut w, CharacterInput::walk(Vec3::X), 120);
+    check_s(c2.position.y < 0.5f32, "cannot walk up a 60° slope, y " + f2s(c2.position.y).as_str());
+    check(c2.position.x < 0.6f32, "blocked at slope foot");
+    println("ok: character slides down 60° cliff and cannot climb it");
+}
+
+fn test_character_wall_slide() / Console + Process {
+    let mut w = floor_world();
+    let _wall = w.statics.add_aabb(AABB::new(
+        v3(3.0f32, 0.0f32, -20.0f32),
+        v3(3.5f32, 3.0f32, 20.0f32)
+    ));
+    w.build_statics();
+    let mut c = CharacterController::new(Vec3::ZERO);
+    let dir = v3(1.0f32, 0.0f32, 1.0f32).normalize();
+    let mut wall_hits: usize = 0;
+    for(0..120) {
+        _i =>
+            c.update(CharacterInput::walk(dir), DT, &mut w);
+            if(c.hit_wall) { wall_hits = wall_hits + 1; };
+            check(c.position.x <= 3.0f32 - 0.3f32 + 0.005f32, "never penetrates wall");
+    };
+    check(wall_hits > 10, "wall contact reported");
+    check(c.position.x > 2.6f32, "pressed against wall");
+    check_s(c.position.z > 4.5f32, "slides along wall, z " + f2s(c.position.z).as_str());
+    check(c.grounded, "grounded while wall sliding");
+    println("ok: character slides along wall (x " + f2s(c.position.x).as_str() + ", z "
+        + f2s(c.position.z).as_str() + ")");
+}
+
+fn test_character_jump() / Console + Process {
+    let mut w = floor_world();
+    let mut c = CharacterController::new(Vec3::ZERO);
+    run_char(&mut c, &mut w, CharacterInput::idle(), 5);
+    c.update(CharacterInput::idle().with_jump(true), DT, &mut w);
+    check(c.jumped, "jump starts");
+    check(not(c.grounded), "airborne after jump");
+    let mut peak = 0.0f32;
+    let mut landed = false;
+    for(0..90) {
+        _i =>
+            c.update(CharacterInput::idle(), DT, &mut w);
+            if(c.position.y > peak) { peak = c.position.y; };
+            if(c.landed) { landed = true; };
+    };
+    // v^2 / 2g = 5.5^2 / 36 = 0.84 m.
+    check_s(peak > 0.75f32 and { peak < 0.9f32 }, "jump apex ~0.84 m, got " + f2s(peak).as_str());
+    check(landed, "landing reported");
+    check(c.grounded and { abs_f32(c.position.y) < 0.01f32 }, "back on the floor");
+    // Holding jump without re-pressing doesn't bunny-hop: buffered press only.
+    c.update(CharacterInput::idle().with_jump(true), DT, &mut w);
+    check(c.jumped, "second jump");
+
+    // Coyote time: run off a ledge then jump shortly after leaving it.
+    let mut l = PhysicsWorld::new();
+    let _hi = l.statics.add_aabb(AABB::new(
+        v3(-10.0f32, 0.0f32, -2.0f32),
+        v3(0.0f32, 3.0f32, 2.0f32)
+    ));
+    let _lo = l.statics.add_aabb(AABB::new(
+        v3(-10.0f32, -1.0f32, -10.0f32),
+        v3(20.0f32, 0.0f32, 10.0f32)
+    ));
+    l.build_statics();
+    let mut k = CharacterController::new(v3(-2.0f32, 3.0f32, 0.0f32));
+    run_char(&mut k, &mut l, CharacterInput::idle(), 3);
+    check(k.grounded, "grounded on ledge");
+    let mut air_frames: usize = 0;
+    let mut guard: usize = 0;
+    while({ air_frames < 3 and { guard < 200 } }) {
+        k.update(CharacterInput::walk(Vec3::X), DT, &mut l);
+        if(not(k.grounded)) { air_frames = air_frames + 1; };
+        guard = guard + 1;
+    };
+    check(air_frames == 3, "walked off the ledge");
+    k.update(CharacterInput::walk(Vec3::X).with_jump(true), DT, &mut l);
+    check(k.jumped, "coyote-time jump after leaving the ledge");
+    // Too late: jump long after leaving the ledge fails.
+    let mut k2 = CharacterController::new(v3(-2.0f32, 3.0f32, 0.0f32));
+    run_char(&mut k2, &mut l, CharacterInput::idle(), 3);
+    let mut air2: usize = 0;
+    let mut guard2: usize = 0;
+    while({ air2 < 15 and { guard2 < 200 } }) {
+        k2.update(CharacterInput::walk(Vec3::X), DT, &mut l);
+        if(not(k2.grounded)) { air2 = air2 + 1; };
+        guard2 = guard2 + 1;
+    };
+    k2.update(CharacterInput::walk(Vec3::X).with_jump(true), DT, &mut l);
+    check(not(k2.jumped), "no mid-air jump after coyote window");
+
+    // Jump buffering: press jump just before touching down, jump fires on landing.
+    let mut f = floor_world();
+    let mut b = CharacterController::new(v3(0.0f32, 1.5f32, 0.0f32));
+    let mut pressed = false;
+    let mut buffered_jump = false;
+    for(0..120) {
+        _i =>
+            let press = not(pressed) and { b.position.y < 0.25f32 } and { not(b.grounded) };
+            if(press) { pressed = true; };
+            b.update(CharacterInput::idle().with_jump(press), DT, &mut f);
+            if(b.jumped and { pressed }) { buffered_jump = true; };
+    };
+    check(pressed, "pressed jump while falling");
+    check(buffered_jump, "buffered jump fired on landing");
+    println("ok: jump apex " + f2s(peak).as_str() + " m, landing, coyote time, jump buffering");
+}
+
+fn test_character_crouch() / Console + Process {
+    let mut w = floor_world();
+    let _roof = w.statics.add_aabb(AABB::new(
+        v3(2.0f32, 1.4f32, -3.0f32),
+        v3(6.0f32, 2.5f32, 3.0f32)
+    ));
+    w.build_statics();
+    let mut c = CharacterController::new(Vec3::ZERO);
+    run_char(&mut c, &mut w, CharacterInput::walk(Vec3::X), 90);
+    check_s(
+        c.position.x < 1.75f32,
+        "standing character blocked by low roof, x " + f2s(c.position.x).as_str()
+    );
+    run_char(&mut c, &mut w, CharacterInput::walk(Vec3::X).with_crouch(true), 60);
+    check(c.crouching and { c.height < 1.2f32 }, "crouched");
+    check(c.position.x > 2.5f32, "crouch-walks under roof");
+    run_char(&mut c, &mut w, CharacterInput::idle(), 5);
+    check(c.crouching, "cannot stand up under the roof");
+    run_char(&mut c, &mut w, CharacterInput::walk(Vec3::X), 120);
+    check(c.position.x > 6.3f32, "exits roof crouched");
+    run_char(&mut c, &mut w, CharacterInput::idle(), 5);
+    check(not(c.crouching) and { abs_f32(c.height - 1.8f32) < 0.001f32 }, "stands up in the open");
+    println("ok: crouch under low roof, head-room check before standing");
+}
+
+fn test_character_push_box() / Console + Process {
+    let mut w = floor_world();
+    let bx = w.add_body(RigidBody::dynamic(
+        Shape::Box(Vec3::splat(0.4f32)),
+        v3(2.0f32, 0.4f32, 0.0f32),
+        10.0f32
+    ));
+    let heavy = w.add_body(RigidBody::fixed(
+        Shape::Box(v3(0.5f32, 1.0f32, 0.5f32)),
+        v3(-3.0f32, 1.0f32, 0.0f32)
+    ));
+    let mut c = CharacterController::new(Vec3::ZERO);
+    let mut pushes: usize = 0;
+    for(0..120) {
+        _i =>
+            c.update(CharacterInput::walk(Vec3::X), DT, &mut w);
+            w.step(DT);
+            if(c.pushed_body) { pushes = pushes + 1; };
+    };
+    let b = w.body(bx);
+    check(pushes > 20, "character pushes the crate repeatedly");
+    check_s(b.position().x > 4.0f32, "crate pushed forward, x " + f2s(b.position().x).as_str());
+    check(c.position.x > 3.0f32, "character advances while pushing");
+    check(b.position().x - c.position.x > 0.6f32, "character does not sink into crate");
+    check_near(b.position().y, 0.4f32, 0.03f32, "crate stays on the floor");
+    // Static bodies block like walls.
+    run_char(&mut c, &mut w, CharacterInput::walk(v3(-1.0f32, 0.0f32, 0.0f32)), 240);
+    check(
+        c.position.x > -2.5f32 - 0.31f32 and { c.position.x < -2.0f32 },
+        "static body blocks character"
+    );
+    check_near(w.body(heavy).position().x, -3.0f32, 0.0001f32, "static body never moves");
+    println("ok: character pushes dynamic crate to x " + f2s(b.position().x).as_str());
+}
+
+// =========================================================================
+// Camera rig
+// =========================================================================
+
+fn test_camera_spring_arm() / Console + Process {
+    let mut walled = WorldBvh::new();
+    let _wall = walled.add_aabb(AABB::new(v3(-5.0f32, 0.0f32, 2.0f32), v3(5.0f32, 5.0f32, 2.3f32)));
+    walled.build();
+    let open = WorldBvh::new();
+    let feet = Vec3::ZERO;
+    let head = v3(0.0f32, 1.6f32, 0.0f32);
+
+    let mut rig = CameraRig::new();
+    let free = rig.update(feet, DT, &open);
+    check_vec(free.eye, v3(0.0f32, 1.6f32, 4.0f32), 0.001f32, "unobstructed eye 4 m behind");
+    check(not(free.is_first_person), "starts third person");
+    check(free.frustum.intersects_sphere(Sphere::new(head, 0.3f32)), "avatar head inside frustum");
+    check(
+        not(free.frustum.intersects_sphere(Sphere::new(v3(0.0f32, 1.6f32, 10.0f32), 0.3f32))),
+        "behind camera culled"
+    );
+
+    let blocked = rig.update(feet, DT, &walled);
+    check(rig.obstructed, "wall obstruction detected");
+    check_s(
+        blocked.eye.z < 2.0f32 - 0.19f32,
+        "arm pulls in front of wall immediately, z " + f2s(blocked.eye.z).as_str()
+    );
+    check(blocked.eye.z > 1.0f32, "arm keeps as much length as allowed");
+    let gap = blocked.eye - head;
+    check(
+        walled.raycast(Ray::new(head, gap), gap.length()).is_none(),
+        "clear line of sight pivot -> eye"
+    );
+    // Relax back out smoothly once the wall is gone.
+    let r1 = rig.update(feet, DT, &open);
+    check(r1.arm_length > blocked.arm_length + 0.01f32, "arm starts relaxing");
+    check(r1.arm_length < 2.5f32, "relaxing is smooth, not a snap");
+    for(0..180) {
+        _i =>
+            let _p = rig.update(feet, DT, &open);
+    };
+    check_near(rig.arm_length, 4.0f32, 0.01f32, "arm fully relaxed");
+
+    // Orbit: yaw right 90° looks down -X... mouse right turns right (yaw decreases).
+    rig.apply_mouse(628.3185f32, 0.0f32);
+    let turned = rig.update(feet, DT, &open);
+    check_vec(turned.forward, Vec3::X, 0.01f32, "mouse right turns view to +X");
+    check_vec(turned.eye, v3(-4.0f32, 1.6f32, 0.0f32), 0.02f32, "eye orbits behind");
+    rig.apply_mouse(0.0f32, -100000.0f32);
+    let up = rig.update(feet, DT, &open);
+    check_near(rig.pitch, rig.pitch_max, 0.0001f32, "pitch clamped at max");
+    check(up.forward.y > 0.99f32, "looking up");
+    rig.apply_mouse(0.0f32, 100000.0f32);
+    let _down = rig.update(feet, DT, &open);
+    check_near(rig.pitch, rig.pitch_min, 0.0001f32, "pitch clamped at min");
+
+    // Smoothing: with look smoothing the view lags the target then converges.
+    let mut smooth = CameraRig::new();
+    smooth.look_smoothing = 10.0f32;
+    smooth.apply_mouse(-200.0f32, 0.0f32);
+    let _s0 = smooth.update(feet, DT, &open);
+    check(smooth.yaw > 0.0f32 and { smooth.yaw < smooth.target_yaw * 0.5f32 }, "smoothed yaw lags");
+    for(0..120) {
+        _i =>
+            let _s = smooth.update(feet, DT, &open);
+    };
+    check_near(smooth.yaw, smooth.target_yaw, 0.001f32, "smoothed yaw converges");
+
+    // Scroll zoom into seamless first person and back out.
+    let mut fp = CameraRig::new();
+    for(0..10) { _i => fp.apply_scroll(1.0f32) };
+    check_near(fp.target_distance, 0.0f32, 0.0001f32, "zoom target snaps to first person");
+    let mut saw_mid = false;
+    let mut pose = fp.update(feet, DT, &open);
+    for(0..90) {
+        _i =>
+            pose = fp.update(feet, DT, &open);
+            if(fp.distance > 0.5f32 and { fp.distance < 3.5f32 }) { saw_mid = true; };
+    };
+    check(saw_mid, "zoom glides through intermediate distances");
+    check(pose.is_first_person and { fp.distance <= 0.15f32 }, "first person below 0.15 m");
+    check_vec(pose.eye, head, 0.0001f32, "first-person eye at head");
+    let ahead = head + pose.forward.scale(5.0f32);
+    let vs = pose.view.transform_point(ahead);
+    check_near(vs.z, -5.0f32, 0.001f32, "view space looks down -Z");
+    let clip = pose.view_proj.mul_vec4(Vec4::new(ahead.x, ahead.y, ahead.z, 1.0f32));
+    check(
+        clip.w > 0.0f32 and { abs_f32(clip.x / clip.w) < 0.001f32 } and { clip.z / clip.w > 0.0f32 }
+            and { clip.z / clip.w < 1.0f32 },
+        "view_proj maps point ahead to screen center"
+    );
+    check(
+        pose.frustum.intersects_sphere(Sphere::new(ahead, 0.1f32)),
+        "first-person frustum contains point ahead"
+    );
+    fp.apply_scroll(-2.0f32);
+    for(0..90) {
+        _i =>
+            let _p = fp.update(feet, DT, &open);
+    };
+    check(not(fp.is_first_person) and { fp.distance > 1.0f32 }, "zoom back out to third person");
+
+    // First person camera ignores the wall (no arm).
+    let mut fpw = CameraRig::new();
+    fpw.target_distance = 0.0f32;
+    fpw.distance = 0.0f32;
+    let fpp = fpw.update(feet, DT, &walled);
+    check_vec(fpp.eye, head, 0.0001f32, "first person unaffected by wall");
+    let (s, c) = sin_cos(0.0f32);
+    check(s == 0.0f32 and { c == 1.0f32 }, "trig sanity");
+    println("ok: spring-arm camera pulls in at wall (z " + f2s(blocked.eye.z).as_str()
+        + "), relaxes, orbits, clamps pitch, zooms into first person");
+}
+
+fn main() {
+    run_host() {
+        test_bvh();
+        test_geometry_helpers();
+        test_sphere_bounce();
+        test_box_stack();
+        test_dropped_stack_sleeps();
+        test_box_sphere_spin();
+        test_triangle_world_resting();
+        test_raycast_and_throw();
+        test_kinematic_pushes();
+        test_character_walk();
+        test_character_ramp_and_stairs();
+        test_character_steep_slope();
+        test_character_wall_slide();
+        test_character_jump();
+        test_character_crouch();
+        test_character_push_box();
+        test_camera_spring_arm();
+        println("nexus_physics: all tests passed");
+    }
+}

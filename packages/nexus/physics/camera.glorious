@@ -1,0 +1,221 @@
+// Flatscreen 3rd-person orbit <-> 1st-person spring-arm camera rig: mouse yaw/pitch look with
+// pitch clamping & optional smoothing, scroll zoom that glides into a seamless first-person view,
+// and a spring arm that probes the static `WorldBvh` (snaps in instantly on obstruction, relaxes
+// back out smoothly). Produces a VR-ready `CameraPose` (eye, rotation, view/proj, frustum).
+
+use covey_math::{max_f32, min_f32, clamp_f32, to_radians, Vec3, Quat, Mat4, Ray, Frustum};
+use super::bvh::{WorldBvh};
+
+pub struct CameraPose {
+    pub eye: Vec3,
+    pub rotation: Quat,
+    pub view: Mat4,
+    pub proj: Mat4,
+    pub view_proj: Mat4,
+    pub frustum: Frustum,
+    pub is_first_person: Bool,
+    pub forward: Vec3,
+    pub arm_length: f32
+}
+impl Use<[0, *]> for CameraPose {}
+
+pub struct CameraRig {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub target_yaw: f32,
+    pub target_pitch: f32,
+    pub distance: f32,
+    pub target_distance: f32,
+    pub max_distance: f32,
+    pub arm_length: f32,
+    pub pivot_height: f32,
+    pub shoulder_offset: f32,
+    pub mouse_sensitivity: f32,
+    pub invert_y: Bool,
+    pub pitch_min: f32,
+    pub pitch_max: f32,
+    pub look_smoothing: f32,
+    pub zoom_step: f32,
+    pub zoom_smoothing: f32,
+    pub relax_speed: f32,
+    pub probe_radius: f32,
+    pub first_person_threshold: f32,
+    pub fov_y: f32,
+    pub aspect: f32,
+    pub z_near: f32,
+    pub z_far: f32,
+    pub is_first_person: Bool,
+    pub obstructed: Bool
+}
+
+impl CameraRig {
+    // Third-person rig orbiting 4 m behind a pivot 1.6 m above the avatar's feet.
+    pub fn new() -> CameraRig {
+        CameraRig {
+            yaw: 0.0f32,
+            pitch: 0.0f32,
+            target_yaw: 0.0f32,
+            target_pitch: 0.0f32,
+            distance: 4.0f32,
+            target_distance: 4.0f32,
+            max_distance: 10.0f32,
+            arm_length: 4.0f32,
+            pivot_height: 1.6f32,
+            shoulder_offset: 0.0f32,
+            mouse_sensitivity: 0.0025f32,
+            invert_y: false,
+            pitch_min: to_radians(-85.0f32),
+            pitch_max: to_radians(85.0f32),
+            look_smoothing: 0.0f32,
+            zoom_step: 0.75f32,
+            zoom_smoothing: 12.0f32,
+            relax_speed: 4.0f32,
+            probe_radius: 0.2f32,
+            first_person_threshold: 0.15f32,
+            fov_y: to_radians(70.0f32),
+            aspect: 16.0f32 / 9.0f32,
+            z_near: 0.05f32,
+            z_far: 500.0f32,
+            is_first_person: false,
+            obstructed: false
+        }
+    }
+
+    pub fn set_viewport(self: &mut Self, width: f32, height: f32) {
+        if(width > 0.0f32 and { height > 0.0f32 }) { self.aspect = width / height; };
+    }
+
+    // Mouse delta in pixels (`dx` right, `dy` down): right turns right, down looks down.
+    pub fn apply_mouse(self: &mut Self, dx: f32, dy: f32) {
+        let sy = if(self.invert_y) { -1.0f32 } else { 1.0f32 };
+        self.target_yaw = self.target_yaw - dx * self.mouse_sensitivity;
+        self.target_pitch = clamp_f32(
+            self.target_pitch - dy * self.mouse_sensitivity * sy,
+            self.pitch_min,
+            self.pitch_max
+        );
+    }
+
+    // Scroll `steps` (> 0 zooms in). Zooming below the threshold snaps into first person; zooming
+    // out of first person returns to a short third-person arm.
+    pub fn apply_scroll(self: &mut Self, steps: f32) {
+        let fp = self.first_person_threshold;
+        if(self.target_distance <= fp and { steps < 0.0f32 }) {
+            self.target_distance = fp + self.zoom_step * (0.0f32 - steps);
+        } else {
+            self.target_distance = self.target_distance - steps * self.zoom_step;
+        };
+        self.target_distance = clamp_f32(self.target_distance, 0.0f32, self.max_distance);
+        if(self.target_distance <= fp) { self.target_distance = 0.0f32; };
+    }
+
+    pub fn rotation(self: &Self) -> Quat { Quat::from_euler_yxz(self.yaw, self.pitch, 0.0f32) }
+    pub fn forward(self: &Self) -> Vec3 { self.rotation().mul_vec3(Vec3::FORWARD) }
+
+    // Horizontal (yaw-only) forward/right for camera-relative character movement.
+    pub fn flat_forward(self: &Self) -> Vec3 {
+        Quat::from_rotation_y(self.yaw).mul_vec3(Vec3::FORWARD)
+    }
+    pub fn flat_right(self: &Self) -> Vec3 { Quat::from_rotation_y(self.yaw).mul_vec3(Vec3::RIGHT) }
+
+    // Camera-relative world move direction from WASD-style axes (`x` strafe right, `y` forward).
+    pub fn move_direction(self: &Self, strafe: f32, forward: f32) -> Vec3 {
+        (self.flat_right().scale(strafe) + self.flat_forward().scale(forward)).clamp_length(1.0f32)
+    }
+
+    // Longest unobstructed arm length from `pivot` along `back` (approximate sphere sweep with a
+    // centre ray plus four rim rays of `probe_radius`).
+    pub fn probe_arm(
+        self: &Self,
+        pivot: Vec3,
+        back: Vec3,
+        right: Vec3,
+        up: Vec3,
+        want: f32,
+        world: &WorldBvh
+    ) -> f32 {
+        let pr = self.probe_radius;
+        let offsets = [
+            Vec3::ZERO,
+            right.scale(pr),
+            right.scale(0.0f32 - pr),
+            up.scale(pr),
+            up.scale(0.0f32 - pr)
+        ];
+        let mut allowed = want;
+        for(0..5) {
+            k =>
+                let ray = Ray::new(pivot + offsets[k].scale(0.7f32), back);
+                if(world.raycast(ray, want + pr)) { h => allowed = min_f32(allowed, h.t - pr) };
+        };
+        max_f32(allowed, 0.0f32)
+    }
+
+    // Advance smoothing & the spring arm, returning the pose for an avatar standing at `feet`.
+    pub fn update(self: &mut Self, feet: Vec3, dt: f32, world: &WorldBvh) -> CameraPose {
+        let step = max_f32(dt, 0.0f32);
+        if(self.look_smoothing <= 0.0f32) {
+            self.yaw = self.target_yaw;
+            self.pitch = self.target_pitch;
+        } else {
+            let a = clamp_f32(self.look_smoothing * step, 0.0f32, 1.0f32);
+            self.yaw = self.yaw + (self.target_yaw - self.yaw) * a;
+            self.pitch = self.pitch + (self.target_pitch - self.pitch) * a;
+        };
+        self.pitch = clamp_f32(self.pitch, self.pitch_min, self.pitch_max);
+
+        let za = clamp_f32(self.zoom_smoothing * step, 0.0f32, 1.0f32);
+        self.distance = self.distance + (self.target_distance - self.distance) * za;
+        let gap = self.target_distance - self.distance;
+        if(gap < 0.002f32 and { gap > -0.002f32 }) { self.distance = self.target_distance; };
+        self.is_first_person = self.distance <= self.first_person_threshold;
+
+        let rot = self.rotation();
+        let fwd = rot.mul_vec3(Vec3::FORWARD);
+        let right = rot.mul_vec3(Vec3::RIGHT);
+        let up = rot.mul_vec3(Vec3::UP);
+        let head = feet + Vec3::UP.scale(self.pivot_height);
+        let mut eye = head;
+        if(self.is_first_person) {
+            self.arm_length = 0.0f32;
+            self.obstructed = false;
+        } else {
+            // Shoulder offset blends out as the arm shortens toward first person.
+            let blend = clamp_f32(self.distance / 1.5f32, 0.0f32, 1.0f32);
+            let mut pivot = head;
+            if(self.shoulder_offset != 0.0f32) {
+                let side = right.scale(self.shoulder_offset * blend);
+                let side_len = self.shoulder_offset * blend;
+                let dir = if(side_len >= 0.0f32) { right } else { -right };
+                let len = if(side_len >= 0.0f32) { side_len } else { 0.0f32 - side_len };
+                let ok = self.probe_arm(head, dir, fwd, up, len, world);
+                pivot = head + side.normalize_or(Vec3::ZERO).scale(ok);
+            };
+            let back = -fwd;
+            let allowed = self.probe_arm(pivot, back, right, up, self.distance, world);
+            self.obstructed = allowed < self.distance - 0.001f32;
+            if(allowed < self.arm_length) {
+                self.arm_length = allowed;
+            } else {
+                let ra = clamp_f32(self.relax_speed * step, 0.0f32, 1.0f32);
+                self.arm_length = self.arm_length + (allowed - self.arm_length) * ra;
+            };
+            self.arm_length = min_f32(self.arm_length, self.distance);
+            eye = pivot + back.scale(self.arm_length);
+        };
+        let view = Mat4::from_trs(eye, rot, Vec3::ONE).inverse_rigid();
+        let proj = Mat4::perspective_rh_zo(self.fov_y, self.aspect, self.z_near, self.z_far);
+        let view_proj = proj * view;
+        CameraPose {
+            eye: eye,
+            rotation: rot,
+            view: view,
+            proj: proj,
+            view_proj: view_proj,
+            frustum: Frustum::from_view_proj_zo(view_proj),
+            is_first_person: self.is_first_person,
+            forward: fwd,
+            arm_length: self.arm_length
+        }
+    }
+}
