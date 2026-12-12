@@ -209,6 +209,37 @@ fn alias_source(p: &Program, c: Clause, from: usize, target: usize) -> usize {
     }; };
     found
 }
+fn may_hold_memo(p: &Program, memo: &mut Vec<u8>, l: usize) -> Bool {
+    let st = memo[l];
+    if(st == 2u8) { return(true, @may_hold_memo) }
+    else if(st != 0u8) { return(false, @may_hold_memo) };
+    memo[l] = 1u8;
+    let hit = match(p.lays[l]) {
+        Lay::Callable => true,
+        Lay::Addr => true,
+        Lay::Pointer => true,
+        Lay::Boxed(_) => true,
+        Lay::Held => true,
+        Lay::Fields(_, fs) =>
+            any_of(fs.len) { k => may_hold_memo(p, memo, p.lay_fields[fs.start + k].1) },
+        Lay::Tagged(cs) =>
+            any_of(cs.len) {
+                k =>
+                    let fs = p.lay_ctors[cs.start + k].1;
+                    any_of(fs.len) { i => may_hold_memo(p, memo, p.lay_fields[fs.start + i].1) }
+            },
+        _ => false
+    };
+    memo[l] = if(hit) { 2u8 } else { 3u8 };
+    hit
+}
+pub fn make_may_hold(p: &Program) -> Vec<Bool> {
+    let n = p.lays.len();
+    let mut memo = Vec::filled(n, 0u8);
+    let mut out = Vec::with_capacity(n);
+    for(0..n) { l => Vec::push(&mut out, may_hold_memo(p, &mut memo, l)) };
+    out
+}
 fn may_hold(p: &Program, l: usize) -> Bool {
     match(p.lays[l]) {
         Lay::Callable => true,
@@ -1142,6 +1173,19 @@ pub fn escaping_params_with(
     cyclic: &Vec<Bool>,
     reach: &Vec<Bool>
 ) -> Escapes {
+    let mh = make_may_hold(p);
+    let has_drop = make_has_drop(p);
+    escaping_params_with_pre(p, callers, cyclic, reach, &has_drop, &mh)
+}
+
+pub fn escaping_params_with_pre(
+    p: &Program,
+    callers: &Vec<Vec<usize>>,
+    cyclic: &Vec<Bool>,
+    reach: &Vec<Bool>,
+    has_drop: &Vec<Bool>,
+    mh: &Vec<Bool>
+) -> Escapes {
     let nf = p.fns.len();
     let mut e = Escapes {
         always: bm2_new(nf),
@@ -1151,8 +1195,6 @@ pub fn escaping_params_with(
         has_back_if: bm2_new(nf),
         back_if: HashMap::new()
     };
-    let mh = map_n(p.lays.len()) { l => may_hold(p, l) };
-    let has_drop = make_has_drop(p);
     let mut c_start: Vec<usize> = Vec::filled(p.clauses.len(), 0);
     let mut c_alias: Vec<Vec<(usize, usize)>> = map_n(p.clauses.len()) { _ => Vec::new() };
     for(0..nf) { fi => if(get_bool(reach, fi)) { if(sig_of(p, fi)) {
@@ -1173,7 +1215,7 @@ pub fn escaping_params_with(
             if(sig_of(p, fi)) {
                 s =>
                     let (np, nc, cs) = (s.params.len, s.caps.len, p.fns[fi]);
-                    let ret_holds = mh_of(p, &mh, s.ret.lay) and { not(s.ret_plain) };
+                    let ret_holds = mh_of(p, mh, s.ret.lay) and { not(s.ret_plain) };
                     for(0..cs.len) {
                         ci =>
                             let cid = p.nums[cs.start + ci];
@@ -1182,8 +1224,8 @@ pub fn escaping_params_with(
                                 &e,
                                 p,
                                 cyclic,
-                                &has_drop,
-                                &mh,
+                                has_drop,
+                                mh,
                                 fi,
                                 c.lays,
                                 c.plain,
@@ -2020,12 +2062,32 @@ fn is_callable(p: &Program, l: usize) -> Bool {
     }
 }
 
-fn uses_by_var(occ: &Vec<(usize, UseOf)>) -> Vec<Vec<UseOf>> {
+struct VarUseSummary { cnt: usize, first: UseOf, all_callee: Bool, last_callee: usize }
+impl Use<[0, *]> for VarUseSummary {}
+
+fn uses_by_var(occ: &Vec<(usize, UseOf)>) -> Vec<VarUseSummary> {
     if(occ.len() == 0) { Vec::new() } else {
         let mut mx = 0;
         for(0..occ.len()) { k => if(occ[k].0 > mx) { mx = occ[k].0 }; };
-        let mut m: Vec<Vec<UseOf>> = map_n(mx + 1) { _ => Vec::new() };
-        for(0..occ.len()) { k => Vec::push(&mut m[occ[k].0], occ[k].1) };
+        let empty_u = VarUseSummary {
+            cnt: 0,
+            first: UseOf::Other,
+            all_callee: true,
+            last_callee: 0
+        };
+        let mut m = Vec::filled(mx + 1, empty_u);
+        for(0..occ.len()) {
+            k =>
+                let (v, u) = occ[k];
+                let mut s = m[v];
+                if(s.cnt == 0) { s.first = u };
+                s.cnt = s.cnt + 1;
+                match(u) {
+                    UseOf::Callee(ck) => if(ck > s.last_callee) { s.last_callee = ck };,
+                    _ => s.all_callee = false
+                };
+                m[v] = s
+        };
         m
     }
 }
@@ -2036,7 +2098,7 @@ fn owned_in(
     c: Clause,
     np: usize,
     nc: usize,
-    uses: &Vec<Vec<UseOf>>,
+    uses: &Vec<VarUseSummary>,
     made: &Vec<Bool>,
     not_owned: (usize, usize),
     v: usize,
@@ -2051,7 +2113,7 @@ fn owned_in(
     else {
         let src = alias_source(p, c, np + nc, v);
         if(src != NO) {
-            not(is_not_owned(not_owned, src)) and { src >= uses.len() or { uses[src].len() == 0 } }
+            not(is_not_owned(not_owned, src)) and { src >= uses.len() or { uses[src].cnt == 0 } }
         }
         else { get_bool(made, v) }
     }
@@ -2096,8 +2158,8 @@ struct ClauseUses {
     np: usize,
     nc: usize,
     clause: Clause,
-    occ: Vec<(usize, UseOf)>,
-    uses: Vec<Vec<UseOf>>,
+    caps: Vec<(usize, usize, usize)>,
+    uses: Vec<VarUseSummary>,
     made: Vec<Bool>,
     sites: Vec<(usize, usize, Span)>,
     closures: Vec<usize>,
@@ -2127,8 +2189,8 @@ fn owned_in_cu(
 }
 fn used_once(once: &BitMap2, cu: &ClauseUses, v: usize) -> Bool {
     v >= cu.uses.len() or {
-        let us = &cu.uses[v];
-        us.len() == 0 or { us.len() == 1 and { match(us[0]) {
+        let us = cu.uses[v];
+        us.cnt == 0 or { us.cnt == 1 and { match(us.first) {
             UseOf::Callee(_) => true,
             UseOf::Passed(_, f, i) =>
                 let g = vec_get_no(&cu.closures, f);
@@ -2218,6 +2280,16 @@ fn release_scan_range(
                             uses_by_var(&occ),
                             not_owned_of(labels, fi, resumptions_of(eff, fi, np))
                         );
+                        let mut caps_occ: Vec<(usize, usize, usize)> = Vec::new();
+                        for(0..occ.len()) {
+                            oi =>
+                                let (v, u) = occ[oi];
+                                match(u) {
+                                    UseOf::Captured(fn_, j) =>
+                                        Vec::push(&mut caps_occ, (v, fn_, j)),
+                                    _ => ()
+                                }
+                        };
                         Vec::push(
                             &mut ch.cls,
                             ClauseUses {
@@ -2225,7 +2297,7 @@ fn release_scan_range(
                                 np: np,
                                 nc: nc,
                                 clause: c,
-                                occ: occ,
+                                caps: caps_occ,
                                 uses: uses,
                                 made: made,
                                 sites: sites,
@@ -2300,11 +2372,24 @@ pub fn release_of(
     reach: &Vec<Bool>,
     cyclic: &Vec<Bool>
 ) -> (Release, Vec<Vec<Bool>>) {
-    let nf = p.fns.len();
-    let mh = map_n(p.lays.len()) { l => may_hold(p, l) };
+    let mh = make_may_hold(p);
     let has_drop = make_has_drop(p);
+    release_of_pre(p, esc, eff, labels, reach, cyclic, &has_drop, &mh)
+}
+
+pub fn release_of_pre(
+    p: &Program,
+    esc: &Escapes,
+    eff: &Effects,
+    labels: &Vec<Bool>,
+    reach: &Vec<Bool>,
+    cyclic: &Vec<Bool>,
+    has_drop: &Vec<Bool>,
+    mh: &Vec<Bool>
+) -> (Release, Vec<Vec<Bool>>) {
+    let nf = p.fns.len();
     let par = nf >= 128 and { os_available_parallelism() > 1i64 };
-    let mut ch = release_scan_range(0, nf, par, p, esc, eff, labels, reach, cyclic, &has_drop, &mh);
+    let mut ch = release_scan_range(0, nf, par, p, esc, eff, labels, reach, cyclic, has_drop, mh);
     let (mut outlives, mut by_fn) = (
         map_n(p.clauses.len()) { _ => Vec::new() },
         map_n(nf) { _ => Vec::new() }
@@ -2382,6 +2467,8 @@ pub fn release_of(
                 if(get_bool(&tagged, fi) and { not(get_bool(&not_given, fi)) }
                     and { not(get_bool(cyclic, fi)) }) { given[fi] = true };
         };
+        let mut cap_clauses: Vec<usize> = Vec::new();
+        for(0..cls.len()) { ci => if(cls[ci].caps.len() > 0) { Vec::push(&mut cap_clauses, ci) }; };
         let (mut owned, mut owned_list, mut growing) = (bm2_new(nf), Vec::new(), true);
         while({ growing }) {
             let (mut made_fns, mut made_list, mut bad) = (
@@ -2389,26 +2476,22 @@ pub fn release_of(
                 Vec::new(),
                 bm2_new(nf)
             );
-            for(0..cls.len()) { ci =>
-                let cu = &cls[ci];
-                for(0..cu.occ.len()) {
+            for(0..cap_clauses.len()) { cci =>
+                let cu = &cls[cap_clauses[cci]];
+                for(0..cu.caps.len()) {
                     k =>
-                        let (v, u) = cu.occ[k];
-                        match(u) {
-                            UseOf::Captured(fn_, j) =>
-                                if(not(get_bool(&made_fns, fn_))) {
-                                    mark_bool(&mut made_fns, fn_);
-                                    Vec::push(&mut made_list, fn_)
-                                };
-                                let cnt = if(v < cu.uses.len()) { cu.uses[v].len() } else { 0 };
-                                if(
-                                    not(cnt == 1
-                                        and {
-                                            owned_in_cu(p, cu, v, get_bool(&given, cu.fi), &owned)
-                                        })
-                                ) { bm2_put(&mut bad, fn_, j) };,
-                            _ => ()
-                        }
+                        let (v, fn_, j) = cu.caps[k];
+                        if(not(get_bool(&made_fns, fn_))) {
+                            mark_bool(&mut made_fns, fn_);
+                            Vec::push(&mut made_list, fn_)
+                        };
+                        let cnt = if(v < cu.uses.len()) { cu.uses[v].cnt } else { 0 };
+                        if(
+                            not(cnt == 1
+                                and {
+                                    owned_in_cu(p, cu, v, get_bool(&given, cu.fi), &owned)
+                                })
+                        ) { bm2_put(&mut bad, fn_, j) };
                 } };
             let (mut next, mut nlist) = (bm2_new(nf), Vec::new());
             for(0..made_list.len()) { k =>
@@ -2492,20 +2575,12 @@ pub fn consume_plan(
                     fi
                 )) { String::from("true") } else { String::new() };
                 if(not(cond.is_empty())) {
-                    if(v >= by_var.len() or { by_var[v].len() == 0 }) {
+                    if(v >= by_var.len() or { by_var[v].cnt == 0 }) {
                         if(v < base) { Vec::push(&mut unused, (v, cond)) };
                     }
                     else {
-                        let us = &by_var[v];
-                        let (mut all_c, mut last) = (true, 0);
-                        for(0..us.len()) {
-                            q =>
-                                match(us[q]) {
-                                    UseOf::Callee(ck) => if(ck > last) { last = ck };,
-                                    _ => all_c = false
-                                }
-                        };
-                        if(all_c) { HashMap::insert(&mut plan, last, cond); () };
+                        let us = by_var[v];
+                        if(us.all_callee) { HashMap::insert(&mut plan, us.last_callee, cond); () };
                     }
                 };
         };
