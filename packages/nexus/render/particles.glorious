@@ -1,0 +1,473 @@
+// Fixed-capacity, zero-per-frame-allocation GPU-ready particle system (`nexus_render::particles`).
+// Supports ambient fireflies/dust motes, toolgun sparks, spawn bursts, and thruster trails,
+// emitting compact camera-facing billboard buffers ready for WebGPU/WGSL, WebGL2/GLSL, and
+// the CPU `SoftwareRenderer`.
+
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Color, clamp_f32, lerp_f32, sin, cos, TAU};
+
+// Maximum ring-buffer particle capacity (preallocated once; zero per-frame heap growth).
+pub const MAX_PARTICLES: usize = 512usize;
+// Compact billboard vertex: pos f32x3 @0, uv f32x2 @12, color f32x4 @20 (36 bytes).
+pub const PARTICLE_VERTEX_STRIDE: usize = 36usize;
+
+pub enum ParticleKind {
+    Firefly,
+    Spark,
+    SpawnBurst,
+    Thruster,
+    Dust
+}
+impl Use<[0, *]> for ParticleKind {}
+
+impl Eq for ParticleKind {
+    fn ==(a: ParticleKind, b: ParticleKind) -> Bool {
+        match((a, b)) {
+            (ParticleKind::Firefly, ParticleKind::Firefly) => true,
+            (ParticleKind::Spark, ParticleKind::Spark) => true,
+            (ParticleKind::SpawnBurst, ParticleKind::SpawnBurst) => true,
+            (ParticleKind::Thruster, ParticleKind::Thruster) => true,
+            (ParticleKind::Dust, ParticleKind::Dust) => true,
+            _ => false
+        }
+    }
+}
+
+pub struct Particle {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub color: Color,
+    pub size: f32,
+    pub end_size: f32,
+    pub age: f32,
+    pub lifetime: f32,
+    pub gravity: f32,
+    pub drag: f32,
+    pub emissive: f32,
+    pub kind: ParticleKind,
+    pub alive: Bool
+}
+impl Use<[0, *]> for Particle {}
+
+impl Particle {
+    pub fn dead() -> Particle {
+        Particle {
+            pos: Vec3::ZERO,
+            vel: Vec3::ZERO,
+            color: Color::TRANSPARENT,
+            size: 0.0f32,
+            end_size: 0.0f32,
+            age: 0.0f32,
+            lifetime: 1.0f32,
+            gravity: 0.0f32,
+            drag: 0.0f32,
+            emissive: 1.0f32,
+            kind: ParticleKind::Dust,
+            alive: false
+        }
+    }
+
+    // Normalized lifetime progress in `[0, 1]`.
+    #[inline(always)]
+    pub fn progress(self: Self) -> f32 {
+        if(self.lifetime <= 0.0001f32) { 1.0f32 } else {
+            clamp_f32(self.age / self.lifetime, 0.0f32, 1.0f32)
+        }
+    }
+
+    // Smooth fade-in / fade-out envelope for the current particle age.
+    #[inline(always)]
+    pub fn alpha_envelope(self: Self) -> f32 {
+        let t = self.progress();
+        let fade_in = clamp_f32(t * 6.0f32, 0.0f32, 1.0f32);
+        let fade_out = clamp_f32((1.0f32 - t) * 2.2f32, 0.0f32, 1.0f32);
+        fade_in * fade_out
+    }
+
+    #[inline(always)]
+    pub fn current_size(self: Self) -> f32 { lerp_f32(self.size, self.end_size, self.progress()) }
+}
+
+// Compact billboard quad representation for CPU inspection or software rasterization.
+pub struct ParticleBillboard {
+    pub center: Vec3,
+    pub size: f32,
+    pub color: Color,
+    pub emissive: f32
+}
+impl Use<[0, *]> for ParticleBillboard {}
+
+// Packed GPU-ready vertex + index buffer for all active billboards in a frame.
+pub struct ParticleDrawBuffer {
+    pub vertices: Vec<u8>,
+    pub indices: Vec<u8>,
+    pub vertex_count: u32,
+    pub index_count: u32,
+    pub particle_count: u32
+}
+
+// Fixed-capacity ring-buffer particle pool. Once constructed, `emit*`, `step`, and `clear`
+// perform zero heap allocations.
+pub struct ParticlePool {
+    pub particles: Vec<Particle>,
+    pub capacity: usize,
+    pub cursor: usize,
+    pub active: usize,
+    pub rng: u32,
+    pub sim_time: f32
+}
+
+impl ParticlePool {
+    pub fn with_capacity(capacity: usize) -> ParticlePool {
+        let cap = if(capacity == 0usize) { 1usize }
+        else if(capacity > MAX_PARTICLES) { MAX_PARTICLES } else { capacity };
+        let mut items: Vec<Particle> = Vec::with_capacity(cap);
+        for(0..cap) { _ => Vec::push(&mut items, Particle::dead()) };
+        ParticlePool {
+            particles: items,
+            capacity: cap,
+            cursor: 0usize,
+            active: 0usize,
+            rng: 2463534242u32,
+            sim_time: 0.0f32
+        }
+    }
+
+    pub fn new() -> ParticlePool { ParticlePool::with_capacity(MAX_PARTICLES) }
+
+    pub fn active_count(self: &Self) -> usize { self.active }
+
+    pub fn clear(self: &mut Self) {
+        for(0..self.capacity) { i => self.particles[i].alive = false };
+        self.active = 0usize;
+        self.cursor = 0usize
+    }
+
+    fn next_rand01(self: &mut Self) -> f32 {
+        let x = ((self.rng as u64) * 1664525u64 + 1013904223u64) & 4294967295u64;
+        self.rng = x as u32;
+        ((x >> 8u64) as f32) / 16777216.0f32
+    }
+
+    fn rand_signed(self: &mut Self) -> f32 { self.next_rand01() * 2.0f32 - 1.0f32 }
+
+    // Insert one particle at the ring-buffer cursor (overwrites oldest slot when full).
+    pub fn emit(self: &mut Self, p: Particle) {
+        let idx = self.cursor;
+        let was_alive = self.particles[idx].alive;
+        let mut item = p;
+        item.alive = true;
+        item.age = 0.0f32;
+        self.particles[idx] = item;
+        if(not(was_alive)) { self.active = self.active + 1usize };
+        self.cursor = (idx + 1usize) % self.capacity
+    }
+
+    // Spawn ambient floating fireflies / golden dust motes around `center`.
+    pub fn emit_fireflies(self: &mut Self, center: Vec3, radius: f32, count: usize) {
+        for(0..count) {
+            _ =>
+                let ang = self.next_rand01() * TAU;
+                let r = radius * (0.25f32 + 0.75f32 * self.next_rand01());
+                let h = self.rand_signed() * (radius * 0.45f32);
+                let pos = center + Vec3::new(cos(ang) * r, h, sin(ang) * r);
+                let vel = Vec3::new(
+                    self.rand_signed() * 0.18f32,
+                    0.06f32 + self.next_rand01() * 0.14f32,
+                    self.rand_signed() * 0.18f32
+                );
+                let warm = self.next_rand01();
+                let col = Color::rgba(
+                    lerp_f32(1.0f32, 0.85f32, warm),
+                    lerp_f32(0.88f32, 1.0f32, warm),
+                    lerp_f32(0.45f32, 0.65f32, warm),
+                    0.95f32
+                );
+                let sz = 0.08f32 + self.next_rand01() * 0.06f32;
+                let life = 2.5f32 + self.next_rand01() * 2.5f32;
+                self.emit(Particle {
+                    pos: pos,
+                    vel: vel,
+                    color: col,
+                    size: sz,
+                    end_size: 0.02f32,
+                    age: 0.0f32,
+                    lifetime: life,
+                    gravity: 0.0f32,
+                    drag: 0.35f32,
+                    emissive: 2.2f32,
+                    kind: ParticleKind::Firefly,
+                    alive: true
+                })
+        }
+    }
+
+    // Spawn bright toolgun sparks spraying outward along `normal`.
+    pub fn emit_toolgun_sparks(self: &mut Self, origin: Vec3, normal: Vec3, count: usize) {
+        let n = normal.normalize_or(Vec3::UP);
+        for(0..count) {
+            _ =>
+                let jitter = Vec3::new(self.rand_signed(), self.rand_signed(), self.rand_signed());
+                let dir = (n.scale(1.2f32) + jitter).normalize_or(n);
+                let spd = 2.2f32 + self.next_rand01() * 4.5f32;
+                let col = Color::rgba(
+                    1.0f32,
+                    0.68f32 + self.next_rand01() * 0.28f32,
+                    0.22f32 + self.next_rand01() * 0.30f32,
+                    1.0f32
+                );
+                let sz = 0.07f32 + self.next_rand01() * 0.04f32;
+                let life = 0.28f32 + self.next_rand01() * 0.35f32;
+                self.emit(Particle {
+                    pos: origin,
+                    vel: dir.scale(spd),
+                    color: col,
+                    size: sz,
+                    end_size: 0.01f32,
+                    age: 0.0f32,
+                    lifetime: life,
+                    gravity: -9.8f32,
+                    drag: 1.5f32,
+                    emissive: 3.0f32,
+                    kind: ParticleKind::Spark,
+                    alive: true
+                })
+        }
+    }
+
+    // Spawn an omnidirectional celebratory/prop-spawn burst around `origin`.
+    pub fn emit_spawn_burst(self: &mut Self, origin: Vec3, color: Color, count: usize) {
+        for(0..count) {
+            _ =>
+                let theta = self.next_rand01() * TAU;
+                let z = self.rand_signed();
+                let xy = (1.0f32 - z * z);
+                let r = if(xy > 0.0f32) { f32::sqrt(xy) } else { 0.0f32 };
+                let dir = Vec3::new(r * cos(theta), z, r * sin(theta));
+                let spd = 1.4f32 + self.next_rand01() * 2.6f32;
+                let sz = 0.14f32 + self.next_rand01() * 0.08f32;
+                let life = 0.55f32 + self.next_rand01() * 0.45f32;
+                self.emit(Particle {
+                    pos: origin,
+                    vel: dir.scale(spd),
+                    color: color,
+                    size: sz,
+                    end_size: 0.01f32,
+                    age: 0.0f32,
+                    lifetime: life,
+                    gravity: -1.8f32,
+                    drag: 2.2f32,
+                    emissive: 2.5f32,
+                    kind: ParticleKind::SpawnBurst,
+                    alive: true
+                })
+        }
+    }
+
+    // Spawn thruster/jetpack exhaust trail particles behind `origin` along `exhaust_dir`.
+    pub fn emit_thruster_trail(self: &mut Self, origin: Vec3, exhaust_dir: Vec3, count: usize) {
+        let d = exhaust_dir.normalize_or(Vec3::DOWN);
+        for(0..count) {
+            _ =>
+                let spread = Vec3::new(
+                    self.rand_signed() * 0.35f32,
+                    self.rand_signed() * 0.35f32,
+                    self.rand_signed() * 0.35f32
+                );
+                let vel = (d + spread).scale(2.0f32 + self.next_rand01() * 2.5f32);
+                let col = Color::rgba(0.35f32, 0.78f32, 1.0f32, 0.92f32);
+                let life = 0.25f32 + self.next_rand01() * 0.25f32;
+                self.emit(Particle {
+                    pos: origin + spread.scale(0.08f32),
+                    vel: vel,
+                    color: col,
+                    size: 0.12f32,
+                    end_size: 0.28f32,
+                    age: 0.0f32,
+                    lifetime: life,
+                    gravity: 0.8f32,
+                    drag: 2.8f32,
+                    emissive: 2.8f32,
+                    kind: ParticleKind::Thruster,
+                    alive: true
+                })
+        }
+    }
+
+    // Advance all active particles by `dt` seconds (zero heap allocation).
+    pub fn step(self: &mut Self, dt: f32) {
+        let step_dt = clamp_f32(dt, 0.0f32, 0.1f32);
+        self.sim_time = self.sim_time + step_dt;
+        let mut live = 0usize;
+        for(0..self.capacity) {
+            i =>
+                let mut p = self.particles[i];
+                if(p.alive) {
+                    p.age = p.age + step_dt;
+                    if(p.age >= p.lifetime) {
+                        p.alive = false
+                    } else {
+                        // Gentle sinusoidal wander for fireflies.
+                        if(p.kind == ParticleKind::Firefly) {
+                            let phase = self.sim_time * 1.9f32 + (i as f32) * 0.73f32;
+                            p.vel = p.vel + Vec3::new(
+                                cos(phase) * 0.25f32 * step_dt,
+                                sin(phase * 1.3f32) * 0.20f32 * step_dt,
+                                sin(phase) * 0.25f32 * step_dt
+                            );
+                        };
+                        let damp = clamp_f32(1.0f32 - p.drag * step_dt, 0.0f32, 1.0f32);
+                        p.vel = p.vel.scale(damp) + Vec3::new(0.0f32, p.gravity * step_dt, 0.0f32);
+                        p.pos = p.pos + p.vel.scale(step_dt);
+                        live = live + 1usize
+                    };
+                    self.particles[i] = p;
+                };
+        };
+        self.active = live
+    }
+
+    // Collect active particles into a reusable `Vec<ParticleBillboard>` (zero reallocation).
+    pub fn collect_billboards(self: &Self, out: &mut Vec<ParticleBillboard>) {
+        Vec::clear(out);
+        for(0..self.capacity) {
+            i =>
+                let p = self.particles[i];
+                if(p.alive) {
+                    let env = p.alpha_envelope();
+                    let col = Color::rgba(p.color.r, p.color.g, p.color.b, p.color.a * env);
+                    Vec::push(
+                        out,
+                        ParticleBillboard {
+                            center: p.pos,
+                            size: p.current_size(),
+                            color: col,
+                            emissive: p.emissive
+                        }
+                    )
+                };
+        }
+    }
+}
+
+#[inline(always)]
+fn put_u32_le(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, (v & 255u32) as u8);
+    Vec::push(out, ((v >> 8u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 24u32) & 255u32) as u8)
+}
+
+#[inline(always)]
+fn put_f32_le(out: &mut Vec<u8>, v: f32) { put_u32_le(out, f32::to_bits(v)) }
+
+#[inline(always)]
+fn push_billboard_vert(out: &mut Vec<u8>, pos: Vec3, uv: Vec2, col: Color, emissive: f32) {
+    put_f32_le(out, pos.x);
+    put_f32_le(out, pos.y);
+    put_f32_le(out, pos.z);
+    put_f32_le(out, uv.x);
+    put_f32_le(out, uv.y);
+    put_f32_le(out, col.r * emissive);
+    put_f32_le(out, col.g * emissive);
+    put_f32_le(out, col.b * emissive);
+    put_f32_le(out, col.a)
+}
+
+// Pack all active particles into caller-owned vertex & index byte buffers (cleared via `Vec::clear`,
+// zero per-frame reallocation once warmed). Returns `(vertex_count, index_count, particle_count)`.
+pub fn pack_particle_billboards_into(
+    pool: &ParticlePool,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    out_vertices: &mut Vec<u8>,
+    out_indices: &mut Vec<u8>
+) -> (u32, u32, u32) {
+    Vec::clear(out_vertices);
+    Vec::clear(out_indices);
+    let r_axis = cam_right.normalize_or(Vec3::X);
+    let u_axis = cam_up.normalize_or(Vec3::Y);
+    let mut pcount = 0u32;
+    for(0..pool.capacity) {
+        i =>
+            let p = pool.particles[i];
+            if(p.alive) {
+                let half = p.current_size() * 0.5f32;
+                let rx = r_axis.scale(half);
+                let uy = u_axis.scale(half);
+                let env = p.alpha_envelope();
+                let col = Color::rgba(p.color.r, p.color.g, p.color.b, p.color.a * env);
+                let base_v = pcount * 4u32;
+
+                push_billboard_vert(
+                    out_vertices,
+                    p.pos - rx - uy,
+                    Vec2::new(0.0f32, 1.0f32),
+                    col,
+                    p.emissive
+                );
+                push_billboard_vert(
+                    out_vertices,
+                    p.pos + rx - uy,
+                    Vec2::new(1.0f32, 1.0f32),
+                    col,
+                    p.emissive
+                );
+                push_billboard_vert(
+                    out_vertices,
+                    p.pos + rx + uy,
+                    Vec2::new(1.0f32, 0.0f32),
+                    col,
+                    p.emissive
+                );
+                push_billboard_vert(
+                    out_vertices,
+                    p.pos - rx + uy,
+                    Vec2::new(0.0f32, 0.0f32),
+                    col,
+                    p.emissive
+                );
+
+                put_u32_le(out_indices, base_v);
+                put_u32_le(out_indices, base_v + 1u32);
+                put_u32_le(out_indices, base_v + 2u32);
+                put_u32_le(out_indices, base_v);
+                put_u32_le(out_indices, base_v + 2u32);
+                put_u32_le(out_indices, base_v + 3u32);
+                pcount = pcount + 1u32
+            };
+    };
+    (pcount * 4u32, pcount * 6u32, pcount)
+}
+
+// Convenience wrapper returning an owned `ParticleDrawBuffer`.
+pub fn pack_particle_billboards(
+    pool: &ParticlePool,
+    cam_right: Vec3,
+    cam_up: Vec3
+) -> ParticleDrawBuffer {
+    let mut verts: Vec<u8> = Vec::with_capacity(pool.active * 4usize * PARTICLE_VERTEX_STRIDE);
+    let mut inds: Vec<u8> = Vec::with_capacity(pool.active * 6usize * 4usize);
+    let (vc, ic, pc) = pack_particle_billboards_into(
+        pool,
+        cam_right,
+        cam_up,
+        &mut verts,
+        &mut inds
+    );
+    ParticleDrawBuffer {
+        vertices: verts,
+        indices: inds,
+        vertex_count: vc,
+        index_count: ic,
+        particle_count: pc
+    }
+}
+
+// `GPUVertexBufferLayout` JSON for the particle billboard pipeline (`PARTICLE_VERTEX_STRIDE = 36`).
+pub fn particle_vertex_layout_json() -> String {
+    String::from("{\"arrayStride\":36,\"stepMode\":\"vertex\",\"attributes\":[")
+        + "{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x3\"},"
+        + "{\"shaderLocation\":1,\"offset\":12,\"format\":\"float32x2\"},"
+        + "{\"shaderLocation\":2,\"offset\":20,\"format\":\"float32x4\"}]}"
+}

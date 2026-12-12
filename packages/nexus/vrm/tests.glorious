@@ -15,7 +15,7 @@ use std::json::{Json};
 pub mod imgenc;
 pub mod image_tests;
 
-use covey_math::{Vec3, Quat, Mat4, Transform, approx_eq_f32, HALF_PI};
+use covey_math::{Vec3, Quat, Mat4, Transform, approx_eq_f32, HALF_PI, TAU, sin};
 use nexus_vrm::image::{RgbaImage};
 use imgenc::{encode_png, encode_jpeg};
 use nexus_vrm::gltf::{GLB_MAGIC, GLB_CHUNK_JSON, GLB_CHUNK_BIN, push_u16_le, push_u32_le,
@@ -25,6 +25,10 @@ use nexus_vrm::vrm::{HumanoidBone, ExpressionPreset, LookAtType, OutlineWidthMod
     load_vrm, HumanoidRig, VrmPose};
 use nexus_vrm::spring_ik::{SpringBoneSystem, closest_point_on_segment, solve_two_bone_ik,
     Locomotion, pose_expression_weights};
+use nexus_vrm::voice::{VisemeWeights, analyze_pcm_visemes, LipSyncSmoother, compute_spatial_audio,
+    VOICE_HEADER_SIZE, pack_voice_frame, unpack_voice_frame};
+use nexus_vrm::emotes::{EmoteKind, EmoteState, get_hand_socket_transform, AvatarPoseTarget,
+    apply_vr_pose_targets};
 
 fn check(cond: Bool, label: &str) / Console + Process {
     if(not(cond)) {
@@ -770,6 +774,177 @@ fn test_two_bone_ik_and_locomotion() / Console + Process {
     check(expr_w.len() == model.expressions.len(), "pose_expression_weights len");
 }
 
+fn gen_sine_pcm(freq_hz: f32, sample_rate: u32, count: usize, amp: f32) -> Vec<f32> {
+    let mut out: Vec<f32> = Vec::with_capacity(count);
+    let sr = sample_rate as f32;
+    for(0..count) { i => Vec::push(&mut out, sin(TAU * freq_hz * (i as f32) / sr) * amp) };
+    out
+}
+
+fn test_voice_lipsync_and_spatial() / Console + Process {
+    // 1. Silence gate.
+    let silent = gen_sine_pcm(440.0f32, 16000u32, 320usize, 0.001f32);
+    let vs = analyze_pcm_visemes(&silent, 16000u32);
+    check(not(vs.speaking) and { vs.aa == 0.0f32 }, "silence gated");
+
+    // 2. 5-band formant separation (Aa ~850Hz, Ou ~320Hz, Ee ~2600Hz).
+    let pcm_aa = gen_sine_pcm(850.0f32, 16000u32, 320usize, 0.5f32);
+    let v_aa = analyze_pcm_visemes(&pcm_aa, 16000u32);
+    check(
+        v_aa.speaking and { v_aa.aa > v_aa.ou } and { v_aa.aa > v_aa.ee },
+        "850Hz drives Aa viseme"
+    );
+    let pcm_ou = gen_sine_pcm(320.0f32, 16000u32, 320usize, 0.5f32);
+    let v_ou = analyze_pcm_visemes(&pcm_ou, 16000u32);
+    check(
+        v_ou.speaking and { v_ou.ou > v_ou.aa } and { v_ou.ou > v_ou.ee },
+        "320Hz drives Ou viseme"
+    );
+    let pcm_ee = gen_sine_pcm(2600.0f32, 16000u32, 320usize, 0.5f32);
+    let v_ee = analyze_pcm_visemes(&pcm_ee, 16000u32);
+    check(v_ee.speaking and { v_ee.ee > v_ee.ou }, "2600Hz drives Ee viseme");
+
+    // 3. Attack/release smoother + idle eye-blink + VrmPose application.
+    let mut smoother = LipSyncSmoother::new();
+    let mut saw_blink = false;
+    let mut pose = VrmPose::rest();
+    for(0..180) {
+        step =>
+            let target = if(step < 40) { v_aa } else { VisemeWeights::SILENT };
+            let _ = smoother.update(target, 1.0f32 / 60.0f32);
+            if(smoother.blink_weight > 0.3f32) { saw_blink = true };
+            if(step == 25) {
+                smoother.apply_to_pose(&mut pose);
+                check(
+                    pose.expressions[ExpressionPreset::Aa.index()] > 0.3f32,
+                    "smoother drives Aa on VrmPose"
+                );
+            };
+    };
+    check(saw_blink, "lip-sync smoother triggers natural idle blink");
+    check(smoother.current.aa < 0.05f32, "smoother releases back to quiet");
+
+    // 4. Spatial 3D audio attenuation & stereo pan.
+    let g_right = compute_spatial_audio(
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Z,
+        Vec3::new(3.0f32, 0.0f32, 1.0f32),
+        20.0f32
+    );
+    let g_left = compute_spatial_audio(
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Z,
+        Vec3::new(-3.0f32, 0.0f32, 1.0f32),
+        20.0f32
+    );
+    let g_far = compute_spatial_audio(
+        Vec3::ZERO,
+        Vec3::X,
+        Vec3::Z,
+        Vec3::new(0.0f32, 0.0f32, 25.0f32),
+        20.0f32
+    );
+    check(g_right.right > g_right.left and { g_right.pan > 0.5f32 }, "spatial audio pans right");
+    check(g_left.left > g_left.right and { g_left.pan < -0.5f32 }, "spatial audio pans left");
+    check(
+        g_far.attenuation == 0.0f32 and { g_far.left == 0.0f32 },
+        "spatial audio silent beyond max_dist"
+    );
+
+    // 5. Compact 20ms voice frame packer/unpacker (320 samples @ 16kHz).
+    let pkt = pack_voice_frame(42u32, 16000u32, &pcm_aa, v_aa);
+    check(Vec::len(&pkt) == VOICE_HEADER_SIZE + 320usize, "20ms voice packet compact 340B");
+    let unpacked = unpack_voice_frame(&pkt);
+    match(unpacked) {
+        Some(f) =>
+            check(
+                f.seq == 42u32 and { f.sample_rate == 16000u32 }
+                    and { Vec::len(&f.samples) == 320usize } and { f.visemes.speaking }
+                    and { approx_eq_f32(f.visemes.aa, v_aa.aa, 0.02f32) },
+                "voice frame round-trip header & visemes"
+            );
+            let mut max_err = 0.0f32;
+            for(0..320usize) {
+                i =>
+                    let err = abs_f(f.samples[i] - pcm_aa[i]);
+                    if(err > max_err) { max_err = err };
+            };
+            check(max_err < 0.04f32, "mu-law PCM reconstruction accurate"),
+        None => check(false, "unpack_voice_frame returned Some")
+    }
+}
+
+fn test_emotes_hand_socket_and_vr_ik() / Console + Process {
+    let glb = synth_vrm_glb(true);
+    let model = load_vrm(&glb) else {
+        e => check(false, e.as_str()); return((), @test_emotes_hand_socket_and_vr_ik)
+    };
+    let rig = HumanoidRig::from_model(&model);
+
+    // 1. Emotes blend cleanly onto VrmPose.
+    let mut emote = EmoteState::new();
+    emote.set_emote(EmoteKind::Wave);
+    for(0..20) { _ => emote.step(1.0f32 / 60.0f32) };
+    let mut wave_pose = VrmPose::rest();
+    emote.apply_to_pose(&rig, &mut wave_pose);
+    check(
+        not(wave_pose.get(HumanoidBone::RightUpperArm).approx_eq_rotation(Quat::IDENTITY, 0.1f32))
+            and { wave_pose.expressions[ExpressionPreset::Happy.index()] > 0.5f32 },
+        "Wave emote raises right arm & smiles"
+    );
+
+    emote.set_emote(EmoteKind::Sit);
+    for(0..20) { _ => emote.step(1.0f32 / 60.0f32) };
+    let mut sit_pose = VrmPose::rest();
+    emote.apply_to_pose(&rig, &mut sit_pose);
+    check(sit_pose.hips_offset.y < -0.25f32, "Sit emote lowers hips");
+
+    emote.set_emote(EmoteKind::Cheer);
+    for(0..20) { _ => emote.step(1.0f32 / 60.0f32) };
+    let mut cheer_pose = VrmPose::rest();
+    emote.apply_to_pose(&rig, &mut cheer_pose);
+    check(
+        not(cheer_pose.get(HumanoidBone::LeftUpperArm).approx_eq_rotation(Quat::IDENTITY, 0.1f32))
+            and {
+                not(cheer_pose
+                    .get(HumanoidBone::RightUpperArm)
+                    .approx_eq_rotation(Quat::IDENTITY, 0.1f32))
+            },
+        "Cheer emote raises both arms"
+    );
+
+    // 2. Hand-bone prop socket transform in world space.
+    let avatar_world = Transform::from_translation(Vec3::new(4.0f32, 0.0f32, -2.0f32));
+    let r_sock = get_hand_socket_transform(&rig, &wave_pose, avatar_world, true);
+    let l_sock = get_hand_socket_transform(&rig, &wave_pose, avatar_world, false);
+    check(
+        (r_sock.translation - l_sock.translation).length() > 0.25f32
+            and { r_sock.translation.x > 2.5f32 },
+        "hand socket tracks avatar world & separates left/right hands"
+    );
+
+    // 3. VR-ready AvatarPoseTarget feeding into 2-bone arm IK.
+    let mut vr_pose = VrmPose::rest();
+    let r_shoulder = rig.rest_position(HumanoidBone::RightUpperArm);
+    let r_target_pos = r_shoulder + Vec3::new(-0.15f32, -0.05f32, 0.28f32);
+    let head_rot = Quat::from_axis_angle(Vec3::UP, 0.45f32);
+    let vr_target = AvatarPoseTarget::none()
+        .with_head(Transform { translation: Vec3::ZERO, rotation: head_rot, scale: Vec3::ONE })
+        .with_right_hand(Transform::from_translation(r_target_pos));
+    apply_vr_pose_targets(&rig, &vr_target, &mut vr_pose);
+    let vr_locals = rig.apply_pose(&vr_pose);
+    let vr_world = compute_world_trs(&rig.parents, &vr_locals);
+    let rh_node = rig.node(HumanoidBone::RightHand) as usize;
+    let rh_pos = vr_world[rh_node].translation;
+    check((rh_pos - r_target_pos).length() < 0.06f32, "VR 2-bone arm IK reaches right hand target");
+    check(
+        not(vr_pose.get(HumanoidBone::Head).approx_eq_rotation(Quat::IDENTITY, 0.05f32)),
+        "VR head_pose rotates head"
+    );
+}
+
 fn main() {
     run_host() {
         image_tests::run();
@@ -777,6 +952,8 @@ fn main() {
         test_vrm_v1_end_to_end();
         test_vrm_v0_end_to_end();
         test_two_bone_ik_and_locomotion();
+        test_voice_lipsync_and_spatial();
+        test_emotes_hand_socket_and_vr_ik();
         println("nexus_vrm: ALL_TESTS_PASSED");
     }
 }

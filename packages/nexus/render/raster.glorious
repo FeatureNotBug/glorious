@@ -4,9 +4,11 @@
 // attribute interpolation, MToon cel + PBR-lite shading, and depth-tested debug lines.
 
 use std::vec::{Vec};
-use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, AABB, clamp_f32, max_f32, min_f32, smoothstep};
+use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, AABB, clamp_f32, max_f32, min_f32, smoothstep,
+    sqrt_f32};
 use super::scene::{RenderVertex, WrapMode, FilterMode, Texture2D, Material, MeshData, DrawCmd,
-    DebugLine, SkyConfig, CameraUniforms, SceneDrawList};
+    DebugLine, DirectionalLight, SkyConfig, CameraUniforms, SceneDrawList, MAT_UNLIT};
+use super::particles::{ParticleBillboard, ParticlePool};
 
 // Half-width of the MToon lit/shade transition band (in `N·L` units).
 pub const TOON_FEATHER: f32 = 0.06f32;
@@ -112,6 +114,48 @@ impl RenderTarget {
                 let argb = col.to_argb8888();
                 let row = (y as usize) * (w as usize);
                 for(0u32..w) { x => self.color[row + (x as usize)] = argb }
+        };
+        self.clear_depth()
+    }
+
+    // Fill framebuffer with full procedural sky dome (sun disk, warm halo, animated FBM clouds)
+    // when enabled on `sky`, or fast row gradient otherwise, and clear depth.
+    pub fn clear_sky_dome(
+        self: &mut Self,
+        sky: SkyConfig,
+        sun: DirectionalLight,
+        camera: CameraUniforms
+    ) {
+        if(sky.sun_size <= 0.0001f32 and { sky.cloud_coverage <= 0.001f32 }) {
+            self.clear_sky(sky, camera);
+            return((), @clear_sky_dome)
+        };
+        let inv_vp = camera.view_proj.inverse();
+        let h = self.height;
+        let w = self.width;
+        let wf = w as f32;
+        let hf = h as f32;
+        for(0u32..h) {
+            y =>
+                let v = ((y as f32) + 0.5f32) / hf;
+                let ndc_y = 1.0f32 - 2.0f32 * v;
+                let row = (y as usize) * (w as usize);
+                match(inv_vp) {
+                    Some(inv) =>
+                        for(0u32..w) {
+                            x =>
+                                let u = ((x as f32) + 0.5f32) / wf;
+                                let ndc_x = 2.0f32 * u - 1.0f32;
+                                let near_p = inv.transform_point(Vec3::new(ndc_x, ndc_y, 0.0f32));
+                                let far_p = inv.transform_point(Vec3::new(ndc_x, ndc_y, 1.0f32));
+                                let dir = (far_p - near_p).normalize_or(Vec3::FORWARD);
+                                let col = sky.sample_sky_dome(dir, sun);
+                                self.color[row + (x as usize)] = col.to_argb8888()
+                        },
+                    None =>
+                        let argb = sky.sample_gradient(v).to_argb8888();
+                        for(0u32..w) { x => self.color[row + (x as usize)] = argb }
+                }
         };
         self.clear_depth()
     }
@@ -259,11 +303,25 @@ pub fn shade_fragment(
     };
     let surface = color_mul(texel, vcolor);
     let base = color_mul(mat.base_color, surface);
-    if(mat.unlit) { return(Color::rgba(base.r, base.g, base.b, 1.0f32), @shade_fragment) };
+    let em_add = Color::rgba(
+        mat.emissive.x * mat.emissive_strength,
+        mat.emissive.y * mat.emissive_strength,
+        mat.emissive.z * mat.emissive_strength,
+        0.0f32
+    );
+    if(mat.unlit or { (mat.material_flags & MAT_UNLIT) != 0u32 }) {
+        let u_out = color_add(base, em_add);
+        return(
+            Color::rgba(saturate(u_out.r), saturate(u_out.g), saturate(u_out.b), 1.0f32),
+            @shade_fragment
+        )
+    };
     let shade = color_mul(mat.shade_color, surface);
     let n = normal.normalize_or(Vec3::UP);
     let l = scene.sun.to_light_dir();
-    let v = (scene.camera.eye - world).normalize_or(Vec3::Z);
+    let to_eye = scene.camera.eye - world;
+    let cam_dist = to_eye.length();
+    let v = to_eye.normalize_or(Vec3::Z);
     let ndl = n.dot(l);
     let sun_rgb = color_scale(scene.sun.color, scene.sun.intensity);
     let sky = scene.sky;
@@ -308,6 +366,18 @@ pub fn shade_fragment(
     if(mat.rim_power > 0.0f32) {
         let rim = pow_f32(1.0f32 - saturate(n.dot(v)), mat.rim_power) * mat.rim_color.a;
         out = color_add(out, color_scale(mat.rim_color, rim))
+    };
+
+    // Emissive boost.
+    if(mat.emissive_strength > 0.0f32) {
+        out = color_add(out, em_add)
+    };
+
+    // Atmospheric distance fog.
+    if(sky.fog_density > 0.0001f32) {
+        let fd = max_f32(cam_dist - sky.fog_start, 0.0f32);
+        let fog_t = clamp_f32(1.0f32 - f32::exp(0.0f32 - fd * sky.fog_density), 0.0f32, 0.92f32);
+        out = out.lerp(sky.fog_color, fog_t)
     };
     Color::rgba(saturate(out.r), saturate(out.g), saturate(out.b), 1.0f32)
 }
@@ -464,16 +534,18 @@ impl SoftwareRenderer {
         }
     }
 
-    // Render a full frame: sky + depth clear, all draws, then debug lines.
+    // Render a full frame: sky + depth clear, all draws, debug lines, and billboard particles.
     pub fn render(self: &mut Self, scene: &SceneDrawList) {
         self.stats = RenderStats::ZERO;
-        self.target.clear_sky(scene.sky, scene.camera);
+        self.target.clear_sky_dome(scene.sky, scene.sun, scene.camera);
         let n = Vec::len(&self.draw_ids);
         for(0..n) { i => self.draw_ids[i] = SKY_ID };
         let dc = Vec::len(&scene.draws);
         for(0..dc) { d => self.render_draw(scene, d) };
         let lc = Vec::len(&scene.debug_lines);
-        for(0..lc) { i => self.draw_line(scene.camera, scene.debug_lines[i]) }
+        for(0..lc) { i => self.draw_line(scene.camera, scene.debug_lines[i]) };
+        let pc = Vec::len(&scene.particles);
+        for(0..pc) { i => self.draw_particle(scene.camera, scene.particles[i]) }
     }
 
     // Transform, cull, clip, and rasterize draw command `d` of `scene`.
@@ -619,6 +691,9 @@ impl SoftwareRenderer {
         let filter = self.texture_filter;
         let wrap = self.texture_wrap;
         let flip = if(front) { 1.0f32 } else { -1.0f32 };
+        let cp = scene.camera.clip_plane;
+        let cp_n = Vec3::new(cp.x, cp.y, cp.z);
+        let has_clip = cp_n.length_sq() > 0.0001f32;
 
         for(y0..(y1 + 1u32)) {
             py =>
@@ -637,27 +712,30 @@ impl SoftwareRenderer {
                                 let pw = 1.0f32 / iw;
                                 let world = (s0.world_w.scale(b0) + s1.world_w.scale(b1)
                                     + s2.world_w.scale(b2)).scale(pw);
-                                let nrm = (s0.normal_w.scale(b0) + s1.normal_w.scale(b1)
-                                    + s2.normal_w.scale(b2)).scale(pw * flip);
-                                let uv = (s0.uv_w.scale(b0) + s1.uv_w.scale(b1)
-                                    + s2.uv_w.scale(b2)).scale(pw);
-                                let cv = (s0.color_w.scale(b0) + s1.color_w.scale(b1)
-                                    + s2.color_w.scale(b2)).scale(pw);
-                                let vcol = Color::rgba(cv.x, cv.y, cv.z, cv.w);
-                                let col = shade_fragment(
-                                    scene,
-                                    mat,
-                                    world,
-                                    nrm,
-                                    uv,
-                                    vcol,
-                                    filter,
-                                    wrap
-                                );
-                                self.target.depth[idx] = z;
-                                self.target.color[idx] = col.to_argb8888();
-                                self.draw_ids[idx] = id;
-                                self.stats.pixels_shaded = self.stats.pixels_shaded + 1u32
+                                let clip_ok = not(has_clip) or { world.dot(cp_n) + cp.w >= 0.0f32 };
+                                if(clip_ok) {
+                                    let nrm = (s0.normal_w.scale(b0) + s1.normal_w.scale(b1)
+                                        + s2.normal_w.scale(b2)).scale(pw * flip);
+                                    let uv = (s0.uv_w.scale(b0) + s1.uv_w.scale(b1)
+                                        + s2.uv_w.scale(b2)).scale(pw);
+                                    let cv = (s0.color_w.scale(b0) + s1.color_w.scale(b1)
+                                        + s2.color_w.scale(b2)).scale(pw);
+                                    let vcol = Color::rgba(cv.x, cv.y, cv.z, cv.w);
+                                    let col = shade_fragment(
+                                        scene,
+                                        mat,
+                                        world,
+                                        nrm,
+                                        uv,
+                                        vcol,
+                                        filter,
+                                        wrap
+                                    );
+                                    self.target.depth[idx] = z;
+                                    self.target.color[idx] = col.to_argb8888();
+                                    self.draw_ids[idx] = id;
+                                    self.stats.pixels_shaded = self.stats.pixels_shaded + 1u32
+                                };
                             };
                         };
                 }
@@ -743,6 +821,85 @@ impl SoftwareRenderer {
                 y = y + sty
             };
             i = i + 1i32
+        }
+    }
+
+    // Depth-tested soft radial billboard particle splat for headless visual inspection.
+    pub fn draw_particle(self: &mut Self, camera: CameraUniforms, p: ParticleBillboard) {
+        if(p.size <= 0.0001f32 or { p.color.a <= 0.001f32 }) { return((), @draw_particle) };
+        let proj = project_to_screen(camera, self.target.width, self.target.height, p.center);
+        let (sx, sy, sz) = proj else { return((), @draw_particle) };
+        if(sz < 0.0f32 or { sz > 1.0f32 }) { return((), @draw_particle) };
+        let dist = max_f32((camera.eye - p.center).length(), 0.25f32);
+        let rad = clamp_f32(
+            (p.size * (self.target.height as f32) * 0.5f32) / dist,
+            1.5f32,
+            48.0f32
+        );
+        let wf = self.target.width as f32;
+        let hf = self.target.height as f32;
+        let min_x = max_f32(0.0f32, f32::floor(sx - rad));
+        let max_x = min_f32(wf - 1.0f32, f32::ceil(sx + rad));
+        let min_y = max_f32(0.0f32, f32::floor(sy - rad));
+        let max_y = min_f32(hf - 1.0f32, f32::ceil(sy + rad));
+        if(min_x > max_x or { min_y > max_y }) { return((), @draw_particle) };
+        let x0 = min_x as u32;
+        let x1 = max_x as u32;
+        let y0 = min_y as u32;
+        let y1 = max_y as u32;
+        let w = self.target.width as usize;
+        let inv_r = 1.0f32 / rad;
+        let em = max_f32(p.emissive, 1.0f32);
+        for(y0..(y1 + 1u32)) {
+            py =>
+                let dy = ((py as f32) + 0.5f32 - sy) * inv_r;
+                for(x0..(x1 + 1u32)) {
+                    px =>
+                        let dx = ((px as f32) + 0.5f32 - sx) * inv_r;
+                        let r2 = dx * dx + dy * dy;
+                        if(r2 < 1.0f32) {
+                            let idx = (py as usize) * w + (px as usize);
+                            if(sz <= self.target.depth[idx]) {
+                                let d = sqrt_f32(r2);
+                                let falloff = (1.0f32 - d) * (1.0f32 - d);
+                                let a = clamp_f32(falloff * p.color.a, 0.0f32, 1.0f32);
+                                let dst = Color::from_argb8888(self.target.color[idx]);
+                                let nr = saturate(dst.r * (1.0f32 - a * 0.5f32)
+                                    + p.color.r * em * a);
+                                let ng = saturate(dst.g * (1.0f32 - a * 0.5f32)
+                                    + p.color.g * em * a);
+                                let nb = saturate(dst.b * (1.0f32 - a * 0.5f32)
+                                    + p.color.b * em * a);
+                                self.target.color[idx] = Color::rgba(
+                                    nr,
+                                    ng,
+                                    nb,
+                                    1.0f32
+                                ).to_argb8888()
+                            };
+                        };
+                }
+        }
+    }
+
+    // Convenience: render all active particles from a `ParticlePool` directly.
+    pub fn render_particles(self: &mut Self, camera: CameraUniforms, pool: &ParticlePool) {
+        for(0..pool.capacity) {
+            i =>
+                let p = pool.particles[i];
+                if(p.alive) {
+                    let env = p.alpha_envelope();
+                    let col = Color::rgba(p.color.r, p.color.g, p.color.b, p.color.a * env);
+                    self.draw_particle(
+                        camera,
+                        ParticleBillboard {
+                            center: p.pos,
+                            size: p.current_size(),
+                            color: col,
+                            emissive: p.emissive
+                        }
+                    )
+                };
         }
     }
 }

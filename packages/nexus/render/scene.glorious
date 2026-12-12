@@ -2,7 +2,9 @@
 // the Native/WASM CPU `SoftwareRenderer` and the WebGPU/WGSL backend bridge.
 
 use std::vec::{Vec};
-use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, AABB, Frustum, clamp_f32, lerp_f32};
+use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, AABB, Frustum, clamp_f32, lerp_f32, smoothstep, sin,
+    cos, PI};
+use super::particles::{ParticleBillboard, ParticlePool};
 
 // =========================================================================
 // Vertex & Texture Sampling
@@ -229,6 +231,12 @@ impl Texture2D {
 // Material (MToon Cel + PBR-lite + Unlit)
 // =========================================================================
 
+// Material behavior flags packed into GPU `MaterialUniforms` and evaluated by shaders.
+pub const MAT_UNLIT: u32 = 1u32;
+pub const MAT_MIRROR: u32 = 2u32;
+pub const MAT_WATER: u32 = 4u32;
+pub const MAT_UI_SCREEN: u32 = 8u32;
+
 pub struct Material {
     pub base_color: Color,
     pub shade_color: Color,
@@ -238,7 +246,10 @@ pub struct Material {
     pub texture_id: Option<usize>,
     pub double_sided: Bool,
     pub toon: Bool,
-    pub unlit: Bool
+    pub unlit: Bool,
+    pub emissive: Vec3,
+    pub emissive_strength: f32,
+    pub material_flags: u32
 }
 impl Use<[0, *]> for Material {}
 
@@ -253,7 +264,10 @@ impl Material {
             texture_id: None,
             double_sided: false,
             toon: true,
-            unlit: false
+            unlit: false,
+            emissive: Vec3::ZERO,
+            emissive_strength: 0.0f32,
+            material_flags: 0u32
         }
     }
 
@@ -272,7 +286,10 @@ impl Material {
             texture_id: None,
             double_sided: false,
             toon: false,
-            unlit: false
+            unlit: false,
+            emissive: Vec3::ZERO,
+            emissive_strength: 0.0f32,
+            material_flags: 0u32
         }
     }
 
@@ -286,64 +303,67 @@ impl Material {
             texture_id: None,
             double_sided: false,
             toon: false,
-            unlit: true
+            unlit: true,
+            emissive: Vec3::ZERO,
+            emissive_strength: 0.0f32,
+            material_flags: MAT_UNLIT
         }
+    }
+
+    pub fn emissive_glow(base_color: Color, emissive: Vec3, strength: f32) -> Material {
+        Material::default_pbr(base_color).with_emissive(emissive, strength)
+    }
+
+    pub fn mirror() -> Material {
+        Material::default_pbr(Color::rgb(0.88f32, 0.92f32, 0.96f32)).with_flags(MAT_MIRROR)
+    }
+
+    pub fn water(base_color: Color) -> Material {
+        Material::default_pbr(base_color).with_flags(MAT_WATER)
+    }
+
+    pub fn ui_screen(tex_id: usize) -> Material {
+        Material::unlit_color(Color::WHITE)
+            .with_texture(tex_id)
+            .with_flags(MAT_UNLIT | MAT_UI_SCREEN)
     }
 
     pub fn with_texture(self: Self, tex_id: usize) -> Material {
-        Material {
-            base_color: self.base_color,
-            shade_color: self.shade_color,
-            rim_color: self.rim_color,
-            rim_power: self.rim_power,
-            shading_shift: self.shading_shift,
-            texture_id: Some(tex_id),
-            double_sided: self.double_sided,
-            toon: self.toon,
-            unlit: self.unlit
-        }
+        let mut m = self;
+        m.texture_id = Some(tex_id);
+        m
     }
 
     pub fn with_rim(self: Self, rim_color: Color, rim_power: f32) -> Material {
-        Material {
-            base_color: self.base_color,
-            shade_color: self.shade_color,
-            rim_color: rim_color,
-            rim_power: rim_power,
-            shading_shift: self.shading_shift,
-            texture_id: self.texture_id,
-            double_sided: self.double_sided,
-            toon: self.toon,
-            unlit: self.unlit
-        }
+        let mut m = self;
+        m.rim_color = rim_color;
+        m.rim_power = rim_power;
+        m
     }
 
     pub fn with_shading_shift(self: Self, shift: f32) -> Material {
-        Material {
-            base_color: self.base_color,
-            shade_color: self.shade_color,
-            rim_color: self.rim_color,
-            rim_power: self.rim_power,
-            shading_shift: shift,
-            texture_id: self.texture_id,
-            double_sided: self.double_sided,
-            toon: self.toon,
-            unlit: self.unlit
-        }
+        let mut m = self;
+        m.shading_shift = shift;
+        m
     }
 
     pub fn with_double_sided(self: Self, double_sided: Bool) -> Material {
-        Material {
-            base_color: self.base_color,
-            shade_color: self.shade_color,
-            rim_color: self.rim_color,
-            rim_power: self.rim_power,
-            shading_shift: self.shading_shift,
-            texture_id: self.texture_id,
-            double_sided: double_sided,
-            toon: self.toon,
-            unlit: self.unlit
-        }
+        let mut m = self;
+        m.double_sided = double_sided;
+        m
+    }
+
+    pub fn with_emissive(self: Self, emissive: Vec3, strength: f32) -> Material {
+        let mut m = self;
+        m.emissive = emissive;
+        m.emissive_strength = if(strength < 0.0f32) { 0.0f32 } else { strength };
+        m
+    }
+
+    pub fn with_flags(self: Self, flags: u32) -> Material {
+        let mut m = self;
+        m.material_flags = flags;
+        m
     }
 }
 
@@ -448,24 +468,251 @@ impl PointLight {
     }
 }
 
+// =========================================================================
+// Directional Shadow Map Uniforms
+// =========================================================================
+
+pub struct ShadowUniforms {
+    pub light_view_proj: Mat4,
+    pub bias: f32,
+    pub texel_size: f32,
+    pub strength: f32,
+    pub enabled: Bool
+}
+impl Use<[0, *]> for ShadowUniforms {}
+
+impl ShadowUniforms {
+    pub fn disabled() -> ShadowUniforms {
+        ShadowUniforms {
+            light_view_proj: Mat4::IDENTITY,
+            bias: 0.0015f32,
+            texel_size: 1.0f32 / 1024.0f32,
+            strength: 0.0f32,
+            enabled: false
+        }
+    }
+
+    // Build an orthographic directional shadow frustum centered on `focus` covering `[-half_extent, +half_extent]`.
+    pub fn from_sun(
+        sun: DirectionalLight,
+        focus: Vec3,
+        half_extent: f32,
+        map_size: u32
+    ) -> ShadowUniforms {
+        let ext = if(half_extent < 1.0f32) { 1.0f32 } else { half_extent };
+        let sz = if(map_size < 64u32) { 64u32 } else { map_size };
+        let to_sun = sun.to_light_dir();
+        let eye = focus + to_sun.scale(ext * 2.0f32);
+        let up = if(f32::abs(to_sun.y) > 0.98f32) { Vec3::Z } else { Vec3::UP };
+        let view = Mat4::look_at_rh(eye, focus, up);
+        let proj = Mat4::orthographic_rh_zo(
+            0.0f32 - ext,
+            ext,
+            0.0f32 - ext,
+            ext,
+            0.1f32,
+            ext * 4.5f32
+        );
+        ShadowUniforms {
+            light_view_proj: proj * view,
+            bias: 0.0015f32,
+            texel_size: 1.0f32 / (sz as f32),
+            strength: 0.65f32,
+            enabled: true
+        }
+    }
+}
+
+// ACES Filmic tone mapping (Narkowicz 2015 fit) for HDR -> sRGB-linear `[0, 1]`.
+#[inline(always)]
+pub fn aces_filmic(c: Vec3) -> Vec3 {
+    let a = 2.51f32;
+    let b = 0.03f32;
+    let cc = 2.43f32;
+    let d = 0.59f32;
+    let e = 0.14f32;
+    let rx = clamp_f32((c.x * (a * c.x + b)) / (c.x * (cc * c.x + d) + e), 0.0f32, 1.0f32);
+    let ry = clamp_f32((c.y * (a * c.y + b)) / (c.y * (cc * c.y + d) + e), 0.0f32, 1.0f32);
+    let rz = clamp_f32((c.z * (a * c.z + b)) / (c.z * (cc * c.z + d) + e), 0.0f32, 1.0f32);
+    Vec3::new(rx, ry, rz)
+}
+
+#[inline(always)]
+fn sky_hash2(ix: i32, iy: i32) -> f32 {
+    let ux = (ix as i64) & 4294967295i64;
+    let uy = (iy as i64) & 4294967295i64;
+    let mut h: u64 = ((ux as u64) * 374761393u64 + (uy as u64) * 668265263u64) & 4294967295u64;
+    h = ((h ^ (h >> 13u64)) * 1274126177u64) & 4294967295u64;
+    h = h ^ (h >> 16u64);
+    ((h & 65535u64) as f32) / 65535.0f32
+}
+
+fn sky_noise2(x: f32, y: f32) -> f32 {
+    let ix = f32::floor(x) as i32;
+    let iy = f32::floor(y) as i32;
+    let fx = x - f32::floor(x);
+    let fy = y - f32::floor(y);
+    let ux = fx * fx * (3.0f32 - 2.0f32 * fx);
+    let uy = fy * fy * (3.0f32 - 2.0f32 * fy);
+    let a = sky_hash2(ix, iy);
+    let b = sky_hash2(ix + 1i32, iy);
+    let c = sky_hash2(ix, iy + 1i32);
+    let d = sky_hash2(ix + 1i32, iy + 1i32);
+    lerp_f32(lerp_f32(a, b, ux), lerp_f32(c, d, ux), uy)
+}
+
+// 4-octave procedural cloud FBM.
+pub fn sky_cloud_fbm(x: f32, y: f32) -> f32 {
+    let n0 = sky_noise2(x, y);
+    let n1 = sky_noise2(x * 2.03f32 + 11.7f32, y * 2.03f32 - 5.3f32);
+    let n2 = sky_noise2(x * 4.07f32 - 3.1f32, y * 4.07f32 + 9.2f32);
+    let n3 = sky_noise2(x * 8.11f32 + 4.9f32, y * 8.11f32 + 2.4f32);
+    n0 * 0.50f32 + n1 * 0.25f32 + n2 * 0.15f32 + n3 * 0.10f32
+}
+
 pub struct SkyConfig {
     pub zenith_color: Color,
     pub horizon_color: Color,
     pub ground_color: Color,
     pub ambient_color: Color,
-    pub ambient_intensity: f32
+    pub ambient_intensity: f32,
+    pub time_of_day: f32,
+    pub sun_size: f32,
+    pub cloud_coverage: f32,
+    pub cloud_time: f32,
+    pub fog_color: Color,
+    pub fog_density: f32,
+    pub fog_start: f32
 }
 impl Use<[0, *]> for SkyConfig {}
 
 impl SkyConfig {
+    // Classic clean day gradient (keeps fog/clouds off by default for backwards compatibility).
     pub fn default_day() -> SkyConfig {
         SkyConfig {
             zenith_color: Color::rgb(0.16f32, 0.36f32, 0.78f32),
             horizon_color: Color::rgb(0.68f32, 0.82f32, 0.96f32),
             ground_color: Color::rgb(0.24f32, 0.26f32, 0.30f32),
             ambient_color: Color::rgb(0.75f32, 0.82f32, 0.95f32),
-            ambient_intensity: 0.35f32
+            ambient_intensity: 0.35f32,
+            time_of_day: 11.5f32,
+            sun_size: 0.0f32,
+            cloud_coverage: 0.0f32,
+            cloud_time: 0.0f32,
+            fog_color: Color::rgb(0.68f32, 0.82f32, 0.96f32),
+            fog_density: 0.0f32,
+            fog_start: 24.0f32
         }
+    }
+
+    // Crisp bright daylight with sun disk, procedural cumulus clouds, and subtle horizon haze.
+    pub fn daylight() -> SkyConfig {
+        SkyConfig {
+            zenith_color: Color::rgb(0.14f32, 0.38f32, 0.82f32),
+            horizon_color: Color::rgb(0.72f32, 0.86f32, 0.98f32),
+            ground_color: Color::rgb(0.24f32, 0.27f32, 0.31f32),
+            ambient_color: Color::rgb(0.78f32, 0.85f32, 0.96f32),
+            ambient_intensity: 0.38f32,
+            time_of_day: 11.0f32,
+            sun_size: 0.036f32,
+            cloud_coverage: 0.42f32,
+            cloud_time: 0.0f32,
+            fog_color: Color::rgb(0.74f32, 0.85f32, 0.95f32),
+            fog_density: 0.012f32,
+            fog_start: 18.0f32
+        }
+    }
+
+    // Warm golden-hour sunset atmosphere with amber horizon glow and sunlit clouds.
+    pub fn golden_hour() -> SkyConfig {
+        SkyConfig {
+            zenith_color: Color::rgb(0.18f32, 0.26f32, 0.56f32),
+            horizon_color: Color::rgb(0.98f32, 0.64f32, 0.38f32),
+            ground_color: Color::rgb(0.22f32, 0.18f32, 0.20f32),
+            ambient_color: Color::rgb(0.92f32, 0.72f32, 0.58f32),
+            ambient_intensity: 0.40f32,
+            time_of_day: 17.5f32,
+            sun_size: 0.048f32,
+            cloud_coverage: 0.48f32,
+            cloud_time: 0.0f32,
+            fog_color: Color::rgb(0.95f32, 0.66f32, 0.44f32),
+            fog_density: 0.016f32,
+            fog_start: 16.0f32
+        }
+    }
+
+    // Deep indigo twilight with warm magenta-violet horizon and soft mist.
+    pub fn twilight() -> SkyConfig {
+        SkyConfig {
+            zenith_color: Color::rgb(0.05f32, 0.07f32, 0.20f32),
+            horizon_color: Color::rgb(0.36f32, 0.22f32, 0.44f32),
+            ground_color: Color::rgb(0.08f32, 0.08f32, 0.13f32),
+            ambient_color: Color::rgb(0.38f32, 0.36f32, 0.58f32),
+            ambient_intensity: 0.28f32,
+            time_of_day: 19.8f32,
+            sun_size: 0.030f32,
+            cloud_coverage: 0.35f32,
+            cloud_time: 0.0f32,
+            fog_color: Color::rgb(0.26f32, 0.19f32, 0.35f32),
+            fog_density: 0.020f32,
+            fog_start: 14.0f32
+        }
+    }
+
+    // Smoothly interpolate sky & atmosphere presets for `hours` in `[0, 24)`.
+    pub fn from_time_of_day(hours: f32, cloud_time: f32) -> SkyConfig {
+        let mut h = hours - f32::floor(hours / 24.0f32) * 24.0f32;
+        if(h < 0.0f32) { h = h + 24.0f32 };
+        let day = SkyConfig::daylight();
+        let gold = SkyConfig::golden_hour();
+        let twi = SkyConfig::twilight();
+        let (a, b, t) = if(h >= 8.0f32 and { h <= 16.0f32 }) {
+            (day, day, 0.0f32)
+        } else if(h > 16.0f32 and { h <= 18.0f32 }) {
+            (day, gold, (h - 16.0f32) * 0.5f32)
+        } else if(h > 18.0f32 and { h <= 20.5f32 }) {
+            (gold, twi, (h - 18.0f32) / 2.5f32)
+        } else if(h >= 5.5f32 and { h < 7.0f32 }) {
+            (twi, gold, (h - 5.5f32) / 1.5f32)
+        } else if(h >= 7.0f32 and { h < 8.0f32 }) {
+            (gold, day, h - 7.0f32)
+        } else {
+            (twi, twi, 0.0f32)
+        };
+        SkyConfig {
+            zenith_color: a.zenith_color.lerp(b.zenith_color, t),
+            horizon_color: a.horizon_color.lerp(b.horizon_color, t),
+            ground_color: a.ground_color.lerp(b.ground_color, t),
+            ambient_color: a.ambient_color.lerp(b.ambient_color, t),
+            ambient_intensity: lerp_f32(a.ambient_intensity, b.ambient_intensity, t),
+            time_of_day: h,
+            sun_size: lerp_f32(a.sun_size, b.sun_size, t),
+            cloud_coverage: lerp_f32(a.cloud_coverage, b.cloud_coverage, t),
+            cloud_time: cloud_time,
+            fog_color: a.fog_color.lerp(b.fog_color, t),
+            fog_density: lerp_f32(a.fog_density, b.fog_density, t),
+            fog_start: lerp_f32(a.fog_start, b.fog_start, t)
+        }
+    }
+
+    // Compute a matching `DirectionalLight` sun vector & color for `hours` in `[0, 24)`.
+    pub fn sun_for_time_of_day(hours: f32) -> DirectionalLight {
+        let angle = ((hours - 6.0f32) / 12.0f32) * PI;
+        let elev = sin(angle);
+        let horiz = cos(angle);
+        let sun_pos = Vec3::new(
+            horiz * 0.85f32,
+            if(elev < 0.08f32) { 0.08f32 } else { elev },
+            0.45f32
+        ).normalize_or(Vec3::UP);
+        let warmth = clamp_f32(1.0f32 - elev * 1.4f32, 0.0f32, 1.0f32);
+        let col = Color::rgb(
+            1.0f32,
+            lerp_f32(0.97f32, 0.72f32, warmth),
+            lerp_f32(0.92f32, 0.48f32, warmth)
+        );
+        let intensity = lerp_f32(0.45f32, 1.20f32, clamp_f32(elev, 0.0f32, 1.0f32));
+        DirectionalLight::from_sun_pos(sun_pos, col, intensity)
     }
 
     // Evaluate vertical sky gradient for normalized screen Y in `[0, 1]` (0 = top, 1 = bottom).
@@ -493,6 +740,42 @@ impl SkyConfig {
             )
         }
     }
+
+    // Full procedural sky dome with Rayleigh/Mie glow, sun disk + warm halo, and animated FBM clouds.
+    pub fn sample_sky_dome(self: Self, dir: Vec3, sun: DirectionalLight) -> Color {
+        let d = dir.normalize_or(Vec3::UP);
+        let mut col = self.sample_direction(d);
+        let sun_dir = sun.to_light_dir();
+        if(self.sun_size > 0.0001f32 and { d.y > -0.15f32 }) {
+            let cos_ang = clamp_f32(d.dot(sun_dir), -1.0f32, 1.0f32);
+            let disk_edge = 1.0f32 - self.sun_size * self.sun_size * 0.5f32;
+            let disk = smoothstep(disk_edge - 0.0015f32, disk_edge + 0.0008f32, cos_ang);
+            let halo_base = clamp_f32((cos_ang + 0.2f32) / 1.2f32, 0.0f32, 1.0f32);
+            let mie = halo_base * halo_base * halo_base * halo_base * 0.45f32;
+            let add_r = sun.color.r * (mie + disk * 2.2f32);
+            let add_g = sun.color.g * (mie * 0.85f32 + disk * 2.0f32);
+            let add_b = sun.color.b * (mie * 0.65f32 + disk * 1.7f32);
+            col = Color::rgb(
+                clamp_f32(col.r + add_r, 0.0f32, 1.0f32),
+                clamp_f32(col.g + add_g, 0.0f32, 1.0f32),
+                clamp_f32(col.b + add_b, 0.0f32, 1.0f32)
+            );
+        };
+        if(self.cloud_coverage > 0.001f32 and { d.y > 0.03f32 }) {
+            let inv_y = 1.0f32 / (d.y + 0.18f32);
+            let drift = self.cloud_time * 0.035f32;
+            let cu = d.x * inv_y * 1.35f32 + drift;
+            let cv = d.z * inv_y * 1.35f32 + drift * 0.4f32;
+            let fbm = sky_cloud_fbm(cu, cv);
+            let thresh = 1.0f32 - clamp_f32(self.cloud_coverage, 0.0f32, 0.95f32);
+            let density = smoothstep(thresh, thresh + 0.35f32, fbm)
+                * smoothstep(0.03f32, 0.24f32, d.y);
+            let sun_lit = clamp_f32(0.55f32 + 0.45f32 * d.dot(sun_dir), 0.25f32, 1.0f32);
+            let cloud_col = self.ambient_color.lerp(sun.color, sun_lit);
+            col = col.lerp(cloud_col, clamp_f32(density * 0.78f32, 0.0f32, 0.85f32));
+        };
+        col
+    }
 }
 
 pub struct CameraUniforms {
@@ -500,7 +783,8 @@ pub struct CameraUniforms {
     pub view: Mat4,
     pub proj: Mat4,
     pub view_proj: Mat4,
-    pub frustum: Frustum
+    pub frustum: Frustum,
+    pub clip_plane: Vec4
 }
 impl Use<[0, *]> for CameraUniforms {}
 
@@ -512,7 +796,8 @@ impl CameraUniforms {
             view: view,
             proj: proj,
             view_proj: vp,
-            frustum: Frustum::from_view_proj_zo(vp)
+            frustum: Frustum::from_view_proj_zo(vp),
+            clip_plane: Vec4::ZERO
         }
     }
 
@@ -529,6 +814,45 @@ impl CameraUniforms {
         let proj = Mat4::perspective_rh_zo(fov_y_rad, aspect, z_near, z_far);
         CameraUniforms::from_matrices(eye, view, proj)
     }
+
+    // Attach a world-space user clip plane (`dot(world_pos, normal) + d >= 0` is kept).
+    pub fn with_clip_plane(self: Self, plane_origin: Vec3, plane_normal: Vec3) -> CameraUniforms {
+        let n = plane_normal.normalize_or(Vec3::UP);
+        let mut cam = self;
+        cam.clip_plane = Vec4::new(n.x, n.y, n.z, 0.0f32 - n.dot(plane_origin));
+        cam
+    }
+}
+
+// Compute a planar mirror reflection camera for rendering a live mirror pass.
+// Reflects `main_cam` across `(plane_origin, plane_normal)` and sets `clip_plane` to clip
+// geometry behind the mirror plane.
+pub fn compute_mirror_camera(
+    main_cam: CameraUniforms,
+    plane_origin: Vec3,
+    plane_normal: Vec3
+) -> CameraUniforms {
+    let n = plane_normal.normalize_or(Vec3::Z);
+    let d = 0.0f32 - n.dot(plane_origin);
+    // Householder reflection matrix across plane `n·x + d = 0`.
+    let refl = Mat4::from_cols(
+        Vec4::new(1.0f32 - 2.0f32 * n.x * n.x, -2.0f32 * n.y * n.x, -2.0f32 * n.z * n.x, 0.0f32),
+        Vec4::new(-2.0f32 * n.x * n.y, 1.0f32 - 2.0f32 * n.y * n.y, -2.0f32 * n.z * n.y, 0.0f32),
+        Vec4::new(-2.0f32 * n.x * n.z, -2.0f32 * n.y * n.z, 1.0f32 - 2.0f32 * n.z * n.z, 0.0f32),
+        Vec4::new(-2.0f32 * n.x * d, -2.0f32 * n.y * d, -2.0f32 * n.z * d, 1.0f32)
+    );
+    let dist = main_cam.eye.dot(n) + d;
+    let mirrored_eye = main_cam.eye - n.scale(2.0f32 * dist);
+    let mirrored_view = main_cam.view * refl;
+    let vp = main_cam.proj * mirrored_view;
+    CameraUniforms {
+        eye: mirrored_eye,
+        view: mirrored_view,
+        proj: main_cam.proj,
+        view_proj: vp,
+        frustum: Frustum::from_view_proj_zo(vp),
+        clip_plane: Vec4::new(n.x, n.y, n.z, d)
+    }
 }
 
 // =========================================================================
@@ -539,13 +863,15 @@ pub struct SceneDrawList {
     pub camera: CameraUniforms,
     pub sky: SkyConfig,
     pub sun: DirectionalLight,
+    pub shadow: ShadowUniforms,
     pub point_lights: Vec<PointLight>,
     pub meshes: Vec<MeshData>,
     pub textures: Vec<Texture2D>,
     pub materials: Vec<Material>,
     pub skin_matrices: Vec<Mat4>,
     pub draws: Vec<DrawCmd>,
-    pub debug_lines: Vec<DebugLine>
+    pub debug_lines: Vec<DebugLine>,
+    pub particles: Vec<ParticleBillboard>
 }
 
 impl SceneDrawList {
@@ -554,13 +880,15 @@ impl SceneDrawList {
             camera: camera,
             sky: SkyConfig::default_day(),
             sun: DirectionalLight::default_sun(),
+            shadow: ShadowUniforms::disabled(),
             point_lights: Vec::new(),
             meshes: Vec::new(),
             textures: Vec::new(),
             materials: Vec::new(),
             skin_matrices: Vec::new(),
             draws: Vec::new(),
-            debug_lines: Vec::new()
+            debug_lines: Vec::new(),
+            particles: Vec::new()
         }
     }
 
@@ -568,7 +896,20 @@ impl SceneDrawList {
         Vec::clear(&mut scene.draws);
         Vec::clear(&mut scene.skin_matrices);
         Vec::clear(&mut scene.debug_lines);
-        Vec::clear(&mut scene.point_lights)
+        Vec::clear(&mut scene.point_lights);
+        Vec::clear(&mut scene.particles)
+    }
+
+    pub fn set_shadow(scene: &mut SceneDrawList, shadow: ShadowUniforms) {
+        scene.shadow = shadow
+    }
+
+    pub fn add_particle(scene: &mut SceneDrawList, p: ParticleBillboard) {
+        Vec::push(&mut scene.particles, p)
+    }
+
+    pub fn sync_particles(scene: &mut SceneDrawList, pool: &ParticlePool) {
+        pool.collect_billboards(&mut scene.particles)
     }
 
     pub fn set_camera(scene: &mut SceneDrawList, camera: CameraUniforms) {

@@ -8,16 +8,22 @@ use std::browser::{BrowserError, BrowserWebGpu, webgpu_dispatch_raw};
 use std::vec::{Vec};
 use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, Quat, Ray, Sphere, to_radians, approx_eq_f32};
 use nexus_render::scene::{RenderVertex, WrapMode, FilterMode, Texture2D, Material, DirectionalLight,
-    PointLight, CameraUniforms, SceneDrawList};
+    PointLight, ShadowUniforms, SkyConfig, CameraUniforms, SceneDrawList, MAT_UNLIT, MAT_MIRROR,
+    MAT_WATER, MAT_UI_SCREEN, aces_filmic, compute_mirror_camera};
 use nexus_render::primitives::{make_box, make_cube, make_uv_sphere, make_plane,
     make_skinned_capsule};
 use nexus_render::raster::{SoftwareRenderer, RenderTarget, ClipVert, SKY_ID, project_to_screen,
     skin_vertex, clip_near, shade_fragment};
-use nexus_render::webgpu::{CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE, UNIFORM_STRIDE, VERTEX_STRIDE,
-    LINE_VERTEX_STRIDE, BONE_MATRIX_SIZE, POINT_LIGHT_SIZE, SKIN_OUTPUT_FLOATS, scene_wgsl,
-    skinning_compute_wgsl, pack_frame, pack_skinning_input, emulate_skinning_compute,
-    skinning_workgroups, vertex_layout_json, read_u32_le, read_f32_le, read_u16_le, put_f32,
-    gpu_skin_mesh};
+use nexus_render::webgpu::{CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE, SHADOW_UNIFORM_SIZE,
+    UNIFORM_STRIDE, VERTEX_STRIDE, LINE_VERTEX_STRIDE, BONE_MATRIX_SIZE, POINT_LIGHT_SIZE,
+    SKIN_OUTPUT_FLOATS, scene_wgsl, scene_lit_shadow_wgsl, shadow_wgsl, bloom_wgsl, particle_wgsl,
+    skinning_compute_wgsl, pack_frame, pack_shadow_uniforms, pack_skinning_input,
+    emulate_skinning_compute, skinning_workgroups, vertex_layout_json, read_u32_le, read_f32_le,
+    read_u16_le, put_f32, gpu_skin_mesh};
+use nexus_render::textures::{gen_travertine_tile, gen_cedar_wood, gen_maker_grid, gen_water_surface,
+    gen_brushed_slate, gen_soft_particle};
+use nexus_render::particles::{MAX_PARTICLES, PARTICLE_VERTEX_STRIDE, ParticlePool,
+    pack_particle_billboards_into, pack_particle_billboards, particle_vertex_layout_json};
 
 const W: u32 = 160u32;
 const H: u32 = 120u32;
@@ -804,6 +810,196 @@ fn test_browser_gpu_skinning() / Console + Process {
     check(ok, "BrowserWebGpu skinning readback matches CPU skinning");
 }
 
+fn has_pixel_variance(tex: &Texture2D) -> Bool {
+    let n = Vec::len(&tex.pixels);
+    if(n < 8usize) { return(false, @has_pixel_variance) };
+    let r0 = tex.pixels[0];
+    let g0 = tex.pixels[1];
+    let b0 = tex.pixels[2];
+    let mut i = 4usize;
+    while({ i + 3usize < n }) {
+        if(tex.pixels[i] != r0 or { tex.pixels[i + 1usize] != g0 }
+            or { tex.pixels[i + 2usize] != b0 }) {
+            return(true, @has_pixel_variance)
+        };
+        i = i + 4usize
+    };
+    false
+}
+
+fn test_procedural_textures() / Console + Process {
+    let sz = 32u32;
+    let expected = (sz as usize) * (sz as usize) * 4usize;
+    let trav = gen_travertine_tile(sz);
+    let cedar = gen_cedar_wood(sz);
+    let grid = gen_maker_grid(sz);
+    let water = gen_water_surface(sz);
+    let slate = gen_brushed_slate(sz);
+    let sprite = gen_soft_particle(sz);
+
+    check(Vec::len(&trav.pixels) == expected and { has_pixel_variance(&trav) }, "travertine tile");
+    check(Vec::len(&cedar.pixels) == expected and { has_pixel_variance(&cedar) }, "cedar wood");
+    check(Vec::len(&grid.pixels) == expected and { has_pixel_variance(&grid) }, "maker grid");
+    check(Vec::len(&water.pixels) == expected and { has_pixel_variance(&water) }, "water surface");
+    check(Vec::len(&slate.pixels) == expected and { has_pixel_variance(&slate) }, "brushed slate");
+    check(Vec::len(&sprite.pixels) == expected, "soft particle size");
+
+    let center = Texture2D::texel(&sprite, sz / 2u32, sz / 2u32);
+    let corner = Texture2D::texel(&sprite, 0u32, 0u32);
+    check(center.a > 0.8f32 and { corner.a < 0.05f32 }, "soft particle radial falloff");
+    let trav_mid = Texture2D::texel(&trav, sz / 2u32, sz / 2u32);
+    check(trav_mid.r >= trav_mid.b, "travertine warm stone tint");
+    let zero_safe = gen_travertine_tile(0u32);
+    check(zero_safe.width == 1u32 and { Vec::len(&zero_safe.pixels) == 4usize }, "zero size safe");
+}
+
+fn test_particle_pool() / Console + Process {
+    let mut pool = ParticlePool::new();
+    check(pool.capacity == MAX_PARTICLES and { pool.active_count() == 0usize }, "pool init");
+    pool.emit_fireflies(Vec3::new(0.0f32, 1.5f32, 0.0f32), 2.0f32, 24usize);
+    pool.emit_toolgun_sparks(Vec3::new(1.0f32, 1.0f32, 0.0f32), Vec3::UP, 16usize);
+    pool.emit_spawn_burst(Vec3::ZERO, Color::rgb(0.4f32, 0.8f32, 1.0f32), 20usize);
+    pool.emit_thruster_trail(Vec3::new(0.0f32, 2.0f32, 0.0f32), Vec3::DOWN, 10usize);
+    check(pool.active_count() == 70usize, "pool emitted 70 particles");
+
+    // Ring-buffer saturation: emitting beyond MAX_PARTICLES wraps without growing `particles`.
+    pool.emit_fireflies(Vec3::ZERO, 1.0f32, 600usize);
+    check(
+        Vec::len(&pool.particles) == MAX_PARTICLES and { pool.active_count() == MAX_PARTICLES },
+        "ring buffer caps at MAX_PARTICLES"
+    );
+
+    pool.step(0.05f32);
+    let buf = pack_particle_billboards(&pool, Vec3::X, Vec3::Y);
+    check(
+        buf.particle_count == (MAX_PARTICLES as u32)
+            and { buf.vertex_count == (MAX_PARTICLES as u32) * 4u32 }
+            and { buf.index_count == (MAX_PARTICLES as u32) * 6u32 }
+            and { Vec::len(&buf.vertices) == MAX_PARTICLES * 4usize * PARTICLE_VERTEX_STRIDE },
+        "particle billboard packing"
+    );
+    let mut reuse_v: Vec<u8> = Vec::new();
+    let mut reuse_i: Vec<u8> = Vec::new();
+    let (vc, ic, pc) = pack_particle_billboards_into(
+        &pool,
+        Vec3::X,
+        Vec3::Y,
+        &mut reuse_v,
+        &mut reuse_i
+    );
+    check(
+        vc == buf.vertex_count and { ic == buf.index_count } and { pc == buf.particle_count },
+        "reusable billboard pack"
+    );
+    check(
+        particle_vertex_layout_json().as_str().contains("\"arrayStride\":36"),
+        "particle layout JSON"
+    );
+
+    // Step long enough for all particles to expire.
+    for(0..120) { _ => pool.step(0.08f32) };
+    check(pool.active_count() == 0usize, "particles expire cleanly");
+}
+
+fn test_visual_polish_scene_and_wgsl() / Console + Process {
+    // Shadow uniforms + packing.
+    let sun = SkyConfig::sun_for_time_of_day(17.5f32);
+    let shadow = ShadowUniforms::from_sun(sun, Vec3::ZERO, 15.0f32, 1024u32);
+    let sh_bytes = pack_shadow_uniforms(shadow);
+    check(
+        Vec::len(&sh_bytes) == SHADOW_UNIFORM_SIZE and { shadow.enabled },
+        "shadow uniforms packed 80B"
+    );
+
+    // Sky presets & ACES filmic tone curve.
+    let gold = SkyConfig::golden_hour();
+    let twi = SkyConfig::twilight();
+    let interp = SkyConfig::from_time_of_day(17.5f32, 2.0f32);
+    check(gold.horizon_color.r > twi.horizon_color.r, "golden hour warmer than twilight");
+    let dome_sun = interp.sample_sky_dome(sun.to_light_dir(), sun);
+    let dome_zen = interp.sample_sky_dome(Vec3::UP, sun);
+    check(dome_sun.r >= dome_zen.r, "sky dome bright near sun");
+    let hdr = aces_filmic(Vec3::new(3.0f32, 1.5f32, 0.2f32));
+    check(
+        hdr.x > 0.8f32 and { hdr.x <= 1.0f32 } and { hdr.z < hdr.y } and { hdr.y < hdr.x },
+        "ACES filmic monotonic HDR compression"
+    );
+
+    // Planar mirror reflection camera & clip plane.
+    let main_cam = test_camera();
+    let mirror_cam = compute_mirror_camera(main_cam, Vec3::new(0.0f32, 0.0f32, -2.0f32), Vec3::Z);
+    check(
+        approx_eq_f32(mirror_cam.eye.z, -4.0f32 - main_cam.eye.z, 0.001f32),
+        "mirror camera reflects eye across Z=-2"
+    );
+    check(
+        approx_eq_f32(mirror_cam.clip_plane.z, 1.0f32, 0.001f32)
+            and { approx_eq_f32(mirror_cam.clip_plane.w, 2.0f32, 0.001f32) },
+        "mirror clip plane set"
+    );
+
+    // Software renderer with golden hour sky, emissive material, fog, and particles.
+    let mut scene = SceneDrawList::new(main_cam);
+    SceneDrawList::set_sky(&mut scene, gold);
+    SceneDrawList::set_sun(&mut scene, sun);
+    SceneDrawList::set_shadow(&mut scene, shadow);
+    let mesh_id = SceneDrawList::add_mesh(&mut scene, make_cube(1.0f32));
+    let em_mat = Material::emissive_glow(
+        Color::rgb(0.1f32, 0.1f32, 0.1f32),
+        Vec3::new(1.0f32, 0.5f32, 0.1f32),
+        1.2f32
+    ).with_flags(MAT_WATER | MAT_MIRROR | MAT_UI_SCREEN);
+    let mat_id = SceneDrawList::add_material(&mut scene, em_mat);
+    SceneDrawList::draw_mesh(&mut scene, mesh_id, mat_id, Mat4::IDENTITY, None);
+    let mut pool = ParticlePool::with_capacity(16usize);
+    pool.emit_spawn_burst(
+        Vec3::new(0.0f32, 0.5f32, 0.0f32),
+        Color::rgb(1.0f32, 0.9f32, 0.3f32),
+        6usize
+    );
+    SceneDrawList::sync_particles(&mut scene, &pool);
+    let mut sw = SoftwareRenderer::new(64u32, 48u32);
+    sw.render(&scene);
+    let mid_col = sw.target.pixel_color(32u32, 24u32);
+    check(mid_col.r > 0.7f32, "emissive cube renders bright in software rasterizer");
+
+    // Verify clear_frame clears particles too with zero reallocation.
+    SceneDrawList::clear_frame(&mut scene);
+    check(
+        Vec::len(&scene.particles) == 0usize and { Vec::len(&scene.draws) == 0usize },
+        "clear_frame resets particles"
+    );
+
+    // Verify new WGSL shaders are well-formed and balanced.
+    let sh_wgsl = shadow_wgsl();
+    let lit_sh = scene_lit_shadow_wgsl();
+    let bl_wgsl = bloom_wgsl();
+    let pt_wgsl = particle_wgsl();
+    check(
+        sh_wgsl.as_str().contains("fn vs_shadow(") and { balanced(sh_wgsl.as_str(), 123u8, 125u8) },
+        "shadow_wgsl valid"
+    );
+    check(
+        lit_sh.as_str().contains("fn sample_shadow_pcf(")
+            and { lit_sh.as_str().contains("textureSampleCompare") }
+            and { balanced(lit_sh.as_str(), 123u8, 125u8) },
+        "scene_lit_shadow_wgsl valid"
+    );
+    check(
+        bl_wgsl.as_str().contains("fn fs_bloom_threshold(")
+            and { bl_wgsl.as_str().contains("fn fs_bloom_blur(") }
+            and { bl_wgsl.as_str().contains("fn fs_bloom_composite(") }
+            and { balanced(bl_wgsl.as_str(), 123u8, 125u8) },
+        "bloom_wgsl valid"
+    );
+    check(
+        pt_wgsl.as_str().contains("fn vs_particle(")
+            and { pt_wgsl.as_str().contains("fn fs_particle(") }
+            and { balanced(pt_wgsl.as_str(), 123u8, 125u8) },
+        "particle_wgsl valid"
+    );
+}
+
 fn main() {
     run_host() {
         test_texture_sampling();
@@ -813,6 +1009,9 @@ fn main() {
         test_skinned_pose();
         test_webgpu_bridge();
         test_browser_gpu_skinning();
+        test_procedural_textures();
+        test_particle_pool();
+        test_visual_polish_scene_and_wgsl();
         println("nexus_render: ALL_TESTS_PASSED");
     }
 }

@@ -1,0 +1,362 @@
+// Spatial 3D voice attenuation, pure-Glorious 5-band spectral VRM lip-sync analyzer,
+// attack/release smoother with idle eye-blink timer, and compact 20ms voice frame codec.
+// Zero-`unsafe`, dual-target (Native LLVM + WebAssembly).
+
+use std::vec::{Vec};
+use covey_math::{Vec3, clamp_f32, lerp_f32, sin, cos, sqrt_f32, PI, TAU};
+use super::vrm::{ExpressionPreset, VrmPose};
+
+// =========================================================================
+// 5-Band Spectral VRM Lip-Sync Analyzer
+// =========================================================================
+
+pub struct VisemeWeights {
+    pub aa: f32,
+    pub ih: f32,
+    pub ou: f32,
+    pub ee: f32,
+    pub oh: f32,
+    pub rms: f32,
+    pub speaking: Bool
+}
+impl Use<[0, *]> for VisemeWeights {}
+
+impl VisemeWeights {
+    pub const SILENT: VisemeWeights = VisemeWeights {
+        aa: 0.0f32,
+        ih: 0.0f32,
+        ou: 0.0f32,
+        ee: 0.0f32,
+        oh: 0.0f32,
+        rms: 0.0f32,
+        speaking: false
+    };
+}
+
+// Compute normalized Goertzel spectral magnitude at `target_hz` for `samples`.
+fn goertzel_mag(samples: &Vec<f32>, sample_rate: f32, target_hz: f32) -> f32 {
+    let n = Vec::len(samples);
+    if(n == 0usize or { sample_rate <= 1.0f32 }) { return(0.0f32, @goertzel_mag) };
+    let omega = (TAU * target_hz) / sample_rate;
+    let coeff = 2.0f32 * cos(omega);
+    let mut q1 = 0.0f32;
+    let mut q2 = 0.0f32;
+    for(0..n) {
+        i =>
+            let q0 = coeff * q1 - q2 + samples[i];
+            q2 = q1;
+            q1 = q0
+    };
+    let power = q1 * q1 + q2 * q2 - coeff * q1 * q2;
+    let clamped = if(power > 0.0f32) { power } else { 0.0f32 };
+    sqrt_f32(clamped) / (n as f32)
+}
+
+// Pure-Glorious 5-band spectral energy analyzer mapping PCM audio (`[-1, 1]`) to VRM
+// mouth visemes (`Aa`, `Ih`, `Ou`, `Ee`, `Oh`) plus RMS level and speech gate.
+pub fn analyze_pcm_visemes(samples_f32: &Vec<f32>, sample_rate: u32) -> VisemeWeights {
+    let n = Vec::len(samples_f32);
+    if(n == 0usize or { sample_rate < 1000u32 }) {
+        return(VisemeWeights::SILENT, @analyze_pcm_visemes)
+    };
+    let mut sum_sq = 0.0f32;
+    for(0..n) {
+        i =>
+            let s = samples_f32[i];
+            sum_sq = sum_sq + s * s
+    };
+    let rms = sqrt_f32(sum_sq / (n as f32));
+    let gate = 0.015f32;
+    if(rms < gate) {
+        return(
+            VisemeWeights {
+                aa: 0.0f32,
+                ih: 0.0f32,
+                ou: 0.0f32,
+                ee: 0.0f32,
+                oh: 0.0f32,
+                rms: rms,
+                speaking: false
+            },
+            @analyze_pcm_visemes
+        )
+    };
+
+    let sr = sample_rate as f32;
+    // 5 vowel formant bands (Hz):
+    // Ou ~320 Hz, Oh ~540 Hz, Aa ~850 Hz, Ih ~1800 Hz, Ee ~2600 Hz.
+    let e_ou = goertzel_mag(samples_f32, sr, 320.0f32);
+    let e_oh = goertzel_mag(samples_f32, sr, 540.0f32);
+    let e_aa = goertzel_mag(samples_f32, sr, 850.0f32);
+    let e_ih = goertzel_mag(samples_f32, sr, 1800.0f32);
+    let e_ee = goertzel_mag(samples_f32, sr, 2600.0f32);
+
+    let total = e_ou + e_oh + e_aa + e_ih + e_ee + 0.0001f32;
+    let gain = clamp_f32((rms - gate) * 5.5f32, 0.0f32, 1.0f32);
+
+    VisemeWeights {
+        aa: clamp_f32((e_aa / total) * 2.2f32 * gain, 0.0f32, 1.0f32),
+        ih: clamp_f32((e_ih / total) * 2.2f32 * gain, 0.0f32, 1.0f32),
+        ou: clamp_f32((e_ou / total) * 2.2f32 * gain, 0.0f32, 1.0f32),
+        ee: clamp_f32((e_ee / total) * 2.2f32 * gain, 0.0f32, 1.0f32),
+        oh: clamp_f32((e_oh / total) * 2.2f32 * gain, 0.0f32, 1.0f32),
+        rms: rms,
+        speaking: true
+    }
+}
+
+// =========================================================================
+// Smooth Attack/Release Lip-Sync + Natural Idle Eye-Blink
+// =========================================================================
+
+#[inline(always)]
+fn smooth_ar(cur: f32, target: f32, attack: f32, release: f32, dt: f32) -> f32 {
+    let rate = if(target > cur) { attack } else { release };
+    let alpha = clamp_f32(rate * dt, 0.0f32, 1.0f32);
+    cur + (target - cur) * alpha
+}
+
+pub struct LipSyncSmoother {
+    pub current: VisemeWeights,
+    pub attack: f32,
+    pub release: f32,
+    pub elapsed: f32,
+    pub blink_start: f32,
+    pub next_blink: f32,
+    pub blink_weight: f32,
+    pub rng: u32
+}
+impl Use<[0, *]> for LipSyncSmoother {}
+
+impl LipSyncSmoother {
+    pub fn new() -> LipSyncSmoother {
+        LipSyncSmoother {
+            current: VisemeWeights::SILENT,
+            attack: 22.0f32,
+            release: 10.0f32,
+            elapsed: 0.0f32,
+            blink_start: -10.0f32,
+            next_blink: 1.8f32,
+            blink_weight: 0.0f32,
+            rng: 1357924681u32
+        }
+    }
+
+    fn rand01(self: &mut Self) -> f32 {
+        let x = ((self.rng as u64) * 1664525u64 + 1013904223u64) & 4294967295u64;
+        self.rng = x as u32;
+        ((x >> 8u64) as f32) / 16777216.0f32
+    }
+
+    // Advance viseme smoothing and idle eye-blink timer by `dt` seconds.
+    pub fn update(self: &mut Self, target: VisemeWeights, dt: f32) -> VisemeWeights {
+        let step_dt = clamp_f32(dt, 0.0f32, 0.1f32);
+        self.elapsed = self.elapsed + step_dt;
+        self.current = VisemeWeights {
+            aa: smooth_ar(self.current.aa, target.aa, self.attack, self.release, step_dt),
+            ih: smooth_ar(self.current.ih, target.ih, self.attack, self.release, step_dt),
+            ou: smooth_ar(self.current.ou, target.ou, self.attack, self.release, step_dt),
+            ee: smooth_ar(self.current.ee, target.ee, self.attack, self.release, step_dt),
+            oh: smooth_ar(self.current.oh, target.oh, self.attack, self.release, step_dt),
+            rms: smooth_ar(self.current.rms, target.rms, self.attack, self.release, step_dt),
+            speaking: target.speaking
+        };
+
+        if(self.elapsed >= self.next_blink) {
+            self.blink_start = self.elapsed;
+            self.next_blink = self.elapsed + 2.2f32 + self.rand01() * 3.8f32;
+        };
+        let bt = (self.elapsed - self.blink_start) / 0.15f32;
+        self.blink_weight = if(bt >= 0.0f32 and { bt < 1.0f32 }) { sin(PI * bt) } else { 0.0f32 };
+        self.current
+    }
+
+    // Write smoothed mouth visemes and idle eye-blink into a `VrmPose`.
+    pub fn apply_to_pose(self: &Self, pose: &mut VrmPose) {
+        pose.expressions[ExpressionPreset::Aa.index()] = self.current.aa;
+        pose.expressions[ExpressionPreset::Ih.index()] = self.current.ih;
+        pose.expressions[ExpressionPreset::Ou.index()] = self.current.ou;
+        pose.expressions[ExpressionPreset::Ee.index()] = self.current.ee;
+        pose.expressions[ExpressionPreset::Oh.index()] = self.current.oh;
+        let cur_blink = pose.expressions[ExpressionPreset::Blink.index()];
+        pose.expressions[ExpressionPreset::Blink.index()] = if(self.blink_weight > cur_blink) {
+            self.blink_weight
+        } else { cur_blink }
+    }
+}
+
+// =========================================================================
+// Spatial 3D Audio Attenuation & Stereo Pan
+// =========================================================================
+
+pub struct SpatialGain {
+    pub left: f32,
+    pub right: f32,
+    pub distance: f32,
+    pub attenuation: f32,
+    pub pan: f32
+}
+impl Use<[0, *]> for SpatialGain {}
+
+// Compute spatial 3D distance rolloff and equal-power stereo pan for a voice/audio source.
+pub fn compute_spatial_audio(
+    listener_pos: Vec3,
+    listener_right: Vec3,
+    listener_fwd: Vec3,
+    source_pos: Vec3,
+    max_dist: f32
+) -> SpatialGain {
+    let md = if(max_dist < 0.5f32) { 0.5f32 } else { max_dist };
+    let delta = source_pos - listener_pos;
+    let dist = delta.length();
+    if(dist >= md) {
+        return(
+            SpatialGain {
+                left: 0.0f32,
+                right: 0.0f32,
+                distance: dist,
+                attenuation: 0.0f32,
+                pan: 0.0f32
+            },
+            @compute_spatial_audio
+        )
+    };
+    let ref_dist = 1.0f32;
+    let inv_rolloff = ref_dist / (ref_dist + dist);
+    let edge_fade = clamp_f32(1.0f32 - (dist / md) * (dist / md), 0.0f32, 1.0f32);
+    let mut att = clamp_f32(inv_rolloff * edge_fade, 0.0f32, 1.0f32);
+
+    let dir = delta.normalize_or(listener_fwd.normalize_or(Vec3::Z));
+    let right_n = listener_right.normalize_or(Vec3::X);
+    let fwd_n = listener_fwd.normalize_or(Vec3::Z);
+
+    // Slight rear-hemisphere dampening (subtle head-shadow cue).
+    let front_dot = clamp_f32(dir.dot(fwd_n), -1.0f32, 1.0f32);
+    let rear_factor = lerp_f32(0.82f32, 1.0f32, front_dot * 0.5f32 + 0.5f32);
+    att = att * rear_factor;
+
+    // Equal-power stereo panning: pan in `[-1 (left), +1 (right)]`.
+    let pan = if(dist < 0.01f32) { 0.0f32 } else { clamp_f32(dir.dot(right_n), -1.0f32, 1.0f32) };
+    let angle = (pan * 0.5f32 + 0.5f32) * (PI * 0.5f32);
+    let left_gain = cos(angle) * att;
+    let right_gain = sin(angle) * att;
+    SpatialGain {
+        left: left_gain,
+        right: right_gain,
+        distance: dist,
+        attenuation: att,
+        pan: pan
+    }
+}
+
+// =========================================================================
+// Compact 20ms Voice Frame Packer / Unpacker (8-bit mu-law + visemes)
+// =========================================================================
+
+pub const VOICE_FRAME_MAGIC: u16 = 22086u16; // "VF"
+pub const VOICE_HEADER_SIZE: usize = 20usize;
+
+pub struct VoiceFrame {
+    pub seq: u32,
+    pub sample_rate: u32,
+    pub visemes: VisemeWeights,
+    pub samples: Vec<f32>
+}
+
+// Logarithmic mu-law companding (mu = 255) for compact 8-bit speech samples.
+pub fn encode_mulaw(sample: f32) -> u8 {
+    let x = clamp_f32(sample, -1.0f32, 1.0f32);
+    let sign = if(x < 0.0f32) { 128u32 } else { 0u32 };
+    let ax = if(x < 0.0f32) { 0.0f32 - x } else { x };
+    let comp = f32::ln(1.0f32 + 255.0f32 * ax) / f32::ln(256.0f32);
+    let mag = clamp_f32(comp * 127.0f32 + 0.5f32, 0.0f32, 127.0f32) as u32;
+    (sign | mag) as u8
+}
+
+pub fn decode_mulaw(code: u8) -> f32 {
+    let c = code as u32;
+    let neg = (c & 128u32) != 0u32;
+    let mag = ((c & 127u32) as f32) / 127.0f32;
+    let lin = (f32::powf(256.0f32, mag) - 1.0f32) / 255.0f32;
+    if(neg) { 0.0f32 - lin } else { lin }
+}
+
+#[inline(always)]
+fn push_u16_le(out: &mut Vec<u8>, v: u16) {
+    let w = v as u32;
+    Vec::push(out, (w & 255u32) as u8);
+    Vec::push(out, ((w >> 8u32) & 255u32) as u8)
+}
+
+#[inline(always)]
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, (v & 255u32) as u8);
+    Vec::push(out, ((v >> 8u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 24u32) & 255u32) as u8)
+}
+
+#[inline(always)]
+fn read_u16_le(bytes: &Vec<u8>, off: usize) -> u16 {
+    ((bytes[off] as u32) | ((bytes[off + 1usize] as u32) << 8u32)) as u16
+}
+
+#[inline(always)]
+fn read_u32_le(bytes: &Vec<u8>, off: usize) -> u32 {
+    (bytes[off] as u32) | ((bytes[off + 1usize] as u32) << 8u32)
+        | ((bytes[off + 2usize] as u32) << 16u32) | ((bytes[off + 3usize] as u32) << 24u32)
+}
+
+#[inline(always)]
+fn q8(v: f32) -> u8 { (clamp_f32(v, 0.0f32, 1.0f32) * 255.0f32 + 0.5f32) as u8 }
+
+#[inline(always)]
+fn dq8(b: u8) -> f32 { (b as f32) / 255.0f32 }
+
+// Pack a 20ms (or arbitrary) voice frame into a compact binary packet (20B header + 1B/sample).
+pub fn pack_voice_frame(
+    seq: u32,
+    sample_rate: u32,
+    samples: &Vec<f32>,
+    visemes: VisemeWeights
+) -> Vec<u8> {
+    let n = Vec::len(samples);
+    let capped = if(n > 65535usize) { 65535usize } else { n };
+    let mut out: Vec<u8> = Vec::with_capacity(VOICE_HEADER_SIZE + capped);
+    push_u16_le(&mut out, VOICE_FRAME_MAGIC);
+    push_u16_le(&mut out, capped as u16);
+    push_u32_le(&mut out, seq);
+    push_u32_le(&mut out, sample_rate);
+    Vec::push(&mut out, q8(visemes.aa));
+    Vec::push(&mut out, q8(visemes.ih));
+    Vec::push(&mut out, q8(visemes.ou));
+    Vec::push(&mut out, q8(visemes.ee));
+    Vec::push(&mut out, q8(visemes.oh));
+    Vec::push(&mut out, q8(visemes.rms));
+    Vec::push(&mut out, if(visemes.speaking) { 1u8 } else { 0u8 });
+    Vec::push(&mut out, 0u8);
+    for(0..capped) { i => Vec::push(&mut out, encode_mulaw(samples[i])) };
+    out
+}
+
+// Unpack a binary voice packet produced by `pack_voice_frame`.
+pub fn unpack_voice_frame(bytes: &Vec<u8>) -> Option<VoiceFrame> {
+    if(Vec::len(bytes) < VOICE_HEADER_SIZE) { return(None, @unpack_voice_frame) };
+    if(read_u16_le(bytes, 0usize) != VOICE_FRAME_MAGIC) { return(None, @unpack_voice_frame) };
+    let count = read_u16_le(bytes, 2usize) as usize;
+    if(Vec::len(bytes) < VOICE_HEADER_SIZE + count) { return(None, @unpack_voice_frame) };
+    let seq = read_u32_le(bytes, 4usize);
+    let sr = read_u32_le(bytes, 8usize);
+    let visemes = VisemeWeights {
+        aa: dq8(bytes[12usize]),
+        ih: dq8(bytes[13usize]),
+        ou: dq8(bytes[14usize]),
+        ee: dq8(bytes[15usize]),
+        oh: dq8(bytes[16usize]),
+        rms: dq8(bytes[17usize]),
+        speaking: bytes[18usize] != 0u8
+    };
+    let mut samples: Vec<f32> = Vec::with_capacity(count);
+    for(0..count) { i => Vec::push(&mut samples, decode_mulaw(bytes[VOICE_HEADER_SIZE + i])) };
+    Some(VoiceFrame { seq: seq, sample_rate: sr, visemes: visemes, samples: samples })
+}

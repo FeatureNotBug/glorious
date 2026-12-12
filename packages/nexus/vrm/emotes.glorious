@@ -1,0 +1,429 @@
+// Procedural VRM emotes, hand-bone prop socket transform, and VR-ready 3-point IK
+// (`head_pose`, `left_hand_pose`, `right_hand_pose`) feeding into the 2-bone arm IK solver.
+// Pure-Glorious, zero-`unsafe`, dual-target (Native LLVM + WebAssembly).
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Transform, clamp_f32, lerp_f32, sin, cos, to_radians, TAU};
+use super::gltf::{compute_world_trs};
+use super::vrm::{HumanoidBone, HumanoidRig, VrmPose, ExpressionPreset};
+use super::spring_ik::{solve_two_bone_ik};
+
+// =========================================================================
+// EmoteKind & EmoteState
+// =========================================================================
+
+pub enum EmoteKind {
+    None,
+    Wave,
+    Dance,
+    Sit,
+    Point,
+    Cheer,
+    Shrug
+}
+impl Use<[0, *]> for EmoteKind {}
+
+impl Eq for EmoteKind {
+    fn ==(a: EmoteKind, b: EmoteKind) -> Bool {
+        match((a, b)) {
+            (EmoteKind::None, EmoteKind::None) => true,
+            (EmoteKind::Wave, EmoteKind::Wave) => true,
+            (EmoteKind::Dance, EmoteKind::Dance) => true,
+            (EmoteKind::Sit, EmoteKind::Sit) => true,
+            (EmoteKind::Point, EmoteKind::Point) => true,
+            (EmoteKind::Cheer, EmoteKind::Cheer) => true,
+            (EmoteKind::Shrug, EmoteKind::Shrug) => true,
+            _ => false
+        }
+    }
+}
+
+pub struct EmoteState {
+    pub active: EmoteKind,
+    pub elapsed: f32,
+    pub blend: f32,
+    pub blend_speed: f32
+}
+impl Use<[0, *]> for EmoteState {}
+
+impl EmoteState {
+    pub fn new() -> EmoteState {
+        EmoteState {
+            active: EmoteKind::None,
+            elapsed: 0.0f32,
+            blend: 0.0f32,
+            blend_speed: 6.0f32
+        }
+    }
+
+    pub fn set_emote(self: &mut Self, kind: EmoteKind) {
+        if(self.active != kind) {
+            self.active = kind;
+            self.elapsed = 0.0f32;
+            if(kind == EmoteKind::None) { self.blend = 0.0f32 };
+        };
+    }
+
+    pub fn is_active(self: &Self) -> Bool {
+        self.active != EmoteKind::None and { self.blend > 0.001f32 }
+    }
+
+    pub fn step(self: &mut Self, dt: f32) {
+        let step_dt = clamp_f32(dt, 0.0f32, 0.1f32);
+        if(self.active == EmoteKind::None) {
+            self.blend = clamp_f32(self.blend - self.blend_speed * step_dt, 0.0f32, 1.0f32)
+        } else {
+            self.elapsed = self.elapsed + step_dt;
+            self.blend = clamp_f32(self.blend + self.blend_speed * step_dt, 0.0f32, 1.0f32)
+        }
+    }
+
+    // Blend the active procedural emote cleanly on top of a locomotion `VrmPose`.
+    pub fn apply_to_pose(self: &Self, rig: &HumanoidRig, pose: &mut VrmPose) {
+        if(self.active == EmoteKind::None or { self.blend <= 0.001f32 }) {
+            return((), @apply_to_pose)
+        };
+        apply_emote_pose(rig, self.active, self.elapsed, self.blend, pose)
+    }
+}
+
+#[inline(always)]
+fn blend_bone(pose: &mut VrmPose, bone: HumanoidBone, target: Quat, w: f32) {
+    let idx = bone.index();
+    let cur = pose.rotations[idx];
+    pose.rotations[idx] = cur.slerp(target.normalize(), clamp_f32(w, 0.0f32, 1.0f32)).normalize()
+}
+
+#[inline(always)]
+fn blend_expr(pose: &mut VrmPose, preset: ExpressionPreset, value: f32, w: f32) {
+    let idx = preset.index();
+    let cur = pose.expressions[idx];
+    pose.expressions[idx] = lerp_f32(
+        cur,
+        clamp_f32(value, 0.0f32, 1.0f32),
+        clamp_f32(w, 0.0f32, 1.0f32)
+    )
+}
+
+// Compute and blend procedural emote rotations & facial expressions onto `pose`.
+pub fn apply_emote_pose(
+    rig: &HumanoidRig,
+    kind: EmoteKind,
+    elapsed: f32,
+    weight: f32,
+    pose: &mut VrmPose
+) {
+    let w = clamp_f32(weight, 0.0f32, 1.0f32);
+    if(w <= 0.0001f32) { return((), @apply_emote_pose) };
+    let fwd = rig.forward();
+    let right = rig.right();
+    let up = Vec3::UP;
+    let t = elapsed;
+
+    match(kind) {
+        EmoteKind::None => (),
+        EmoteKind::Wave =>
+            // Raise right arm overhead and wave forearm side-to-side with a friendly smile.
+            let wave_osc = sin(t * 7.5f32);
+            let q_ru = Quat::from_axis_angle(fwd, to_radians(-125.0f32))
+                * Quat::from_axis_angle(right, to_radians(-15.0f32));
+            let q_rl = Quat::from_axis_angle(fwd, to_radians(-20.0f32 + wave_osc * 28.0f32));
+            let q_rh = Quat::from_axis_angle(fwd, to_radians(wave_osc * 12.0f32));
+            let q_head = Quat::from_axis_angle(fwd, to_radians(6.0f32));
+            blend_bone(pose, HumanoidBone::RightUpperArm, q_ru, w);
+            blend_bone(pose, HumanoidBone::RightLowerArm, q_rl, w);
+            blend_bone(pose, HumanoidBone::RightHand, q_rh, w);
+            blend_bone(pose, HumanoidBone::Head, q_head, w * 0.65f32);
+            blend_expr(pose, ExpressionPreset::Happy, 0.85f32, w),
+        EmoteKind::Dance =>
+            // Rhythmic 120 BPM groove: hip bounce, spine sway, alternating arms, head bob.
+            let beat = t * TAU * 2.0f32;
+            let sway = sin(beat * 0.5f32);
+            let bounce = 0.5f32 - 0.5f32 * cos(beat);
+            pose.hips_offset = pose.hips_offset + Vec3::new(
+                right.x * sway * 0.05f32 * w,
+                (0.0f32 - 0.055f32 * bounce) * w,
+                0.0f32
+            );
+            let q_spine = Quat::from_axis_angle(fwd, to_radians(sway * 10.0f32))
+                * Quat::from_axis_angle(up, to_radians(sway * 14.0f32));
+            let q_chest = Quat::from_axis_angle(up, to_radians(-sway * 10.0f32));
+            let q_lu = Quat::from_axis_angle(fwd, to_radians(45.0f32 + sway * 30.0f32))
+                * Quat::from_axis_angle(right, to_radians(-35.0f32));
+            let q_ll = Quat::from_axis_angle(right, to_radians(-65.0f32 + bounce * 25.0f32));
+            let q_ru = Quat::from_axis_angle(fwd, to_radians(-45.0f32 + sway * 30.0f32))
+                * Quat::from_axis_angle(right, to_radians(-35.0f32));
+            let q_rl = Quat::from_axis_angle(right, to_radians(-65.0f32 - bounce * 25.0f32));
+            let q_head = Quat::from_axis_angle(right, to_radians(bounce * 10.0f32 - 4.0f32));
+            blend_bone(pose, HumanoidBone::Spine, q_spine, w);
+            blend_bone(pose, HumanoidBone::Chest, q_chest, w);
+            blend_bone(pose, HumanoidBone::LeftUpperArm, q_lu, w);
+            blend_bone(pose, HumanoidBone::LeftLowerArm, q_ll, w);
+            blend_bone(pose, HumanoidBone::RightUpperArm, q_ru, w);
+            blend_bone(pose, HumanoidBone::RightLowerArm, q_rl, w);
+            blend_bone(pose, HumanoidBone::Head, q_head, w * 0.7f32);
+            blend_expr(pose, ExpressionPreset::Happy, 0.90f32, w),
+        EmoteKind::Sit =>
+            // Lower hips and bend knees to seated posture, arms resting softly forward.
+            pose.hips_offset = pose.hips_offset + Vec3::new(0.0f32, -0.42f32 * w, 0.0f32);
+            let q_ul = Quat::from_axis_angle(right, to_radians(-85.0f32));
+            let q_ll = Quat::from_axis_angle(right, to_radians(85.0f32));
+            let q_spine = Quat::from_axis_angle(right, to_radians(-5.0f32));
+            let q_lu = Quat::from_axis_angle(fwd, to_radians(62.0f32))
+                * Quat::from_axis_angle(right, to_radians(-25.0f32));
+            let q_ru = Quat::from_axis_angle(fwd, to_radians(-62.0f32))
+                * Quat::from_axis_angle(right, to_radians(-25.0f32));
+            let q_la = Quat::from_axis_angle(right, to_radians(-35.0f32));
+            blend_bone(pose, HumanoidBone::LeftUpperLeg, q_ul, w);
+            blend_bone(pose, HumanoidBone::RightUpperLeg, q_ul, w);
+            blend_bone(pose, HumanoidBone::LeftLowerLeg, q_ll, w);
+            blend_bone(pose, HumanoidBone::RightLowerLeg, q_ll, w);
+            blend_bone(pose, HumanoidBone::Spine, q_spine, w);
+            blend_bone(pose, HumanoidBone::LeftUpperArm, q_lu, w);
+            blend_bone(pose, HumanoidBone::RightUpperArm, q_ru, w);
+            blend_bone(pose, HumanoidBone::LeftLowerArm, q_la, w);
+            blend_bone(pose, HumanoidBone::RightLowerArm, q_la, w);
+            blend_expr(pose, ExpressionPreset::Relaxed, 0.75f32, w),
+        EmoteKind::Point =>
+            // Extend right arm straight forward to point at a target.
+            let q_ru = Quat::from_axis_angle(up, to_radians(-85.0f32))
+                * Quat::from_axis_angle(right, to_radians(-8.0f32));
+            let q_rl = Quat::IDENTITY;
+            let q_rh = Quat::IDENTITY;
+            let q_chest = Quat::from_axis_angle(up, to_radians(-10.0f32));
+            blend_bone(pose, HumanoidBone::Chest, q_chest, w * 0.6f32);
+            blend_bone(pose, HumanoidBone::RightUpperArm, q_ru, w);
+            blend_bone(pose, HumanoidBone::RightLowerArm, q_rl, w);
+            blend_bone(pose, HumanoidBone::RightHand, q_rh, w),
+        EmoteKind::Cheer =>
+            // Both arms raised high in a triumphant V with energetic pumps.
+            let pump = sin(t * 8.0f32);
+            pose.hips_offset = pose.hips_offset
+                + Vec3::new(0.0f32, 0.04f32 * (0.5f32 + 0.5f32 * pump) * w, 0.0f32);
+            let q_lu = Quat::from_axis_angle(fwd, to_radians(135.0f32 + pump * 12.0f32));
+            let q_ru = Quat::from_axis_angle(fwd, to_radians(-135.0f32 - pump * 12.0f32));
+            let q_ll = Quat::from_axis_angle(fwd, to_radians(15.0f32 + pump * 10.0f32));
+            let q_rl = Quat::from_axis_angle(fwd, to_radians(-15.0f32 - pump * 10.0f32));
+            let q_head = Quat::from_axis_angle(right, to_radians(-10.0f32));
+            blend_bone(pose, HumanoidBone::LeftUpperArm, q_lu, w);
+            blend_bone(pose, HumanoidBone::RightUpperArm, q_ru, w);
+            blend_bone(pose, HumanoidBone::LeftLowerArm, q_ll, w);
+            blend_bone(pose, HumanoidBone::RightLowerArm, q_rl, w);
+            blend_bone(pose, HumanoidBone::Head, q_head, w * 0.7f32);
+            blend_expr(pose, ExpressionPreset::Happy, 1.0f32, w);
+            blend_expr(pose, ExpressionPreset::Aa, 0.35f32, w),
+        EmoteKind::Shrug =>
+            // Outward forearms, raised shoulders, slight head tilt.
+            let q_lu = Quat::from_axis_angle(fwd, to_radians(45.0f32))
+                * Quat::from_axis_angle(right, to_radians(-18.0f32));
+            let q_ru = Quat::from_axis_angle(fwd, to_radians(-45.0f32))
+                * Quat::from_axis_angle(right, to_radians(-18.0f32));
+            let q_ll = Quat::from_axis_angle(right, to_radians(-75.0f32))
+                * Quat::from_axis_angle(up, to_radians(35.0f32));
+            let q_rl = Quat::from_axis_angle(right, to_radians(-75.0f32))
+                * Quat::from_axis_angle(up, to_radians(-35.0f32));
+            let q_head = Quat::from_axis_angle(fwd, to_radians(-12.0f32));
+            blend_bone(pose, HumanoidBone::LeftUpperArm, q_lu, w);
+            blend_bone(pose, HumanoidBone::RightUpperArm, q_ru, w);
+            blend_bone(pose, HumanoidBone::LeftLowerArm, q_ll, w);
+            blend_bone(pose, HumanoidBone::RightLowerArm, q_rl, w);
+            blend_bone(pose, HumanoidBone::Head, q_head, w * 0.8f32);
+            blend_expr(pose, ExpressionPreset::Surprised, 0.35f32, w)
+    }
+}
+
+// =========================================================================
+// VRM Hand-Bone Prop Socket
+// =========================================================================
+
+// Compute the world-space transform of the VRM `RightHand` or `LeftHand` prop socket from
+// precomputed model-space node `world_transforms` and the avatar's `avatar_world` transform.
+pub fn get_hand_socket_from_world(
+    rig: &HumanoidRig,
+    world_transforms: &Vec<Transform>,
+    avatar_world: Transform,
+    right_hand: Bool
+) -> Transform {
+    let primary = if(right_hand) { HumanoidBone::RightHand } else { HumanoidBone::LeftHand };
+    let fallback = if(right_hand) { HumanoidBone::RightLowerArm } else {
+        HumanoidBone::LeftLowerArm
+    };
+    let node = if(rig.has(primary)) { rig.node(primary) }
+    else if(rig.has(fallback)) { rig.node(fallback) }
+    else if(rig.has(HumanoidBone::Chest)) { rig.node(HumanoidBone::Chest) }
+    else { -1 };
+
+    let local_socket = if(node >= 0 and { (node as usize) < Vec::len(world_transforms) }) {
+        let hand_t = world_transforms[node as usize];
+        // Slight palm-center offset (~6cm toward fingers) so grabbed props sit inside the grip.
+        let palm_dir = if(right_hand) { rig.right() } else { -rig.right() };
+        let palm_off = hand_t.rotation.mul_vec3(palm_dir.scale(0.06f32));
+        Transform {
+            translation: hand_t.translation + palm_off,
+            rotation: hand_t.rotation.normalize(),
+            scale: Vec3::ONE
+        }
+    } else {
+        // Safe fallback at chest/hip height if skeleton has no arm bones.
+        let side = if(right_hand) { 0.30f32 } else { -0.30f32 };
+        Transform::from_translation(rig.right().scale(side) + Vec3::new(0.0f32, 1.15f32, 0.0f32)
+            + rig.forward().scale(0.25f32))
+    };
+    avatar_world * local_socket
+}
+
+// Compute the world-space transform of the VRM `RightHand` or `LeftHand` bone for attaching
+// grabbed props or equipped tools.
+pub fn get_hand_socket_transform(
+    rig: &HumanoidRig,
+    pose: &VrmPose,
+    avatar_world: Transform,
+    right_hand: Bool
+) -> Transform {
+    let locals = rig.apply_pose(pose);
+    let world = compute_world_trs(&rig.parents, &locals);
+    get_hand_socket_from_world(rig, &world, avatar_world, right_hand)
+}
+
+// =========================================================================
+// VR-Ready 3-Point Pose Target + 2-Bone Arm IK Solver
+// =========================================================================
+
+// Optional avatar-space (model-space) pose targets for VR headset & hand controllers,
+// or desktop IK prop-holding.
+pub struct AvatarPoseTarget {
+    pub head_pose: Option<Transform>,
+    pub left_hand_pose: Option<Transform>,
+    pub right_hand_pose: Option<Transform>,
+    pub hand_pole_offset: Vec3
+}
+impl Use<[0, *]> for AvatarPoseTarget {}
+
+impl AvatarPoseTarget {
+    pub fn none() -> AvatarPoseTarget {
+        AvatarPoseTarget {
+            head_pose: Option::None,
+            left_hand_pose: Option::None,
+            right_hand_pose: Option::None,
+            hand_pole_offset: Vec3::new(0.0f32, -0.35f32, -0.65f32)
+        }
+    }
+
+    pub fn with_head(self: Self, head: Transform) -> AvatarPoseTarget {
+        let mut t = self;
+        t.head_pose = Some(head);
+        t
+    }
+
+    pub fn with_left_hand(self: Self, hand: Transform) -> AvatarPoseTarget {
+        let mut t = self;
+        t.left_hand_pose = Some(hand);
+        t
+    }
+
+    pub fn with_right_hand(self: Self, hand: Transform) -> AvatarPoseTarget {
+        let mut t = self;
+        t.right_hand_pose = Some(hand);
+        t
+    }
+}
+
+// Solve one 2-bone arm IK chain (`upper -> lower -> hand`) toward `target` in model space,
+// writing the resulting normalized rotations into `pose`.
+fn solve_arm_ik(
+    rig: &HumanoidRig,
+    world: &Vec<Transform>,
+    ub: HumanoidBone,
+    lb: HumanoidBone,
+    hb: HumanoidBone,
+    target: Transform,
+    pole_dir: Vec3,
+    pose: &mut VrmPose
+) {
+    if(not(rig.has(ub)) or { not(rig.has(lb)) } or { not(rig.has(hb)) }) {
+        return((), @solve_arm_ik)
+    };
+    let a_now = world[rig.node(ub) as usize].translation;
+    let a_rest = rig.rest_position(ub);
+    let b_rest = rig.rest_position(lb);
+    let c_rest = rig.rest_position(hb);
+
+    // Determine parent bone world-delta rotation so we convert world-space IK delta to local.
+    let pb = rig.parent_bone[ub.index()];
+    let parent_world_delta = if(pb >= 0) {
+        let p_node = rig.bones[pb as usize];
+        if(p_node >= 0) {
+            (world[p_node as usize].rotation
+                * rig.rest_world[p_node as usize].rotation.inverse()).normalize()
+        } else { Quat::IDENTITY }
+    } else { Quat::IDENTITY };
+
+    let b0 = a_now + parent_world_delta.mul_vec3(b_rest - a_rest);
+    let c0 = b0 + parent_world_delta.mul_vec3(c_rest - b_rest);
+    let ik = solve_two_bone_ik(a_now, b0, c0, target.translation, pole_dir);
+
+    let q_upper_world = (ik.upper * parent_world_delta).normalize();
+    let q_lower_world = (ik.lower * q_upper_world).normalize();
+    let q_hand_world = target.rotation.normalize();
+
+    pose.rotations[ub.index()] = (parent_world_delta.inverse() * q_upper_world).normalize();
+    pose.rotations[lb.index()] = (q_upper_world.inverse() * q_lower_world).normalize();
+    pose.rotations[hb.index()] = (q_lower_world.inverse() * q_hand_world).normalize()
+}
+
+// Apply optional VR / IK `AvatarPoseTarget` overrides (`head_pose`, `left_hand_pose`,
+// `right_hand_pose`) cleanly onto `pose` using the 2-bone arm IK solver.
+pub fn apply_vr_pose_targets(
+    rig: &HumanoidRig,
+    target: &AvatarPoseTarget,
+    pose: &mut VrmPose
+) {
+    if(target.head_pose) {
+        hp =>
+            let q_head = hp.rotation.normalize();
+            let q_neck = Quat::IDENTITY.slerp(q_head, 0.4f32).normalize();
+            pose.rotations[HumanoidBone::Neck.index()] = q_neck;
+            pose.rotations[HumanoidBone::Head.index()] = (q_neck.inverse() * q_head).normalize()
+    };
+
+    let has_left = match(target.left_hand_pose) { Some(_) => true, Option::None => false };
+    let has_right = match(target.right_hand_pose) { Some(_) => true, Option::None => false };
+    if(not(has_left) and { not(has_right) }) { return((), @apply_vr_pose_targets) };
+
+    let locals = rig.apply_pose(pose);
+    let world = compute_world_trs(&rig.parents, &locals);
+    let fwd = rig.forward();
+    let right = rig.right();
+    // Elbow pole points down and backward relative to avatar facing.
+    let base_pole = (Vec3::UP.scale(target.hand_pole_offset.y)
+        + fwd.scale(target.hand_pole_offset.z)).normalize_or(Vec3::DOWN - fwd);
+
+    if(target.left_hand_pose) {
+        lh =>
+            let l_pole = (base_pole - right.scale(0.35f32)).normalize_or(base_pole);
+            solve_arm_ik(
+                rig,
+                &world,
+                HumanoidBone::LeftUpperArm,
+                HumanoidBone::LeftLowerArm,
+                HumanoidBone::LeftHand,
+                lh,
+                l_pole,
+                pose
+            )
+    };
+    if(target.right_hand_pose) {
+        rh =>
+            let r_pole = (base_pole + right.scale(0.35f32)).normalize_or(base_pole);
+            solve_arm_ik(
+                rig,
+                &world,
+                HumanoidBone::RightUpperArm,
+                HumanoidBone::RightLowerArm,
+                HumanoidBone::RightHand,
+                rh,
+                r_pole,
+                pose
+            )
+    };
+}
