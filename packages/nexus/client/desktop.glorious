@@ -1,0 +1,356 @@
+// Nexus Desktop Client (`nexus-desktop`): pure-Glorious, zero-`unsafe` native Linux Wayland
+// flatscreen 3D client powered by `covey_window` (double-buffered SHM ARGB8888 `Framebuffer`
+// with linear `FrameTicket`) and the shared `nexus_client::NexusApp` core!
+//
+// CLI flags:
+//   --vrm <path.vrm>        Load any custom `.vrm` 0.x or 1.0 avatar from disk
+//   --width N --height N    Initial viewport dimensions (default 640x400)
+//   --relay <url>           Iroh Relay URL metadata
+//   --headless-frames N     Run N real physics/VRM/render/net frames without Wayland
+//   --dump-ppm <out.ppm>    Write final rendered frame as binary P6 PPM image
+
+use std::vec::{Vec};
+use std::host::{run_host, args, read_file, write_file, println, eprintln, exit, Console, FileRead,
+    FileWrite, Process, ProcessEnvironment};
+use covey_window::{Window, Framebuffer, FrameTicket, WindowWorld, WindowLoop, Flow, KeyCode,
+    MouseButton, Keys, WaylandConn, with_wayland_backend, catch_window_err};
+use nexus_client::{NexusApp, InputState};
+
+struct CliOpts {
+    vrm_path: String,
+    width: u32,
+    height: u32,
+    relay_url: String,
+    headless_frames: u32,
+    dump_ppm: String,
+    show_help: Bool
+}
+
+fn parse_u32_str(s: &str, fallback: u32) -> u32 {
+    let b = s.as_bytes();
+    if(b.len() == 0) { return(fallback, @parse_u32_str) };
+    let mut acc = 0u32;
+    for(0..b.len()) {
+        i =>
+            let c = b[i];
+            if(c < 48u8 or { c > 57u8 }) { return(fallback, @parse_u32_str) };
+            acc = acc * 10u32 + ((c - 48u8) as u32)
+    };
+    acc
+}
+
+fn parse_cli(argv: &Vec<String>) -> CliOpts {
+    let mut opts = CliOpts {
+        vrm_path: String::new(),
+        width: 640u32,
+        height: 400u32,
+        relay_url: String::from("https://relay.iroh.network"),
+        headless_frames: 0u32,
+        dump_ppm: String::new(),
+        show_help: false
+    };
+    let mut i = 1usize;
+    let n = argv.len();
+    while({ i < n }) {
+        let a = argv[i].as_str();
+        if(a == "--help" or { a == "-h" }) {
+            opts.show_help = true
+        } else if(a == "--vrm" and { i + 1 < n }) {
+            i = i + 1;
+            opts.vrm_path = clone(&argv[i])
+        } else if(a == "--width" and { i + 1 < n }) {
+            i = i + 1;
+            opts.width = parse_u32_str(argv[i].as_str(), 640u32)
+        } else if(a == "--height" and { i + 1 < n }) {
+            i = i + 1;
+            opts.height = parse_u32_str(argv[i].as_str(), 400u32)
+        } else if(a == "--relay" and { i + 1 < n }) {
+            i = i + 1;
+            opts.relay_url = clone(&argv[i])
+        } else if(a == "--headless-frames" and { i + 1 < n }) {
+            i = i + 1;
+            opts.headless_frames = parse_u32_str(argv[i].as_str(), 5u32)
+        } else if(a == "--dump-ppm" and { i + 1 < n }) {
+            i = i + 1;
+            opts.dump_ppm = clone(&argv[i])
+        } else {};
+        i = i + 1
+    };
+    opts
+}
+
+fn preset_filename(idx: usize) -> &'static str {
+    let m = idx % 3usize;
+    if(m == 0usize) {
+        "polydancer.vrm"
+    } else if(m == 1usize) {
+        "polybot.vrm"
+    } else {
+        "astrodisco.vrm"
+    }
+}
+
+// Search common relative locations for the bundled CC0 `.vrm` assets.
+fn try_read_cc0_asset(fname: &str) -> Option<Vec<u8>> / FileRead {
+    let p1 = String::from("packages/nexus/client/assets/") + fname;
+    if(read_file(p1)) { bytes => return(Some(bytes), @try_read_cc0_asset) };
+    let p2 = String::from("assets/") + fname;
+    if(read_file(p2)) { bytes => return(Some(bytes), @try_read_cc0_asset) };
+    let p3 = String::from("../assets/") + fname;
+    if(read_file(p3)) { bytes => return(Some(bytes), @try_read_cc0_asset) };
+    None
+}
+
+fn load_preset_into_app(app: &mut NexusApp, preset_idx: usize) -> Bool / FileRead + Console {
+    let fname = preset_filename(preset_idx);
+    match(try_read_cc0_asset(fname)) {
+        Some(bytes) => match(app.load_vrm_bytes(&bytes)) {
+            Ok(label) => {
+                println("Loaded CC0 VRM preset: " + label.as_str());
+                true
+            },
+            Err(e) => {
+                eprintln("Warning: failed to parse CC0 VRM " + fname + ": " + e.as_str());
+                false
+            }
+        },
+        None => false
+    }
+}
+
+fn init_avatars(app: &mut NexusApp, opts: &CliOpts) -> usize / FileRead + Console {
+    let mut preset_idx = 0usize;
+    if(opts.vrm_path.len() > 0) {
+        match(read_file(clone(&opts.vrm_path))) {
+            Ok(bytes) => match(app.load_vrm_bytes(&bytes)) {
+                Ok(label) => println("Loaded --vrm avatar: " + label.as_str()),
+                Err(e) => eprintln("Warning: failed to load --vrm: " + e.as_str())
+            },
+            Err(_) => eprintln("Warning: could not read --vrm file: " + opts.vrm_path.as_str())
+        }
+    } else {
+        let _ = load_preset_into_app(app, 0usize);
+        preset_idx = 0usize
+    };
+    // Default remote P2P bot to a distinct CC0 avatar (`polybot.vrm`) when available.
+    if(try_read_cc0_asset("polybot.vrm")) {
+        bytes => let _ = app.load_bot_vrm_bytes(&bytes);
+    };
+    preset_idx
+}
+
+fn run_headless(app: &mut NexusApp, opts: &CliOpts) / Console + FileWrite + Process {
+    let frames = if(opts.headless_frames == 0u32) { 5u32 } else { opts.headless_frames };
+    let mut inp = InputState::idle();
+    for(0u32..frames) {
+        fi =>
+            inp.clear_impulses();
+            inp.forward = fi >= 1u32 and { fi <= 3u32 };
+            inp.mouse_dx = if(fi == 2u32) { 18.0f32 } else { 0.0f32 };
+            inp.trigger_spawn_prop = fi == 2u32;
+            app.step_and_render(&inp, 1.0f32 / 60.0f32)
+    };
+    println(
+        "nexus-desktop headless: " + (frames as i64).to_string().as_str() + " frames | VRM="
+            + app.hud.vrm_name.as_str() + " (" + app.hud.vrm_tris.to_string().as_str()
+            + " tris) | cell=(" + (app.hud.cell_x as i64).to_string().as_str() + ","
+            + (app.hud.cell_z as i64).to_string().as_str() + ") | bodies="
+            + app.hud.body_count.to_string().as_str() + " | peers="
+            + app.hud.peer_count.to_string().as_str() + " | tier1="
+            + app.hud.tier1_props.to_string().as_str() + " | relay=" + opts.relay_url.as_str()
+    );
+    if(opts.dump_ppm.len() > 0) {
+        let ppm = app.render_target().to_ppm_bytes();
+        let ppm_len = ppm.len();
+        match(write_file(clone(&opts.dump_ppm), ppm)) {
+            Ok(_) => println(
+                "Wrote PPM (" + ppm_len.to_string().as_str() + " bytes) -> "
+                    + opts.dump_ppm.as_str()
+            ),
+            Err(_) => {
+                eprintln("ERROR: failed to write PPM to " + opts.dump_ppm.as_str());
+                exit(1)
+            }
+        }
+    };
+}
+
+fn run_wayland_desktop(app: &mut NexusApp, opts: &CliOpts, mut preset_idx: usize) / Console
+    + FileRead + Process {
+    let conn_res = catch_window_err(fn() { WaylandConn::connect() });
+    let mut conn = conn_res else {
+        e =>
+            eprintln("Wayland unavailable (" + e.as_str() + ").");
+            eprintln(
+                "Tip: run with `--headless-frames 5 --dump-ppm /tmp/nexus.ppm` on headless hosts."
+            );
+            exit(1)
+    };
+
+    let mut world = WindowWorld::new();
+    let win = Window::with_app_id(
+        Window::with_size(Window::new("Nexus 3D Plaza (Glorious)"), opts.width, opts.height),
+        "org.glorious.nexus"
+    );
+    let win_e = WindowWorld::spawn_window_with_fb(&mut world, win, Framebuffer::new());
+    WindowWorld::set_animating(&mut world, win_e, true);
+    let mut lp = WindowLoop::new();
+
+    let mut inp = InputState::idle();
+    let mut has_last_ptr = false;
+    let mut last_px = 0.0f32;
+    let mut last_py = 0.0f32;
+    let mut right_drag = false;
+    let mut running = true;
+
+    println("Nexus Desktop running on Wayland (" + (opts.width as i64).to_string().as_str() + "x"
+        + (opts.height as i64).to_string().as_str() + ") | Relay: " + opts.relay_url.as_str());
+
+    with_wayland_backend(&mut conn, fn() {
+        while({ running }) {
+            let flow = WindowLoop::step_with(
+                &mut lp,
+                &mut world,
+                8i32,
+                fn(w: &mut WindowWorld) {
+                    inp.clear_impulses();
+
+                    // Handle window resize
+                    for(0..w.resized.len()) {
+                        ri =>
+                            let s = w.resized[ri].surface;
+                            let (pw, ph) = covey_window::Surface::pixel_size(s);
+                            if(pw >= 64u32 and { ph >= 48u32 }) { app.resize(pw, ph) };
+                    };
+
+                    // Continuous held keys
+                    inp.forward = Keys::pressed(&w.keys, KeyCode::W)
+                        or { Keys::pressed(&w.keys, KeyCode::UP) };
+                    inp.backward = Keys::pressed(&w.keys, KeyCode::S)
+                        or { Keys::pressed(&w.keys, KeyCode::DOWN) };
+                    inp.left = Keys::pressed(&w.keys, KeyCode::A)
+                        or { Keys::pressed(&w.keys, KeyCode::LEFT) };
+                    inp.right = Keys::pressed(&w.keys, KeyCode::D)
+                        or { Keys::pressed(&w.keys, KeyCode::RIGHT) };
+                    inp.jump = Keys::pressed(&w.keys, KeyCode::SPACE);
+                    inp.sprint = Keys::pressed(&w.keys, KeyCode::LEFT_SHIFT)
+                        or { Keys::pressed(&w.keys, KeyCode::RIGHT_SHIFT) };
+                    inp.crouch = Keys::pressed(&w.keys, KeyCode::C);
+
+                    // Edge-triggered key actions
+                    for(0..w.key_inputs.len()) {
+                        ki =>
+                            let ev = w.key_inputs[ki];
+                            if(ev.pressed and { not(ev.repeat) }) {
+                                if(ev.code == KeyCode::ESCAPE) {
+                                    let _ = WindowWorld::despawn(w, win_e);
+                                    running = false
+                                } else if(ev.code == KeyCode::P) {
+                                    inp.trigger_spawn_prop = true
+                                } else if(ev.code == KeyCode::V) {
+                                    inp.trigger_cycle_debug = true
+                                } else if(ev.code == KeyCode::B) {
+                                    inp.trigger_toggle_bot = true
+                                } else if(ev.code == KeyCode::LEFT_BRACKET) {
+                                    preset_idx = (preset_idx + 2usize) % 3usize;
+                                    let _ = load_preset_into_app(app, preset_idx);
+                                } else if(ev.code == KeyCode::RIGHT_BRACKET) {
+                                    preset_idx = (preset_idx + 1usize) % 3usize;
+                                    let _ = load_preset_into_app(app, preset_idx);
+                                } else {}
+                            };
+                    };
+
+                    // Mouse look (relative deltas or right-drag fallback) + left-click throw
+                    for(0..w.pointer_deltas.len()) {
+                        di =>
+                            inp.mouse_dx = inp.mouse_dx + w.pointer_deltas[di].dx;
+                            inp.mouse_dy = inp.mouse_dy + w.pointer_deltas[di].dy
+                    };
+                    for(0..w.pointer_buttons.len()) {
+                        bi =>
+                            let ev = w.pointer_buttons[bi];
+                            if(ev.button == MouseButton::Left and { ev.pressed }) {
+                                inp.trigger_throw = true
+                            } else if(ev.button == MouseButton::Right) {
+                                right_drag = ev.pressed
+                            } else {}
+                    };
+                    for(0..w.pointer_moved.len()) {
+                        mi =>
+                            let ev = w.pointer_moved[mi];
+                            if(has_last_ptr and { right_drag }) {
+                                inp.mouse_dx = inp.mouse_dx + (ev.x - last_px) * 1.4f32;
+                                inp.mouse_dy = inp.mouse_dy + (ev.y - last_py) * 1.4f32
+                            };
+                            last_px = ev.x;
+                            last_py = ev.y;
+                            has_last_ptr = true
+                    };
+                    for(0..w.scrolls.len()) {
+                        si =>
+                            let sc = w.scrolls[si];
+                            let step = if(sc.has_lines) { 0.0f32 - sc.lines_y }
+                            else { (0.0f32 - sc.dy) * 0.1f32 };
+                            inp.scroll_delta = inp.scroll_delta + step
+                    };
+
+                    let dt = if(w.frame_time.dt > 0.001f32 and { w.frame_time.dt < 0.1f32 }) {
+                        w.frame_time.dt
+                    } else {
+                        1.0f32 / 60.0f32
+                    };
+                    app.step_and_render(&inp, dt);
+
+                    if(WindowWorld::framebuffer_mut(w, win_e)) {
+                        fb => Framebuffer::request_all(fb)
+                    };
+                },
+                fn(
+                    _w: &mut WindowWorld,
+                    _e: covey_window::Entity,
+                    mut ticket: FrameTicket
+                ) -> FrameTicket {
+                    let rt = app.render_target();
+                    FrameTicket::blit_argb(
+                        &mut ticket,
+                        &rt.color,
+                        rt.width as usize,
+                        rt.height as usize
+                    );
+                    ticket
+                }
+            );
+            match(flow) {
+                Flow::Continue => (),
+                _ => running = false
+            }
+        }
+    })
+}
+
+fn main() {
+    run_host(fn() {
+        let argv = args() else { _ => Vec::new() };
+        let opts = parse_cli(&argv);
+        if(opts.show_help) {
+            println(
+                "nexus-desktop — Nexus 3D Flatscreen Desktop Client (Wayland + VRM + Physics + Iroh)"
+            );
+            println("Usage: nexus-desktop [--vrm path.vrm] [--width N] [--height N] [--relay url]");
+            println("                     [--headless-frames N] [--dump-ppm out.ppm]");
+            println("Controls: WASD Move | Shift Sprint | C Crouch | Space Jump | RMB Drag Look");
+            println(
+                "          Wheel 1P/3P | LMB Throw | P Signed Prop | V Debug | B Bot | [/] CC0 VRM"
+            );
+            exit(0)
+        };
+        let mut app = NexusApp::new(opts.width, opts.height);
+        let preset_idx = init_avatars(&mut app, &opts);
+        if(opts.headless_frames > 0u32 or { opts.dump_ppm.len() > 0 }) {
+            run_headless(&mut app, &opts)
+        } else {
+            run_wayland_desktop(&mut app, &opts, preset_idx)
+        }
+    })
+}

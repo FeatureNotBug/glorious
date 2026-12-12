@@ -1,0 +1,257 @@
+// Compact zero-`unsafe` binary snapshot codec for `NexusApp` dynamic world state.
+// Allows `nexus-web` (WASM) to persist live character, camera, physics bodies, Tier 1
+// placed props, locomotion phase, and P2P bot state across browser `requestAnimationFrame`
+// ticks via `std::browser` virtual FS with ZERO `unsafe` pointers or global mutable state!
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat};
+use nexus_physics::{RigidBody, Shape};
+use super::world::{NexusApp, PropVisual};
+
+const SNAP_MAGIC: u32 = 1314411859u32; // "NXSS"
+const SNAP_VERSION: u32 = 1u32;
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, (v & 255u32) as u8);
+    Vec::push(out, ((v >> 8u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 24u32) & 255u32) as u8)
+}
+
+fn put_u64(out: &mut Vec<u8>, v: u64) {
+    put_u32(out, (v & 4294967295u64) as u32);
+    put_u32(out, ((v >> 32u64) & 4294967295u64) as u32)
+}
+
+fn put_f32(out: &mut Vec<u8>, v: f32) { put_u32(out, f32::to_bits(v)) }
+
+fn put_vec3(out: &mut Vec<u8>, v: Vec3) {
+    put_f32(out, v.x);
+    put_f32(out, v.y);
+    put_f32(out, v.z)
+}
+
+fn put_quat(out: &mut Vec<u8>, q: Quat) {
+    put_f32(out, q.x);
+    put_f32(out, q.y);
+    put_f32(out, q.z);
+    put_f32(out, q.w)
+}
+
+struct Reader {
+    off: usize
+}
+
+fn rd_u32(buf: &Vec<u8>, r: &mut Reader) -> Option<u32> {
+    if(r.off + 4usize > buf.len()) {
+        None
+    } else {
+        let o = r.off;
+        r.off = o + 4usize;
+        let v = (buf[o] as u32) | ((buf[o + 1] as u32) << 8u32) | ((buf[o + 2] as u32) << 16u32)
+            | ((buf[o + 3] as u32) << 24u32);
+        Some(v)
+    }
+}
+
+fn rd_u64(buf: &Vec<u8>, r: &mut Reader) -> Option<u64> {
+    let lo = rd_u32(buf, r) else { @rd_u64(None) };
+    let hi = rd_u32(buf, r) else { @rd_u64(None) };
+    Some((lo as u64) | ((hi as u64) << 32u64))
+}
+
+fn rd_f32(buf: &Vec<u8>, r: &mut Reader) -> Option<f32> {
+    let bits = rd_u32(buf, r) else { @rd_f32(None) };
+    Some(f32::from_bits(bits))
+}
+
+fn rd_vec3(buf: &Vec<u8>, r: &mut Reader) -> Option<Vec3> {
+    let x = rd_f32(buf, r) else { @rd_vec3(None) };
+    let y = rd_f32(buf, r) else { @rd_vec3(None) };
+    let z = rd_f32(buf, r) else { @rd_vec3(None) };
+    Some(Vec3::new(x, y, z))
+}
+
+fn rd_quat(buf: &Vec<u8>, r: &mut Reader) -> Option<Quat> {
+    let x = rd_f32(buf, r) else { @rd_quat(None) };
+    let y = rd_f32(buf, r) else { @rd_quat(None) };
+    let z = rd_f32(buf, r) else { @rd_quat(None) };
+    let w = rd_f32(buf, r) else { @rd_quat(None) };
+    Some(Quat::from_xyzw(x, y, z, w).normalize())
+}
+
+pub fn serialize_snapshot(app: &NexusApp) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(512);
+    put_u32(&mut out, SNAP_MAGIC);
+    put_u32(&mut out, SNAP_VERSION);
+    put_u64(&mut out, app.frame_count);
+    put_f32(&mut out, app.sim_time);
+    put_f32(&mut out, app.fps_smooth);
+    put_u64(&mut out, app.next_prop_id);
+    put_u32(&mut out, app.debug_mode);
+    put_u32(&mut out, if(app.bot_enabled) { 1u32 } else { 0u32 });
+
+    // Character controller state
+    put_vec3(&mut out, app.character.position);
+    put_vec3(&mut out, app.character.velocity);
+    put_f32(&mut out, app.character.height);
+    put_u32(&mut out, if(app.character.grounded) { 1u32 } else { 0u32 });
+    put_u32(&mut out, if(app.character.crouching) { 1u32 } else { 0u32 });
+    put_f32(&mut out, app.avatar_yaw);
+
+    // Camera rig state
+    put_f32(&mut out, app.camera.yaw);
+    put_f32(&mut out, app.camera.pitch);
+    put_f32(&mut out, app.camera.target_yaw);
+    put_f32(&mut out, app.camera.target_pitch);
+    put_f32(&mut out, app.camera.distance);
+    put_f32(&mut out, app.camera.target_distance);
+    put_f32(&mut out, app.camera.arm_length);
+
+    // Local avatar locomotion continuity
+    put_f32(&mut out, app.local_avatar.locomotion.phase);
+    put_f32(&mut out, app.local_avatar.locomotion.speed);
+    put_f32(&mut out, app.local_avatar.locomotion.air);
+    put_f32(&mut out, app.local_avatar.locomotion.last_time);
+
+    // Bot state
+    put_vec3(&mut out, app.bot_pos);
+    put_vec3(&mut out, app.bot_vel);
+    put_f32(&mut out, app.bot_yaw);
+    put_f32(&mut out, app.bot_avatar.locomotion.phase);
+
+    // Dynamic physics bodies & props
+    let n = app.props.len();
+    put_u32(&mut out, n as u32);
+    for(0..n) {
+        i =>
+            let pv = app.props[i];
+            let b = app.phys.bodies[pv.body_idx];
+            put_u64(&mut out, pv.prop_id);
+            put_u32(&mut out, if(pv.is_tier1) { 1u32 } else { 0u32 });
+            put_vec3(&mut out, b.transform.translation);
+            put_quat(&mut out, b.transform.rotation);
+            put_vec3(&mut out, b.linear_velocity);
+            put_vec3(&mut out, b.angular_velocity);
+            put_u32(&mut out, if(b.sleeping) { 1u32 } else { 0u32 })
+    };
+    out
+}
+
+pub fn restore_snapshot(app: &mut NexusApp, data: &Vec<u8>) -> Bool {
+    let mut r = Reader { off: 0usize };
+    let magic = rd_u32(data, &mut r) else { @restore_snapshot(false) };
+    let ver = rd_u32(data, &mut r) else { @restore_snapshot(false) };
+    if(magic != SNAP_MAGIC or { ver != SNAP_VERSION }) {
+        return(false, @restore_snapshot)
+    };
+    let fc = rd_u64(data, &mut r) else { @restore_snapshot(false) };
+    let st = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let fps = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let next_pid = rd_u64(data, &mut r) else { @restore_snapshot(false) };
+    let dbg = rd_u32(data, &mut r) else { @restore_snapshot(false) };
+    let bot_on = rd_u32(data, &mut r) else { @restore_snapshot(false) };
+
+    let cpos = rd_vec3(data, &mut r) else { @restore_snapshot(false) };
+    let cvel = rd_vec3(data, &mut r) else { @restore_snapshot(false) };
+    let ch = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let cg = rd_u32(data, &mut r) else { @restore_snapshot(false) };
+    let cc = rd_u32(data, &mut r) else { @restore_snapshot(false) };
+    let ayaw = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+
+    let cyaw = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let cpitch = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let ctyaw = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let ctpitch = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let cdist = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let ctdist = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let carm = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+
+    let lphase = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let lspd = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let lair = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let ltime = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+
+    let bpos = rd_vec3(data, &mut r) else { @restore_snapshot(false) };
+    let bvel = rd_vec3(data, &mut r) else { @restore_snapshot(false) };
+    let byaw = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+    let bphase = rd_f32(data, &mut r) else { @restore_snapshot(false) };
+
+    let nprops = (rd_u32(data, &mut r) else { @restore_snapshot(false) }) as usize;
+
+    app.frame_count = fc;
+    app.sim_time = st;
+    app.fps_smooth = fps;
+    app.next_prop_id = next_pid;
+    app.debug_mode = dbg;
+    app.bot_enabled = bot_on != 0u32;
+
+    app.character.position = cpos;
+    app.character.velocity = cvel;
+    app.character.height = ch;
+    app.character.grounded = cg != 0u32;
+    app.character.crouching = cc != 0u32;
+    app.avatar_yaw = ayaw;
+
+    app.camera.yaw = cyaw;
+    app.camera.pitch = cpitch;
+    app.camera.target_yaw = ctyaw;
+    app.camera.target_pitch = ctpitch;
+    app.camera.distance = cdist;
+    app.camera.target_distance = ctdist;
+    app.camera.arm_length = carm;
+
+    app.local_avatar.locomotion.phase = lphase;
+    app.local_avatar.locomotion.speed = lspd;
+    app.local_avatar.locomotion.air = lair;
+    app.local_avatar.locomotion.last_time = ltime;
+    app.local_avatar.locomotion.started = true;
+
+    app.bot_pos = bpos;
+    app.bot_vel = bvel;
+    app.bot_yaw = byaw;
+    app.bot_avatar.locomotion.phase = bphase;
+    app.bot_avatar.locomotion.last_time = ltime;
+    app.bot_avatar.locomotion.started = true;
+
+    let base_count = app.props.len();
+    for(0..nprops) {
+        i =>
+            let pid = rd_u64(data, &mut r) else { @restore_snapshot(false) };
+            let is_t1 = (rd_u32(data, &mut r) else { @restore_snapshot(false) }) != 0u32;
+            let pos = rd_vec3(data, &mut r) else { @restore_snapshot(false) };
+            let rot = rd_quat(data, &mut r) else { @restore_snapshot(false) };
+            let lv = rd_vec3(data, &mut r) else { @restore_snapshot(false) };
+            let av = rd_vec3(data, &mut r) else { @restore_snapshot(false) };
+            let slp = (rd_u32(data, &mut r) else { @restore_snapshot(false) }) != 0u32;
+            if(i < base_count) {
+                let bi = app.props[i].body_idx;
+                let mut b = app.phys.bodies[bi];
+                b.transform.translation = pos;
+                b.transform.rotation = rot;
+                b.linear_velocity = lv;
+                b.angular_velocity = av;
+                b.sleeping = slp;
+                b.update_world_inertia();
+                app.phys.bodies[bi] = b
+            } else {
+                let mut b = RigidBody::dynamic(Shape::Box(Vec3::splat(0.35f32)), pos, 3.5f32)
+                    .with_rotation(rot)
+                    .with_velocity(lv)
+                    .with_angular_velocity(av)
+                    .with_friction(0.65f32)
+                    .with_restitution(0.22f32)
+                    .with_entity(pid);
+                b.sleeping = slp;
+                let bi = app.phys.add_body(b);
+                Vec::push(&mut app.props, PropVisual {
+                    body_idx: bi,
+                    mesh_id: app.crate_mesh_id,
+                    material_id: app.tier1_mat_id,
+                    prop_id: pid,
+                    is_tier1: is_t1
+                })
+            }
+    };
+    true
+}

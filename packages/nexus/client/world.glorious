@@ -1,0 +1,1447 @@
+// Shared Nexus 3D World Core (`nexus_client::world`), 100% safe (zero `unsafe`),
+// powering both the native Wayland `nexus-desktop` client and the WebAssembly `nexus-web` client.
+//
+// Every frame executes the full genuine stack:
+//   nexus_physics (WorldBvh + PhysicsWorld + CharacterController + CameraRig)
+//     -> nexus_vrm (glTF/VRM 0.x & 1.0 + HumanoidRig + Locomotion/2-bone IK + SpringBones + Skinning)
+//     -> nexus_net (spatial cells + Ed25519 Tier 1 signed props + QUIC/Iroh Tier 2 avatar sync)
+//     -> nexus_render (SceneDrawList + depth-buffered SoftwareRenderer + WebGPU WGSL export)
+//     -> covey_ui (crisp ARGB8888 HUD telemetry overlay)
+
+use std::vec::{Vec};
+use std::intrinsics::{int_wrapping_mul, int_wrapping_add};
+use covey_math::{PI, TAU, Vec2, Vec3, Vec4, Color, Quat, Mat4, Transform, AABB, Ray, Triangle, sin,
+    cos, atan2, abs_f32, min_f32, max_f32, clamp_f32, angle_diff, wrap_angle, to_radians};
+use nexus_vrm::{VrmModel, VrmVersion, HumanoidRig, SpringBoneSystem, Locomotion, PrimitiveMode,
+    load_vrm, compute_world_transforms, compute_skin_matrices, copy_transforms};
+use nexus_physics::{PhysicsWorld, RigidBody, Shape, CharacterController, CharacterInput, CameraRig,
+    CameraPose};
+use nexus_render::{RenderVertex, Texture2D, Material, MeshData, DirectionalLight, PointLight,
+    SkyConfig, CameraUniforms, SceneDrawList, SoftwareRenderer, RenderTarget, make_box,
+    make_uv_sphere, make_plane};
+use nexus_net::{CellCoord, CellOpKind, NodeKeypair, MockRelayNet, NexusNetSession, run_mock_relay,
+    world_to_cell};
+use super::synth_vrm::{synthesize_default_vrm_glb};
+use super::hud::{HudTelemetry, draw_hud_overlay};
+
+pub fn default_world_id() -> u64 { 20260401u64 }
+
+// Deterministic FNV-1a 64-bit hash for avatar/asset fingerprints.
+pub fn hash_bytes_u64(bytes: &Vec<u8>) -> u64 {
+    let mut h = 14695981039346656037u64;
+    for(0..bytes.len()) {
+        i =>
+            h = h ^ (bytes[i] as u64);
+            h = int_wrapping_mul(h, 1099511628211u64)
+    };
+    h
+}
+
+fn hash_bytes_32(seed: u64) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(32);
+    let mut x = seed ^ 73856093u64;
+    for(0..32) {
+        _ =>
+            x = int_wrapping_add(
+                int_wrapping_mul(x, 6364136223846793005u64),
+                1442695040888963407u64
+            );
+            Vec::push(&mut out, ((x >> 24u64) & 255u64) as u8)
+    };
+    out
+}
+
+fn sanitize_f32(x: f32, fallback: f32) -> f32 {
+    if(x == x and { x > -1000000.0f32 } and { x < 1000000.0f32 }) { x } else { fallback }
+}
+
+fn sanitize_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
+    Vec3::new(
+        sanitize_f32(v.x, fallback.x),
+        sanitize_f32(v.y, fallback.y),
+        sanitize_f32(v.z, fallback.z)
+    )
+}
+
+// =========================================================================
+// Per-frame input state (shared by Wayland desktop & WebAssembly browser)
+// =========================================================================
+
+pub struct InputState {
+    pub forward: Bool,
+    pub backward: Bool,
+    pub left: Bool,
+    pub right: Bool,
+    pub jump: Bool,
+    pub sprint: Bool,
+    pub crouch: Bool,
+    pub mouse_dx: f32,
+    pub mouse_dy: f32,
+    pub scroll_delta: f32,
+    pub trigger_throw: Bool,
+    pub trigger_spawn_prop: Bool,
+    pub trigger_cycle_debug: Bool,
+    pub trigger_toggle_bot: Bool
+}
+impl Use<[0, *]> for InputState {}
+
+impl InputState {
+    pub fn idle() -> InputState {
+        InputState {
+            forward: false,
+            backward: false,
+            left: false,
+            right: false,
+            jump: false,
+            sprint: false,
+            crouch: false,
+            mouse_dx: 0.0f32,
+            mouse_dy: 0.0f32,
+            scroll_delta: 0.0f32,
+            trigger_throw: false,
+            trigger_spawn_prop: false,
+            trigger_cycle_debug: false,
+            trigger_toggle_bot: false
+        }
+    }
+
+    pub fn clear_impulses(self: &mut Self) {
+        self.mouse_dx = 0.0f32;
+        self.mouse_dy = 0.0f32;
+        self.scroll_delta = 0.0f32;
+        self.trigger_throw = false;
+        self.trigger_spawn_prop = false;
+        self.trigger_cycle_debug = false;
+        self.trigger_toggle_bot = false
+    }
+}
+
+// =========================================================================
+// VRM Avatar runtime (real VRM 0.x & 1.0 meshes, textures, IK, SpringBones)
+// =========================================================================
+
+pub struct AvatarMeshBinding {
+    pub node_idx: usize,
+    pub mesh_id: usize,
+    pub material_id: usize,
+    pub skin_idx: i64,
+    pub skinned: Bool
+}
+impl Use<[0, *]> for AvatarMeshBinding {}
+
+pub struct VrmAvatar {
+    pub name: String,
+    pub version_tag: String,
+    pub vrm_hash: u64,
+    pub model: VrmModel,
+    pub rig: HumanoidRig,
+    pub springs: SpringBoneSystem,
+    pub locomotion: Locomotion,
+    pub bindings: Vec<AvatarMeshBinding>,
+    pub triangle_count: usize,
+    pub spring_joint_count: usize,
+    pub feet_offset_y: f32,
+    pub last_locals: Vec<Transform>
+}
+
+fn clone_rgba_bytes(src: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(src.len());
+    for(0..src.len()) { i => Vec::push(&mut out, src[i]) };
+    out
+}
+
+fn build_prim_indices(prim_indices: &Vec<u32>, vert_count: usize, mode: PrimitiveMode) -> Vec<u32> {
+    let mut raw: Vec<u32> = Vec::new();
+    if(prim_indices.len() > 0) {
+        for(0..prim_indices.len()) {
+            i =>
+                let idx = prim_indices[i];
+                if((idx as usize) < vert_count) { Vec::push(&mut raw, idx) };
+        }
+    } else {
+        for(0..vert_count) { i => Vec::push(&mut raw, i as u32) }
+    };
+    match(mode) {
+        PrimitiveMode::Triangles => raw,
+        PrimitiveMode::TriangleStrip => {
+            let mut out: Vec<u32> = Vec::new();
+            if(raw.len() >= 3) {
+                for(0..(raw.len() - 2)) {
+                    i =>
+                        if((i & 1usize) == 0usize) {
+                            Vec::push(&mut out, raw[i]);
+                            Vec::push(&mut out, raw[i + 1]);
+                            Vec::push(&mut out, raw[i + 2])
+                        } else {
+                            Vec::push(&mut out, raw[i + 1]);
+                            Vec::push(&mut out, raw[i]);
+                            Vec::push(&mut out, raw[i + 2])
+                        }
+                }
+            };
+            out
+        },
+        PrimitiveMode::TriangleFan => {
+            let mut out: Vec<u32> = Vec::new();
+            if(raw.len() >= 3) {
+                for(1..(raw.len() - 1)) {
+                    i =>
+                        Vec::push(&mut out, raw[0]);
+                        Vec::push(&mut out, raw[i]);
+                        Vec::push(&mut out, raw[i + 1])
+                }
+            };
+            out
+        },
+        _ => Vec::new()
+    }
+}
+
+impl VrmAvatar {
+    // Parse ANY VRM 0.x or VRM 1.0 binary `.vrm`/`.glb` and upload its textures,
+    // MToon/PBR materials, and skinned meshes into `scene`.
+    pub fn from_bytes(bytes: &Vec<u8>, scene: &mut SceneDrawList) -> Result<VrmAvatar, String> {
+        let model = load_vrm(bytes) else { e => @from_bytes(Err(e)) };
+        let rig = HumanoidRig::from_model(&model);
+        let mut springs = SpringBoneSystem::from_model(&model)
+        else { _ => SpringBoneSystem::empty() };
+        springs.reset(&rig.parents, &rig.rest_locals);
+
+        let vrm_hash = hash_bytes_u64(bytes);
+        let ver_tag = match(model.version) {
+            VrmVersion::V0 => String::from("0.x"),
+            VrmVersion::V1 => String::from("1.0")
+        };
+        let avatar_name = if(model.meta.name.len() > 0) {
+            clone(&model.meta.name)
+        } else {
+            String::from("VRM-") + ver_tag.as_str()
+        };
+
+        // Upload decoded glTF images (PNG / JPEG) as `Texture2D`.
+        let mut img_tex_ids: Vec<Option<usize>> = Vec::with_capacity(model.gltf.images.len());
+        for(0..model.gltf.images.len()) {
+            i =>
+                let im = &model.gltf.images[i].image;
+                if(im.width > 0u32 and { im.height > 0u32 } and { im.pixels.len() >= 4 }) {
+                    let tid = SceneDrawList::add_texture(
+                        scene,
+                        Texture2D::new(im.width, im.height, clone_rgba_bytes(&im.pixels))
+                    );
+                    Vec::push(&mut img_tex_ids, Some(tid))
+                } else {
+                    Vec::push(&mut img_tex_ids, None)
+                }
+        };
+
+        let resolve_tex = fn(tex_idx: i64) -> Option<usize> {
+            if(tex_idx < 0 or { (tex_idx as usize) >= model.gltf.textures.len() }) {
+                None
+            } else {
+                let src = model.gltf.textures[tex_idx as usize].source;
+                if(src >= 0 and { (src as usize) < img_tex_ids.len() }) {
+                    img_tex_ids[src as usize]
+                } else {
+                    None
+                }
+            }
+        };
+
+        // Convert glTF + VRM MToon materials into `nexus_render::Material`.
+        let mut mat_ids: Vec<usize> = Vec::with_capacity(model.gltf.materials.len() + 1);
+        for(0..model.gltf.materials.len()) {
+            mi =>
+                let gm = &model.gltf.materials[mi];
+                let bc = Color::rgba(
+                    clamp_f32(sanitize_f32(gm.base_color_factor.x, 1.0f32), 0.0f32, 1.0f32),
+                    clamp_f32(sanitize_f32(gm.base_color_factor.y, 1.0f32), 0.0f32, 1.0f32),
+                    clamp_f32(sanitize_f32(gm.base_color_factor.z, 1.0f32), 0.0f32, 1.0f32),
+                    clamp_f32(sanitize_f32(gm.base_color_factor.w, 1.0f32), 0.0f32, 1.0f32)
+                );
+                let mut rmat = match(model.mtoon_for_material(mi)) {
+                    Some(mt) => {
+                        let lit = Color::rgba(
+                            clamp_f32(sanitize_f32(mt.lit_color.x, bc.r), 0.0f32, 1.0f32),
+                            clamp_f32(sanitize_f32(mt.lit_color.y, bc.g), 0.0f32, 1.0f32),
+                            clamp_f32(sanitize_f32(mt.lit_color.z, bc.b), 0.0f32, 1.0f32),
+                            clamp_f32(sanitize_f32(mt.lit_color.w, 1.0f32), 0.0f32, 1.0f32)
+                        );
+                        let sc = Color::rgb(
+                            clamp_f32(
+                                sanitize_f32(mt.shade_color.x, lit.r * 0.6f32),
+                                0.0f32,
+                                1.0f32
+                            ),
+                            clamp_f32(
+                                sanitize_f32(mt.shade_color.y, lit.g * 0.6f32),
+                                0.0f32,
+                                1.0f32
+                            ),
+                            clamp_f32(
+                                sanitize_f32(mt.shade_color.z, lit.b * 0.65f32),
+                                0.0f32,
+                                1.0f32
+                            )
+                        );
+                        let rc = Color::rgb(
+                            clamp_f32(sanitize_f32(mt.rim_color.x, 0.15f32), 0.0f32, 1.0f32),
+                            clamp_f32(sanitize_f32(mt.rim_color.y, 0.18f32), 0.0f32, 1.0f32),
+                            clamp_f32(sanitize_f32(mt.rim_color.z, 0.25f32), 0.0f32, 1.0f32)
+                        );
+                        let mut m = Material::default_toon(lit, sc)
+                            .with_rim(
+                                rc,
+                                clamp_f32(sanitize_f32(mt.rim_power, 3.5f32), 0.5f32, 16.0f32)
+                            )
+                            .with_shading_shift(
+                                clamp_f32(sanitize_f32(mt.shading_shift, 0.0f32), -0.8f32, 0.8f32)
+                            )
+                            .with_double_sided(gm.double_sided);
+                        let tid = match(resolve_tex(mt.lit_texture)) {
+                            Some(t) => Some(t),
+                            None => resolve_tex(gm.base_color_texture.index)
+                        };
+                        if(tid) { t => m = m.with_texture(t) };
+                        m
+                    },
+                    None => {
+                        let mut m = if(gm.unlit) {
+                            Material::unlit_color(bc)
+                        } else {
+                            Material::default_pbr(bc)
+                        };
+                        m = m.with_double_sided(gm.double_sided);
+                        if(resolve_tex(gm.base_color_texture.index)) { t => m = m.with_texture(t) };
+                        m
+                    }
+                };
+                // Keep opaque toon look crisp even when base_color alpha is 0
+                if(rmat.base_color.a < 0.05f32) { rmat.base_color.a = 1.0f32 };
+                let id = SceneDrawList::add_material(scene, rmat);
+                Vec::push(&mut mat_ids, id)
+        };
+        let fallback_mat = SceneDrawList::add_material(
+            scene,
+            Material::default_toon(
+                Color::rgb(0.75f32, 0.82f32, 0.92f32),
+                Color::rgb(0.40f32, 0.45f32, 0.58f32)
+            )
+        );
+
+        // Upload mesh primitives for every mesh-bearing glTF node.
+        let mut bindings: Vec<AvatarMeshBinding> = Vec::new();
+        let mut total_tris = 0usize;
+        let mut min_y = 1000.0f32;
+        let mut found_vert = false;
+
+        for(0..model.gltf.nodes.len()) {
+            ni =>
+                let node = &model.gltf.nodes[ni];
+                if(node.mesh >= 0 and { (node.mesh as usize) < model.gltf.meshes.len() }) {
+                    let gmesh = &model.gltf.meshes[node.mesh as usize];
+                    for(0..gmesh.primitives.len()) {
+                        pi =>
+                            let prim = &gmesh.primitives[pi];
+                            let nverts = prim.vertices.len();
+                            if(nverts >= 3) {
+                                let indices = build_prim_indices(&prim.indices, nverts, prim.mode);
+                                if(indices.len() >= 3) {
+                                    let mut rverts: Vec<RenderVertex> = Vec::with_capacity(nverts);
+                                    for(0..nverts) {
+                                        vi =>
+                                            let gv = prim.vertices[vi];
+                                            let pos = sanitize_vec3(gv.pos, Vec3::ZERO);
+                                            if(pos.y < min_y) { min_y = pos.y };
+                                            found_vert = true;
+                                            let nrm = sanitize_vec3(
+                                                gv.normal,
+                                                Vec3::UP
+                                            ).normalize_or(Vec3::UP);
+                                            let uv = Vec2::new(
+                                                sanitize_f32(gv.uv.x, 0.0f32),
+                                                sanitize_f32(gv.uv.y, 0.0f32)
+                                            );
+                                            let w = Vec4::new(
+                                                sanitize_f32(gv.weights.x, 1.0f32),
+                                                sanitize_f32(gv.weights.y, 0.0f32),
+                                                sanitize_f32(gv.weights.z, 0.0f32),
+                                                sanitize_f32(gv.weights.w, 0.0f32)
+                                            );
+                                            let rv = if(prim.skinned and { node.skin >= 0 }) {
+                                                RenderVertex::skinned(
+                                                    pos,
+                                                    nrm,
+                                                    uv,
+                                                    Color::WHITE,
+                                                    gv.joints,
+                                                    w
+                                                )
+                                            } else {
+                                                RenderVertex::new(pos, nrm, uv, Color::WHITE)
+                                            };
+                                            Vec::push(&mut rverts, rv)
+                                    };
+                                    let mesh_id = SceneDrawList::add_mesh(
+                                        scene,
+                                        MeshData::new(rverts, indices)
+                                    );
+                                    let mat_id = if(prim.material >= 0
+                                        and { (prim.material as usize) < mat_ids.len() }) {
+                                        mat_ids[prim.material as usize]
+                                    } else {
+                                        fallback_mat
+                                    };
+                                    let tris = MeshData::triangle_count(&scene.meshes[mesh_id]);
+                                    total_tris = total_tris + tris;
+                                    Vec::push(&mut bindings, AvatarMeshBinding {
+                                        node_idx: ni,
+                                        mesh_id: mesh_id,
+                                        material_id: mat_id,
+                                        skin_idx: node.skin,
+                                        skinned: prim.skinned and { node.skin >= 0 }
+                                    })
+                                };
+                            };
+                    };
+                };
+        };
+
+        let feet_offset_y = if(found_vert and { min_y > -2.0f32 } and { min_y < 2.0f32 }) {
+            0.0f32 - min_y
+        } else {
+            0.0f32
+        };
+        let spring_cnt = springs.joints.len();
+        let last_locals = copy_transforms(&rig.rest_locals);
+
+        Ok(VrmAvatar {
+            name: avatar_name,
+            version_tag: ver_tag,
+            vrm_hash: vrm_hash,
+            model: model,
+            rig: rig,
+            springs: springs,
+            locomotion: Locomotion::new(),
+            bindings: bindings,
+            triangle_count: total_tris,
+            spring_joint_count: spring_cnt,
+            feet_offset_y: feet_offset_y,
+            last_locals: last_locals
+        })
+    }
+
+    // Step procedural locomotion + 2-bone leg IK + look-at + SpringBones Verlet physics,
+    // compute skinning matrices, and submit all mesh draw commands to `scene`.
+    pub fn step_and_draw(
+        self: &mut Self,
+        scene: &mut SceneDrawList,
+        world_pos: Vec3,
+        world_vel: Vec3,
+        facing_yaw: f32,
+        head_pitch: f32,
+        grounded: Bool,
+        sim_time: f32,
+        dt: f32,
+        visible: Bool
+    ) {
+        // Align VRM model forward (`+Z` for VRM 1.0, `-Z` for VRM 0.x) with world `-Z` at yaw=0.
+        let model_yaw = if(self.rig.facing > 0.0f32) {
+            wrap_angle(facing_yaw + PI)
+        } else {
+            facing_yaw
+        };
+        let model_rot = Quat::from_rotation_y(model_yaw);
+        let inv_rot = model_rot.conjugate();
+        let local_vel = inv_rot.mul_vec3(world_vel);
+        let look_pitch_q = Quat::from_axis_angle(
+            self.rig.right(),
+            clamp_f32(head_pitch, -0.7f32, 0.7f32)
+        );
+        let look_dir = look_pitch_q.mul_vec3(self.rig.forward());
+
+        let pose = self.locomotion.update(&self.rig, local_vel, grounded, look_dir, sim_time);
+        let mut locals = self.rig.apply_pose(&pose);
+        let step_dt = clamp_f32(dt, 0.001f32, 0.05f32);
+        self.springs.step(&self.rig.parents, &mut locals, step_dt);
+        let worlds = compute_world_transforms(&self.rig.parents, &locals);
+        self.last_locals = locals;
+
+        if(not(visible)) { return((), @step_and_draw) };
+
+        let root_pos = Vec3::new(world_pos.x, world_pos.y + self.feet_offset_y, world_pos.z);
+        let avatar_mat = Mat4::from_trs(root_pos, model_rot, Vec3::ONE);
+
+        // Pre-push each skin's joint matrix palette once per frame.
+        let mut skin_offsets: Vec<Option<(
+            usize,
+            usize
+        )>> = Vec::with_capacity(self.model.gltf.skins.len());
+        for(0..self.model.gltf.skins.len()) {
+            si =>
+                let mats = compute_skin_matrices(&self.model.gltf.skins[si], &worlds);
+                let pal = SceneDrawList::push_skin_palette(scene, &mats);
+                Vec::push(&mut skin_offsets, Some(pal))
+        };
+
+        for(0..self.bindings.len()) {
+            bi =>
+                let b = self.bindings[bi];
+                if(b.skinned and { b.skin_idx >= 0 }
+                    and { (b.skin_idx as usize) < skin_offsets.len() }) {
+                    SceneDrawList::draw_mesh(
+                        scene,
+                        b.mesh_id,
+                        b.material_id,
+                        avatar_mat,
+                        skin_offsets[b.skin_idx as usize]
+                    )
+                } else {
+                    let node_world = if(b.node_idx < worlds.len()) {
+                        worlds[b.node_idx]
+                    } else {
+                        Mat4::IDENTITY
+                    };
+                    SceneDrawList::draw_mesh(
+                        scene,
+                        b.mesh_id,
+                        b.material_id,
+                        avatar_mat * node_world,
+                        None
+                    )
+                }
+        }
+    }
+}
+
+// =========================================================================
+// Static & Dynamic Plaza Visuals
+// =========================================================================
+
+pub struct StaticVisual {
+    pub mesh_id: usize,
+    pub material_id: usize,
+    pub model: Mat4
+}
+impl Use<[0, *]> for StaticVisual {}
+
+pub struct PropVisual {
+    pub body_idx: usize,
+    pub mesh_id: usize,
+    pub material_id: usize,
+    pub prop_id: u64,
+    pub is_tier1: Bool
+}
+impl Use<[0, *]> for PropVisual {}
+
+// Build a custom walkable ramp prism mesh (connecting y=y0 at x=x0 up to y=y1 at x=x1).
+fn make_ramp_mesh(x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32) -> MeshData {
+    let mut verts: Vec<RenderVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let push_tri = fn(
+        vs: &mut Vec<RenderVertex>,
+        is: &mut Vec<u32>,
+        a: Vec3,
+        b: Vec3,
+        c: Vec3
+    ) {
+        let n = (b - a).cross(c - a).normalize_or(Vec3::UP);
+        let base = Vec::len(vs) as u32;
+        Vec::push(vs, RenderVertex::new(a, n, Vec2::new(0.0f32, 0.0f32), Color::WHITE));
+        Vec::push(vs, RenderVertex::new(b, n, Vec2::new(1.0f32, 0.0f32), Color::WHITE));
+        Vec::push(vs, RenderVertex::new(c, n, Vec2::new(1.0f32, 1.0f32), Color::WHITE));
+        Vec::push(is, base);
+        Vec::push(is, base + 1u32);
+        Vec::push(is, base + 2u32)
+    };
+    let a0 = Vec3::new(x0, y0, z0);
+    let a1 = Vec3::new(x0, y0, z1);
+    let b0 = Vec3::new(x1, y1, z0);
+    let b1 = Vec3::new(x1, y1, z1);
+    let c0 = Vec3::new(x1, y0, z0);
+    let c1 = Vec3::new(x1, y0, z1);
+    // Sloped top surface (facing +Y / -X)
+    push_tri(&mut verts, &mut indices, a1, b1, b0);
+    push_tri(&mut verts, &mut indices, a1, b0, a0);
+    // Vertical back wall at x1
+    push_tri(&mut verts, &mut indices, c0, c1, b1);
+    push_tri(&mut verts, &mut indices, c0, b1, b0);
+    // Side walls
+    push_tri(&mut verts, &mut indices, a0, b0, c0);
+    push_tri(&mut verts, &mut indices, a1, c1, b1);
+    MeshData::new(verts, indices)
+}
+
+// =========================================================================
+// NexusApp (100% shared Desktop + Web application state)
+// =========================================================================
+
+pub struct NexusApp {
+    pub width: u32,
+    pub height: u32,
+    pub phys: PhysicsWorld,
+    pub character: CharacterController,
+    pub avatar_yaw: f32,
+    pub camera: CameraRig,
+    pub camera_pose: CameraPose,
+    pub local_avatar: VrmAvatar,
+    pub bot_avatar: VrmAvatar,
+    pub scene: SceneDrawList,
+    pub renderer: SoftwareRenderer,
+    pub statics: Vec<StaticVisual>,
+    pub props: Vec<PropVisual>,
+    pub crate_mesh_id: usize,
+    pub sphere_mesh_id: usize,
+    pub tier1_mat_id: usize,
+    pub relay: MockRelayNet,
+    pub local_session: NexusNetSession,
+    pub bot_session: NexusNetSession,
+    pub bot_pos: Vec3,
+    pub bot_vel: Vec3,
+    pub bot_yaw: f32,
+    pub bot_enabled: Bool,
+    pub debug_mode: u32,
+    pub sim_time: f32,
+    pub frame_count: u64,
+    pub fps_smooth: f32,
+    pub next_prop_id: u64,
+    pub status_msg: String,
+    pub hud: HudTelemetry,
+    pub hud_enabled: Bool,
+    pub pending_relay_tx: Vec<Vec<u8>>
+}
+
+impl NexusApp {
+    pub fn new(width: u32, height: u32) -> NexusApp {
+        let w = if(width < 64u32) { 64u32 } else { width };
+        let h = if(height < 48u32) { 48u32 } else { height };
+
+        let mut camera = CameraRig::new();
+        camera.set_viewport(w as f32, h as f32);
+        camera.distance = 4.2f32;
+        camera.target_distance = 4.2f32;
+        camera.arm_length = 4.2f32;
+        camera.pitch = to_radians(-14.0f32);
+        camera.target_pitch = to_radians(-14.0f32);
+        camera.pivot_height = 1.45f32;
+
+        let init_cam = CameraUniforms::perspective(
+            Vec3::new(0.0f32, 2.5f32, 4.5f32),
+            Vec3::new(0.0f32, 1.0f32, 0.0f32),
+            Vec3::UP,
+            camera.fov_y,
+            camera.aspect,
+            camera.z_near,
+            camera.z_far
+        );
+        let mut scene = SceneDrawList::new(init_cam);
+        scene.set_sky(SkyConfig::default_day());
+        scene.set_sun(DirectionalLight::new(
+            Vec3::new(-0.42f32, -0.84f32, -0.34f32),
+            Color::rgb(1.0f32, 0.96f32, 0.90f32),
+            1.15f32
+        ));
+
+        // Build procedural fallback VRM 1.0 avatars so Nexus works immediately with zero files.
+        let local_glb = synthesize_default_vrm_glb("NexusPilot", 0.24f32, 0.62f32, 0.96f32);
+        let bot_glb = synthesize_default_vrm_glb("PlazaBot", 0.96f32, 0.48f32, 0.28f32);
+        let local_avatar = VrmAvatar::from_bytes(&local_glb, &mut scene)
+        else {
+            e => abort((String::from("builtin local VRM synthesis failed: ") + e.as_str()).as_str())
+        };
+        let bot_avatar = VrmAvatar::from_bytes(&bot_glb, &mut scene)
+        else {
+            e => abort((String::from("builtin bot VRM synthesis failed: ") + e.as_str()).as_str())
+        };
+
+        // ---- Build Starter Nexus Plaza (Physics BVH + Render Meshes) ----
+        let mut phys = PhysicsWorld::new();
+        let mut statics: Vec<StaticVisual> = Vec::new();
+        let mut props: Vec<PropVisual> = Vec::new();
+
+        // Materials & textures
+        let floor_tex = SceneDrawList::add_texture(
+            &mut scene,
+            Texture2D::checkerboard(
+                64u32,
+                8u32,
+                Color::rgb(0.76f32, 0.80f32, 0.86f32),
+                Color::rgb(0.56f32, 0.62f32, 0.72f32)
+            )
+        );
+        let floor_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_pbr(Color::WHITE).with_texture(floor_tex)
+        );
+        let stone_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.68f32, 0.73f32, 0.80f32),
+                Color::rgb(0.38f32, 0.43f32, 0.52f32)
+            )
+        );
+        let stair_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.78f32, 0.74f32, 0.66f32),
+                Color::rgb(0.46f32, 0.42f32, 0.38f32)
+            )
+        );
+        let ramp_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.42f32, 0.72f32, 0.76f32),
+                Color::rgb(0.24f32, 0.44f32, 0.50f32)
+            )
+        );
+        let wall_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.48f32, 0.54f32, 0.64f32),
+                Color::rgb(0.26f32, 0.30f32, 0.38f32)
+            )
+        );
+        let crate_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.86f32, 0.60f32, 0.30f32),
+                Color::rgb(0.50f32, 0.32f32, 0.16f32)
+            )
+        );
+        let sphere_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.95f32, 0.32f32, 0.45f32),
+                Color::rgb(0.55f32, 0.16f32, 0.28f32)
+            ).with_rim(Color::rgb(0.95f32, 0.75f32, 0.80f32), 2.8f32)
+        );
+        let tier1_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.25f32, 0.90f32, 0.68f32),
+                Color::rgb(0.12f32, 0.50f32, 0.42f32)
+            ).with_rim(Color::rgb(0.65f32, 1.0f32, 0.90f32), 2.5f32)
+        );
+
+        // 1. Tiled Plaza Floor (32m x 32m at y=0)
+        let _ = phys.statics.add_aabb(AABB::new(
+            Vec3::new(-16.0f32, -1.0f32, -16.0f32),
+            Vec3::new(16.0f32, 0.0f32, 16.0f32)
+        ));
+        let floor_mesh = SceneDrawList::add_mesh(
+            &mut scene,
+            make_plane(32.0f32, 32.0f32, 8u32, 8u32)
+        );
+        Vec::push(&mut statics, StaticVisual {
+            mesh_id: floor_mesh,
+            material_id: floor_mat,
+            model: Mat4::IDENTITY
+        });
+
+        let add_static_box = fn(
+            ph: &mut PhysicsWorld,
+            sc: &mut SceneDrawList,
+            svs: &mut Vec<StaticVisual>,
+            mn: Vec3,
+            mx: Vec3,
+            mat_id: usize
+        ) {
+            let box_ = AABB::new(mn, mx);
+            let _ = ph.statics.add_aabb(box_);
+            let mid = SceneDrawList::add_mesh(sc, make_box(box_.half_extents()));
+            Vec::push(svs, StaticVisual {
+                mesh_id: mid,
+                material_id: mat_id,
+                model: Mat4::from_translation(box_.center())
+            })
+        };
+
+        // 2. Walkable 5-step Staircase on +X leading to a lookout terrace (step = 0.25m)
+        for(0..5) {
+            s =>
+                let sf = s as f32;
+                let x0 = 4.2f32 + sf * 0.65f32;
+                let x1 = x0 + 0.70f32;
+                let top_y = (sf + 1.0f32) * 0.25f32;
+                add_static_box(
+                    &mut phys,
+                    &mut scene,
+                    &mut statics,
+                    Vec3::new(x0, 0.0f32, -2.0f32),
+                    Vec3::new(x1, top_y, 2.0f32),
+                    stair_mat
+                )
+        };
+        add_static_box(
+            &mut phys,
+            &mut scene,
+            &mut statics,
+            Vec3::new(7.45f32, 0.0f32, -2.2f32),
+            Vec3::new(10.8f32, 1.25f32, 2.2f32),
+            stone_mat
+        );
+
+        // 3. Walkable Smooth Ramp on -X leading to raised platform (slope ~17 deg)
+        let rx0 = -3.8f32;
+        let rx1 = -7.8f32;
+        let ry0 = 0.0f32;
+        let ry1 = 1.20f32;
+        let rz0 = -1.8f32;
+        let rz1 = 1.8f32;
+        let _ = phys.statics.add_triangle(Triangle::new(
+            Vec3::new(rx0, ry0, rz1),
+            Vec3::new(rx1, ry1, rz1),
+            Vec3::new(rx1, ry1, rz0)
+        ));
+        let _ = phys.statics.add_triangle(Triangle::new(
+            Vec3::new(rx0, ry0, rz1),
+            Vec3::new(rx1, ry1, rz0),
+            Vec3::new(rx0, ry0, rz0)
+        ));
+        let ramp_mesh = SceneDrawList::add_mesh(
+            &mut scene,
+            make_ramp_mesh(rx0, rx1, ry0, ry1, rz0, rz1)
+        );
+        Vec::push(&mut statics, StaticVisual {
+            mesh_id: ramp_mesh,
+            material_id: ramp_mat,
+            model: Mat4::IDENTITY
+        });
+        add_static_box(
+            &mut phys,
+            &mut scene,
+            &mut statics,
+            Vec3::new(-10.8f32, 0.0f32, -2.0f32),
+            Vec3::new(-7.8f32, 1.20f32, 2.0f32),
+            stone_mat
+        );
+
+        // 4. Perimeter Walls + Camera-obstruction Pillars
+        add_static_box(
+            &mut phys,
+            &mut scene,
+            &mut statics,
+            Vec3::new(-12.5f32, 0.0f32, -12.5f32),
+            Vec3::new(12.5f32, 2.8f32, -11.9f32),
+            wall_mat
+        );
+        add_static_box(
+            &mut phys,
+            &mut scene,
+            &mut statics,
+            Vec3::new(-12.5f32, 0.0f32, 11.9f32),
+            Vec3::new(12.5f32, 2.2f32, 12.5f32),
+            wall_mat
+        );
+        add_static_box(
+            &mut phys,
+            &mut scene,
+            &mut statics,
+            Vec3::new(-12.5f32, 0.0f32, -11.9f32),
+            Vec3::new(-11.9f32, 2.4f32, 11.9f32),
+            wall_mat
+        );
+        add_static_box(
+            &mut phys,
+            &mut scene,
+            &mut statics,
+            Vec3::new(11.9f32, 0.0f32, -11.9f32),
+            Vec3::new(12.5f32, 2.4f32, 11.9f32),
+            wall_mat
+        );
+        // Arch pillars near north plaza
+        add_static_box(
+            &mut phys,
+            &mut scene,
+            &mut statics,
+            Vec3::new(-3.2f32, 0.0f32, -7.8f32),
+            Vec3::new(-2.4f32, 3.6f32, -7.0f32),
+            stone_mat
+        );
+        add_static_box(
+            &mut phys,
+            &mut scene,
+            &mut statics,
+            Vec3::new(2.4f32, 0.0f32, -7.8f32),
+            Vec3::new(3.2f32, 3.6f32, -7.0f32),
+            stone_mat
+        );
+        add_static_box(
+            &mut phys,
+            &mut scene,
+            &mut statics,
+            Vec3::new(-3.4f32, 3.6f32, -7.9f32),
+            Vec3::new(3.4f32, 4.15f32, -6.9f32),
+            ramp_mat
+        );
+
+        phys.build_statics();
+
+        // 5. Stackable / throwable crates + bouncy spheres
+        let crate_half = Vec3::splat(0.35f32);
+        let crate_mesh_id = SceneDrawList::add_mesh(&mut scene, make_box(crate_half));
+        let sphere_mesh_id = SceneDrawList::add_mesh(
+            &mut scene,
+            make_uv_sphere(0.35f32, 8u32, 12u32)
+        );
+
+        let spawn_crate = fn(
+            ph: &mut PhysicsWorld,
+            pr: &mut Vec<PropVisual>,
+            pos: Vec3,
+            cm: usize,
+            mt: usize,
+            pid: u64
+        ) {
+            let body = RigidBody::dynamic(Shape::Box(crate_half), pos, 4.0f32)
+                .with_friction(0.65f32)
+                .with_restitution(0.15f32)
+                .with_entity(pid);
+            let bi = ph.add_body(body);
+            Vec::push(pr, PropVisual {
+                body_idx: bi,
+                mesh_id: cm,
+                material_id: mt,
+                prop_id: pid,
+                is_tier1: false
+            })
+        };
+
+        // 3-crate tower in front of spawn
+        spawn_crate(
+            &mut phys,
+            &mut props,
+            Vec3::new(0.0f32, 0.36f32, -4.4f32),
+            crate_mesh_id,
+            crate_mat,
+            101u64
+        );
+        spawn_crate(
+            &mut phys,
+            &mut props,
+            Vec3::new(0.0f32, 1.07f32, -4.4f32),
+            crate_mesh_id,
+            crate_mat,
+            102u64
+        );
+        spawn_crate(
+            &mut phys,
+            &mut props,
+            Vec3::new(0.0f32, 1.78f32, -4.4f32),
+            crate_mesh_id,
+            crate_mat,
+            103u64
+        );
+        // Side crates
+        spawn_crate(
+            &mut phys,
+            &mut props,
+            Vec3::new(-1.8f32, 0.36f32, -3.6f32),
+            crate_mesh_id,
+            crate_mat,
+            104u64
+        );
+        spawn_crate(
+            &mut phys,
+            &mut props,
+            Vec3::new(1.8f32, 0.36f32, -3.6f32),
+            crate_mesh_id,
+            crate_mat,
+            105u64
+        );
+
+        // Two bouncy spheres
+        let b1 = phys.add_body(
+            RigidBody::dynamic(Shape::Sphere(0.35f32), Vec3::new(-1.1f32, 1.8f32, -4.6f32), 2.0f32)
+                .with_restitution(0.78f32)
+                .with_friction(0.35f32)
+                .with_entity(201u64)
+        );
+        Vec::push(&mut props, PropVisual {
+            body_idx: b1,
+            mesh_id: sphere_mesh_id,
+            material_id: sphere_mat,
+            prop_id: 201u64,
+            is_tier1: false
+        });
+        let b2 = phys.add_body(
+            RigidBody::dynamic(Shape::Sphere(0.35f32), Vec3::new(1.2f32, 2.2f32, -4.9f32), 2.0f32)
+                .with_restitution(0.78f32)
+                .with_friction(0.35f32)
+                .with_entity(202u64)
+        );
+        Vec::push(&mut props, PropVisual {
+            body_idx: b2,
+            mesh_id: sphere_mesh_id,
+            material_id: sphere_mat,
+            prop_id: 202u64,
+            is_tier1: false
+        });
+
+        // ---- Networking: Local peer + Simulated P2P Bot over Iroh QUIC Relay ----
+        let wid = default_world_id();
+        let local_kp = NodeKeypair::from_label("nexus-local-pilot");
+        let authority = local_kp.clone_public();
+        let bot_kp = NodeKeypair::from_label("nexus-plaza-bot");
+        let bot_id = bot_kp.clone_public();
+
+        let mut relay = MockRelayNet::new();
+        relay.register(&authority);
+        relay.register(&bot_id);
+
+        let mut local_session = NexusNetSession::new(local_kp, wid, &authority);
+        local_session.vrm_hash = local_avatar.vrm_hash;
+        local_session.add_bootstrap_peer(&bot_id);
+        let mut bot_session = NexusNetSession::new(bot_kp, wid, &authority);
+        bot_session.vrm_hash = bot_avatar.vrm_hash;
+        bot_session.add_bootstrap_peer(&authority);
+
+        // Claim public-build plaza parcel 1 in cell (0, 0) with a signed Tier 1 ACL op.
+        let acl_kind = CellOpKind::SetParcelAcl {
+            parcel_id: 1u32,
+            owner_pubkey: authority,
+            writers: Vec::new(),
+            public_build: true
+        };
+        let _ = local_session.sign_and_push(CellCoord::new(0i32, 0i32), 1u32, acl_kind);
+
+        let character = CharacterController::new(Vec3::new(0.0f32, 0.02f32, 2.5f32));
+        let camera_pose = camera.update(character.position, 0.0f32, &phys.statics);
+        let renderer = SoftwareRenderer::new(w, h);
+        let vrm_name = clone(&local_avatar.name);
+        let vrm_tris = local_avatar.triangle_count;
+        let vrm_springs = local_avatar.spring_joint_count;
+
+        let mut app = NexusApp {
+            width: w,
+            height: h,
+            phys: phys,
+            character: character,
+            avatar_yaw: 0.0f32,
+            camera: camera,
+            camera_pose: camera_pose,
+            local_avatar: local_avatar,
+            bot_avatar: bot_avatar,
+            scene: scene,
+            renderer: renderer,
+            statics: statics,
+            props: props,
+            crate_mesh_id: crate_mesh_id,
+            sphere_mesh_id: sphere_mesh_id,
+            tier1_mat_id: tier1_mat_id,
+            relay: relay,
+            local_session: local_session,
+            bot_session: bot_session,
+            bot_pos: Vec3::new(2.2f32, 0.0f32, -1.8f32),
+            bot_vel: Vec3::ZERO,
+            bot_yaw: 0.0f32,
+            bot_enabled: true,
+            debug_mode: 0u32,
+            sim_time: 0.0f32,
+            frame_count: 0u64,
+            fps_smooth: 60.0f32,
+            next_prop_id: 1000u64,
+            status_msg: String::from("Ready"),
+            hud: HudTelemetry::empty(),
+            hud_enabled: true,
+            pending_relay_tx: Vec::new()
+        };
+        app.hud.vrm_name = vrm_name;
+        app.hud.vrm_tris = vrm_tris;
+        app.hud.vrm_springs = vrm_springs;
+
+        // Complete initial QUIC/TLS 1.3 handshake between local peer & plaza bot.
+        for(0..10) { _ => app.pump_net(16i64) };
+        app
+    }
+
+    pub fn resize(self: &mut Self, width: u32, height: u32) {
+        let w = if(width < 64u32) { 64u32 } else { width };
+        let h = if(height < 48u32) { 48u32 } else { height };
+        if(w != self.width or { h != self.height }) {
+            self.width = w;
+            self.height = h;
+            self.camera.set_viewport(w as f32, h as f32);
+            self.renderer = SoftwareRenderer::new(w, h)
+        };
+    }
+
+    // Hot-swap the local avatar from ANY real `.vrm` 0.x or 1.0 byte buffer!
+    pub fn load_vrm_bytes(self: &mut Self, bytes: &Vec<u8>) -> Result<String, String> {
+        let avatar = VrmAvatar::from_bytes(bytes, &mut self.scene)
+        else { e => @load_vrm_bytes(Err(e)) };
+        let label = clone(&avatar.name) + " (VRM " + avatar.version_tag.as_str() + ", "
+            + avatar.triangle_count.to_string().as_str() + " tris)";
+        self.local_session.vrm_hash = avatar.vrm_hash;
+        self.local_avatar = avatar;
+        self.status_msg = String::from("Loaded ") + self.local_avatar.name.as_str();
+        Ok(label)
+    }
+
+    // Hot-swap the remote bot peer's avatar from real `.vrm` bytes.
+    pub fn load_bot_vrm_bytes(self: &mut Self, bytes: &Vec<u8>) -> Result<String, String> {
+        let avatar = VrmAvatar::from_bytes(bytes, &mut self.scene)
+        else { e => @load_bot_vrm_bytes(Err(e)) };
+        let label = clone(&avatar.name);
+        self.bot_session.vrm_hash = avatar.vrm_hash;
+        self.bot_avatar = avatar;
+        Ok(label)
+    }
+
+    // Advance simulated P2P Iroh QUIC network by `dt_ms` milliseconds.
+    pub fn pump_net(self: &mut Self, dt_ms: i64) {
+        let step_ms = if(dt_ms < 1i64) { 1i64 } else { dt_ms };
+        self.relay.clock_ms = self.relay.clock_ms + step_ms;
+        let ls = &mut self.local_session;
+        let bs = &mut self.bot_session;
+        let bot_on = self.bot_enabled;
+        run_mock_relay(&mut self.relay, fn() {
+            ls.tick();
+            if(bot_on) { bs.tick() };
+            ls.tick()
+        })
+    }
+
+    // Spawn a persistent Ed25519-signed Tier 1 prop in front of the avatar and sync over QUIC.
+    pub fn spawn_signed_prop(self: &mut Self) -> Bool {
+        let fwd = self.camera.flat_forward();
+        let pos = self.character.position + fwd.scale(2.2f32) + Vec3::new(0.0f32, 0.9f32, 0.0f32);
+        let cell = world_to_cell(pos);
+        // Ensure public-build parcel 1 exists in `cell` so building works in every spatial cell!
+        let ci = self.local_session.store.cell_index(cell);
+        if(self.local_session.store.cells[ci].find_parcel(1u32).is_none()) {
+            let acl_kind = CellOpKind::SetParcelAcl {
+                parcel_id: 1u32,
+                owner_pubkey: self.local_session.keypair.clone_public(),
+                writers: Vec::new(),
+                public_build: true
+            };
+            let _ = self.local_session.sign_and_push(cell, 1u32, acl_kind);
+        };
+        let prop_id = self.next_prop_id;
+        self.next_prop_id = self.next_prop_id + 1u64;
+        let asset_hash = hash_bytes_32(prop_id);
+        match(self.local_session.place_prop(1u32, prop_id, &asset_hash, pos, Quat::IDENTITY)) {
+            Ok(_) => {
+                let body = RigidBody::dynamic(Shape::Box(Vec3::splat(0.35f32)), pos, 3.5f32)
+                    .with_friction(0.65f32)
+                    .with_restitution(0.22f32)
+                    .with_entity(prop_id);
+                let bi = self.phys.add_body(body);
+                Vec::push(&mut self.props, PropVisual {
+                    body_idx: bi,
+                    mesh_id: self.crate_mesh_id,
+                    material_id: self.tier1_mat_id,
+                    prop_id: prop_id,
+                    is_tier1: true
+                });
+                self.status_msg = String::from("Signed Tier1 Prop #")
+                    + prop_id.to_string().as_str();
+                true
+            },
+            Err(rej) => {
+                self.status_msg = String::from("Prop err: ") + rej.describe().as_str();
+                false
+            }
+        }
+    }
+
+    // Raycast from the camera (or pick nearest crate in front) and fling it with an impulse!
+    pub fn throw_nearest_prop(self: &mut Self) -> Option<usize> {
+        let ray = Ray::new(self.camera_pose.eye, self.camera_pose.forward);
+        let impulse = (self.camera_pose.forward + Vec3::UP.scale(0.32f32))
+            .normalize_or(Vec3::FORWARD)
+            .scale(38.0f32);
+        match(self.phys.grab_and_throw(ray, 14.0f32, impulse)) {
+            Some(bi) => {
+                self.status_msg = String::from("Threw prop #") + bi.to_string().as_str();
+                Some(bi)
+            },
+            None => {
+                // Fallback: pick closest dynamic prop within 6.5m in front of avatar.
+                let origin = self.character.eye_position();
+                let fwd = self.camera.flat_forward();
+                let mut best_i = 0usize;
+                let mut best_d = 6.5f32;
+                let mut found = false;
+                for(0..self.phys.bodies.len()) {
+                    i =>
+                        let b = self.phys.bodies[i];
+                        if(b.is_dynamic()) {
+                            let to = b.position() - origin;
+                            let d = to.length();
+                            if(d < best_d and { d > 0.1f32 }
+                                and { to.scale(1.0f32 / d).dot(fwd) > 0.25f32 }) {
+                                best_d = d;
+                                best_i = i;
+                                found = true
+                            };
+                        };
+                };
+                if(found) {
+                    self.phys.apply_impulse(best_i, impulse);
+                    self.status_msg = String::from("Fling prop #") + best_i.to_string().as_str();
+                    Some(best_i)
+                } else {
+                    self.status_msg = String::from("No prop in range");
+                    None
+                }
+            }
+        }
+    }
+
+    // Apply user controls, step physics + VRM + P2P net, and render frame + HUD!
+    pub fn step_and_render(self: &mut Self, input: &InputState, dt_raw: f32) {
+        let dt = clamp_f32(dt_raw, 0.001f32, 0.05f32);
+        self.sim_time = self.sim_time + dt;
+        self.frame_count = self.frame_count + 1u64;
+        let inst_fps = 1.0f32 / dt;
+        self.fps_smooth = self.fps_smooth * 0.9f32 + inst_fps * 0.1f32;
+
+        // 1. Camera look & zoom
+        if(input.mouse_dx != 0.0f32 or { input.mouse_dy != 0.0f32 }) {
+            self.camera.apply_mouse(input.mouse_dx, input.mouse_dy)
+        };
+        if(input.scroll_delta != 0.0f32) {
+            self.camera.apply_scroll(input.scroll_delta)
+        };
+        if(input.trigger_cycle_debug) {
+            self.debug_mode = (self.debug_mode + 1u32) % 3u32;
+            if(self.debug_mode == 2u32) {
+                self.camera.target_distance = if(self.camera.target_distance <= 0.2f32) {
+                    4.2f32
+                } else {
+                    0.0f32
+                }
+            };
+            self.status_msg = String::from("View mode ")
+                + (self.debug_mode as i64).to_string().as_str()
+        };
+        if(input.trigger_toggle_bot) {
+            self.bot_enabled = not(self.bot_enabled);
+            self.status_msg = if(self.bot_enabled) {
+                String::from("Remote P2P Bot: ON")
+            } else {
+                String::from("Remote P2P Bot: OFF")
+            }
+        };
+
+        // 2. Character locomotion (WASD + Space + Shift + C)
+        let f_axis = (if(input.forward) { 1.0f32 } else { 0.0f32 })
+            - (if(input.backward) { 1.0f32 } else { 0.0f32 });
+        let s_axis = (if(input.right) { 1.0f32 } else { 0.0f32 })
+            - (if(input.left) { 1.0f32 } else { 0.0f32 });
+        let move_dir = self.camera.move_direction(s_axis, f_axis);
+        let c_in = CharacterInput::walk(move_dir)
+            .with_jump(input.jump)
+            .with_sprint(input.sprint)
+            .with_crouch(input.crouch);
+        self.character.update(c_in, dt, &mut self.phys);
+
+        // Smoothly orient avatar toward travel direction (or camera yaw in 1st-person).
+        if(self.camera.is_first_person) {
+            self.avatar_yaw = self.camera.yaw
+        } else if(move_dir.length_sq() > 0.01f32) {
+            let target_yaw = atan2(0.0f32 - move_dir.x, 0.0f32 - move_dir.z);
+            let diff = angle_diff(self.avatar_yaw, target_yaw);
+            self.avatar_yaw = wrap_angle(self.avatar_yaw
+                + diff * clamp_f32(dt * 12.0f32, 0.0f32, 1.0f32))
+        } else {};
+
+        // 3. Step 3D Rigid-Body Physics
+        self.phys.step(dt);
+
+        // 4. Update spring-arm camera rig against static WorldBvh
+        self.camera_pose = self.camera.update(self.character.position, dt, &self.phys.statics);
+
+        // 5. Interactive actions (Throw / Tier 1 Prop Spawn)
+        if(input.trigger_throw) { let _ = self.throw_nearest_prop(); };
+        if(input.trigger_spawn_prop) { let _ = self.spawn_signed_prop(); };
+
+        // 6. Step Remote P2P Bot figure-8 walk & Iroh QUIC Network Sync
+        let t = self.sim_time * 0.55f32;
+        let next_bx = sin(t) * 3.2f32;
+        let next_bz = -1.8f32 + sin(t * 2.0f32) * 1.4f32;
+        let next_bot_pos = Vec3::new(next_bx, 0.0f32, next_bz);
+        self.bot_vel = (next_bot_pos - self.bot_pos).scale(1.0f32 / dt);
+        self.bot_pos = next_bot_pos;
+        if(self.bot_vel.length_sq() > 0.01f32) {
+            self.bot_yaw = atan2(0.0f32 - self.bot_vel.x, 0.0f32 - self.bot_vel.z)
+        };
+        self.local_session.set_local_pose(
+            self.character.position,
+            self.character.velocity,
+            self.avatar_yaw,
+            self.camera.pitch
+        );
+        self.bot_session.set_local_pose(
+            self.bot_pos,
+            self.bot_vel,
+            self.bot_yaw,
+            0.0f32
+        );
+        self.pump_net((dt * 1000.0f32 + 0.5f32) as i64);
+
+        // 7. Build SceneDrawList for this frame
+        SceneDrawList::clear_frame(&mut self.scene);
+        SceneDrawList::set_camera(
+            &mut self.scene,
+            CameraUniforms::from_matrices(
+                self.camera_pose.eye,
+                self.camera_pose.view,
+                self.camera_pose.proj
+            )
+        );
+        SceneDrawList::add_point_light(
+            &mut self.scene,
+            PointLight::new(
+                Vec3::new(0.0f32, 4.2f32, -6.0f32),
+                Color::rgb(0.45f32, 0.78f32, 1.0f32),
+                1.6f32,
+                16.0f32
+            )
+        );
+
+        // Static Plaza geometry
+        for(0..self.statics.len()) {
+            i =>
+                let sv = self.statics[i];
+                SceneDrawList::draw_mesh(
+                    &mut self.scene,
+                    sv.mesh_id,
+                    sv.material_id,
+                    sv.model,
+                    None
+                )
+        };
+
+        // Dynamic Physics Props + Tier 1 Signed Props
+        for(0..self.props.len()) {
+            i =>
+                let pv = self.props[i];
+                if(pv.body_idx < self.phys.bodies.len()) {
+                    let b = self.phys.bodies[pv.body_idx];
+                    let model = Mat4::from_trs(
+                        b.transform.translation,
+                        b.transform.rotation,
+                        Vec3::ONE
+                    );
+                    SceneDrawList::draw_mesh(
+                        &mut self.scene,
+                        pv.mesh_id,
+                        pv.material_id,
+                        model,
+                        None
+                    );
+                    if(self.debug_mode > 0u32) {
+                        let c = if(pv.is_tier1) {
+                            Color::rgb(0.25f32, 1.0f32, 0.70f32)
+                        } else {
+                            Color::rgb(1.0f32, 0.78f32, 0.25f32)
+                        };
+                        SceneDrawList::draw_debug_aabb(&mut self.scene, b.world_aabb(), c)
+                    };
+                };
+        };
+
+        // Local VRM Avatar (hidden in 1st-person so camera never clips head)
+        self.local_avatar.step_and_draw(
+            &mut self.scene,
+            self.character.position,
+            self.character.velocity,
+            self.avatar_yaw,
+            self.camera.pitch,
+            self.character.grounded,
+            self.sim_time,
+            dt,
+            not(self.camera_pose.is_first_person)
+        );
+
+        // Remote P2P Bot VRM Avatar driven by `RemoteAvatarInterp` from `NexusNetSession`!
+        let bot_short = self.bot_session.short_id;
+        if(self.bot_enabled) {
+            let (rpos, rvel, ryaw, rpitch) = match(self.local_session.remote_render(bot_short)) {
+                Some(s) => (s.pos, s.vel, s.yaw, s.head_pitch),
+                None => (self.bot_pos, self.bot_vel, self.bot_yaw, 0.0f32)
+            };
+            self.bot_avatar.step_and_draw(
+                &mut self.scene,
+                rpos,
+                rvel,
+                ryaw,
+                rpitch,
+                true,
+                self.sim_time,
+                dt,
+                true
+            )
+        };
+
+        // Optional Debug AABB & Ground Grid Overlay (`V`)
+        if(self.debug_mode > 0u32) {
+            SceneDrawList::draw_ground_grid(
+                &mut self.scene,
+                10i32,
+                1.0f32,
+                0.015f32,
+                Color::rgb(0.28f32, 0.45f32, 0.65f32)
+            );
+            let char_aabb = AABB::new(
+                self.character.position + Vec3::new(-0.32f32, 0.0f32, -0.32f32),
+                self.character.position + Vec3::new(0.32f32, self.character.height, 0.32f32)
+            );
+            SceneDrawList::draw_debug_aabb(
+                &mut self.scene,
+                char_aabb,
+                Color::rgb(0.20f32, 0.90f32, 1.0f32)
+            );
+            if(self.debug_mode == 2u32) {
+                for(0..self.phys.statics.prims.len()) {
+                    si =>
+                        SceneDrawList::draw_debug_aabb(
+                            &mut self.scene,
+                            self.phys.statics.prims[si].bounds,
+                            Color::rgb(0.85f32, 0.35f32, 0.85f32)
+                        )
+                }
+            }
+        };
+
+        // 8. Rasterize 3D Scene -> ARGB8888 RenderTarget
+        self.renderer.render(&self.scene);
+
+        // 9. Update HUD Telemetry & Composite HUD Overlay via `covey_ui`
+        let cell = world_to_cell(self.character.position);
+        let peer_cnt = if(self.bot_enabled) {
+            let auth = self.local_session.authenticated_links();
+            if(auth > 0usize) { auth } else { 1usize }
+        } else {
+            0usize
+        };
+        self.hud = HudTelemetry {
+            fps: self.fps_smooth,
+            frame: self.frame_count,
+            cell_x: cell.cx,
+            cell_z: cell.cz,
+            is_first_person: self.camera_pose.is_first_person,
+            pos_x: self.character.position.x,
+            pos_y: self.character.position.y,
+            pos_z: self.character.position.z,
+            grounded: self.character.grounded,
+            body_count: self.phys.bodies.len(),
+            peer_count: peer_cnt,
+            tier1_props: self.local_session.store.total_props(),
+            vrm_name: clone(&self.local_avatar.name),
+            vrm_tris: self.local_avatar.triangle_count,
+            vrm_springs: self.local_avatar.spring_joint_count,
+            debug_mode: self.debug_mode,
+            bot_enabled: self.bot_enabled,
+            grabbing: false,
+            status_msg: clone(&self.status_msg)
+        };
+        if(self.hud_enabled) {
+            draw_hud_overlay(&mut self.renderer.target, &self.hud)
+        };
+    }
+
+    pub fn render_target(self: &Self) -> &RenderTarget { &self.renderer.target }
+}

@@ -1,0 +1,249 @@
+// Nexus Web Client (`nexus-web`): 100% pure-Glorious, ZERO-`unsafe` WebAssembly entry point
+// using `std::browser::run_browser_host`!
+//
+// Virtual FS / Browser RPC contract (`host.fs` in JS):
+//   Inputs written by JS before invoking `_start()`:
+//     `/nexus/input.bin`   : 28-byte LE input packet
+//                            [u32 width, u32 height, u32 key_bits, f32 dt,
+//                             f32 mouse_dx, f32 mouse_dy, f32 scroll_delta]
+//     `/nexus/state.bin`   : Persistent snapshot from previous frame (written back by WASM)
+//     `/nexus/upload.vrm`  : Optional `.vrm` 0.x/1.0 bytes (CC0 preset or drag-and-drop file)
+//     `/nexus/bot.vrm`     : Optional remote P2P bot `.vrm` bytes
+//     `/nexus/net_rx.bin`  : Optional incoming Iroh Relay WebSocket frames
+//   Outputs written by WASM every frame:
+//     `/nexus/frame.rgba`  : Tightly packed RGBA8888 pixels (`width * height * 4` bytes)
+//     `/nexus/hud.json`    : Live telemetry JSON (FPS, cell, cam mode, pos, bodies, peers, VRM)
+//     `/nexus/state.bin`   : Updated world snapshot for next frame
+//     `/nexus/net_tx.bin`  : Outgoing Iroh Relay frame bytes for WebSocket transport
+//     `/nexus/scene.wgsl`  : Real Glorious-emitted WebGPU WGSL scene render shader (frame 1)
+//     `/nexus/skinning.wgsl`: Real WebGPU WGSL GPU vertex skinning compute shader (frame 1)
+
+use std::vec::{Vec};
+use std::browser::{run_browser_host, println, read_file, write_file, write_text, remove_file};
+use nexus_render::{scene_wgsl, skinning_compute_wgsl, pack_frame};
+use nexus_client::{NexusApp, InputState, serialize_snapshot, restore_snapshot};
+
+// Input bitmask bits shared with `docs/site/nexus/nexus.js`
+const KEY_W: u32 = 1u32;
+const KEY_S: u32 = 2u32;
+const KEY_A: u32 = 4u32;
+const KEY_D: u32 = 8u32;
+const KEY_JUMP: u32 = 16u32;
+const KEY_SPRINT: u32 = 32u32;
+const KEY_CROUCH: u32 = 64u32;
+const ACT_THROW: u32 = 128u32;
+const ACT_SPAWN_PROP: u32 = 256u32;
+const ACT_CYCLE_DEBUG: u32 = 512u32;
+const ACT_TOGGLE_BOT: u32 = 1024u32;
+const ACT_RESET: u32 = 2048u32;
+
+fn rd_u32_le(buf: &Vec<u8>, off: usize) -> u32 {
+    if(off + 4usize > buf.len()) {
+        0u32
+    } else {
+        (buf[off] as u32) | ((buf[off + 1] as u32) << 8u32) | ((buf[off + 2] as u32) << 16u32)
+            | ((buf[off + 3] as u32) << 24u32)
+    }
+}
+
+fn rd_f32_le(buf: &Vec<u8>, off: usize) -> f32 { f32::from_bits(rd_u32_le(buf, off)) }
+
+fn json_escape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(b.len() + 4);
+    for(0..b.len()) {
+        i =>
+            let c = b[i];
+            if(c == 34u8) { out.push_str("\\\"") }
+            else if(c == 92u8) { out.push_str("\\\\") }
+            else if(c >= 32u8 and { c < 127u8 }) {
+                out.push(char(int(c)) else { ' ' })
+            } else {}
+    };
+    out
+}
+
+fn fmt_f32_2(v: f32) -> String {
+    let neg = v < 0.0f32;
+    let av = if(neg) { 0.0f32 - v } else { v };
+    let t = (av * 100.0f32 + 0.5f32) as i64;
+    let whole = t / 100i64;
+    let frac = t % 100i64;
+    let mut s = if(neg) { String::from("-") } else { String::new() };
+    s.push_str(whole.to_string().as_str());
+    s.push('.');
+    if(frac < 10i64) { s.push('0') };
+    s.push_str(frac.to_string().as_str());
+    s
+}
+
+fn format_hud_json(app: &NexusApp, wgsl_bytes: usize, gpu_draw_count: usize) -> String {
+    let h = &app.hud;
+    let mut j = String::from("{");
+    j.push_str("\"width\":");
+    j.push_str((app.width as i64).to_string().as_str());
+    j.push_str(",\"height\":");
+    j.push_str((app.height as i64).to_string().as_str());
+    j.push_str(",\"frame\":");
+    j.push_str((h.frame as i64).to_string().as_str());
+    j.push_str(",\"fps\":");
+    j.push_str(fmt_f32_2(h.fps).as_str());
+    j.push_str(",\"cellX\":");
+    j.push_str((h.cell_x as i64).to_string().as_str());
+    j.push_str(",\"cellZ\":");
+    j.push_str((h.cell_z as i64).to_string().as_str());
+    j.push_str(",\"firstPerson\":");
+    j.push_str(if(h.is_first_person) { "true" } else { "false" });
+    j.push_str(",\"pos\":[");
+    j.push_str(fmt_f32_2(h.pos_x).as_str());
+    j.push_str(",");
+    j.push_str(fmt_f32_2(h.pos_y).as_str());
+    j.push_str(",");
+    j.push_str(fmt_f32_2(h.pos_z).as_str());
+    j.push_str("],\"grounded\":");
+    j.push_str(if(h.grounded) { "true" } else { "false" });
+    j.push_str(",\"bodies\":");
+    j.push_str((h.body_count as i64).to_string().as_str());
+    j.push_str(",\"peers\":");
+    j.push_str((h.peer_count as i64).to_string().as_str());
+    j.push_str(",\"tier1Props\":");
+    j.push_str((h.tier1_props as i64).to_string().as_str());
+    j.push_str(",\"vrmName\":\"");
+    j.push_str(json_escape(h.vrm_name.as_str()).as_str());
+    j.push_str("\",\"vrmTris\":");
+    j.push_str((h.vrm_tris as i64).to_string().as_str());
+    j.push_str(",\"vrmSprings\":");
+    j.push_str((h.vrm_springs as i64).to_string().as_str());
+    j.push_str(",\"debugMode\":");
+    j.push_str((h.debug_mode as i64).to_string().as_str());
+    j.push_str(",\"botEnabled\":");
+    j.push_str(if(h.bot_enabled) { "true" } else { "false" });
+    j.push_str(",\"wgslBytes\":");
+    j.push_str((wgsl_bytes as i64).to_string().as_str());
+    j.push_str(",\"gpuDraws\":");
+    j.push_str((gpu_draw_count as i64).to_string().as_str());
+    j.push_str(",\"status\":\"");
+    j.push_str(json_escape(h.status_msg.as_str()).as_str());
+    j.push_str("\"}");
+    j
+}
+
+fn main() {
+    run_browser_host(fn() {
+        let mut width = 320u32;
+        let mut height = 200u32;
+        let mut keys = 0u32;
+        let mut dt = 1.0f32 / 60.0f32;
+        let mut dx = 0.0f32;
+        let mut dy = 0.0f32;
+        let mut scroll = 0.0f32;
+
+        if(read_file(String::from("/nexus/input.bin"))) {
+            ib => if(ib.len() >= 28usize) {
+                let iw = rd_u32_le(&ib, 0usize);
+                let ih = rd_u32_le(&ib, 4usize);
+                if(iw >= 64u32 and { iw <= 960u32 }) { width = iw };
+                if(ih >= 48u32 and { ih <= 600u32 }) { height = ih };
+                keys = rd_u32_le(&ib, 8usize);
+                let idt = rd_f32_le(&ib, 12usize);
+                if(idt > 0.001f32 and { idt < 0.1f32 }) { dt = idt };
+                dx = rd_f32_le(&ib, 16usize);
+                dy = rd_f32_le(&ib, 20usize);
+                scroll = rd_f32_le(&ib, 24usize)
+            };
+        };
+
+        let mut app = NexusApp::new(width, height);
+        // Browser renders rich DOM HUD around the canvas; keep crisp in-canvas crosshair/bar off
+        // at tiny sizes, enabled at >= 320px!
+        app.hud_enabled = width >= 320u32;
+
+        // Restore persistent simulation state unless user clicked Reset.
+        let reset = (keys & ACT_RESET) != 0u32;
+        if(not(reset)) {
+            if(read_file(String::from("/nexus/state.bin"))) {
+                sb => let _ = restore_snapshot(&mut app, &sb);
+            };
+        };
+
+        // Load active `.vrm` (either newly uploaded or persisted active VRM bytes).
+        if(read_file(String::from("/nexus/upload.vrm"))) {
+            vb =>
+                match(app.load_vrm_bytes(&vb)) {
+                    Ok(_) => {
+                        let _ = write_file(String::from("/nexus/active.vrm"), vb);
+                    },
+                    Err(e) => {
+                        app.status_msg = String::from("VRM err: ") + e.as_str()
+                    }
+                };
+                let _ = remove_file(String::from("/nexus/upload.vrm"));
+        } else if(read_file(String::from("/nexus/active.vrm"))) {
+            vb => let _ = app.load_vrm_bytes(&vb);
+        } else {};
+
+        if(read_file(String::from("/nexus/bot.vrm"))) {
+            bb => let _ = app.load_bot_vrm_bytes(&bb);
+        };
+
+        // Deliver any incoming external Iroh Relay WebSocket packet into local relay router.
+        if(read_file(String::from("/nexus/net_rx.bin"))) {
+            rx =>
+                if(rx.len() > 0) {
+                    app.relay.deliver(&app.bot_session.node_id, &rx)
+                };
+                let _ = remove_file(String::from("/nexus/net_rx.bin"));
+        };
+
+        let inp = InputState {
+            forward: (keys & KEY_W) != 0u32,
+            backward: (keys & KEY_S) != 0u32,
+            left: (keys & KEY_A) != 0u32,
+            right: (keys & KEY_D) != 0u32,
+            jump: (keys & KEY_JUMP) != 0u32,
+            sprint: (keys & KEY_SPRINT) != 0u32,
+            crouch: (keys & KEY_CROUCH) != 0u32,
+            mouse_dx: dx,
+            mouse_dy: dy,
+            scroll_delta: scroll,
+            trigger_throw: (keys & ACT_THROW) != 0u32,
+            trigger_spawn_prop: (keys & ACT_SPAWN_PROP) != 0u32,
+            trigger_cycle_debug: (keys & ACT_CYCLE_DEBUG) != 0u32,
+            trigger_toggle_bot: (keys & ACT_TOGGLE_BOT) != 0u32
+        };
+
+        app.step_and_render(&inp, dt);
+
+        // Export RGBA8888 framebuffer for Web Canvas `ImageData`.
+        let rgba = app.render_target().to_rgba_bytes();
+        let _ = write_file(String::from("/nexus/frame.rgba"), rgba);
+
+        // Export packed WebGPU scene metadata + real Glorious-generated WGSL shaders on frame 1.
+        let gpu_frame = pack_frame(&app.scene, true);
+        let _ = gpu_frame.draws.len();
+        let gpu_draw_count = app.scene.draws.len();
+        let wgsl_src = scene_wgsl();
+        let wgsl_len = wgsl_src.len();
+        if(app.frame_count <= 1u64 or { reset }) {
+            let _ = write_text("/nexus/scene.wgsl", wgsl_src.as_str());
+            let skin_wgsl = skinning_compute_wgsl();
+            let _ = write_text("/nexus/skinning.wgsl", skin_wgsl.as_str());
+        };
+
+        // Persist updated world snapshot + telemetry JSON.
+        let snap = serialize_snapshot(&app);
+        let _ = write_file(String::from("/nexus/state.bin"), snap);
+
+        let hud_json = format_hud_json(&app, wgsl_len, gpu_draw_count);
+        let _ = write_text("/nexus/hud.json", hud_json.as_str());
+
+        // Emit diagnostic summary on initial boot frame (also verified in Node.js WASI tests).
+        if(app.frame_count <= 1u64) {
+            println(
+                "nexus-web booted: " + (app.width as i64).to_string().as_str() + "x"
+                    + (app.height as i64).to_string().as_str() + " | VRM="
+                    + app.hud.vrm_name.as_str() + " | WGSL=" + wgsl_len.to_string().as_str() + "B"
+            )
+        };
+    })
+}

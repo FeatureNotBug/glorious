@@ -1,0 +1,1 @@
+../../../../packages/nexus/client/assets/CC0-ASSETS.md
