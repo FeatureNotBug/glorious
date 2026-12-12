@@ -1,0 +1,818 @@
+// End-to-end tests for `nexus_render`: renders a real 160x120 lit 3D scene (ground plane, textured
+// MToon cube, 2-bone skinned capsule in rest vs bent pose, occluding foreground box in front of a farther
+// sphere, an off-screen frustum-culled cube, debug AABB lines & ground grid) through the pure-Glorious
+// `SoftwareRenderer`, and checks the WebGPU/WGSL bridge (shader text + aligned GPU buffer packing).
+
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+use std::browser::{BrowserError, BrowserWebGpu, webgpu_dispatch_raw};
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, Quat, Ray, Sphere, to_radians, approx_eq_f32};
+use nexus_render::scene::{RenderVertex, WrapMode, FilterMode, Texture2D, Material, DirectionalLight,
+    PointLight, CameraUniforms, SceneDrawList};
+use nexus_render::primitives::{make_box, make_cube, make_uv_sphere, make_plane,
+    make_skinned_capsule};
+use nexus_render::raster::{SoftwareRenderer, RenderTarget, ClipVert, SKY_ID, project_to_screen,
+    skin_vertex, clip_near, shade_fragment};
+use nexus_render::webgpu::{CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE, UNIFORM_STRIDE, VERTEX_STRIDE,
+    LINE_VERTEX_STRIDE, BONE_MATRIX_SIZE, POINT_LIGHT_SIZE, SKIN_OUTPUT_FLOATS, scene_wgsl,
+    skinning_compute_wgsl, pack_frame, pack_skinning_input, emulate_skinning_compute,
+    skinning_workgroups, vertex_layout_json, read_u32_le, read_f32_le, read_u16_le, put_f32,
+    gpu_skin_mesh};
+
+const W: u32 = 160u32;
+const H: u32 = 120u32;
+
+// Draw ids (`draw index + 1`) of the test scene.
+const GROUND_ID: u32 = 1u32;
+const BOX_ID: u32 = 2u32;
+const SPHERE_ID: u32 = 3u32;
+const CUBE_ID: u32 = 4u32;
+const CAPSULE_ID: u32 = 5u32;
+const OFFSCREEN_ID: u32 = 6u32;
+
+const CAPSULE_POS: Vec3 = Vec3 { x: -2.0f32, y: 1.0f32, z: 0.5f32 };
+const BEND_ANGLE: f32 = 1.3f32;
+
+fn check(cond: Bool, label: &str) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label);
+        exit(1);
+    };
+}
+
+fn yellow() -> Color { Color::rgb(1.0f32, 0.9f32, 0.1f32) }
+fn magenta() -> Color { Color::rgb(1.0f32, 0.0f32, 1.0f32) }
+fn grid_color() -> Color { Color::rgb(0.35f32, 0.35f32, 0.38f32) }
+
+fn toon_cube_model() -> Mat4 {
+    Mat4::from_trs(Vec3::new(2.0f32, 0.55f32, 0.5f32), Quat::from_rotation_y(0.5f32), Vec3::ONE)
+}
+
+fn test_camera() -> CameraUniforms {
+    CameraUniforms::perspective(
+        Vec3::new(0.0f32, 1.6f32, 7.0f32),
+        Vec3::new(0.0f32, 1.0f32, 0.0f32),
+        Vec3::UP,
+        to_radians(50.0f32),
+        (W as f32) / (H as f32),
+        0.1f32,
+        60.0f32
+    )
+}
+
+// 2-bone palette: bone 0 (lower) fixed, bone 1 (upper) rotated by `bend` around Z about the joint.
+fn capsule_palette(bend: f32) -> Vec<Mat4> {
+    let joint = Vec3::new(0.0f32, 0.0f32, 0.0f32);
+    let bone1 = Mat4::from_translation(joint) * Mat4::from_quat(Quat::from_rotation_z(bend))
+        * Mat4::from_translation(-joint);
+    let mut pal: Vec<Mat4> = Vec::new();
+    Vec::push(&mut pal, Mat4::IDENTITY);
+    Vec::push(&mut pal, bone1);
+    pal
+}
+
+fn build_scene(bend: f32) -> SceneDrawList {
+    let mut s = SceneDrawList::new(test_camera());
+    SceneDrawList::set_sun(&mut s, DirectionalLight::default_sun());
+    SceneDrawList::add_point_light(
+        &mut s,
+        PointLight::new(
+            Vec3::new(-2.0f32, 2.0f32, 2.0f32),
+            Color::rgb(1.0f32, 0.8f32, 0.6f32),
+            1.0f32,
+            4.0f32
+        )
+    );
+    let checker = SceneDrawList::add_texture(
+        &mut s,
+        Texture2D::checkerboard(8u32, 4u32, Color::WHITE, Color::rgb(1.0f32, 0.3f32, 0.3f32))
+    );
+
+    let m_ground = SceneDrawList::add_material(
+        &mut s,
+        Material::default_pbr(Color::rgb(0.45f32, 0.55f32, 0.4f32))
+    );
+    let m_box = SceneDrawList::add_material(
+        &mut s,
+        Material::default_pbr(Color::rgb(1.0f32, 0.45f32, 0.1f32))
+    );
+    let m_sphere = SceneDrawList::add_material(
+        &mut s,
+        Material::default_pbr(Color::rgb(0.2f32, 0.4f32, 1.0f32))
+    );
+    let m_cube = SceneDrawList::add_material(
+        &mut s,
+        Material::default_toon(
+                Color::rgb(1.0f32, 0.95f32, 0.9f32),
+                Color::rgb(0.35f32, 0.2f32, 0.55f32)
+            )
+            .with_texture(checker)
+            .with_rim(Color::rgba(0.3f32, 0.3f32, 0.4f32, 1.0f32), 4.0f32)
+    );
+    let m_capsule = SceneDrawList::add_material(
+        &mut s,
+        Material::default_toon(
+            Color::rgb(0.3f32, 0.85f32, 0.4f32),
+            Color::rgb(0.1f32, 0.3f32, 0.25f32)
+        )
+    );
+
+    let ground = SceneDrawList::add_mesh(&mut s, make_plane(20.0f32, 20.0f32, 2u32, 2u32));
+    let box_mesh = SceneDrawList::add_mesh(&mut s, make_box(Vec3::splat(0.4f32)));
+    let sphere = SceneDrawList::add_mesh(&mut s, make_uv_sphere(0.9f32, 12u32, 16u32));
+    let cube = SceneDrawList::add_mesh(&mut s, make_cube(0.55f32));
+    let capsule = SceneDrawList::add_mesh(
+        &mut s,
+        make_skinned_capsule(0.28f32, 1.2f32, 4u32, 12u32)
+    );
+
+    let palette = capsule_palette(bend);
+    let skin = SceneDrawList::push_skin_palette(&mut s, &palette);
+
+    // Draw order: the foreground box is submitted BEFORE the farther sphere, so only the depth
+    // buffer (not painter's order) can keep the box in front.
+    SceneDrawList::draw_mesh(&mut s, ground, m_ground, Mat4::IDENTITY, None);
+    SceneDrawList::draw_mesh(
+        &mut s,
+        box_mesh,
+        m_box,
+        Mat4::from_translation(Vec3::new(0.0f32, 1.1f32, 3.0f32)),
+        None
+    );
+    SceneDrawList::draw_mesh(
+        &mut s,
+        sphere,
+        m_sphere,
+        Mat4::from_translation(Vec3::new(0.0f32, 0.9f32, -1.0f32)),
+        None
+    );
+    SceneDrawList::draw_mesh(&mut s, cube, m_cube, toon_cube_model(), None);
+    SceneDrawList::draw_mesh(
+        &mut s,
+        capsule,
+        m_capsule,
+        Mat4::from_translation(CAPSULE_POS),
+        Some(skin)
+    );
+    SceneDrawList::draw_mesh(
+        &mut s,
+        cube,
+        m_box,
+        Mat4::from_translation(Vec3::new(40.0f32, 0.5f32, 0.0f32)),
+        None
+    );
+
+    let cube_bounds = s.meshes[cube].bounds.transformed(toon_cube_model());
+    SceneDrawList::draw_debug_aabb(&mut s, cube_bounds, yellow());
+    SceneDrawList::draw_ground_grid(&mut s, 5i32, 1.0f32, 0.01f32, grid_color());
+    // Depth-tested line passing behind the foreground box (between box and sphere).
+    SceneDrawList::draw_debug_line(
+        &mut s,
+        Vec3::new(-1.5f32, 1.1f32, 1.5f32),
+        Vec3::new(1.5f32, 1.1f32, 1.5f32),
+        magenta()
+    );
+    s
+}
+
+fn screen_of(scene: &SceneDrawList, p: Vec3) -> (u32, u32) {
+    match(project_to_screen(scene.camera, W, H, p)) {
+        Some((sx, sy, _)) =>
+            if(sx < 0.0f32 or { sy < 0.0f32 }) { (W, H) } else { (sx as u32, sy as u32) },
+        None => (W, H)
+    }
+}
+
+fn id_at_world(r: &SoftwareRenderer, scene: &SceneDrawList, p: Vec3) -> u32 {
+    let (x, y) = screen_of(scene, p);
+    r.draw_id_at(x, y)
+}
+
+fn count_id(r: &SoftwareRenderer, id: u32) -> usize {
+    let mut n = 0usize;
+    for(0..Vec::len(&r.draw_ids)) { i => if(r.draw_ids[i] == id) { n = n + 1usize }; };
+    n
+}
+
+fn count_argb(t: &RenderTarget, argb: u32) -> usize {
+    let mut n = 0usize;
+    for(0..Vec::len(&t.color)) { i => if(t.color[i] == argb) { n = n + 1usize }; };
+    n
+}
+
+fn has_argb_near(t: &RenderTarget, x: u32, y: u32, argb: u32) -> Bool {
+    let mut found = false;
+    for(0u32..5u32) {
+        dy =>
+            for(0u32..5u32) {
+                dx =>
+                    let px = x + dx;
+                    let py = y + dy;
+                    if(px >= 2u32 and { py >= 2u32 }
+                        and { t.pixel(px - 2u32, py - 2u32) == argb }) { found = true };
+            }
+    };
+    found
+}
+
+fn luminance(c: Color) -> f32 { 0.2126f32 * c.r + 0.7152f32 * c.g + 0.0722f32 * c.b }
+
+// ---------------------------------------------------------------------------
+// Unit-level checks
+// ---------------------------------------------------------------------------
+
+fn test_texture_sampling() / Console + Process {
+    let mut px: Vec<u8> = Vec::new();
+    // 2x2: (0,0) black, (1,0) white, (0,1) white, (1,1) black.
+    let vals: [u8; 4] = [0u8, 255u8, 255u8, 0u8];
+    for(0usize..4usize) {
+        i =>
+            Vec::push(&mut px, vals[i]);
+            Vec::push(&mut px, vals[i]);
+            Vec::push(&mut px, vals[i]);
+            Vec::push(&mut px, 255u8)
+    };
+    let tex = Texture2D::new(2u32, 2u32, px);
+    let n00 = Texture2D::sample_nearest(&tex, Vec2::new(0.25f32, 0.25f32), WrapMode::Repeat);
+    check(approx_eq_f32(n00.r, 0.0f32, 0.001f32), "nearest texel (0,0) black");
+    let n10 = Texture2D::sample_nearest(&tex, Vec2::new(0.75f32, 0.25f32), WrapMode::Repeat);
+    check(approx_eq_f32(n10.r, 1.0f32, 0.001f32), "nearest texel (1,0) white");
+    let rep = Texture2D::sample_nearest(&tex, Vec2::new(1.25f32, 0.25f32), WrapMode::Repeat);
+    check(approx_eq_f32(rep.r, 0.0f32, 0.001f32), "repeat wraps u=1.25 to texel 0");
+    let clp = Texture2D::sample_nearest(&tex, Vec2::new(1.25f32, 0.25f32), WrapMode::Clamp);
+    check(approx_eq_f32(clp.r, 1.0f32, 0.001f32), "clamp holds u=1.25 at texel 1");
+    let bil = Texture2D::sample_bilinear(&tex, Vec2::new(0.5f32, 0.5f32), WrapMode::Clamp);
+    check(approx_eq_f32(bil.r, 0.5f32, 0.01f32), "bilinear center blends to 0.5");
+    let bil_q = Texture2D::sample(
+        &tex,
+        Vec2::new(0.25f32, 0.5f32),
+        FilterMode::Bilinear,
+        WrapMode::Clamp
+    );
+    check(approx_eq_f32(bil_q.r, 0.5f32, 0.01f32), "bilinear edge midpoint blends");
+}
+
+fn test_clip_and_skin() / Console + Process {
+    let mk = fn(z: f32, x: f32) -> ClipVert {
+        ClipVert {
+            clip: Vec4::new(x, 0.0f32, z, 1.0f32),
+            world: Vec3::new(x, 0.0f32, z),
+            normal: Vec3::UP,
+            uv: Vec2::new(z, x),
+            color: Color::WHITE
+        }
+    };
+    let (n1, p1) = clip_near(mk(0.5f32, 0.0f32), mk(-0.5f32, 1.0f32), mk(-0.5f32, -1.0f32));
+    check(n1 == 3usize, "1-in triangle clips to a triangle");
+    check(
+        p1[1].clip.z >= -0.00001f32 and { p1[2].clip.z >= -0.00001f32 },
+        "clipped verts on near plane"
+    );
+    check(approx_eq_f32(p1[1].clip.x, 0.5f32, 0.0001f32), "1-in edge intersection interpolated");
+    let (n2, p2) = clip_near(mk(0.5f32, 0.0f32), mk(0.5f32, 1.0f32), mk(-0.5f32, -1.0f32));
+    check(n2 == 4usize, "2-in triangle clips to a quad");
+    let mut all_front = true;
+    for(0usize..4usize) { k => if(p2[k].clip.z < -0.00001f32) { all_front = false }; };
+    check(all_front, "quad verts all in front of near plane");
+    let (n0, _) = clip_near(mk(-0.1f32, 0.0f32), mk(-0.2f32, 1.0f32), mk(-0.3f32, -1.0f32));
+    check(n0 == 0usize, "fully behind triangle rejected");
+
+    // 4-bone LBS: half weight on a +1 X translation bone moves the vertex by +0.5.
+    let mut pal: Vec<Mat4> = Vec::new();
+    Vec::push(&mut pal, Mat4::IDENTITY);
+    Vec::push(&mut pal, Mat4::from_translation(Vec3::new(1.0f32, 0.0f32, 0.0f32)));
+    let v = RenderVertex::skinned(
+        Vec3::new(0.0f32, 1.0f32, 0.0f32),
+        Vec3::UP,
+        Vec2::new(0.0f32, 0.0f32),
+        Color::WHITE,
+        [0u16, 1u16, 0u16, 0u16],
+        Vec4::new(0.5f32, 0.5f32, 0.0f32, 0.0f32)
+    );
+    let (sp, sn) = skin_vertex(v, &pal, 0usize, 2usize);
+    check(
+        sp.approx_eq(Vec3::new(0.5f32, 1.0f32, 0.0f32), 0.0001f32),
+        "linear blend skinning position"
+    );
+    check(sn.approx_eq(Vec3::UP, 0.0001f32), "skinning keeps normal of translation-only bones");
+}
+
+fn test_shading_model() / Console + Process {
+    let s = build_scene(0.0f32);
+    let l = s.sun.to_light_dir();
+    let toon = Material::default_toon(
+        Color::rgb(0.9f32, 0.6f32, 0.3f32),
+        Color::rgb(0.2f32, 0.1f32, 0.4f32)
+    );
+    let toon_no_rim = toon.with_rim(Color::TRANSPARENT, 0.0f32);
+    let far = Vec3::new(0.0f32, -50.0f32, 0.0f32);
+    let wh = Color::WHITE;
+    let uv = Vec2::new(0.0f32, 0.0f32);
+    let fl = FilterMode::Nearest;
+    let wr = WrapMode::Repeat;
+    // Build normals with N·L = 0.35 and N·L = 0.95 (both inside the lit band).
+    let side = l.cross(Vec3::X).normalize();
+    let n_a = (l.scale(0.35f32) + side.scale(0.9367f32)).normalize();
+    let n_b = (l.scale(0.95f32) + side.scale(0.3122f32)).normalize();
+    let lit_a = shade_fragment(&s, toon_no_rim, far, n_a, uv, wh, fl, wr);
+    let lit_b = shade_fragment(&s, toon_no_rim, far, n_b, uv, wh, fl, wr);
+    check(
+        approx_eq_f32(lit_a.r, lit_b.r, 0.01f32) and { approx_eq_f32(lit_a.b, lit_b.b, 0.01f32) },
+        "toon lit band is flat (cel)"
+    );
+    let shadow = shade_fragment(&s, toon_no_rim, far, -l, uv, wh, fl, wr);
+    check(lit_a.r > shadow.r + 0.3f32, "toon lit vs shade step");
+    check(shadow.b > shadow.g, "toon shade uses shade_color hue");
+    // `shading_shift` moves the terminator: N·L = -0.2 is shaded by default but lit with shift +0.5.
+    let n_c = (l.scale(-0.2f32) + side.scale(0.98f32)).normalize();
+    let unshifted = shade_fragment(&s, toon_no_rim, far, n_c, uv, wh, fl, wr);
+    let shifted = shade_fragment(
+        &s,
+        toon_no_rim.with_shading_shift(0.5f32),
+        far,
+        n_c,
+        uv,
+        wh,
+        fl,
+        wr
+    );
+    check(shifted.r > unshifted.r + 0.3f32, "shading_shift moves the toon terminator");
+
+    let pbr = Material::default_pbr(Color::rgb(0.9f32, 0.6f32, 0.3f32));
+    let pbr_a = shade_fragment(&s, pbr, far, n_a, uv, wh, fl, wr);
+    let pbr_b = shade_fragment(&s, pbr, far, n_b, uv, wh, fl, wr);
+    check(pbr_b.r > pbr_a.r + 0.2f32, "PBR-lite Lambert varies smoothly with N.L");
+
+    // Fresnel rim: grazing normal (perpendicular to view) gains rim light, facing normal does not.
+    let p = Vec3::new(0.0f32, 1.0f32, 0.0f32);
+    let to_eye = (s.camera.eye - p).normalize();
+    let graze = to_eye.cross(Vec3::X).normalize();
+    let rim_mat = toon.with_rim(Color::rgba(0.0f32, 0.0f32, 1.0f32, 1.0f32), 2.0f32);
+    let with_rim = shade_fragment(&s, rim_mat, p, graze, uv, wh, fl, wr);
+    let no_rim = shade_fragment(&s, toon_no_rim, p, graze, uv, wh, fl, wr);
+    check(with_rim.b > no_rim.b + 0.3f32, "Fresnel rim brightens grazing angles");
+    let facing_rim = shade_fragment(&s, rim_mat, p, to_eye, uv, wh, fl, wr);
+    let facing_none = shade_fragment(&s, toon_no_rim, p, to_eye, uv, wh, fl, wr);
+    check(approx_eq_f32(facing_rim.b, facing_none.b, 0.01f32), "no rim when facing the viewer");
+
+    // Point light near the capsule brightens nearby surfaces; unlit ignores lighting.
+    let dark = Material::default_pbr(Color::rgb(0.2f32, 0.2f32, 0.2f32));
+    let near_pl = shade_fragment(
+        &s,
+        dark,
+        Vec3::new(-2.0f32, 1.0f32, 2.0f32),
+        Vec3::UP,
+        uv,
+        wh,
+        fl,
+        wr
+    );
+    let away_pl = shade_fragment(
+        &s,
+        dark,
+        Vec3::new(8.0f32, 1.0f32, 2.0f32),
+        Vec3::UP,
+        uv,
+        wh,
+        fl,
+        wr
+    );
+    check(near_pl.r > away_pl.r + 0.05f32, "point light adds local light");
+    let unlit = shade_fragment(
+        &s,
+        Material::unlit_color(Color::rgb(0.1f32, 0.2f32, 0.3f32)),
+        p,
+        -l,
+        uv,
+        wh,
+        fl,
+        wr
+    );
+    check(approx_eq_f32(unlit.g, 0.2f32, 0.0001f32), "unlit returns base color");
+}
+
+// ---------------------------------------------------------------------------
+// Full 160x120 scene render
+// ---------------------------------------------------------------------------
+
+fn test_scene_render() / Console + Process {
+    let scene = build_scene(0.0f32);
+    let mut r = SoftwareRenderer::new(W, H);
+    r.render(&scene);
+    let st = r.stats;
+
+    // Sky gradient: uncovered top pixels, zenith bluer & darker than near-horizon rows.
+    check(
+        r.draw_id_at(80u32, 0u32) == SKY_ID and { r.draw_id_at(80u32, 30u32) == SKY_ID },
+        "top rows are sky"
+    );
+    let top = r.target.pixel_color(80u32, 0u32);
+    let mid = r.target.pixel_color(80u32, 30u32);
+    check(top.b > top.r + 0.2f32, "zenith is blue");
+    check(mid.r > top.r + 0.05f32, "sky lightens toward the horizon");
+    check(
+        approx_eq_f32(r.target.depth_at(80u32, 0u32), 1.0f32, 0.0f32),
+        "sky depth stays cleared at 1.0"
+    );
+
+    // Frustum culling: the far-off cube is skipped and never rasterized.
+    check(st.draws_submitted == 6u32, "six draws submitted");
+    check(st.draws_culled == 1u32, "off-screen draw frustum-culled");
+    check(st.draws_rendered == 5u32, "five draws rendered");
+    check(count_id(&r, OFFSCREEN_ID) == 0usize, "culled draw has no pixels");
+    check(st.triangles_backface_culled > 0u32, "back faces culled");
+    check(st.skinned_vertices > 0u32, "capsule vertices CPU-skinned");
+
+    // Near-plane clipping: the ground tile under the camera crosses z_clip = 0 yet still fills the bottom row.
+    check(st.triangles_near_clipped > 0u32, "near-plane clipping exercised");
+    check(
+        r.draw_id_at(80u32, H - 1u32) == GROUND_ID
+            and { r.draw_id_at(2u32, H - 1u32) == GROUND_ID },
+        "clipped ground fills bottom"
+    );
+
+    // Depth occlusion: the box (drawn first) hides the farther sphere (drawn later) where both overlap.
+    let box_front = Vec3::new(0.0f32, 1.1f32, 3.4f32);
+    let ray = Ray::new(scene.camera.eye, box_front - scene.camera.eye);
+    let behind = match(ray.intersect_sphere(
+        Sphere::new(Vec3::new(0.0f32, 0.9f32, -1.0f32), 0.9f32),
+        100.0f32
+    )) {
+        Some(_) => true,
+        None => false
+    };
+    check(behind, "sphere lies behind the box along the view ray");
+    check(id_at_world(&r, &scene, box_front) == BOX_ID, "closer box wins the depth test");
+    let (bx, by) = screen_of(&scene, box_front);
+    let box_col = r.target.pixel_color(bx, by);
+    check(box_col.r > box_col.b + 0.2f32, "occluding pixel is the orange box, not the blue sphere");
+    check(r.target.depth_at(bx, by) < 0.99f32, "box depth written");
+    let sphere_top = Vec3::new(0.0f32, 1.65f32, -0.503f32);
+    check(id_at_world(&r, &scene, sphere_top) == SPHERE_ID, "sphere visible above the box");
+    let (sx, sy) = screen_of(&scene, sphere_top);
+    let sph_col = r.target.pixel_color(sx, sy);
+    check(sph_col.b > sph_col.r, "sphere pixel is blue");
+    check(r.target.depth_at(sx, sy) > r.target.depth_at(bx, by), "sphere is deeper than the box");
+
+    // Textured toon cube: checker texels (white & red) visible; lit face vs MToon shade face.
+    let model = toon_cube_model();
+    // Both sample points sit at the center of a white checker cell (uv = 0.375, 0.375).
+    let lit_face = model.transform_point(Vec3::new(-0.1375f32, 0.1375f32, 0.55f32));
+    let shade_face = model.transform_point(Vec3::new(-0.55f32, 0.1375f32, -0.1375f32));
+    check(id_at_world(&r, &scene, lit_face) == CUBE_ID, "cube +Z face visible");
+    check(id_at_world(&r, &scene, shade_face) == CUBE_ID, "cube -X face visible");
+    let (lx, ly) = screen_of(&scene, lit_face);
+    let (hx, hy) = screen_of(&scene, shade_face);
+    let lit_c = r.target.pixel_color(lx, ly);
+    let shade_c = r.target.pixel_color(hx, hy);
+    check(
+        lit_c.r > 0.85f32 and { lit_c.g > 0.85f32 } and { lit_c.b > 0.8f32 },
+        "lit face shows white texel at base color"
+    );
+    check(luminance(lit_c) > luminance(shade_c) + 0.2f32, "lit face brighter than shade face");
+    check(shade_c.b > shade_c.g + 0.15f32, "shade face tinted by MToon shade color");
+    let mut whiteish = 0usize;
+    let mut reddish = 0usize;
+    for(0..Vec::len(&r.draw_ids)) {
+        i =>
+            if(r.draw_ids[i] == CUBE_ID) {
+                let c = Color::from_argb8888(r.target.color[i]);
+                if(c.r > 0.6f32 and { c.g > 0.6f32 } and { c.b > 0.5f32 }) {
+                    whiteish = whiteish + 1usize
+                };
+                if(c.r > 0.6f32 and { c.g < 0.45f32 }) { reddish = reddish + 1usize };
+            };
+    };
+    check(whiteish > 5usize and { reddish > 5usize }, "checker texture sampled on cube");
+    check(count_id(&r, CUBE_ID) > 150usize, "cube covers many pixels");
+
+    // Debug lines: AABB & grid drawn; the magenta line is hidden behind the box but visible beside it.
+    check(st.lines_drawn > 12u32, "debug lines drawn");
+    let yellow_px = count_argb(&r.target, yellow().to_argb8888());
+    check(yellow_px > 20usize, "yellow AABB lines visible");
+    check(count_argb(&r.target, grid_color().to_argb8888()) > 20usize, "ground grid visible");
+    let mag = magenta().to_argb8888();
+    let (mx, my) = screen_of(&scene, Vec3::new(-1.2f32, 1.1f32, 1.5f32));
+    check(has_argb_near(&r.target, mx, my, mag), "magenta line visible beside the box");
+    let (ox, oy) = screen_of(&scene, Vec3::new(0.0f32, 1.1f32, 1.5f32));
+    check(not(has_argb_near(&r.target, ox, oy, mag)), "magenta line depth-occluded by the box");
+
+    // Disabling frustum culling changes no pixel (culling is conservative).
+    let mut r2 = SoftwareRenderer::new(W, H);
+    r2.frustum_culling = false;
+    r2.render(&scene);
+    check(r2.stats.draws_culled == 0u32, "culling disabled");
+    let mut same = true;
+    for(0..Vec::len(&r.target.color)) {
+        i => if(r.target.color[i] != r2.target.color[i]) { same = false };
+    };
+    check(same, "frustum culling is pixel-exact");
+
+    // Canvas RGBA + PPM export.
+    let rgba = r.target.to_rgba_bytes();
+    check(Vec::len(&rgba) == 160usize * 120usize * 4usize, "RGBA byte length");
+    let p0 = r.target.pixel(0u32, 0u32);
+    check(rgba[0] as u32 == ((p0 >> 16u32) & 255u32) and { rgba[3] == 255u8 }, "RGBA byte order");
+    let ppm = r.target.to_ppm_bytes();
+    let header = "P6\n160 120\n255\n";
+    check(Vec::len(&ppm) == header.len() + 160usize * 120usize * 3usize, "PPM length");
+    check(ppm[0] == 80u8 and { ppm[1] == 54u8 }, "PPM magic P6");
+}
+
+fn test_skinned_pose() / Console + Process {
+    let rest = build_scene(0.0f32);
+    let bent = build_scene(BEND_ANGLE);
+    let mut r_rest = SoftwareRenderer::new(W, H);
+    let mut r_bent = SoftwareRenderer::new(W, H);
+    r_rest.render(&rest);
+    r_bent.render(&bent);
+
+    // A point near the top of the rest-pose capsule, and where the upper bone carries it when bent.
+    let local_top = Vec3::new(0.0f32, 0.75f32, 0.236f32);
+    let rest_top = CAPSULE_POS + local_top;
+    let rot = Quat::from_rotation_z(BEND_ANGLE);
+    let bent_top = CAPSULE_POS + rot.mul_vec3(local_top);
+    check(id_at_world(&r_rest, &rest, rest_top) == CAPSULE_ID, "rest pose covers upright top");
+    check(id_at_world(&r_bent, &bent, rest_top) != CAPSULE_ID, "bent pose vacates upright top");
+    check(id_at_world(&r_bent, &bent, bent_top) == CAPSULE_ID, "bent pose covers rotated top");
+    check(
+        id_at_world(&r_rest, &rest, bent_top) != CAPSULE_ID,
+        "rest pose leaves rotated spot empty"
+    );
+
+    let mut changed = 0usize;
+    for(0..Vec::len(&r_rest.target.color)) {
+        i => if(r_rest.target.color[i] != r_bent.target.color[i]) { changed = changed + 1usize };
+    };
+    check(changed > 60usize, "bone rotation visibly moves rendered pixels");
+    // The lower (bone 0) half stays put.
+    let low = CAPSULE_POS + Vec3::new(0.0f32, -0.6f32, 0.25f32);
+    check(
+        id_at_world(&r_rest, &rest, low) == CAPSULE_ID
+            and { id_at_world(&r_bent, &bent, low) == CAPSULE_ID },
+        "lower bone fixed"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WebGPU / WGSL bridge
+// ---------------------------------------------------------------------------
+
+fn balanced(src: &str, open: u8, close: u8) -> Bool {
+    let b = src.as_bytes();
+    let mut depth = 0i64;
+    let mut ok = true;
+    for(0..b.len()) {
+        i =>
+            if(b[i] == open) { depth = depth + 1 };
+            if(b[i] == close) {
+                depth = depth - 1;
+                if(depth < 0) { ok = false };
+            };
+    };
+    ok and { depth == 0 }
+}
+
+fn test_webgpu_bridge() / Console + Process {
+    let wgsl = scene_wgsl();
+    let src = wgsl.as_str();
+    check(src.len() > 3000usize, "WGSL non-empty");
+    check(src.contains("@vertex") and { src.contains("fn vs_main(") }, "WGSL vertex entry");
+    check(src.contains("@fragment") and { src.contains("fn fs_main(") }, "WGSL fragment entry");
+    check(
+        src.contains("struct CameraUniforms {") and { src.contains("struct MaterialUniforms {") },
+        "WGSL uniform structs"
+    );
+    check(
+        src.contains("struct BoneMatrices {")
+            and { src.contains("var<storage, read> bones: BoneMatrices") },
+        "WGSL bone storage"
+    );
+    check(src.contains("bone_matrix(joints.x) * nw.x"), "WGSL 4-bone skinning");
+    check(
+        src.contains("smoothstep(-f, f, x)") and { src.contains("material.params.y") },
+        "WGSL MToon step + shading shift"
+    );
+    check(
+        src.contains("pow(1.0 - saturate(dot(n, view_dir)), material.params.x)"),
+        "WGSL Fresnel rim"
+    );
+    check(src.contains("fn vs_sky(") and { src.contains("fn vs_line(") }, "WGSL sky + line passes");
+    check(
+        balanced(src, 123u8, 125u8) and { balanced(src, 40u8, 41u8) }
+            and { balanced(src, 91u8, 93u8) },
+        "WGSL brackets balanced"
+    );
+    check(
+        not(src.contains("unsafe")) and { not(src.contains("0.0f32")) },
+        "WGSL free of Glorious literals"
+    );
+    let comp = skinning_compute_wgsl();
+    check(
+        comp.as_str().contains("@compute @workgroup_size(64, 1, 1)")
+            and { comp.as_str().contains("fn skin_main(") },
+        "skinning compute WGSL"
+    );
+    check(
+        balanced(comp.as_str(), 123u8, 125u8) and { balanced(comp.as_str(), 40u8, 41u8) },
+        "compute WGSL balanced"
+    );
+    check(
+        vertex_layout_json().as_str().contains("\"arrayStride\":72"),
+        "vertex layout JSON stride"
+    );
+
+    let scene = build_scene(BEND_ANGLE);
+    let frame = pack_frame(&scene, true);
+    check(
+        Vec::len(&frame.camera) == CAMERA_UNIFORM_SIZE
+            and { CAMERA_UNIFORM_SIZE % 16usize == 0usize },
+        "camera uniform 224B"
+    );
+    check(Vec::len(&frame.sky) == SKY_UNIFORM_SIZE, "sky uniform 112B");
+    let vp = scene.camera.view_proj;
+    check(
+        read_f32_le(&frame.camera, 0usize) == vp.c0.x
+            and { read_f32_le(&frame.camera, 60usize) == vp.c3.w },
+        "view_proj packed column-major"
+    );
+    check(
+        read_f32_le(&frame.camera, 128usize) == scene.camera.eye.x
+            and { read_f32_le(&frame.camera, 136usize) == scene.camera.eye.z },
+        "eye packed"
+    );
+    check(
+        approx_eq_f32(read_f32_le(&frame.camera, 156usize), scene.sun.intensity, 0.0f32),
+        "sun intensity packed"
+    );
+    check(read_u32_le(&frame.camera, 208usize) == 1u32, "point light count packed");
+    check(Vec::len(&frame.point_lights) == POINT_LIGHT_SIZE, "point light storage");
+    check(read_f32_le(&frame.point_lights, 12usize) == 4.0f32, "point light range packed");
+
+    check(Vec::len(&frame.materials) == 5usize * UNIFORM_STRIDE, "materials at 256B stride");
+    let cube_mat = 3usize * UNIFORM_STRIDE;
+    check(read_f32_le(&frame.materials, cube_mat + 48usize) == 4.0f32, "rim power packed");
+    check(
+        read_u32_le(&frame.materials, cube_mat + 64usize) == 1u32
+            and { read_u32_le(&frame.materials, cube_mat + 72usize) == 1u32 },
+        "texture + toon flags"
+    );
+    check(read_u32_le(&frame.materials, 76usize) == 0u32, "ground not unlit");
+
+    check(
+        frame.culled == 1u32 and { Vec::len(&frame.packets) == 5usize },
+        "GPU path culls off-screen draw"
+    );
+    check(Vec::len(&frame.draws) == 5usize * UNIFORM_STRIDE, "draw uniforms at 256B stride");
+    let mut offsets_ok = true;
+    for(0..Vec::len(&frame.packets)) {
+        k =>
+            let pk = frame.packets[k];
+            if(pk.draw_uniform_offset as usize != k * UNIFORM_STRIDE
+                or { pk.material_uniform_offset % 256u32 != 0u32 }) {
+                offsets_ok = false
+            };
+    };
+    check(offsets_ok, "dynamic offsets 256-aligned");
+    let cap = frame.packets[4];
+    check(
+        cap.skin_count == 2u32 and { cap.skin_start == 0u32 } and { cap.mesh_id == 4u32 },
+        "skinned packet"
+    );
+    let cap_draw = 4usize * UNIFORM_STRIDE;
+    check(
+        read_f32_le(&frame.draws, cap_draw + 48usize) == CAPSULE_POS.x,
+        "model translation packed"
+    );
+    check(read_u32_le(&frame.draws, cap_draw + 132usize) == 2u32, "skin count in draw uniform");
+    check(Vec::len(&frame.bones) == 2usize * BONE_MATRIX_SIZE, "bone palette storage");
+    check(read_f32_le(&frame.bones, 64usize) == scene.skin_matrices[1].c0.x, "bone matrix packed");
+
+    let mut mesh_ok = true;
+    for(0..Vec::len(&frame.meshes)) {
+        m =>
+            let gm = &frame.meshes[m];
+            let vlen = Vec::len(&gm.vertices);
+            let ilen = Vec::len(&gm.indices);
+            let vcount = gm.vertex_count as usize;
+            let icount = gm.index_count as usize;
+            let src_indices = Vec::len(&scene.meshes[m].indices);
+            if(vlen != vcount * VERTEX_STRIDE or { ilen != icount * 4usize }
+                or { icount != src_indices }) {
+                mesh_ok = false
+            };
+    };
+    check(mesh_ok, "vertex (72B) & index (u32) buffers sized");
+    let cap_vb = &frame.meshes[4].vertices;
+    let v0 = scene.meshes[4].vertices[0];
+    check(
+        read_f32_le(cap_vb, 4usize) == v0.pos.y and { read_f32_le(cap_vb, 16usize) == v0.normal.y },
+        "vertex pos/normal packed"
+    );
+    check(
+        read_u16_le(cap_vb, 50usize) == 1u16 and { read_f32_le(cap_vb, 56usize) == v0.weights.x },
+        "joints u16x4 + weights packed"
+    );
+    check(
+        read_u32_le(&frame.meshes[0].indices, 4usize) == scene.meshes[0].indices[1],
+        "index packed"
+    );
+    check(
+        Vec::len(&frame.lines) == Vec::len(&scene.debug_lines) * 2usize * LINE_VERTEX_STRIDE,
+        "line vertex buffer"
+    );
+    check(
+        frame.line_vertex_count as usize == Vec::len(&scene.debug_lines) * 2usize,
+        "line vertex count"
+    );
+
+    // GPU skinning buffer contract: emulating `skin_main` on the packed buffer equals CPU skinning.
+    let mesh = &scene.meshes[4];
+    let input = pack_skinning_input(mesh, &scene.skin_matrices, 0usize, 2usize);
+    let vc = Vec::len(&mesh.vertices);
+    check(Vec::len(&input) == (4usize + 32usize + vc * 12usize) * 4usize, "skinning input size");
+    check(
+        skinning_workgroups(vc) as usize * 64usize >= vc and { skinning_workgroups(vc) > 0u32 },
+        "skinning workgroups"
+    );
+    let gpu = emulate_skinning_compute(&input);
+    check(Vec::len(&gpu) == vc * SKIN_OUTPUT_FLOATS, "skinning output size");
+    let mut skin_ok = true;
+    for(0..vc) {
+        i =>
+            let (p, n) = skin_vertex(mesh.vertices[i], &scene.skin_matrices, 0usize, 2usize);
+            let o = i * 6usize;
+            let gp = Vec3::new(gpu[o], gpu[o + 1usize], gpu[o + 2usize]);
+            let gn = Vec3::new(gpu[o + 3usize], gpu[o + 4usize], gpu[o + 5usize]);
+            if(not(gp.approx_eq(p, 0.0001f32)) or { not(gn.approx_eq(n, 0.001f32)) }) {
+                skin_ok = false
+            };
+    };
+    check(skin_ok, "GPU skinning buffer matches CPU skinning");
+}
+
+// Headless stand-in for the browser GPU: validates the dispatch request, then executes `skin_main`
+// on the uploaded bytes and returns the `buf_1` readback bytes.
+fn fake_gpu_dispatch(
+    wgsl: String,
+    entry: String,
+    workgroups_x: u32,
+    in_buf: Vec<u8>,
+    out_len: usize
+) -> Result<Vec<u8>, BrowserError> {
+    let vc = read_u32_le(&in_buf, 0usize) as usize;
+    let shape_ok = entry.as_str() == "skin_main" and { wgsl.as_str().contains("fn skin_main(") }
+        and { (workgroups_x as usize) * 64usize >= vc }
+        and { out_len == vc * SKIN_OUTPUT_FLOATS * 4usize };
+    if(not(shape_ok)) {
+        return(Err(BrowserError::new(1i32, "bad skinning dispatch")), @fake_gpu_dispatch)
+    };
+    let floats = emulate_skinning_compute(&in_buf);
+    let mut bytes: Vec<u8> = Vec::with_capacity(out_len);
+    for(0..Vec::len(&floats)) { i => put_f32(&mut bytes, floats[i]) };
+    Ok(bytes)
+}
+
+fn test_browser_gpu_skinning() / Console + Process {
+    let scene = build_scene(BEND_ANGLE);
+    let mesh = &scene.meshes[4];
+    let vc = Vec::len(&mesh.vertices);
+    let result = handle(gpu_skin_mesh(mesh, &scene.skin_matrices, 0usize, 2usize)) {
+        webgpu_dispatch_raw(wgsl, entry, wgx, in_buf, out_len, k) =>
+            k(fake_gpu_dispatch(wgsl, entry, wgx, in_buf, out_len)),
+        x => x
+    };
+    let skinned = result else { _ => Vec::new() };
+    check(
+        Vec::len(&skinned) == vc * SKIN_OUTPUT_FLOATS,
+        "BrowserWebGpu skinning dispatch accepted"
+    );
+    let mut ok = true;
+    for(0..vc) {
+        i =>
+            let (p, _) = skin_vertex(mesh.vertices[i], &scene.skin_matrices, 0usize, 2usize);
+            let o = i * SKIN_OUTPUT_FLOATS;
+            if(
+                not(Vec3::new(skinned[o], skinned[o + 1usize], skinned[o + 2usize]).approx_eq(
+                    p,
+                    0.0001f32
+                ))
+            ) {
+                ok = false
+            };
+    };
+    check(ok, "BrowserWebGpu skinning readback matches CPU skinning");
+}
+
+fn main() {
+    run_host() {
+        test_texture_sampling();
+        test_clip_and_skin();
+        test_shading_model();
+        test_scene_render();
+        test_skinned_pose();
+        test_webgpu_bridge();
+        test_browser_gpu_skinning();
+        println("nexus_render: ALL_TESTS_PASSED");
+    }
+}
