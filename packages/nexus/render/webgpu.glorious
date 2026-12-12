@@ -1,0 +1,886 @@
+// WebGPU / WGSL backend bridge for `nexus_render`:
+// - `scene_wgsl()` emits WGSL render shaders (skinned MToon + PBR-lite mesh pass, sky dome, debug lines)
+//   that mirror `raster.glorious` exactly, with `CameraUniforms`, `MaterialUniforms`, `DrawUniforms`,
+//   `BoneMatrices`, and `PointLights` uniform/storage structs.
+// - `pack_frame()` flattens a `SceneDrawList` into little-endian, WebGPU-aligned `f32`/`u32` byte buffers
+//   (256-byte dynamic-offset uniform strides, 16-byte storage elements, 72-byte vertices) ready for
+//   `GPUQueue.writeBuffer` on a browser WebGPU canvas.
+// - `skinning_compute_wgsl()` + `pack_skinning_input()` drive GPU vertex skinning through
+//   `std::browser::BrowserWebGpu` compute dispatch (`buf_0` input / `buf_1` output convention).
+
+use std::vec::{Vec};
+use std::browser::{BrowserWebGpu, BrowserError, webgpu_dispatch_raw};
+use covey_math::{Vec3, Vec4, Color, Mat4};
+use super::scene::{RenderVertex, MeshData, Material, SceneDrawList};
+use super::raster::{TOON_FEATHER};
+
+// Uniform/storage layout sizes in bytes (WGSL host-shareable layout).
+pub const CAMERA_UNIFORM_SIZE: usize = 224;
+pub const SKY_UNIFORM_SIZE: usize = 112;
+pub const MATERIAL_UNIFORM_SIZE: usize = 80;
+pub const DRAW_UNIFORM_SIZE: usize = 144;
+// `minUniformBufferOffsetAlignment` for dynamic-offset uniform arrays.
+pub const UNIFORM_STRIDE: usize = 256;
+pub const BONE_MATRIX_SIZE: usize = 64;
+pub const POINT_LIGHT_SIZE: usize = 32;
+// Mesh vertex: pos f32x3 @0, normal f32x3 @12, uv f32x2 @24, color f32x4 @32, joints u16x4 @48, weights f32x4 @56.
+pub const VERTEX_STRIDE: usize = 72;
+// Debug-line vertex: pos f32x3 @0, color f32x4 @12.
+pub const LINE_VERTEX_STRIDE: usize = 28;
+// GPU skinning compute: per-vertex input words (pos 3, normal 3, joints 2 x u16x2, weights 4) & output floats.
+pub const SKIN_INPUT_WORDS: usize = 12;
+pub const SKIN_OUTPUT_FLOATS: usize = 6;
+pub const SKIN_HEADER_WORDS: usize = 4;
+pub const SKIN_WORKGROUP_SIZE: u32 = 64u32;
+
+// =========================================================================
+// Little-endian byte packing
+// =========================================================================
+
+pub fn put_u32(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, (v & 255u32) as u8);
+    Vec::push(out, ((v >> 8u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 24u32) & 255u32) as u8)
+}
+
+pub fn put_u16(out: &mut Vec<u8>, v: u16) {
+    let w = v as u32;
+    Vec::push(out, (w & 255u32) as u8);
+    Vec::push(out, ((w >> 8u32) & 255u32) as u8)
+}
+
+#[inline(always)]
+pub fn put_f32(out: &mut Vec<u8>, v: f32) { put_u32(out, f32::to_bits(v)) }
+
+pub fn put_vec4(out: &mut Vec<u8>, v: Vec4) {
+    put_f32(out, v.x);
+    put_f32(out, v.y);
+    put_f32(out, v.z);
+    put_f32(out, v.w)
+}
+
+pub fn put_vec3_w(out: &mut Vec<u8>, v: Vec3, w: f32) { put_vec4(out, v.extend(w)) }
+
+pub fn put_color(out: &mut Vec<u8>, c: Color) { put_vec4(out, c.to_vec4()) }
+
+pub fn put_uvec4(out: &mut Vec<u8>, a: u32, b: u32, c: u32, d: u32) {
+    put_u32(out, a);
+    put_u32(out, b);
+    put_u32(out, c);
+    put_u32(out, d)
+}
+
+// Column-major `mat4x4<f32>` (matches WGSL & `Mat4` storage order).
+pub fn put_mat4(out: &mut Vec<u8>, m: Mat4) {
+    put_vec4(out, m.c0);
+    put_vec4(out, m.c1);
+    put_vec4(out, m.c2);
+    put_vec4(out, m.c3)
+}
+
+// Zero-pad `out` until its length is a multiple of `align`.
+pub fn pad_to(out: &mut Vec<u8>, align: usize) {
+    while({ Vec::len(out) % align != 0usize }) { Vec::push(out, 0u8) }
+}
+
+pub fn read_u32_le(bytes: &Vec<u8>, off: usize) -> u32 {
+    if(off + 4usize > Vec::len(bytes)) { return(0u32, @read_u32_le) };
+    (bytes[off] as u32) | ((bytes[off + 1usize] as u32) << 8u32)
+        | ((bytes[off + 2usize] as u32) << 16u32) | ((bytes[off + 3usize] as u32) << 24u32)
+}
+
+#[inline(always)]
+pub fn read_f32_le(bytes: &Vec<u8>, off: usize) -> f32 { f32::from_bits(read_u32_le(bytes, off)) }
+
+pub fn read_u16_le(bytes: &Vec<u8>, off: usize) -> u16 {
+    if(off + 2usize > Vec::len(bytes)) { return(0u16, @read_u16_le) };
+    ((bytes[off] as u32) | ((bytes[off + 1usize] as u32) << 8u32)) as u16
+}
+
+#[inline(always)]
+fn flag(b: Bool) -> u32 { if(b) { 1u32 } else { 0u32 } }
+
+// =========================================================================
+// Uniform & vertex packing
+// =========================================================================
+
+// `CameraUniforms` (224 bytes): view_proj, view, eye, sun_dir (w = intensity), sun_color,
+// ambient (a = intensity), ground, counts (x = point lights).
+pub fn pack_camera_uniforms(scene: &SceneDrawList) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(CAMERA_UNIFORM_SIZE);
+    let cam = scene.camera;
+    put_mat4(&mut out, cam.view_proj);
+    put_mat4(&mut out, cam.view);
+    put_vec3_w(&mut out, cam.eye, 1.0f32);
+    put_vec3_w(&mut out, scene.sun.to_light_dir(), scene.sun.intensity);
+    put_color(&mut out, scene.sun.color);
+    let amb = scene.sky.ambient_color;
+    put_vec4(&mut out, Vec4::new(amb.r, amb.g, amb.b, scene.sky.ambient_intensity));
+    put_color(&mut out, scene.sky.ground_color);
+    put_uvec4(
+        &mut out,
+        Vec::len(&scene.point_lights) as u32,
+        Vec::len(&scene.draws) as u32,
+        0u32,
+        0u32
+    );
+    out
+}
+
+// `SkyUniforms` (112 bytes): inverse view_proj, zenith, horizon, ground.
+pub fn pack_sky_uniforms(scene: &SceneDrawList) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(SKY_UNIFORM_SIZE);
+    let inv = scene.camera.view_proj.inverse() else { Mat4::IDENTITY };
+    put_mat4(&mut out, inv);
+    put_color(&mut out, scene.sky.zenith_color);
+    put_color(&mut out, scene.sky.horizon_color);
+    put_color(&mut out, scene.sky.ground_color);
+    out
+}
+
+// One `MaterialUniforms` block (80 bytes) padded to `UNIFORM_STRIDE`.
+pub fn pack_material(out: &mut Vec<u8>, m: Material) {
+    let start = Vec::len(out);
+    put_color(out, m.base_color);
+    put_color(out, m.shade_color);
+    put_color(out, m.rim_color);
+    put_vec4(out, Vec4::new(m.rim_power, m.shading_shift, TOON_FEATHER, 0.0f32));
+    let has_tex = match(m.texture_id) { Some(_) => 1u32, None => 0u32 };
+    put_uvec4(out, has_tex, flag(m.double_sided), flag(m.toon), flag(m.unlit));
+    while({ Vec::len(out) < start + UNIFORM_STRIDE }) { Vec::push(out, 0u8) }
+}
+
+// One `DrawUniforms` block (144 bytes) padded to `UNIFORM_STRIDE`.
+pub fn pack_draw(
+    out: &mut Vec<u8>,
+    model: Mat4,
+    skin_start: u32,
+    skin_count: u32,
+    material_id: u32,
+    draw_index: u32
+) {
+    let start = Vec::len(out);
+    put_mat4(out, model);
+    let normal_mat = match(model.inverse()) { Some(inv) => inv.transpose(), None => model };
+    put_mat4(out, normal_mat);
+    put_uvec4(out, skin_start, skin_count, material_id, draw_index);
+    while({ Vec::len(out) < start + UNIFORM_STRIDE }) { Vec::push(out, 0u8) }
+}
+
+pub fn pack_vertex(out: &mut Vec<u8>, v: RenderVertex) {
+    put_f32(out, v.pos.x);
+    put_f32(out, v.pos.y);
+    put_f32(out, v.pos.z);
+    put_f32(out, v.normal.x);
+    put_f32(out, v.normal.y);
+    put_f32(out, v.normal.z);
+    put_f32(out, v.uv.x);
+    put_f32(out, v.uv.y);
+    put_color(out, v.color);
+    for(0usize..4usize) { k => put_u16(out, v.joints[k]) };
+    put_vec4(out, v.weights)
+}
+
+pub struct GpuMeshBuffers {
+    pub vertices: Vec<u8>,
+    pub indices: Vec<u8>,
+    pub vertex_count: u32,
+    pub index_count: u32
+}
+
+pub fn pack_mesh(mesh: &MeshData) -> GpuMeshBuffers {
+    let vc = Vec::len(&mesh.vertices);
+    let ic = Vec::len(&mesh.indices);
+    let mut vb: Vec<u8> = Vec::with_capacity(vc * VERTEX_STRIDE);
+    for(0..vc) { i => pack_vertex(&mut vb, mesh.vertices[i]) };
+    let mut ib: Vec<u8> = Vec::with_capacity(ic * 4usize + 4usize);
+    for(0..ic) { i => put_u32(&mut ib, mesh.indices[i]) };
+    GpuMeshBuffers { vertices: vb, indices: ib, vertex_count: vc as u32, index_count: ic as u32 }
+}
+
+// A visible draw ready for `setBindGroup(.., [dynamic offsets])` + `drawIndexed`.
+pub struct GpuDrawPacket {
+    pub draw_index: u32,
+    pub mesh_id: u32,
+    pub material_id: u32,
+    pub index_count: u32,
+    pub draw_uniform_offset: u32,
+    pub material_uniform_offset: u32,
+    pub skin_start: u32,
+    pub skin_count: u32,
+    pub has_texture: Bool,
+    pub texture_id: u32,
+    pub double_sided: Bool
+}
+impl Use<[0, *]> for GpuDrawPacket {}
+
+// A whole `SceneDrawList` flattened into GPU upload buffers.
+pub struct GpuFrame {
+    pub camera: Vec<u8>,
+    pub sky: Vec<u8>,
+    pub point_lights: Vec<u8>,
+    pub materials: Vec<u8>,
+    pub draws: Vec<u8>,
+    pub bones: Vec<u8>,
+    pub lines: Vec<u8>,
+    pub line_vertex_count: u32,
+    pub meshes: Vec<GpuMeshBuffers>,
+    pub packets: Vec<GpuDrawPacket>,
+    pub culled: u32
+}
+
+// Flatten `scene` into WebGPU buffers. With `cull`, rigid draws outside the camera frustum are skipped
+// (skinned draws are always kept since their bounds move on the GPU).
+pub fn pack_frame(scene: &SceneDrawList, cull: Bool) -> GpuFrame {
+    // Point lights (storage, never zero-sized).
+    let pc = Vec::len(&scene.point_lights);
+    let mut lights: Vec<u8> = Vec::with_capacity((pc + 1usize) * POINT_LIGHT_SIZE);
+    for(0..pc) {
+        i =>
+            let pl = scene.point_lights[i];
+            put_vec3_w(&mut lights, pl.position, pl.range);
+            put_vec4(&mut lights, Vec4::new(pl.color.r, pl.color.g, pl.color.b, pl.intensity))
+    };
+    if(pc == 0usize) { for(0..POINT_LIGHT_SIZE) { _ => Vec::push(&mut lights, 0u8) } };
+
+    // Materials (dynamic-offset uniform array).
+    let mc = Vec::len(&scene.materials);
+    let mut mats: Vec<u8> = Vec::with_capacity((mc + 1usize) * UNIFORM_STRIDE);
+    for(0..mc) { i => pack_material(&mut mats, scene.materials[i]) };
+
+    // Bone palette (storage, never zero-sized).
+    let bc = Vec::len(&scene.skin_matrices);
+    let mut bones: Vec<u8> = Vec::with_capacity((bc + 1usize) * BONE_MATRIX_SIZE);
+    for(0..bc) { i => put_mat4(&mut bones, scene.skin_matrices[i]) };
+    if(bc == 0usize) { put_mat4(&mut bones, Mat4::IDENTITY) };
+
+    // Meshes.
+    let mesh_count = Vec::len(&scene.meshes);
+    let mut meshes: Vec<GpuMeshBuffers> = Vec::with_capacity(mesh_count);
+    for(0..mesh_count) { i => Vec::push(&mut meshes, pack_mesh(&scene.meshes[i])) };
+
+    // Draws + packets.
+    let dc = Vec::len(&scene.draws);
+    let mut draws: Vec<u8> = Vec::with_capacity((dc + 1usize) * UNIFORM_STRIDE);
+    let mut packets: Vec<GpuDrawPacket> = Vec::with_capacity(dc);
+    let mut culled = 0u32;
+    for(0..dc) {
+        d =>
+            let cmd = scene.draws[d];
+            if(cmd.mesh_id < mesh_count and { cmd.material_id < mc }) {
+                let (ss, sc) = match(cmd.skin_offset) {
+                    Some((s, c)) => (s as u32, c as u32),
+                    None => (0u32, 0u32)
+                };
+                let world_bounds = scene.meshes[cmd.mesh_id].bounds.transformed(cmd.model);
+                let visible = sc > 0u32 or { not(cull) }
+                    or { scene.camera.frustum.intersects_aabb(world_bounds) };
+                if(visible) {
+                    let mat = scene.materials[cmd.material_id];
+                    let offset = Vec::len(&draws) as u32;
+                    pack_draw(&mut draws, cmd.model, ss, sc, cmd.material_id as u32, d as u32);
+                    let (has_tex, tex_id) = match(mat.texture_id) {
+                        Some(t) => (true, t as u32),
+                        None => (false, 0u32)
+                    };
+                    Vec::push(
+                        &mut packets,
+                        GpuDrawPacket {
+                            draw_index: d as u32,
+                            mesh_id: cmd.mesh_id as u32,
+                            material_id: cmd.material_id as u32,
+                            index_count: meshes[cmd.mesh_id].index_count,
+                            draw_uniform_offset: offset,
+                            material_uniform_offset: (cmd.material_id * UNIFORM_STRIDE) as u32,
+                            skin_start: ss,
+                            skin_count: sc,
+                            has_texture: has_tex,
+                            texture_id: tex_id,
+                            double_sided: mat.double_sided
+                        }
+                    )
+                } else { culled = culled + 1u32 };
+            } else { culled = culled + 1u32 };
+    };
+
+    // Debug lines as a `line-list` vertex buffer.
+    let lc = Vec::len(&scene.debug_lines);
+    let mut lines: Vec<u8> = Vec::with_capacity(lc * 2usize * LINE_VERTEX_STRIDE);
+    for(0..lc) {
+        i =>
+            let l = scene.debug_lines[i];
+            put_f32(&mut lines, l.start.x);
+            put_f32(&mut lines, l.start.y);
+            put_f32(&mut lines, l.start.z);
+            put_color(&mut lines, l.color);
+            put_f32(&mut lines, l.end.x);
+            put_f32(&mut lines, l.end.y);
+            put_f32(&mut lines, l.end.z);
+            put_color(&mut lines, l.color)
+    };
+
+    GpuFrame {
+        camera: pack_camera_uniforms(scene),
+        sky: pack_sky_uniforms(scene),
+        point_lights: lights,
+        materials: mats,
+        draws: draws,
+        bones: bones,
+        lines: lines,
+        line_vertex_count: (lc * 2usize) as u32,
+        meshes: meshes,
+        packets: packets,
+        culled: culled
+    }
+}
+
+// `GPUVertexBufferLayout` JSON for the mesh pipeline (matches `VERTEX_STRIDE` & `VertexInput`).
+pub fn vertex_layout_json() -> String {
+    String::from("{\"arrayStride\":72,\"stepMode\":\"vertex\",\"attributes\":[")
+        + "{\"shaderLocation\":0,\"offset\":0,\"format\":\"float32x3\"},"
+        + "{\"shaderLocation\":1,\"offset\":12,\"format\":\"float32x3\"},"
+        + "{\"shaderLocation\":2,\"offset\":24,\"format\":\"float32x2\"},"
+        + "{\"shaderLocation\":3,\"offset\":32,\"format\":\"float32x4\"},"
+        + "{\"shaderLocation\":4,\"offset\":48,\"format\":\"uint16x4\"},"
+        + "{\"shaderLocation\":5,\"offset\":56,\"format\":\"float32x4\"}]}"
+}
+
+// =========================================================================
+// WGSL emission
+// =========================================================================
+
+fn ln(out: &mut String, s: &str) {
+    out.push_str(s);
+    out.push_str("\n")
+}
+
+fn emit_structs(o: &mut String) {
+    ln(o, "struct CameraUniforms {");
+    ln(o, "    view_proj: mat4x4<f32>,");
+    ln(o, "    view: mat4x4<f32>,");
+    ln(o, "    eye: vec4<f32>,");
+    ln(o, "    sun_dir: vec4<f32>,");
+    ln(o, "    sun_color: vec4<f32>,");
+    ln(o, "    ambient: vec4<f32>,");
+    ln(o, "    ground: vec4<f32>,");
+    ln(o, "    counts: vec4<u32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct SkyUniforms {");
+    ln(o, "    inv_view_proj: mat4x4<f32>,");
+    ln(o, "    zenith: vec4<f32>,");
+    ln(o, "    horizon: vec4<f32>,");
+    ln(o, "    ground: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct MaterialUniforms {");
+    ln(o, "    base_color: vec4<f32>,");
+    ln(o, "    shade_color: vec4<f32>,");
+    ln(o, "    rim_color: vec4<f32>,");
+    ln(o, "    params: vec4<f32>,");
+    ln(o, "    flags: vec4<u32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct DrawUniforms {");
+    ln(o, "    model: mat4x4<f32>,");
+    ln(o, "    normal_mat: mat4x4<f32>,");
+    ln(o, "    skin: vec4<u32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct BoneMatrices {");
+    ln(o, "    mats: array<mat4x4<f32>>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct PointLightGpu {");
+    ln(o, "    position_range: vec4<f32>,");
+    ln(o, "    color_intensity: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct PointLights {");
+    ln(o, "    lights: array<PointLightGpu>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "@group(0) @binding(0) var<uniform> camera: CameraUniforms;");
+    ln(o, "@group(0) @binding(1) var<storage, read> point_lights: PointLights;");
+    ln(o, "@group(0) @binding(2) var<uniform> sky: SkyUniforms;");
+    ln(o, "@group(1) @binding(0) var<uniform> material: MaterialUniforms;");
+    ln(o, "@group(1) @binding(1) var base_texture: texture_2d<f32>;");
+    ln(o, "@group(1) @binding(2) var base_sampler: sampler;");
+    ln(o, "@group(2) @binding(0) var<uniform> draw_data: DrawUniforms;");
+    ln(o, "@group(2) @binding(1) var<storage, read> bones: BoneMatrices;");
+    ln(o, "")
+}
+
+fn emit_mesh_vertex(o: &mut String) {
+    ln(o, "struct VertexInput {");
+    ln(o, "    @location(0) position: vec3<f32>,");
+    ln(o, "    @location(1) normal: vec3<f32>,");
+    ln(o, "    @location(2) uv: vec2<f32>,");
+    ln(o, "    @location(3) color: vec4<f32>,");
+    ln(o, "    @location(4) joints: vec4<u32>,");
+    ln(o, "    @location(5) weights: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct VertexOutput {");
+    ln(o, "    @builtin(position) clip_position: vec4<f32>,");
+    ln(o, "    @location(0) world_pos: vec3<f32>,");
+    ln(o, "    @location(1) world_normal: vec3<f32>,");
+    ln(o, "    @location(2) uv: vec2<f32>,");
+    ln(o, "    @location(3) color: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "fn identity_mat4() -> mat4x4<f32> {");
+    ln(o, "    return mat4x4<f32>(");
+    ln(o, "        vec4<f32>(1.0, 0.0, 0.0, 0.0),");
+    ln(o, "        vec4<f32>(0.0, 1.0, 0.0, 0.0),");
+    ln(o, "        vec4<f32>(0.0, 0.0, 1.0, 0.0),");
+    ln(o, "        vec4<f32>(0.0, 0.0, 0.0, 1.0)");
+    ln(o, "    );");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn bone_matrix(joint: u32) -> mat4x4<f32> {");
+    ln(o, "    let j = min(joint, draw_data.skin.y - 1u);");
+    ln(o, "    return bones.mats[draw_data.skin.x + j];");
+    ln(o, "}");
+    ln(o, "");
+    ln(
+        o,
+        "// 4-bone linear-blend skinning (joints outside the palette are ignored, weights renormalized)."
+    );
+    ln(o, "fn skin_matrix(joints: vec4<u32>, weights: vec4<f32>) -> mat4x4<f32> {");
+    ln(o, "    let count = draw_data.skin.y;");
+    ln(o, "    if (count == 0u) {");
+    ln(o, "        return identity_mat4();");
+    ln(o, "    }");
+    ln(o, "    let valid = vec4<f32>(");
+    ln(o, "        select(0.0, 1.0, joints.x < count),");
+    ln(o, "        select(0.0, 1.0, joints.y < count),");
+    ln(o, "        select(0.0, 1.0, joints.z < count),");
+    ln(o, "        select(0.0, 1.0, joints.w < count)");
+    ln(o, "    );");
+    ln(o, "    let w = max(weights, vec4<f32>(0.0)) * valid;");
+    ln(o, "    let total = w.x + w.y + w.z + w.w;");
+    ln(o, "    if (total < 0.000001) {");
+    ln(o, "        return identity_mat4();");
+    ln(o, "    }");
+    ln(o, "    let nw = w / total;");
+    ln(o, "    return bone_matrix(joints.x) * nw.x + bone_matrix(joints.y) * nw.y");
+    ln(o, "        + bone_matrix(joints.z) * nw.z + bone_matrix(joints.w) * nw.w;");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "@vertex");
+    ln(o, "fn vs_main(input: VertexInput) -> VertexOutput {");
+    ln(o, "    let skin = skin_matrix(input.joints, input.weights);");
+    ln(o, "    let local_pos = skin * vec4<f32>(input.position, 1.0);");
+    ln(o, "    let local_nrm = (skin * vec4<f32>(input.normal, 0.0)).xyz;");
+    ln(o, "    let world = draw_data.model * vec4<f32>(local_pos.xyz, 1.0);");
+    ln(o, "    var result: VertexOutput;");
+    ln(o, "    result.clip_position = camera.view_proj * world;");
+    ln(o, "    result.world_pos = world.xyz;");
+    ln(
+        o,
+        "    result.world_normal = normalize((draw_data.normal_mat * vec4<f32>(local_nrm, 0.0)).xyz);"
+    );
+    ln(o, "    result.uv = input.uv;");
+    ln(o, "    result.color = input.color;");
+    ln(o, "    return result;");
+    ln(o, "}");
+    ln(o, "")
+}
+
+fn emit_mesh_fragment(o: &mut String) {
+    ln(o, "fn toon_step(x: f32) -> f32 {");
+    ln(o, "    let f = material.params.z;");
+    ln(o, "    return smoothstep(-f, f, x);");
+    ln(o, "}");
+    ln(o, "");
+    ln(
+        o,
+        "// MToon cel (lit/shade step + shading shift) or PBR-lite (Lambert + Blinn-Phong + hemisphere),"
+    );
+    ln(
+        o,
+        "// plus point lights and Fresnel rim, identical to `shade_fragment` in raster.glorious."
+    );
+    ln(o, "@fragment");
+    ln(
+        o,
+        "fn fs_main(v: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {"
+    );
+    ln(o, "    let texel = textureSample(base_texture, base_sampler, v.uv);");
+    ln(o, "    let tex = select(vec4<f32>(1.0), texel, material.flags.x != 0u);");
+    ln(o, "    let surface = tex * v.color;");
+    ln(o, "    let base = material.base_color * surface;");
+    ln(o, "    if (material.flags.w != 0u) {");
+    ln(o, "        return vec4<f32>(base.rgb, 1.0);");
+    ln(o, "    }");
+    ln(o, "    let shade = material.shade_color * surface;");
+    ln(o, "    var n = normalize(v.world_normal);");
+    ln(o, "    if (!front) {");
+    ln(o, "        n = -n;");
+    ln(o, "    }");
+    ln(o, "    let l = normalize(camera.sun_dir.xyz);");
+    ln(o, "    let view_dir = normalize(camera.eye.xyz - v.world_pos);");
+    ln(o, "    let ndl = dot(n, l);");
+    ln(o, "    let sun_rgb = camera.sun_color.rgb * camera.sun_dir.w;");
+    ln(o, "    var color = vec3<f32>(0.0);");
+    ln(o, "    if (material.flags.z != 0u) {");
+    ln(o, "        let lit_t = toon_step(ndl + material.params.y);");
+    ln(
+        o,
+        "        color = mix(shade.rgb, base.rgb, lit_t) * sun_rgb + base.rgb * camera.ambient.rgb * camera.ambient.w;"
+    );
+    ln(o, "    } else {");
+    ln(o, "        let ndl_c = saturate(ndl);");
+    ln(o, "        let h = normalize(l + view_dir);");
+    ln(o, "        let spec = select(0.0, pow(saturate(dot(n, h)), 48.0) * 0.25, ndl > 0.0);");
+    ln(o, "        let hemi = mix(camera.ground.rgb, camera.ambient.rgb, n.y * 0.5 + 0.5);");
+    ln(
+        o,
+        "        color = base.rgb * sun_rgb * ndl_c + sun_rgb * spec + base.rgb * hemi * camera.ambient.w;"
+    );
+    ln(o, "    }");
+    ln(o, "    let light_count = camera.counts.x;");
+    ln(o, "    for (var i = 0u; i < light_count; i = i + 1u) {");
+    ln(o, "        let pl = point_lights.lights[i];");
+    ln(o, "        let d = pl.position_range.xyz - v.world_pos;");
+    ln(o, "        let dist = length(d);");
+    ln(o, "        let range = pl.position_range.w;");
+    ln(o, "        if (dist < range && dist > 0.00001) {");
+    ln(o, "            let falloff = 1.0 - dist / range;");
+    ln(o, "            let att = falloff * falloff * pl.color_intensity.w;");
+    ln(o, "            let pndl = dot(n, d / dist);");
+    ln(
+        o,
+        "            let term = select(saturate(pndl), toon_step(pndl), material.flags.z != 0u);"
+    );
+    ln(o, "            color = color + base.rgb * pl.color_intensity.rgb * (att * term);");
+    ln(o, "        }");
+    ln(o, "    }");
+    ln(o, "    if (material.params.x > 0.0) {");
+    ln(
+        o,
+        "        let rim = pow(1.0 - saturate(dot(n, view_dir)), material.params.x) * material.rim_color.a;"
+    );
+    ln(o, "        color = color + material.rim_color.rgb * rim;");
+    ln(o, "    }");
+    ln(o, "    return vec4<f32>(saturate(color), 1.0);");
+    ln(o, "}");
+    ln(o, "")
+}
+
+fn emit_sky_and_lines(o: &mut String) {
+    ln(o, "struct SkyOutput {");
+    ln(o, "    @builtin(position) clip_position: vec4<f32>,");
+    ln(o, "    @location(0) ndc: vec2<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "// Fullscreen triangle at the far plane (draw with depthCompare \"less-equal\").");
+    ln(o, "@vertex");
+    ln(o, "fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOutput {");
+    ln(o, "    let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;");
+    ln(o, "    let y = f32(vi & 2u) * 2.0 - 1.0;");
+    ln(o, "    var result: SkyOutput;");
+    ln(o, "    result.clip_position = vec4<f32>(x, y, 1.0, 1.0);");
+    ln(o, "    result.ndc = vec2<f32>(x, y);");
+    ln(o, "    return result;");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "@fragment");
+    ln(o, "fn fs_sky(s: SkyOutput) -> @location(0) vec4<f32> {");
+    ln(o, "    let near_h = sky.inv_view_proj * vec4<f32>(0.0, s.ndc.y, 0.0, 1.0);");
+    ln(o, "    let far_h = sky.inv_view_proj * vec4<f32>(0.0, s.ndc.y, 1.0, 1.0);");
+    ln(o, "    let dir = normalize(far_h.xyz / far_h.w - near_h.xyz / near_h.w);");
+    ln(o, "    let e = clamp(dir.y, -1.0, 1.0);");
+    ln(o, "    var c = vec3<f32>(0.0);");
+    ln(o, "    if (e >= 0.0) {");
+    ln(o, "        let t = 1.0 - (1.0 - e) * (1.0 - e);");
+    ln(o, "        c = mix(sky.horizon.rgb, sky.zenith.rgb, t);");
+    ln(o, "    } else {");
+    ln(o, "        c = mix(sky.horizon.rgb, sky.ground.rgb, clamp(-e * 4.0, 0.0, 1.0));");
+    ln(o, "    }");
+    ln(o, "    return vec4<f32>(c, 1.0);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "struct LineInput {");
+    ln(o, "    @location(0) position: vec3<f32>,");
+    ln(o, "    @location(1) color: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct LineOutput {");
+    ln(o, "    @builtin(position) clip_position: vec4<f32>,");
+    ln(o, "    @location(0) color: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "@vertex");
+    ln(o, "fn vs_line(input: LineInput) -> LineOutput {");
+    ln(o, "    var result: LineOutput;");
+    ln(o, "    result.clip_position = camera.view_proj * vec4<f32>(input.position, 1.0);");
+    ln(o, "    result.color = input.color;");
+    ln(o, "    return result;");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "@fragment");
+    ln(o, "fn fs_line(l: LineOutput) -> @location(0) vec4<f32> {");
+    ln(o, "    return l.color;");
+    ln(o, "}")
+}
+
+// Complete WGSL module: mesh (`vs_main`/`fs_main`), sky (`vs_sky`/`fs_sky`), and debug lines
+// (`vs_line`/`fs_line`).
+pub fn scene_wgsl() -> String {
+    let mut o = String::new();
+    ln(
+        &mut o,
+        "// nexus_render WebGPU backend: skinned MToon + PBR-lite shading (mirrors raster.glorious)."
+    );
+    ln(&mut o, "");
+    emit_structs(&mut o);
+    emit_mesh_vertex(&mut o);
+    emit_mesh_fragment(&mut o);
+    emit_sky_and_lines(&mut o);
+    o
+}
+
+// =========================================================================
+// GPU skinning via `std::browser::BrowserWebGpu` compute dispatch
+// =========================================================================
+
+// Compute shader (`skin_main`, workgroup 64): `buf_0` = header [vertex_count, bone_count, 0, 0], bone
+// matrices (16 words each), then 12 words per vertex; `buf_1` = 6 floats (position, normal) per vertex.
+pub fn skinning_compute_wgsl() -> String {
+    let mut o = String::new();
+    ln(&mut o, "// nexus_render GPU linear-blend skinning compute kernel.");
+    ln(&mut o, "@group(0) @binding(0) var<storage, read_write> buf_0: array<u32>;");
+    ln(&mut o, "@group(0) @binding(1) var<storage, read_write> buf_1: array<u32>;");
+    ln(&mut o, "");
+    ln(&mut o, "fn in_f32(i: u32) -> f32 {");
+    ln(&mut o, "    return bitcast<f32>(buf_0[i]);");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "fn load_bone(b: u32) -> mat4x4<f32> {");
+    ln(&mut o, "    let o = 4u + b * 16u;");
+    ln(&mut o, "    return mat4x4<f32>(");
+    ln(&mut o, "        vec4<f32>(in_f32(o), in_f32(o + 1u), in_f32(o + 2u), in_f32(o + 3u)),");
+    ln(
+        &mut o,
+        "        vec4<f32>(in_f32(o + 4u), in_f32(o + 5u), in_f32(o + 6u), in_f32(o + 7u)),"
+    );
+    ln(
+        &mut o,
+        "        vec4<f32>(in_f32(o + 8u), in_f32(o + 9u), in_f32(o + 10u), in_f32(o + 11u)),"
+    );
+    ln(
+        &mut o,
+        "        vec4<f32>(in_f32(o + 12u), in_f32(o + 13u), in_f32(o + 14u), in_f32(o + 15u))"
+    );
+    ln(&mut o, "    );");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "@compute @workgroup_size(64, 1, 1)");
+    ln(&mut o, "fn skin_main(@builtin(global_invocation_id) gid: vec3<u32>) {");
+    ln(&mut o, "    let vertex_count = buf_0[0];");
+    ln(&mut o, "    let bone_count = buf_0[1];");
+    ln(&mut o, "    let v = gid.x;");
+    ln(&mut o, "    if (v >= vertex_count) {");
+    ln(&mut o, "        return;");
+    ln(&mut o, "    }");
+    ln(&mut o, "    let base = 4u + bone_count * 16u + v * 12u;");
+    ln(&mut o, "    let pos = vec3<f32>(in_f32(base), in_f32(base + 1u), in_f32(base + 2u));");
+    ln(&mut o, "    let nrm = vec3<f32>(in_f32(base + 3u), in_f32(base + 4u), in_f32(base + 5u));");
+    ln(&mut o, "    let j01 = buf_0[base + 6u];");
+    ln(&mut o, "    let j23 = buf_0[base + 7u];");
+    ln(&mut o, "    var joints = vec4<u32>(j01 & 65535u, j01 >> 16u, j23 & 65535u, j23 >> 16u);");
+    ln(
+        &mut o,
+        "    var weights = vec4<f32>(in_f32(base + 8u), in_f32(base + 9u), in_f32(base + 10u), in_f32(base + 11u));"
+    );
+    ln(
+        &mut o,
+        "    var m = mat4x4<f32>(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));"
+    );
+    ln(&mut o, "    var total = 0.0;");
+    ln(&mut o, "    for (var k = 0u; k < 4u; k = k + 1u) {");
+    ln(&mut o, "        let w = weights[k];");
+    ln(&mut o, "        let j = joints[k];");
+    ln(&mut o, "        if (w > 0.0 && j < bone_count) {");
+    ln(&mut o, "            m = m + load_bone(j) * w;");
+    ln(&mut o, "            total = total + w;");
+    ln(&mut o, "        }");
+    ln(&mut o, "    }");
+    ln(&mut o, "    var p = pos;");
+    ln(&mut o, "    var n = nrm;");
+    ln(&mut o, "    if (total > 0.000001) {");
+    ln(&mut o, "        let sm = m * (1.0 / total);");
+    ln(&mut o, "        p = (sm * vec4<f32>(pos, 1.0)).xyz;");
+    ln(&mut o, "        n = normalize((sm * vec4<f32>(nrm, 0.0)).xyz);");
+    ln(&mut o, "    }");
+    ln(&mut o, "    let out_base = v * 6u;");
+    ln(&mut o, "    buf_1[out_base] = bitcast<u32>(p.x);");
+    ln(&mut o, "    buf_1[out_base + 1u] = bitcast<u32>(p.y);");
+    ln(&mut o, "    buf_1[out_base + 2u] = bitcast<u32>(p.z);");
+    ln(&mut o, "    buf_1[out_base + 3u] = bitcast<u32>(n.x);");
+    ln(&mut o, "    buf_1[out_base + 4u] = bitcast<u32>(n.y);");
+    ln(&mut o, "    buf_1[out_base + 5u] = bitcast<u32>(n.z);");
+    ln(&mut o, "}");
+    o
+}
+
+// Pack the skinning compute input buffer (`buf_0`) for `mesh` with bones `palette[start..start + count]`.
+pub fn pack_skinning_input(
+    mesh: &MeshData,
+    palette: &Vec<Mat4>,
+    start: usize,
+    count: usize
+) -> Vec<u8> {
+    let vc = Vec::len(&mesh.vertices);
+    let avail = if(start >= Vec::len(palette)) { 0usize } else { Vec::len(palette) - start };
+    let bc = if(count < avail) { count } else { avail };
+    let mut out: Vec<u8> = Vec::with_capacity((SKIN_HEADER_WORDS + bc * 16usize
+        + vc * SKIN_INPUT_WORDS) * 4usize);
+    put_uvec4(&mut out, vc as u32, bc as u32, 0u32, 0u32);
+    for(0..bc) { b => put_mat4(&mut out, palette[start + b]) };
+    for(0..vc) {
+        i =>
+            let v = mesh.vertices[i];
+            put_f32(&mut out, v.pos.x);
+            put_f32(&mut out, v.pos.y);
+            put_f32(&mut out, v.pos.z);
+            put_f32(&mut out, v.normal.x);
+            put_f32(&mut out, v.normal.y);
+            put_f32(&mut out, v.normal.z);
+            for(0usize..4usize) { k => put_u16(&mut out, v.joints[k]) };
+            put_vec4(&mut out, v.weights)
+    };
+    out
+}
+
+// Workgroups needed to skin `vertex_count` vertices with `skin_main`.
+pub fn skinning_workgroups(vertex_count: usize) -> u32 {
+    let wg = SKIN_WORKGROUP_SIZE as usize;
+    ((vertex_count + wg - 1usize) / wg) as u32
+}
+
+// Skin `mesh` on the browser GPU via `std::browser::BrowserWebGpu` (`skin_main` compute dispatch).
+// Returns 6 floats (skinned position, normal) per vertex, bit-identical in layout to
+// `emulate_skinning_compute`.
+pub fn gpu_skin_mesh(
+    mesh: &MeshData,
+    palette: &Vec<Mat4>,
+    start: usize,
+    count: usize
+) -> Result<Vec<f32>, BrowserError> / {BrowserWebGpu} {
+    let input = pack_skinning_input(mesh, palette, start, count);
+    let vc = Vec::len(&mesh.vertices);
+    let src = skinning_compute_wgsl();
+    match(webgpu_dispatch_raw(
+        src,
+        String::from("skin_main"),
+        skinning_workgroups(vc),
+        input,
+        vc * SKIN_OUTPUT_FLOATS * 4usize
+    )) {
+        Err(e) => Err(e),
+        Ok(bytes) =>
+            let n = Vec::len(&bytes) / 4usize;
+            let mut out: Vec<f32> = Vec::with_capacity(n);
+            for(0..n) { i => Vec::push(&mut out, read_f32_le(&bytes, i * 4usize)) };
+            Ok(out)
+    }
+}
+
+fn word_f32(bytes: &Vec<u8>, word: usize) -> f32 { read_f32_le(bytes, word * 4usize) }
+
+// Reference CPU execution of `skin_main` over a packed `buf_0` (bit-exact buffer contract check).
+pub fn emulate_skinning_compute(input: &Vec<u8>) -> Vec<f32> {
+    let vc = read_u32_le(input, 0usize) as usize;
+    let bc = read_u32_le(input, 4usize) as usize;
+    let mut out: Vec<f32> = Vec::with_capacity(vc * SKIN_OUTPUT_FLOATS);
+    for(0..vc) {
+        v =>
+            let base = SKIN_HEADER_WORDS + bc * 16usize + v * SKIN_INPUT_WORDS;
+            let pos = Vec3::new(
+                word_f32(input, base),
+                word_f32(input, base + 1usize),
+                word_f32(input, base + 2usize)
+            );
+            let nrm = Vec3::new(
+                word_f32(input, base + 3usize),
+                word_f32(input, base + 4usize),
+                word_f32(input, base + 5usize)
+            );
+            let j01 = read_u32_le(input, (base + 6usize) * 4usize);
+            let j23 = read_u32_le(input, (base + 7usize) * 4usize);
+            let joints: [u32; 4] = [j01 & 65535u32, j01 >> 16u32, j23 & 65535u32, j23 >> 16u32];
+            let weights: [f32; 4] = [
+                word_f32(input, base + 8usize),
+                word_f32(input, base + 9usize),
+                word_f32(input, base + 10usize),
+                word_f32(input, base + 11usize)
+            ];
+            let mut m = Mat4::ZERO;
+            let mut total = 0.0f32;
+            for(0usize..4usize) {
+                k =>
+                    let w = weights[k];
+                    let j = joints[k] as usize;
+                    if(w > 0.0f32 and { j < bc }) {
+                        let o = SKIN_HEADER_WORDS + j * 16usize;
+                        let bm = Mat4::from_cols(
+                            Vec4::new(
+                                word_f32(input, o),
+                                word_f32(input, o + 1usize),
+                                word_f32(input, o + 2usize),
+                                word_f32(input, o + 3usize)
+                            ),
+                            Vec4::new(
+                                word_f32(input, o + 4usize),
+                                word_f32(input, o + 5usize),
+                                word_f32(input, o + 6usize),
+                                word_f32(input, o + 7usize)
+                            ),
+                            Vec4::new(
+                                word_f32(input, o + 8usize),
+                                word_f32(input, o + 9usize),
+                                word_f32(input, o + 10usize),
+                                word_f32(input, o + 11usize)
+                            ),
+                            Vec4::new(
+                                word_f32(input, o + 12usize),
+                                word_f32(input, o + 13usize),
+                                word_f32(input, o + 14usize),
+                                word_f32(input, o + 15usize)
+                            )
+                        );
+                        m = Mat4 {
+                            c0: m.c0 + bm.c0.scale(w),
+                            c1: m.c1 + bm.c1.scale(w),
+                            c2: m.c2 + bm.c2.scale(w),
+                            c3: m.c3 + bm.c3.scale(w)
+                        };
+                        total = total + w
+                    };
+            };
+            let mut p = pos;
+            let mut n = nrm;
+            if(total > 0.000001f32) {
+                let inv = 1.0f32 / total;
+                let sm = Mat4 {
+                    c0: m.c0.scale(inv),
+                    c1: m.c1.scale(inv),
+                    c2: m.c2.scale(inv),
+                    c3: m.c3.scale(inv)
+                };
+                p = sm.mul_vec4(pos.extend(1.0f32)).xyz();
+                n = sm.transform_dir(nrm).normalize()
+            };
+            Vec::push(&mut out, p.x);
+            Vec::push(&mut out, p.y);
+            Vec::push(&mut out, p.z);
+            Vec::push(&mut out, n.x);
+            Vec::push(&mut out, n.y);
+            Vec::push(&mut out, n.z)
+    };
+    out
+}

@@ -1,0 +1,748 @@
+// Pure-Glorious depth-buffered 3D software rasterizer (`SoftwareRenderer`) for the
+// Native (LLVM) and WebAssembly targets: sky gradient, frustum culling, CPU 4-bone
+// linear-blend skinning, near-plane clipping, back-face culling, perspective-correct
+// attribute interpolation, MToon cel + PBR-lite shading, and depth-tested debug lines.
+
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, AABB, clamp_f32, max_f32, min_f32, smoothstep};
+use super::scene::{RenderVertex, WrapMode, FilterMode, Texture2D, Material, MeshData, DrawCmd,
+    DebugLine, SkyConfig, CameraUniforms, SceneDrawList};
+
+// Half-width of the MToon lit/shade transition band (in `N·L` units).
+pub const TOON_FEATHER: f32 = 0.06f32;
+// Depth bias applied to debug lines so lines lying on surfaces stay visible.
+pub const LINE_DEPTH_BIAS: f32 = 0.0002f32;
+// `draw_ids` value for pixels not covered by any triangle.
+pub const SKY_ID: u32 = 0u32;
+
+// =========================================================================
+// Color helpers
+// =========================================================================
+
+#[inline(always)]
+pub fn color_mul(a: Color, b: Color) -> Color {
+    Color { r: a.r * b.r, g: a.g * b.g, b: a.b * b.b, a: a.a * b.a }
+}
+
+#[inline(always)]
+pub fn color_add(a: Color, b: Color) -> Color {
+    Color { r: a.r + b.r, g: a.g + b.g, b: a.b + b.b, a: a.a }
+}
+
+#[inline(always)]
+pub fn color_scale(a: Color, s: f32) -> Color {
+    Color { r: a.r * s, g: a.g * s, b: a.b * s, a: a.a }
+}
+
+#[inline(always)]
+fn saturate(x: f32) -> f32 { clamp_f32(x, 0.0f32, 1.0f32) }
+
+#[inline(always)]
+fn pow_f32(x: f32, p: f32) -> f32 { if(x <= 0.0f32) { 0.0f32 } else { f32::powf(x, p) } }
+
+// =========================================================================
+// RenderTarget (ARGB8888 color + f32 [0, 1] depth)
+// =========================================================================
+
+pub struct RenderTarget {
+    pub width: u32,
+    pub height: u32,
+    pub color: Vec<u32>,
+    pub depth: Vec<f32>
+}
+
+impl RenderTarget {
+    pub fn new(width: u32, height: u32) -> RenderTarget {
+        let n = (width as usize) * (height as usize);
+        let mut color: Vec<u32> = Vec::with_capacity(n);
+        let mut depth: Vec<f32> = Vec::with_capacity(n);
+        for(0..n) {
+            _ =>
+                Vec::push(&mut color, 4278190080u32);
+                Vec::push(&mut depth, 1.0f32)
+        };
+        RenderTarget { width: width, height: height, color: color, depth: depth }
+    }
+
+    #[inline(always)]
+    pub fn index(self: &Self, x: u32, y: u32) -> usize {
+        (y as usize) * (self.width as usize) + (x as usize)
+    }
+
+    pub fn pixel(self: &Self, x: u32, y: u32) -> u32 {
+        if(x >= self.width or { y >= self.height }) { 0u32 } else { self.color[self.index(x, y)] }
+    }
+
+    pub fn pixel_color(self: &Self, x: u32, y: u32) -> Color {
+        Color::from_argb8888(self.pixel(x, y))
+    }
+
+    pub fn depth_at(self: &Self, x: u32, y: u32) -> f32 {
+        if(x >= self.width or { y >= self.height }) { 1.0f32 } else { self.depth[self.index(x, y)] }
+    }
+
+    // Reset depth to the far plane (`1.0` for `[0, 1]` ZO depth).
+    pub fn clear_depth(self: &mut Self) {
+        let n = Vec::len(&self.depth);
+        for(0..n) { i => self.depth[i] = 1.0f32 }
+    }
+
+    pub fn clear_color(self: &mut Self, argb: u32) {
+        let n = Vec::len(&self.color);
+        for(0..n) { i => self.color[i] = argb }
+    }
+
+    // Fill every row with the sky gradient seen through `camera` and clear depth.
+    pub fn clear_sky(self: &mut Self, sky: SkyConfig, camera: CameraUniforms) {
+        let inv_vp = camera.view_proj.inverse();
+        let h = self.height;
+        let w = self.width;
+        for(0u32..h) {
+            y =>
+                let v = ((y as f32) + 0.5f32) / (h as f32);
+                let col = match(inv_vp) {
+                    Some(inv) =>
+                        let ndc_y = 1.0f32 - 2.0f32 * v;
+                        let near_p = inv.transform_point(Vec3::new(0.0f32, ndc_y, 0.0f32));
+                        let far_p = inv.transform_point(Vec3::new(0.0f32, ndc_y, 1.0f32));
+                        let dir = (far_p - near_p).normalize_or(Vec3::FORWARD);
+                        sky.sample_direction(dir),
+                    None => sky.sample_gradient(v)
+                };
+                let argb = col.to_argb8888();
+                let row = (y as usize) * (w as usize);
+                for(0u32..w) { x => self.color[row + (x as usize)] = argb }
+        };
+        self.clear_depth()
+    }
+
+    // Tightly packed RGBA8 bytes (row-major, top row first) for Web Canvas `ImageData`.
+    pub fn to_rgba_bytes(self: &Self) -> Vec<u8> {
+        let n = Vec::len(&self.color);
+        let mut out: Vec<u8> = Vec::with_capacity(n * 4usize);
+        for(0..n) {
+            i =>
+                let px = self.color[i];
+                Vec::push(&mut out, ((px >> 16u32) & 255u32) as u8);
+                Vec::push(&mut out, ((px >> 8u32) & 255u32) as u8);
+                Vec::push(&mut out, (px & 255u32) as u8);
+                Vec::push(&mut out, ((px >> 24u32) & 255u32) as u8)
+        };
+        out
+    }
+
+    // Binary PPM (`P6`) image bytes for visual inspection & golden testing.
+    pub fn to_ppm_bytes(self: &Self) -> Vec<u8> {
+        let header = String::from("P6\n") + self.width.to_string().as_str() + " "
+            + self.height.to_string().as_str() + "\n255\n";
+        let hb = header.as_bytes();
+        let n = Vec::len(&self.color);
+        let mut out: Vec<u8> = Vec::with_capacity(hb.len() + n * 3usize);
+        for(0..hb.len()) { i => Vec::push(&mut out, hb[i]) };
+        for(0..n) {
+            i =>
+                let px = self.color[i];
+                Vec::push(&mut out, ((px >> 16u32) & 255u32) as u8);
+                Vec::push(&mut out, ((px >> 8u32) & 255u32) as u8);
+                Vec::push(&mut out, (px & 255u32) as u8)
+        };
+        out
+    }
+}
+
+// =========================================================================
+// Projection helpers
+// =========================================================================
+
+// Project a world point to `(screen_x, screen_y, depth)` (pixel units, y down) or `None`
+// when the point lies behind the near plane.
+pub fn project_to_screen(camera: CameraUniforms, width: u32, height: u32, p: Vec3) -> Option<(
+    f32,
+    f32,
+    f32
+)> {
+    let c = camera.view_proj.mul_vec4(p.extend(1.0f32));
+    if(c.z < 0.0f32 or { c.w <= 0.000001f32 }) { return(None, @project_to_screen) };
+    let inv_w = 1.0f32 / c.w;
+    let sx = (c.x * inv_w * 0.5f32 + 0.5f32) * (width as f32);
+    let sy = (0.5f32 - c.y * inv_w * 0.5f32) * (height as f32);
+    Some((sx, sy, c.z * inv_w))
+}
+
+// =========================================================================
+// CPU 4-bone linear-blend skinning
+// =========================================================================
+
+#[inline(always)]
+fn mat_add_scaled(acc: Mat4, m: Mat4, w: f32) -> Mat4 {
+    Mat4 {
+        c0: acc.c0 + m.c0.scale(w),
+        c1: acc.c1 + m.c1.scale(w),
+        c2: acc.c2 + m.c2.scale(w),
+        c3: acc.c3 + m.c3.scale(w)
+    }
+}
+
+#[inline(always)]
+fn weight_at(w: Vec4, k: usize) -> f32 {
+    if(k == 0usize) { w.x } else if(k == 1usize) { w.y } else if(k == 2usize) { w.z } else { w.w }
+}
+
+// Blend the (up to) 4 joint matrices of `v` from `palette[start..start + count]`.
+pub fn skin_matrix(v: RenderVertex, palette: &Vec<Mat4>, start: usize, count: usize) -> Mat4 {
+    let mut acc = Mat4::ZERO;
+    let mut total = 0.0f32;
+    for(0usize..4usize) {
+        k =>
+            let w = weight_at(v.weights, k);
+            let j = v.joints[k] as usize;
+            if(w > 0.0f32 and { j < count } and { start + j < Vec::len(palette) }) {
+                acc = mat_add_scaled(acc, palette[start + j], w);
+                total = total + w
+            };
+    };
+    if(total < 0.000001f32) { Mat4::IDENTITY }
+    else if(total > 0.9999f32 and { total < 1.0001f32 }) { acc } else {
+        let inv = 1.0f32 / total;
+        Mat4 {
+            c0: acc.c0.scale(inv),
+            c1: acc.c1.scale(inv),
+            c2: acc.c2.scale(inv),
+            c3: acc.c3.scale(inv)
+        }
+    }
+}
+
+// Skinned `(position, normal)` of `v` in mesh space.
+pub fn skin_vertex(v: RenderVertex, palette: &Vec<Mat4>, start: usize, count: usize) -> (
+    Vec3,
+    Vec3
+) {
+    let m = skin_matrix(v, palette, start, count);
+    let p = m.mul_vec4(v.pos.extend(1.0f32)).xyz();
+    let n = m.transform_dir(v.normal).normalize_or(v.normal);
+    (p, n)
+}
+
+// =========================================================================
+// MToon cel + PBR-lite fragment shading
+// =========================================================================
+
+// Sample `scene.textures[id]` (white when the id is missing).
+pub fn sample_texture(
+    scene: &SceneDrawList,
+    id: usize,
+    uv: Vec2,
+    filter: FilterMode,
+    wrap: WrapMode
+) -> Color {
+    if(id >= Vec::len(&scene.textures)) { Color::WHITE } else {
+        Texture2D::sample(&scene.textures[id], uv, filter, wrap)
+    }
+}
+
+// Shade one fragment at `world` with unit `normal` (already flipped toward the viewer for
+// back faces of double-sided materials). Returns an opaque linear color.
+pub fn shade_fragment(
+    scene: &SceneDrawList,
+    mat: Material,
+    world: Vec3,
+    normal: Vec3,
+    uv: Vec2,
+    vcolor: Color,
+    filter: FilterMode,
+    wrap: WrapMode
+) -> Color {
+    let texel = match(mat.texture_id) {
+        Some(id) => sample_texture(scene, id, uv, filter, wrap),
+        None => Color::WHITE
+    };
+    let surface = color_mul(texel, vcolor);
+    let base = color_mul(mat.base_color, surface);
+    if(mat.unlit) { return(Color::rgba(base.r, base.g, base.b, 1.0f32), @shade_fragment) };
+    let shade = color_mul(mat.shade_color, surface);
+    let n = normal.normalize_or(Vec3::UP);
+    let l = scene.sun.to_light_dir();
+    let v = (scene.camera.eye - world).normalize_or(Vec3::Z);
+    let ndl = n.dot(l);
+    let sun_rgb = color_scale(scene.sun.color, scene.sun.intensity);
+    let sky = scene.sky;
+
+    let mut out = if(mat.toon) {
+        // MToon: hard-feathered lit/shade step shifted by `shading_shift`.
+        let lit_t = smoothstep(0.0f32 - TOON_FEATHER, TOON_FEATHER, ndl + mat.shading_shift);
+        let toon = color_mul(shade.lerp(base, lit_t), sun_rgb);
+        let gi = color_scale(color_mul(base, sky.ambient_color), sky.ambient_intensity);
+        color_add(toon, gi)
+    } else {
+        // PBR-lite: Lambert diffuse + Blinn-Phong specular + hemisphere ambient.
+        let ndl_c = saturate(ndl);
+        let diffuse = color_scale(color_mul(base, sun_rgb), ndl_c);
+        let h = (l + v).normalize_or(n);
+        let spec_amt = if(ndl > 0.0f32) { pow_f32(saturate(n.dot(h)), 48.0f32) * 0.25f32 }
+        else { 0.0f32 };
+        let spec = color_scale(sun_rgb, spec_amt);
+        let hemi = sky.ground_color.lerp(sky.ambient_color, n.y * 0.5f32 + 0.5f32);
+        let amb = color_scale(color_mul(base, hemi), sky.ambient_intensity);
+        color_add(color_add(diffuse, spec), amb)
+    };
+
+    // Point lights (smooth quadratic range falloff).
+    let pc = Vec::len(&scene.point_lights);
+    for(0..pc) {
+        i =>
+            let pl = scene.point_lights[i];
+            let d = pl.position - world;
+            let dist = d.length();
+            if(dist < pl.range and { dist > 0.00001f32 }) {
+                let falloff = 1.0f32 - dist / pl.range;
+                let att = falloff * falloff * pl.intensity;
+                let pndl = n.dot(d.scale(1.0f32 / dist));
+                let term = if(mat.toon) { smoothstep(0.0f32 - TOON_FEATHER, TOON_FEATHER, pndl) }
+                else { saturate(pndl) };
+                out = color_add(out, color_scale(color_mul(base, pl.color), att * term))
+            };
+    };
+
+    // Fresnel rim highlight.
+    if(mat.rim_power > 0.0f32) {
+        let rim = pow_f32(1.0f32 - saturate(n.dot(v)), mat.rim_power) * mat.rim_color.a;
+        out = color_add(out, color_scale(mat.rim_color, rim))
+    };
+    Color::rgba(saturate(out.r), saturate(out.g), saturate(out.b), 1.0f32)
+}
+
+// =========================================================================
+// Clip-space vertices, near-plane clipping, rasterization
+// =========================================================================
+
+pub struct ClipVert {
+    pub clip: Vec4,
+    pub world: Vec3,
+    pub normal: Vec3,
+    pub uv: Vec2,
+    pub color: Color
+}
+impl Use<[0, *]> for ClipVert {}
+
+#[inline(always)]
+fn lerp_clip(a: ClipVert, b: ClipVert, t: f32) -> ClipVert {
+    ClipVert {
+        clip: a.clip.lerp(b.clip, t),
+        world: a.world.lerp(b.world, t),
+        normal: a.normal.lerp(b.normal, t),
+        uv: a.uv.lerp(b.uv, t),
+        color: a.color.lerp(b.color, t)
+    }
+}
+
+// Clip triangle `(a, b, c)` against the ZO near plane `z_clip >= 0` (Sutherland-Hodgman).
+// Returns the clipped convex polygon (0, 3, or 4 vertices) preserving winding order.
+pub fn clip_near(a: ClipVert, b: ClipVert, c: ClipVert) -> (usize, [ClipVert; 4]) {
+    let mut poly: [ClipVert; 4] = [a, a, a, a];
+    let mut n = 0usize;
+    let tri: [ClipVert; 3] = [a, b, c];
+    for(0usize..3usize) {
+        i =>
+            let cur = tri[i];
+            let nxt = tri[(i + 1usize) % 3usize];
+            let dc = cur.clip.z;
+            let dn = nxt.clip.z;
+            if(dc >= 0.0f32) {
+                poly[n] = cur;
+                n = n + 1usize
+            };
+            if((dc >= 0.0f32) != (dn >= 0.0f32)) {
+                let t = dc / (dc - dn);
+                poly[n] = lerp_clip(cur, nxt, t);
+                n = n + 1usize
+            };
+    };
+    (n, poly)
+}
+
+// Screen-space vertex with perspective-divided attributes (`attr * inv_w`).
+struct ScreenVert {
+    x: f32,
+    y: f32,
+    z: f32,
+    inv_w: f32,
+    world_w: Vec3,
+    normal_w: Vec3,
+    uv_w: Vec2,
+    color_w: Vec4
+}
+impl Use<[0, *]> for ScreenVert {}
+
+#[inline(always)]
+fn to_screen(v: ClipVert, width: f32, height: f32) -> ScreenVert {
+    let w = max_f32(v.clip.w, 0.000001f32);
+    let inv_w = 1.0f32 / w;
+    ScreenVert {
+        x: (v.clip.x * inv_w * 0.5f32 + 0.5f32) * width,
+        y: (0.5f32 - v.clip.y * inv_w * 0.5f32) * height,
+        z: v.clip.z * inv_w,
+        inv_w: inv_w,
+        world_w: v.world.scale(inv_w),
+        normal_w: v.normal.scale(inv_w),
+        uv_w: v.uv.scale(inv_w),
+        color_w: v.color.to_vec4().scale(inv_w)
+    }
+}
+
+#[inline(always)]
+fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (bx - ax) * (py - ay) - (by - ay) * (px - ax)
+}
+
+// Per-frame statistics (reset at the start of every `render`).
+pub struct RenderStats {
+    pub draws_submitted: u32,
+    pub draws_culled: u32,
+    pub draws_rendered: u32,
+    pub skinned_vertices: u32,
+    pub triangles_submitted: u32,
+    pub triangles_backface_culled: u32,
+    pub triangles_near_clipped: u32,
+    pub triangles_rasterized: u32,
+    pub pixels_shaded: u32,
+    pub lines_drawn: u32,
+    pub line_pixels: u32
+}
+impl Use<[0, *]> for RenderStats {}
+
+impl RenderStats {
+    pub const ZERO: RenderStats = RenderStats {
+        draws_submitted: 0u32,
+        draws_culled: 0u32,
+        draws_rendered: 0u32,
+        skinned_vertices: 0u32,
+        triangles_submitted: 0u32,
+        triangles_backface_culled: 0u32,
+        triangles_near_clipped: 0u32,
+        triangles_rasterized: 0u32,
+        pixels_shaded: 0u32,
+        lines_drawn: 0u32,
+        line_pixels: 0u32
+    };
+}
+
+// =========================================================================
+// SoftwareRenderer
+// =========================================================================
+
+pub struct SoftwareRenderer {
+    pub target: RenderTarget,
+    // Per-pixel `draw index + 1` of the closest triangle (`SKY_ID` where uncovered).
+    pub draw_ids: Vec<u32>,
+    pub stats: RenderStats,
+    pub texture_filter: FilterMode,
+    pub texture_wrap: WrapMode,
+    pub backface_culling: Bool,
+    pub frustum_culling: Bool
+}
+
+impl SoftwareRenderer {
+    pub fn new(width: u32, height: u32) -> SoftwareRenderer {
+        let n = (width as usize) * (height as usize);
+        let mut ids: Vec<u32> = Vec::with_capacity(n);
+        for(0..n) { _ => Vec::push(&mut ids, SKY_ID) };
+        SoftwareRenderer {
+            target: RenderTarget::new(width, height),
+            draw_ids: ids,
+            stats: RenderStats::ZERO,
+            texture_filter: FilterMode::Bilinear,
+            texture_wrap: WrapMode::Repeat,
+            backface_culling: true,
+            frustum_culling: true
+        }
+    }
+
+    pub fn draw_id_at(self: &Self, x: u32, y: u32) -> u32 {
+        if(x >= self.target.width or { y >= self.target.height }) { SKY_ID } else {
+            self.draw_ids[self.target.index(x, y)]
+        }
+    }
+
+    // Render a full frame: sky + depth clear, all draws, then debug lines.
+    pub fn render(self: &mut Self, scene: &SceneDrawList) {
+        self.stats = RenderStats::ZERO;
+        self.target.clear_sky(scene.sky, scene.camera);
+        let n = Vec::len(&self.draw_ids);
+        for(0..n) { i => self.draw_ids[i] = SKY_ID };
+        let dc = Vec::len(&scene.draws);
+        for(0..dc) { d => self.render_draw(scene, d) };
+        let lc = Vec::len(&scene.debug_lines);
+        for(0..lc) { i => self.draw_line(scene.camera, scene.debug_lines[i]) }
+    }
+
+    // Transform, cull, clip, and rasterize draw command `d` of `scene`.
+    pub fn render_draw(self: &mut Self, scene: &SceneDrawList, d: usize) {
+        let cmd: DrawCmd = scene.draws[d];
+        self.stats.draws_submitted = self.stats.draws_submitted + 1u32;
+        if(cmd.mesh_id >= Vec::len(&scene.meshes)
+            or { cmd.material_id >= Vec::len(&scene.materials) }) {
+            return((), @render_draw)
+        };
+        let mesh: &MeshData = &scene.meshes[cmd.mesh_id];
+        let mat = scene.materials[cmd.material_id];
+        let vcount = Vec::len(&mesh.vertices);
+
+        // 1. CPU skinning into mesh-space positions & normals.
+        let mut positions: Vec<Vec3> = Vec::with_capacity(vcount);
+        let mut normals: Vec<Vec3> = Vec::with_capacity(vcount);
+        let mut local_bounds = mesh.bounds;
+        match(cmd.skin_offset) {
+            Some((start, count)) =>
+                for(0..vcount) {
+                    i =>
+                        let (p, nn) = skin_vertex(
+                            mesh.vertices[i],
+                            &scene.skin_matrices,
+                            start,
+                            count
+                        );
+                        Vec::push(&mut positions, p);
+                        Vec::push(&mut normals, nn)
+                };
+                self.stats.skinned_vertices = self.stats.skinned_vertices + (vcount as u32);
+                let mut b = AABB::EMPTY;
+                for(0..vcount) { i => b = b.expand_point(positions[i]) };
+                local_bounds = b,
+            None =>
+                for(0..vcount) {
+                    i =>
+                        Vec::push(&mut positions, mesh.vertices[i].pos);
+                        Vec::push(&mut normals, mesh.vertices[i].normal)
+                }
+        };
+
+        // 2. Frustum culling against world-space bounds.
+        let world_bounds = local_bounds.transformed(cmd.model);
+        if(self.frustum_culling and { not(scene.camera.frustum.intersects_aabb(world_bounds)) }) {
+            self.stats.draws_culled = self.stats.draws_culled + 1u32;
+            return((), @render_draw)
+        };
+        self.stats.draws_rendered = self.stats.draws_rendered + 1u32;
+
+        // 3. World & clip transforms (normals via inverse-transpose model matrix).
+        let normal_mat = match(cmd.model.inverse()) {
+            Some(inv) => inv.transpose(),
+            None => cmd.model
+        };
+        let vp = scene.camera.view_proj;
+        let mut verts: Vec<ClipVert> = Vec::with_capacity(vcount);
+        for(0..vcount) {
+            i =>
+                let src = mesh.vertices[i];
+                let world = cmd.model.mul_vec4(positions[i].extend(1.0f32)).xyz();
+                let nrm = normal_mat.transform_dir(normals[i]).normalize_or(Vec3::UP);
+                Vec::push(
+                    &mut verts,
+                    ClipVert {
+                        clip: vp.mul_vec4(world.extend(1.0f32)),
+                        world: world,
+                        normal: nrm,
+                        uv: src.uv,
+                        color: src.color
+                    }
+                )
+        };
+
+        // 4. Triangles: near clip -> back-face cull -> rasterize.
+        let tri_count = Vec::len(&mesh.indices) / 3usize;
+        let id = (d as u32) + 1u32;
+        for(0..tri_count) {
+            t =>
+                let i0 = mesh.indices[t * 3usize] as usize;
+                let i1 = mesh.indices[t * 3usize + 1usize] as usize;
+                let i2 = mesh.indices[t * 3usize + 2usize] as usize;
+                self.stats.triangles_submitted = self.stats.triangles_submitted + 1u32;
+                if(i0 < vcount and { i1 < vcount } and { i2 < vcount }) {
+                    let a = verts[i0];
+                    let b = verts[i1];
+                    let c = verts[i2];
+                    let all_in = a.clip.z >= 0.0f32 and { b.clip.z >= 0.0f32 }
+                        and { c.clip.z >= 0.0f32 };
+                    if(all_in) {
+                        self.raster_triangle(scene, mat, id, a, b, c)
+                    } else {
+                        let (pn, poly) = clip_near(a, b, c);
+                        if(pn >= 3usize) {
+                            self.stats.triangles_near_clipped = self.stats.triangles_near_clipped
+                                + 1u32;
+                            self.raster_triangle(scene, mat, id, poly[0], poly[1], poly[2]);
+                            if(pn == 4usize) {
+                                self.raster_triangle(scene, mat, id, poly[0], poly[2], poly[3])
+                            };
+                        };
+                    }
+                };
+        }
+    }
+
+    fn raster_triangle(
+        self: &mut Self,
+        scene: &SceneDrawList,
+        mat: Material,
+        id: u32,
+        a: ClipVert,
+        b: ClipVert,
+        c: ClipVert
+    ) {
+        let wf = self.target.width as f32;
+        let hf = self.target.height as f32;
+        let s0 = to_screen(a, wf, hf);
+        let s1 = to_screen(b, wf, hf);
+        let s2 = to_screen(c, wf, hf);
+        // Screen space has y pointing down, so counter-clockwise (front) faces have negative area.
+        let area = edge(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
+        if(f32::abs(area) < 0.0000001f32) { return((), @raster_triangle) };
+        let front = area < 0.0f32;
+        if(not(front) and { self.backface_culling } and { not(mat.double_sided) }) {
+            self.stats.triangles_backface_culled = self.stats.triangles_backface_culled + 1u32;
+            return((), @raster_triangle)
+        };
+        self.stats.triangles_rasterized = self.stats.triangles_rasterized + 1u32;
+
+        let min_x = max_f32(0.0f32, f32::floor(min_f32(s0.x, min_f32(s1.x, s2.x))));
+        let max_x = min_f32(wf - 1.0f32, f32::ceil(max_f32(s0.x, max_f32(s1.x, s2.x))));
+        let min_y = max_f32(0.0f32, f32::floor(min_f32(s0.y, min_f32(s1.y, s2.y))));
+        let max_y = min_f32(hf - 1.0f32, f32::ceil(max_f32(s0.y, max_f32(s1.y, s2.y))));
+        if(min_x > max_x or { min_y > max_y }) { return((), @raster_triangle) };
+        let x0 = min_x as u32;
+        let x1 = max_x as u32;
+        let y0 = min_y as u32;
+        let y1 = max_y as u32;
+        let inv_area = 1.0f32 / area;
+        let w = self.target.width as usize;
+        let filter = self.texture_filter;
+        let wrap = self.texture_wrap;
+        let flip = if(front) { 1.0f32 } else { -1.0f32 };
+
+        for(y0..(y1 + 1u32)) {
+            py =>
+                let fy = (py as f32) + 0.5f32;
+                for(x0..(x1 + 1u32)) {
+                    px =>
+                        let fx = (px as f32) + 0.5f32;
+                        let b0 = edge(s1.x, s1.y, s2.x, s2.y, fx, fy) * inv_area;
+                        let b1 = edge(s2.x, s2.y, s0.x, s0.y, fx, fy) * inv_area;
+                        let b2 = edge(s0.x, s0.y, s1.x, s1.y, fx, fy) * inv_area;
+                        if(b0 >= 0.0f32 and { b1 >= 0.0f32 } and { b2 >= 0.0f32 }) {
+                            let z = b0 * s0.z + b1 * s1.z + b2 * s2.z;
+                            let idx = (py as usize) * w + (px as usize);
+                            if(z >= 0.0f32 and { z <= 1.0f32 } and { z < self.target.depth[idx] }) {
+                                let iw = b0 * s0.inv_w + b1 * s1.inv_w + b2 * s2.inv_w;
+                                let pw = 1.0f32 / iw;
+                                let world = (s0.world_w.scale(b0) + s1.world_w.scale(b1)
+                                    + s2.world_w.scale(b2)).scale(pw);
+                                let nrm = (s0.normal_w.scale(b0) + s1.normal_w.scale(b1)
+                                    + s2.normal_w.scale(b2)).scale(pw * flip);
+                                let uv = (s0.uv_w.scale(b0) + s1.uv_w.scale(b1)
+                                    + s2.uv_w.scale(b2)).scale(pw);
+                                let cv = (s0.color_w.scale(b0) + s1.color_w.scale(b1)
+                                    + s2.color_w.scale(b2)).scale(pw);
+                                let vcol = Color::rgba(cv.x, cv.y, cv.z, cv.w);
+                                let col = shade_fragment(
+                                    scene,
+                                    mat,
+                                    world,
+                                    nrm,
+                                    uv,
+                                    vcol,
+                                    filter,
+                                    wrap
+                                );
+                                self.target.depth[idx] = z;
+                                self.target.color[idx] = col.to_argb8888();
+                                self.draw_ids[idx] = id;
+                                self.stats.pixels_shaded = self.stats.pixels_shaded + 1u32
+                            };
+                        };
+                }
+        }
+    }
+
+    // Depth-tested 3D Bresenham line (near-clipped in clip space, screen-clipped via Liang-Barsky).
+    pub fn draw_line(self: &mut Self, camera: CameraUniforms, line: DebugLine) {
+        let mut ca = camera.view_proj.mul_vec4(line.start.extend(1.0f32));
+        let mut cb = camera.view_proj.mul_vec4(line.end.extend(1.0f32));
+        if(ca.z < 0.0f32 and { cb.z < 0.0f32 }) { return((), @draw_line) };
+        if(ca.z < 0.0f32) { ca = ca.lerp(cb, ca.z / (ca.z - cb.z)) };
+        if(cb.z < 0.0f32) { cb = cb.lerp(ca, cb.z / (cb.z - ca.z)) };
+        if(ca.w <= 0.000001f32 or { cb.w <= 0.000001f32 }) { return((), @draw_line) };
+        let wf = self.target.width as f32;
+        let hf = self.target.height as f32;
+        let ax = (ca.x / ca.w * 0.5f32 + 0.5f32) * wf;
+        let ay = (0.5f32 - ca.y / ca.w * 0.5f32) * hf;
+        let az = ca.z / ca.w;
+        let bx = (cb.x / cb.w * 0.5f32 + 0.5f32) * wf;
+        let by = (0.5f32 - cb.y / cb.w * 0.5f32) * hf;
+        let bz = cb.z / cb.w;
+
+        // Liang-Barsky clip of the segment to the pixel rectangle.
+        let dx = bx - ax;
+        let dy = by - ay;
+        let mut t0 = 0.0f32;
+        let mut t1 = 1.0f32;
+        let ps: [f32; 4] = [0.0f32 - dx, dx, 0.0f32 - dy, dy];
+        let qs: [f32; 4] = [ax, (wf - 0.001f32) - ax, ay, (hf - 0.001f32) - ay];
+        let mut visible = true;
+        for(0usize..4usize) {
+            k =>
+                let p = ps[k];
+                let q = qs[k];
+                if(f32::abs(p) < 0.0000001f32) {
+                    if(q < 0.0f32) { visible = false };
+                } else {
+                    let r = q / p;
+                    if(p < 0.0f32) { if(r > t0) { t0 = r } } else if(r < t1) { t1 = r };
+                };
+        };
+        if(not(visible) or { t0 > t1 }) { return((), @draw_line) };
+        self.stats.lines_drawn = self.stats.lines_drawn + 1u32;
+
+        let sx = ax + dx * t0;
+        let sy = ay + dy * t0;
+        let ex = ax + dx * t1;
+        let ey = ay + dy * t1;
+        let sz = az + (bz - az) * t0;
+        let ez = az + (bz - az) * t1;
+        let mut x = f32::floor(sx) as i32;
+        let mut y = f32::floor(sy) as i32;
+        let xe = f32::floor(ex) as i32;
+        let ye = f32::floor(ey) as i32;
+        let ddx = if(xe > x) { xe - x } else { x - xe };
+        let ddy = 0i32 - (if(ye > y) { ye - y } else { y - ye });
+        let stx = if(x < xe) { 1i32 } else { -1i32 };
+        let sty = if(y < ye) { 1i32 } else { -1i32 };
+        let steps = if(ddx > 0i32 - ddy) { ddx } else { 0i32 - ddy };
+        let inv_steps = if(steps > 0i32) { 1.0f32 / (steps as f32) } else { 0.0f32 };
+        let mut err = ddx + ddy;
+        let argb = line.color.to_argb8888();
+        let w = self.target.width as i32;
+        let h = self.target.height as i32;
+        let mut i = 0i32;
+        while({ i <= steps }) {
+            if(x >= 0i32 and { x < w } and { y >= 0i32 } and { y < h }) {
+                let z = sz + (ez - sz) * ((i as f32) * inv_steps);
+                let idx = (y as usize) * (w as usize) + (x as usize);
+                if(z >= 0.0f32 and { z <= self.target.depth[idx] + LINE_DEPTH_BIAS }) {
+                    self.target.color[idx] = argb;
+                    self.stats.line_pixels = self.stats.line_pixels + 1u32
+                };
+            };
+            let e2 = 2i32 * err;
+            if(e2 >= ddy) {
+                err = err + ddy;
+                x = x + stx
+            };
+            if(e2 <= ddx) {
+                err = err + ddx;
+                y = y + sty
+            };
+            i = i + 1i32
+        }
+    }
+}
