@@ -6,10 +6,10 @@
 //   4. Two peers over QUIC through the simulated Iroh relay walking seamlessly across
 //      a cell boundary with smooth interpolation, dead-reckoning, anti-spoofing, and
 //      prop kinematics.
-//   5. Lighthouse persistence: A places -> Lighthouse pins & persists to `db` ->
-//      A disconnects -> Lighthouse restarts from WAL -> B joins & Merkle-syncs the
+//   5. Region-pinner persistence: A places -> Region-pinner pins & persists to `db` ->
+//      A disconnects -> Region-pinner restarts from WAL -> B joins & Merkle-syncs the
 //      verified prop; Mallory's forged and wrong-owner ops are rejected over QUIC.
-//   6. Lighthouse crowd LOD fan-out over Iroh relay + QUIC.
+//   6. Region-pinner crowd LOD fan-out over Iroh relay + QUIC.
 //   7. 10,000-avatar crowd plaza stress test: nearest-24 full rate, quantized quadtree
 //      LOD batches, aggregation, full decode verification, and bounded bandwidth.
 
@@ -39,6 +39,12 @@ use nexus_net::merkle::{NodeKeypair, sign_cell_op, verify_cell_op_signature, OpR
     cell_chunk_key, LoadError};
 use nexus_net::session::{NetTransport, MockRelayNet, run_mock_relay, NexusNetSession, net_sleep_ms,
     INTERP_DELAY_MS};
+use nexus_net::assets::{blake3, ASSET_CHUNK_BYTES, AssetHash, AssetStore, AssetWant,
+    encode_asset_want, decode_asset_want, encode_asset_have, decode_asset_have, encode_asset_chunk,
+    decode_asset_chunk, advertise_asset, serve_asset_chunk, AssetAssembler};
+use nexus_net::room::{DEFAULT_IROH_RELAY_URL, normalize_room_slug, extract_room_from_query,
+    room_topic_id, room_topic_hex, build_invite_url, RoomConfig, EPHEMERAL_TRANSFORM,
+    EphemeralDatagram, encode_ephemeral_datagram, decode_ephemeral_datagram, DataModelSync};
 
 // ---------------------------------------------------------------- Harness
 
@@ -214,13 +220,13 @@ fn test_wire(st: &mut TestStats) / {Console} {
     let ann = CellAnnounce {
         node_id: kp.clone_public(),
         cell: CellCoord::new(5i32, -9i32),
-        is_lighthouse: true,
+        is_region_pinner: true,
         vrm_hash: 77u64
     };
     let ab = encode_cell_announce(&ann);
     let ann_ok = match(decode_cell_announce(&ab)) {
         Some(a) =>
-            ct_eq(&a.node_id, &ann.node_id) and { a.cell == ann.cell } and { a.is_lighthouse }
+            ct_eq(&a.node_id, &ann.node_id) and { a.cell == ann.cell } and { a.is_region_pinner }
                 and { a.vrm_hash == 77u64 },
         None => false
     };
@@ -1006,13 +1012,13 @@ fn test_relay_walk_and_interp(st: &mut TestStats) / {Console} {
     check(st, "tier2_prop_kinematics_lease_enforced", kin_ok)
 }
 
-// ---------------------------------------------------------------- 5. Lighthouse Persistence + Mallory
+// ---------------------------------------------------------------- 5. Region-pinner Persistence + Mallory
 
-fn test_lighthouse_persistence_and_security(st: &mut TestStats) / {Console} {
-    println("[5] Lighthouse persistence, offline handoff, and forged-op rejection");
+fn test_pinner_persistence_and_security(st: &mut TestStats) / {Console} {
+    println("[5] Region-pinner persistence, offline handoff, and forged-op rejection");
     let authority = NodeKeypair::from_label("lh-authority");
-    let kp_lh = NodeKeypair::from_label("lighthouse-east");
-    let kp_lh_reboot = NodeKeypair::from_label("lighthouse-east");
+    let kp_lh = NodeKeypair::from_label("pinner-east");
+    let kp_lh_reboot = NodeKeypair::from_label("pinner-east");
     let kp_a = NodeKeypair::from_label("builder-alice");
     let kp_b = NodeKeypair::from_label("visitor-bob");
     let kp_m = NodeKeypair::from_label("attacker-mallory");
@@ -1028,8 +1034,8 @@ fn test_lighthouse_persistence_and_security(st: &mut TestStats) / {Console} {
     net.register(&b_id);
     net.register(&m_id);
 
-    // Phase 1: Lighthouse pins 3x3 around (0,0); authority grants parcel 42 to Alice.
-    let mut lh = NexusNetSession::new_lighthouse(kp_lh, WORLD, &authority.public, c0, 1i32);
+    // Phase 1: Region-pinner pins 3x3 around (0,0); authority grants parcel 42 to Alice.
+    let mut lh = NexusNetSession::new_region_pinner(kp_lh, WORLD, &authority.public, c0, 1i32);
     let genesis = sign_cell_op(
         &authority,
         WORLD,
@@ -1093,24 +1099,30 @@ fn test_lighthouse_persistence_and_security(st: &mut TestStats) / {Console} {
     net.set_offline(&a_id);
     check(
         st,
-        "phase1_alice_places_prop_and_lighthouse_pins",
+        "phase1_alice_places_prop_and_pinner_pins",
         genesis_ok and { alice_synced_acl } and { alice_placed } and { lh_pinned_prop }
     );
 
-    // Phase 2: Persist Lighthouse world to `db::WalKv`, reboot Lighthouse from WAL.
+    // Phase 2: Persist Region-pinner world to `db::WalKv`, reboot Region-pinner from WAL.
     let mut disk = MemStorage::new();
     let persisted = with_mem_storage(&mut disk, fn() -> Bool / {Storage} {
-        match(WalKv::open("mem://lighthouse.wal")) {
+        match(WalKv::open("mem://pinner.wal")) {
             Err(_) => false,
             Ok(opened) =>
                 let mut kv = opened;
                 persist_world(&mut kv, &lh.store).is_ok()
         }
     });
-    let mut lh2 = NexusNetSession::new_lighthouse(kp_lh_reboot, WORLD, &authority.public, c0, 1i32);
+    let mut lh2 = NexusNetSession::new_region_pinner(
+        kp_lh_reboot,
+        WORLD,
+        &authority.public,
+        c0,
+        1i32
+    );
     lh2.epoch = 1u64;
     let reloaded = with_mem_storage(&mut disk, fn() -> Bool / {Storage} {
-        match(WalKv::open("mem://lighthouse.wal")) {
+        match(WalKv::open("mem://pinner.wal")) {
             Err(_) => false,
             Ok(kv) =>
                 match(load_world(&kv, WORLD, &authority.public)) {
@@ -1121,10 +1133,10 @@ fn test_lighthouse_persistence_and_security(st: &mut TestStats) / {Console} {
                 }
         }
     });
-    check(st, "phase2_lighthouse_persists_and_reboots_from_wal", persisted and { reloaded });
+    check(st, "phase2_pinner_persists_and_reboots_from_wal", persisted and { reloaded });
 
     // Phase 3: Bob joins AFTER Alice is offline -> syncs verified prop by Merkle diff;
-    // Mallory attacks the Lighthouse over QUIC with forged + wrong-owner ops.
+    // Mallory attacks the Region-pinner over QUIC with forged + wrong-owner ops.
     let mut bob = NexusNetSession::new(kp_b, WORLD, &authority.public);
     bob.epoch = 1u64;
     bob.set_local_pose(Vec3::new(20.0f32, 0.0f32, 24.0f32), Vec3::ZERO, 0.0f32, 0.0f32);
@@ -1207,12 +1219,12 @@ fn test_lighthouse_persistence_and_security(st: &mut TestStats) / {Console} {
     )
 }
 
-// ---------------------------------------------------------------- 6. Lighthouse Crowd Fan-Out
+// ---------------------------------------------------------------- 6. Region-pinner Crowd Fan-Out
 
-fn test_lighthouse_crowd_fanout(st: &mut TestStats) / {Console} {
-    println("[6] Lighthouse quantized crowd LOD fan-out over QUIC");
+fn test_pinner_crowd_fanout(st: &mut TestStats) / {Console} {
+    println("[6] Region-pinner quantized crowd LOD fan-out over QUIC");
     let authority = NodeKeypair::from_label("lod-auth");
-    let kp_lh = NodeKeypair::from_label("lod-lighthouse");
+    let kp_lh = NodeKeypair::from_label("lod-pinner");
     let kp_v = NodeKeypair::from_label("lod-viewer");
     let lh_id = kp_lh.clone_public();
     let v_id = kp_v.clone_public();
@@ -1222,12 +1234,12 @@ fn test_lighthouse_crowd_fanout(st: &mut TestStats) / {Console} {
     net.register(&lh_id);
     net.register(&v_id);
 
-    let mut lh = NexusNetSession::new_lighthouse(kp_lh, WORLD, &authority.public, c0, 1i32);
+    let mut lh = NexusNetSession::new_region_pinner(kp_lh, WORLD, &authority.public, c0, 1i32);
     let mut viewer = NexusNetSession::new(kp_v, WORLD, &authority.public);
     viewer.set_local_pose(Vec3::new(32.0f32, 0.0f32, 32.0f32), Vec3::ZERO, 0.0f32, 0.0f32);
     viewer.add_bootstrap_peer(&lh_id);
 
-    // Seed 64 crowd avatars in cell (0,0) on the Lighthouse (> mesh_threshold = 32).
+    // Seed 64 crowd avatars in cell (0,0) on the Region-pinner (> mesh_threshold = 32).
     for(0..64) {
         i =>
             let gx = (i % 8) as f32;
@@ -1244,7 +1256,7 @@ fn test_lighthouse_crowd_fanout(st: &mut TestStats) / {Console} {
                 anim_state: (i % 16) as u16,
                 vrm_hash: 0u64
             };
-            lh.lighthouse_ingest_pose(&p, 1000i64)
+            lh.pinner_ingest_pose(&p, 1000i64)
     };
 
     let ok = run_mock_relay(&mut net, fn() -> Bool / {NetTransport} {
@@ -1257,7 +1269,7 @@ fn test_lighthouse_crowd_fanout(st: &mut TestStats) / {Console} {
         lh.stats.lod_batches_sent >= 1usize and { viewer.stats.lod_batches_recv >= 1usize }
             and { viewer.stats.lod_entries_recv >= 40usize }
     });
-    check(st, "lighthouse_lod_batches_delivered_over_quic", ok)
+    check(st, "pinner_lod_batches_delivered_over_quic", ok)
 }
 
 // ---------------------------------------------------------------- 7. 10,000-Avatar Plaza Stress Test
@@ -1404,6 +1416,196 @@ fn test_10k_crowd_plaza(st: &mut TestStats) / {Console} {
     )
 }
 
+// ---------------------------------------------------------------- 8. BLAKE3 & P2P Asset Sync
+
+fn test_blake3_and_asset_sync(st: &mut TestStats) / {Console} {
+    println("[8] Pure-Glorious BLAKE3 vectors, LRU AssetStore, and 16 KiB P2P chunked asset sync");
+
+    // Official BLAKE3 test vectors:
+    //   blake3("")    = af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262
+    //   blake3("abc") = 6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85
+    let empty: Vec<u8> = Vec::new();
+    let h_empty = AssetHash::from_data(&empty).to_hex();
+    check(
+        st,
+        "blake3_empty_vector",
+        String::as_str(&h_empty)
+            == "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262"
+    );
+
+    let mut abc: Vec<u8> = Vec::new();
+    Vec::push(&mut abc, 97u8);
+    Vec::push(&mut abc, 98u8);
+    Vec::push(&mut abc, 99u8);
+    let h_abc = AssetHash::from_data(&abc).to_hex();
+    check(
+        st,
+        "blake3_abc_vector",
+        String::as_str(&h_abc) == "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85"
+    );
+
+    let parsed = AssetHash::from_hex(String::as_str(&h_abc));
+    check(
+        st,
+        "asset_hash_hex_roundtrip",
+        match(parsed) { Some(p) => p.eq(&AssetHash::from_data(&abc)), None => false }
+    );
+
+    // Multi-chunk (> 32 KiB) synthetic `.glb` asset synced in 16 KiB chunks between Peer A and Peer B.
+    let mut glb_data: Vec<u8> = Vec::with_capacity(40000usize);
+    for(0..40000usize) { i => Vec::push(&mut glb_data, ((i * 31usize + 7usize) % 251usize) as u8) };
+
+    let mut store_a = AssetStore::new(65536usize);
+    let h_glb = store_a.put(glb_data) else { AssetHash::from_data(&abc) };
+    check(
+        st,
+        "asset_store_put_and_has",
+        store_a.has(&h_glb) and { store_a.used_bytes == 40000usize }
+    );
+
+    // Advertise -> Want -> Chunk wire round-trips -> Assembler -> BLAKE3 verify.
+    let have = advertise_asset(&store_a, &h_glb) else {
+        { check(st, "advertise_asset_some", false); return((), @test_blake3_and_asset_sync) }
+    };
+    let have_wire = encode_asset_have(&have);
+    let have_dec = decode_asset_have(&have_wire) else {
+        { check(st, "decode_asset_have_some", false); return((), @test_blake3_and_asset_sync) }
+    };
+    check(
+        st,
+        "asset_have_3_chunks",
+        have_dec.chunk_count == 3u32 and { have_dec.total_bytes == 40000u32 }
+    );
+
+    let mut asm = AssetAssembler::new(
+        have_dec.hash.clone_hash(),
+        have_dec.total_bytes,
+        have_dec.chunk_count
+    );
+    for(0..have_dec.chunk_count) {
+        ci => {
+            let want = AssetWant { hash: have_dec.hash.clone_hash(), chunk_index: ci };
+            let want_wire = encode_asset_want(&want);
+            let want_dec = decode_asset_want(&want_wire) else { want };
+            if(serve_asset_chunk(&mut store_a, &want_dec)) {
+                ch => {
+                    let ch_wire = encode_asset_chunk(&ch);
+                    if(decode_asset_chunk(&ch_wire)) {
+                        ch_dec => { asm.ingest_chunk(&ch_dec); }
+                    };
+                }
+            };
+        }
+    };
+    let verified = asm.finish_and_verify();
+    check(st, "asset_chunk_transfer_and_blake3_verify", verified.is_some());
+
+    // Tamper test: flip 1 byte in chunk 1 -> finish_and_verify MUST reject!
+    let mut bad_asm = AssetAssembler::new(
+        have_dec.hash.clone_hash(),
+        have_dec.total_bytes,
+        have_dec.chunk_count
+    );
+    for(0..have_dec.chunk_count) {
+        ci => {
+            let want = AssetWant { hash: have_dec.hash.clone_hash(), chunk_index: ci };
+            if(serve_asset_chunk(&mut store_a, &want)) {
+                ch => {
+                    let mut ch_mut = ch;
+                    if(ci == 1u32 and { ch_mut.payload.len() > 0usize }) {
+                        ch_mut.payload[0usize] = ch_mut.payload[0usize] ^ 1u8;
+                    };
+                    bad_asm.ingest_chunk(&ch_mut);
+                }
+            };
+        }
+    };
+    check(st, "asset_tampered_chunk_rejected", bad_asm.finish_and_verify().is_none());
+
+    // LRU byte-budget eviction: adding a second 40 KB asset to a 64 KB store evicts the first.
+    let mut vrm_data: Vec<u8> = Vec::with_capacity(40000usize);
+    for(0..40000usize) { i => Vec::push(&mut vrm_data, ((i * 17usize + 3usize) % 251usize) as u8) };
+    let h_vrm = store_a.put(vrm_data);
+    check(
+        st,
+        "asset_store_lru_evicts_to_stay_under_budget",
+        h_vrm.is_some() and { store_a.used_bytes <= 65536usize } and { not(store_a.has(&h_glb)) }
+    );
+    let _ = ASSET_CHUNK_BYTES;
+}
+
+// ---------------------------------------------------------------- 9. ?room= Routing & Bounded Sync
+
+fn test_room_routing_and_bounded_sync(st: &mut TestStats) / {Console} {
+    println(
+        "[9] ?room= Iroh relay routing, deterministic BLAKE3 topic IDs, and bounded DataModelSync"
+    );
+
+    let s1 = normalize_room_slug("  My Cool_World!!  ");
+    check(st, "normalize_room_slug_basic", String::as_str(&s1) == "my-cool-world");
+    let s2 = normalize_room_slug("   ---   ");
+    check(st, "normalize_room_slug_empty_defaults_lobby", String::as_str(&s2) == "lobby");
+
+    let ex = extract_room_from_query("https://nexus.app/play?foo=1&room=Creators_Lounge#top");
+    check(st, "extract_room_from_query", String::as_str(&ex) == "creators-lounge");
+
+    let t1 = room_topic_id("Creators_Lounge");
+    let t2 = room_topic_id("creators-lounge");
+    check(st, "room_topic_id_deterministic_32_bytes", t1.len() == 32usize and { ct_eq(&t1, &t2) });
+    let hex = room_topic_hex("creators-lounge");
+    check(st, "room_topic_hex_64_chars", String::len(&hex) == 64usize);
+
+    let cfg = RoomConfig::from_url("https://nexus.app/?room=Plaza 42", DEFAULT_IROH_RELAY_URL);
+    let invite = cfg.invite_url("https://nexus.app/");
+    check(
+        st,
+        "room_invite_url_contains_room_and_relay",
+        String::as_str(&invite).contains("?room=plaza-42&relay=")
+    );
+
+    // 1,000-tick bounded DataModelSync stress test: queues must stay strictly capped!
+    let mut sync = DataModelSync::new(t1);
+    sync.max_tier1_queue = 64usize;
+    sync.max_tier2_queue = 32usize;
+    for(0..1000u32) {
+        tick => {
+            let mut op_bytes: Vec<u8> = Vec::new();
+            Vec::push(&mut op_bytes, (tick % 251u32) as u8);
+            sync.enqueue_tier1_delta(op_bytes);
+            let mut pl: Vec<u8> = Vec::new();
+            Vec::push(&mut pl, 42u8);
+            sync.enqueue_tier2_ephemeral(EphemeralDatagram {
+                kind: EPHEMERAL_TRANSFORM,
+                peer_id: 7u64,
+                seq: tick,
+                payload: pl
+            });
+        }
+    };
+    check(
+        st,
+        "sync_tier1_strictly_bounded",
+        sync.tier1_len() == 64usize and { sync.tier1_dropped == 936u64 }
+    );
+    check(
+        st,
+        "sync_tier2_strictly_bounded",
+        sync.tier2_len() == 32usize and { sync.tier2_dropped == 968u64 }
+    );
+
+    let t2_drained = sync.drain_tier2();
+    let dgram_wire = encode_ephemeral_datagram(&t2_drained[0usize]);
+    let dgram_ok = match(decode_ephemeral_datagram(&dgram_wire)) {
+        Some(d) =>
+            d.kind == EPHEMERAL_TRANSFORM and { d.peer_id == 7u64 }
+                and { d.payload.len() == 1usize },
+        None => false
+    };
+    check(st, "ephemeral_datagram_roundtrip", dgram_ok);
+    let _ = blake3;
+    let _ = build_invite_url;
+}
+
 fn main() {
     run_host() {
         println("=== nexus_net verification suite ===");
@@ -1412,9 +1614,11 @@ fn main() {
         test_spatial(&mut st);
         test_merkle(&mut st);
         test_relay_walk_and_interp(&mut st);
-        test_lighthouse_persistence_and_security(&mut st);
-        test_lighthouse_crowd_fanout(&mut st);
+        test_pinner_persistence_and_security(&mut st);
+        test_pinner_crowd_fanout(&mut st);
         test_10k_crowd_plaza(&mut st);
+        test_blake3_and_asset_sync(&mut st);
+        test_room_routing_and_bounded_sync(&mut st);
         println(("NEXUS_NET SUITE: " + st.passed + " passed, " + st.failed + " failed").as_str());
         if(st.failed != 0) { exit(1i32) };
     }

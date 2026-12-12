@@ -1,0 +1,579 @@
+// `nexus_net::assets` — Pure-Glorious BLAKE3 hashing, content-addressed `AssetStore`
+// with LRU byte-budget eviction, and 16 KiB chunked P2P `AssetWant`/`AssetHave`/`AssetChunk`
+// transfer + cryptographic hash verification for `.glb` props and `.vrm` avatars.
+// Zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::intrinsics::{int_and, int_or, int_xor};
+use std::vec::{Vec};
+use iroh::crypto::{add32, rotr32, shr32, shl32, load_le32, load_be32, push_be32, ct_eq, slice_bytes,
+    push_bytes};
+
+// ---------------------------------------------------------------- Pure-Glorious BLAKE3 (32-byte)
+
+const B3_CHUNK_LEN: usize = 1024usize;
+const B3_BLOCK_LEN: usize = 64usize;
+const B3_FLAG_CHUNK_START: u32 = 1u32;
+const B3_FLAG_CHUNK_END: u32 = 2u32;
+const B3_FLAG_PARENT: u32 = 4u32;
+const B3_FLAG_ROOT: u32 = 8u32;
+
+fn b3_iv() -> Vec<u32> {
+    let mut iv: Vec<u32> = Vec::with_capacity(8);
+    Vec::push(&mut iv, 1779033703u32); // 0x6A09E667
+    Vec::push(&mut iv, 3144134277u32); // 0xBB67AE85
+    Vec::push(&mut iv, 1013904242u32); // 0x3C6EF372
+    Vec::push(&mut iv, 2773480762u32); // 0xA54FF53A
+    Vec::push(&mut iv, 1359893119u32); // 0x510E527F
+    Vec::push(&mut iv, 2600822924u32); // 0x9B05688C
+    Vec::push(&mut iv, 528734635u32); // 0x1F83D9AB
+    Vec::push(&mut iv, 1541459225u32); // 0x5BE0CD19
+    iv
+}
+
+fn b3_g(st: &mut Vec<u32>, a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    st[a] = add32(add32(st[a], st[b]), mx);
+    st[d] = rotr32(int_xor(st[d], st[a]), 16u32);
+    st[c] = add32(st[c], st[d]);
+    st[b] = rotr32(int_xor(st[b], st[c]), 12u32);
+    st[a] = add32(add32(st[a], st[b]), my);
+    st[d] = rotr32(int_xor(st[d], st[a]), 8u32);
+    st[c] = add32(st[c], st[d]);
+    st[b] = rotr32(int_xor(st[b], st[c]), 7u32);
+}
+
+fn b3_round(st: &mut Vec<u32>, m: &Vec<u32>) {
+    // Columns
+    b3_g(st, 0usize, 4usize, 8usize, 12usize, m[0usize], m[1usize]);
+    b3_g(st, 1usize, 5usize, 9usize, 13usize, m[2usize], m[3usize]);
+    b3_g(st, 2usize, 6usize, 10usize, 14usize, m[4usize], m[5usize]);
+    b3_g(st, 3usize, 7usize, 11usize, 15usize, m[6usize], m[7usize]);
+    // Diagonals
+    b3_g(st, 0usize, 5usize, 10usize, 15usize, m[8usize], m[9usize]);
+    b3_g(st, 1usize, 6usize, 11usize, 12usize, m[10usize], m[11usize]);
+    b3_g(st, 2usize, 7usize, 8usize, 13usize, m[12usize], m[13usize]);
+    b3_g(st, 3usize, 4usize, 9usize, 14usize, m[14usize], m[15usize]);
+}
+
+fn b3_permute(m: &Vec<u32>) -> Vec<u32> {
+    let mut p: Vec<u32> = Vec::with_capacity(16);
+    Vec::push(&mut p, m[2usize]);
+    Vec::push(&mut p, m[6usize]);
+    Vec::push(&mut p, m[3usize]);
+    Vec::push(&mut p, m[10usize]);
+    Vec::push(&mut p, m[7usize]);
+    Vec::push(&mut p, m[0usize]);
+    Vec::push(&mut p, m[4usize]);
+    Vec::push(&mut p, m[13usize]);
+    Vec::push(&mut p, m[1usize]);
+    Vec::push(&mut p, m[11usize]);
+    Vec::push(&mut p, m[12usize]);
+    Vec::push(&mut p, m[5usize]);
+    Vec::push(&mut p, m[9usize]);
+    Vec::push(&mut p, m[14usize]);
+    Vec::push(&mut p, m[15usize]);
+    Vec::push(&mut p, m[8usize]);
+    p
+}
+
+fn b3_compress(
+    cv: &Vec<u32>,
+    block_words: &Vec<u32>,
+    counter: u64,
+    block_len: u32,
+    flags: u32
+) -> Vec<u32> {
+    let iv = b3_iv();
+    let mut st: Vec<u32> = Vec::with_capacity(16);
+    for(0..8usize) { i => Vec::push(&mut st, cv[i]) };
+    Vec::push(&mut st, iv[0usize]);
+    Vec::push(&mut st, iv[1usize]);
+    Vec::push(&mut st, iv[2usize]);
+    Vec::push(&mut st, iv[3usize]);
+    Vec::push(&mut st, int_and(counter, 4294967295u64) as u32);
+    Vec::push(&mut st, (counter >> 32u64) as u32);
+    Vec::push(&mut st, block_len);
+    Vec::push(&mut st, flags);
+
+    let mut m: Vec<u32> = Vec::with_capacity(16);
+    for(0..16usize) { i => Vec::push(&mut m, block_words[i]) };
+
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+
+    for(0..8usize) {
+        i => {
+            st[i] = int_xor(st[i], st[i + 8usize]);
+            st[i + 8usize] = int_xor(st[i + 8usize], cv[i]);
+        }
+    };
+    st
+}
+
+fn b3_first_8(st: &Vec<u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(8);
+    for(0..8usize) { i => Vec::push(&mut out, st[i]) };
+    out
+}
+
+fn b3_words_from_slice(data: &Vec<u8>, offset: usize, len: usize) -> Vec<u32> {
+    let mut block: Vec<u8> = Vec::with_capacity(64);
+    for(0..64usize) {
+        i => {
+            if(i < len) { Vec::push(&mut block, data[offset + i]) }
+            else { Vec::push(&mut block, 0u8) }
+        }
+    };
+    let mut words: Vec<u32> = Vec::with_capacity(16);
+    for(0..16usize) { i => Vec::push(&mut words, load_le32(&block, i * 4usize)) };
+    words
+}
+
+fn b3_chunk_cv(
+    data: &Vec<u8>,
+    chunk_offset: usize,
+    chunk_len: usize,
+    chunk_counter: u64,
+    is_root: Bool
+) -> Vec<u32> {
+    let mut cv = b3_iv();
+    let total_blocks = if(chunk_len == 0usize) { 1usize }
+    else { (chunk_len + B3_BLOCK_LEN - 1usize) / B3_BLOCK_LEN };
+    for(0..total_blocks) {
+        bi => {
+            let boff = chunk_offset + bi * B3_BLOCK_LEN;
+            let rem = if(chunk_len > bi * B3_BLOCK_LEN) { chunk_len - bi * B3_BLOCK_LEN }
+            else { 0usize };
+            let blen = if(rem > B3_BLOCK_LEN) { B3_BLOCK_LEN } else { rem };
+            let words = b3_words_from_slice(data, boff, blen);
+            let mut flags: u32 = 0u32;
+            if(bi == 0usize) { flags = int_or(flags, B3_FLAG_CHUNK_START) };
+            if(bi + 1usize == total_blocks) {
+                flags = int_or(flags, B3_FLAG_CHUNK_END);
+                if(is_root) { flags = int_or(flags, B3_FLAG_ROOT) };
+            };
+            let st = b3_compress(&cv, &words, chunk_counter, blen as u32, flags);
+            cv = b3_first_8(&st);
+        }
+    };
+    cv
+}
+
+fn b3_parent_cv(left: &Vec<u32>, right: &Vec<u32>, is_root: Bool) -> Vec<u32> {
+    let mut words: Vec<u32> = Vec::with_capacity(16);
+    for(0..8usize) { i => Vec::push(&mut words, left[i]) };
+    for(0..8usize) { i => Vec::push(&mut words, right[i]) };
+    let flags = if(is_root) { int_or(B3_FLAG_PARENT, B3_FLAG_ROOT) } else { B3_FLAG_PARENT };
+    let iv = b3_iv();
+    let st = b3_compress(&iv, &words, 0u64, 64u32, flags);
+    b3_first_8(&st)
+}
+
+fn b3_words_to_bytes_32(w: &Vec<u32>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(32);
+    for(0..8usize) {
+        i => {
+            let v = w[i];
+            Vec::push(&mut out, int_and(v, 255u32) as u8);
+            Vec::push(&mut out, int_and(shr32(v, 8u32), 255u32) as u8);
+            Vec::push(&mut out, int_and(shr32(v, 16u32), 255u32) as u8);
+            Vec::push(&mut out, int_and(shr32(v, 24u32), 255u32) as u8);
+        }
+    };
+    out
+}
+
+// Compute the standard 32-byte BLAKE3 hash of `data`.
+pub fn blake3(data: &Vec<u8>) -> Vec<u8> {
+    let n = data.len();
+    if(n <= B3_CHUNK_LEN) {
+        let root_words = b3_chunk_cv(data, 0usize, n, 0u64, true);
+        return(b3_words_to_bytes_32(&root_words), @blake3)
+    };
+    let mut cv_stack: Vec<Vec<u32>> = Vec::new();
+    let mut chunk_idx: u64 = 0u64;
+    let mut pos: usize = 0usize;
+    while({ pos < n }) {
+        let rem = n - pos;
+        let clen = if(rem > B3_CHUNK_LEN) { B3_CHUNK_LEN } else { rem };
+        let mut new_cv = b3_chunk_cv(data, pos, clen, chunk_idx, false);
+        pos = pos + clen;
+        chunk_idx = chunk_idx + 1u64;
+        // Merge completed subtrees (except leave final merge for root when `pos == n`).
+        let mut total_chunks = chunk_idx;
+        while({ (total_chunks & 1u64) == 0u64 and { cv_stack.len() > 0usize } and { pos < n } }) {
+            let left = Vec::pop(&mut cv_stack) else { b3_iv() };
+            new_cv = b3_parent_cv(&left, &new_cv, false);
+            total_chunks = total_chunks >> 1u64;
+        };
+        Vec::push(&mut cv_stack, new_cv);
+    };
+    // Finalize remaining stack into root CV.
+    while({ cv_stack.len() > 1usize }) {
+        let right = Vec::pop(&mut cv_stack) else { b3_iv() };
+        let left = Vec::pop(&mut cv_stack) else { b3_iv() };
+        let is_root = cv_stack.len() == 0usize;
+        let parent = b3_parent_cv(&left, &right, is_root);
+        Vec::push(&mut cv_stack, parent);
+    };
+    let root = Vec::pop(&mut cv_stack) else { b3_iv() };
+    b3_words_to_bytes_32(&root)
+}
+
+// ---------------------------------------------------------------- AssetHash & Hex Codec
+
+pub const ASSET_HASH_BYTES: usize = 32usize;
+pub const ASSET_CHUNK_BYTES: usize = 16384usize;
+
+pub struct AssetHash {
+    pub bytes: Vec<u8>
+}
+
+fn hex_nibble(n: u8) -> u8 {
+    if(n < 10u8) { 48u8 + n } else { 87u8 + n }
+}
+
+fn parse_hex_nibble(c: u8) -> Option<u8> {
+    if(c >= 48u8 and { c <= 57u8 }) { Some(c - 48u8) }
+    else if(c >= 97u8 and { c <= 102u8 }) { Some(c - 87u8) }
+    else if(c >= 65u8 and { c <= 70u8 }) { Some(c - 55u8) }
+    else { None }
+}
+
+impl AssetHash {
+    pub fn from_data(data: &Vec<u8>) -> AssetHash { AssetHash { bytes: blake3(data) } }
+
+    pub fn from_bytes(bytes: Vec<u8>) -> Option<AssetHash> {
+        if(bytes.len() == ASSET_HASH_BYTES) { Some(AssetHash { bytes: bytes }) } else { None }
+    }
+
+    pub fn clone_hash(self: &Self) -> AssetHash {
+        AssetHash { bytes: slice_bytes(&self.bytes, 0usize, self.bytes.len()) }
+    }
+
+    pub fn eq(self: &Self, other: &AssetHash) -> Bool {
+        self.bytes.len() == ASSET_HASH_BYTES and { other.bytes.len() == ASSET_HASH_BYTES }
+            and { ct_eq(&self.bytes, &other.bytes) }
+    }
+
+    pub fn to_hex(self: &Self) -> String {
+        let mut raw: Vec<u8> = Vec::with_capacity(64);
+        for(0..self.bytes.len()) {
+            i => {
+                let b = self.bytes[i];
+                Vec::push(&mut raw, hex_nibble((b >> 4u8) & 15u8));
+                Vec::push(&mut raw, hex_nibble(b & 15u8));
+            }
+        };
+        String::from_utf8(raw) else { String::new() }
+    }
+
+    pub fn from_hex(hex: &str) -> Option<AssetHash> {
+        let bs = hex.as_bytes();
+        if(bs.len() != 64usize) { return(None, @from_hex) };
+        let mut out: Vec<u8> = Vec::with_capacity(32);
+        for(0..32usize) {
+            i => {
+                let hi = parse_hex_nibble(bs[i * 2usize]) else { return(None, @from_hex) };
+                let lo = parse_hex_nibble(bs[i * 2usize + 1usize]) else { return(None, @from_hex) };
+                Vec::push(&mut out, ((hi << 4u8) | lo) as u8);
+            }
+        };
+        Some(AssetHash { bytes: out })
+    }
+}
+
+// ---------------------------------------------------------------- LRU Content-Addressed AssetStore
+
+struct AssetEntry {
+    hash: AssetHash,
+    data: Vec<u8>,
+    last_used: u64
+}
+
+pub struct AssetStore {
+    pub max_bytes: usize,
+    pub used_bytes: usize,
+    clock: u64,
+    entries: Vec<AssetEntry>
+}
+
+impl AssetStore {
+    pub fn new(max_bytes: usize) -> AssetStore {
+        AssetStore { max_bytes: max_bytes, used_bytes: 0usize, clock: 0u64, entries: Vec::new() }
+    }
+
+    pub fn entry_count(self: &Self) -> usize { self.entries.len() }
+
+    fn find_index(self: &Self, hash: &AssetHash) -> Option<usize> {
+        for(0..self.entries.len()) {
+            i => { if(self.entries[i].hash.eq(hash)) { return(Some(i), @find_index) }; }
+        };
+        None
+    }
+
+    pub fn has(self: &Self, hash: &AssetHash) -> Bool { self.find_index(hash).is_some() }
+
+    fn evict_lru_one(self: &mut Self) -> Bool {
+        if(self.entries.len() == 0usize) { return(false, @evict_lru_one) };
+        let mut oldest_idx: usize = 0usize;
+        let mut oldest_tick: u64 = self.entries[0usize].last_used;
+        for(1..self.entries.len()) {
+            i => {
+                if(self.entries[i].last_used < oldest_tick) {
+                    oldest_tick = self.entries[i].last_used;
+                    oldest_idx = i;
+                };
+            }
+        };
+        let evicted_len = self.entries[oldest_idx].data.len();
+        if(self.used_bytes >= evicted_len) { self.used_bytes = self.used_bytes - evicted_len }
+        else { self.used_bytes = 0usize };
+        let last = self.entries.len() - 1usize;
+        if(oldest_idx < last) {
+            let popped = Vec::pop(&mut self.entries) else { return(false, @evict_lru_one) };
+            self.entries[oldest_idx] = popped;
+        } else {
+            Vec::pop(&mut self.entries);
+        };
+        true
+    }
+
+    // Store raw `.glb`/`.vrm` bytes under their BLAKE3 content hash, evicting LRU entries to fit `max_bytes`.
+    pub fn put(self: &mut Self, data: Vec<u8>) -> Option<AssetHash> {
+        let len = data.len();
+        if(len > self.max_bytes) { return(None, @put) };
+        let h = AssetHash::from_data(&data);
+        self.clock = self.clock + 1u64;
+        if(self.find_index(&h)) {
+            idx => {
+                self.entries[idx].last_used = self.clock;
+                return(Some(h), @put)
+            }
+        };
+        while({ self.used_bytes + len > self.max_bytes and { self.entries.len() > 0usize } }) {
+            self.evict_lru_one();
+        };
+        let ret = h.clone_hash();
+        Vec::push(&mut self.entries, AssetEntry { hash: h, data: data, last_used: self.clock });
+        self.used_bytes = self.used_bytes + len;
+        Some(ret)
+    }
+
+    pub fn get(self: &mut Self, hash: &AssetHash) -> Option<Vec<u8>> {
+        match(self.find_index(hash)) {
+            Some(idx) => {
+                self.clock = self.clock + 1u64;
+                self.entries[idx].last_used = self.clock;
+                Some(slice_bytes(&self.entries[idx].data, 0usize, self.entries[idx].data.len()))
+            },
+            None => None
+        }
+    }
+
+    pub fn byte_len(self: &Self, hash: &AssetHash) -> Option<usize> {
+        match(self.find_index(hash)) {
+            Some(idx) => Some(self.entries[idx].data.len()),
+            None => None
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Chunked P2P Asset Protocol
+
+pub const MSG_ASSET_WANT: u8 = 0x20u8;
+pub const MSG_ASSET_HAVE: u8 = 0x21u8;
+pub const MSG_ASSET_CHUNK: u8 = 0x22u8;
+
+pub struct AssetWant {
+    pub hash: AssetHash,
+    pub chunk_index: u32
+}
+
+pub struct AssetHave {
+    pub hash: AssetHash,
+    pub total_bytes: u32,
+    pub chunk_count: u32
+}
+
+pub struct AssetChunk {
+    pub hash: AssetHash,
+    pub chunk_index: u32,
+    pub total_chunks: u32,
+    pub total_bytes: u32,
+    pub payload: Vec<u8>
+}
+
+pub fn chunk_count_for_size(total_bytes: usize) -> u32 {
+    if(total_bytes == 0usize) { 1u32 }
+    else { ((total_bytes + ASSET_CHUNK_BYTES - 1usize) / ASSET_CHUNK_BYTES) as u32 }
+}
+
+pub fn encode_asset_want(w: &AssetWant) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(37);
+    Vec::push(&mut out, MSG_ASSET_WANT);
+    push_bytes(&mut out, &w.hash.bytes);
+    push_be32(&mut out, w.chunk_index);
+    out
+}
+
+pub fn decode_asset_want(b: &Vec<u8>) -> Option<AssetWant> {
+    if(b.len() != 37usize or { b[0usize] != MSG_ASSET_WANT }) { return(None, @decode_asset_want) };
+    let h = AssetHash::from_bytes(slice_bytes(b, 1usize, 32usize)) else {
+        return(None, @decode_asset_want)
+    };
+    Some(AssetWant { hash: h, chunk_index: load_be32(b, 33usize) })
+}
+
+pub fn encode_asset_have(h: &AssetHave) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(41);
+    Vec::push(&mut out, MSG_ASSET_HAVE);
+    push_bytes(&mut out, &h.hash.bytes);
+    push_be32(&mut out, h.total_bytes);
+    push_be32(&mut out, h.chunk_count);
+    out
+}
+
+pub fn decode_asset_have(b: &Vec<u8>) -> Option<AssetHave> {
+    if(b.len() != 41usize or { b[0usize] != MSG_ASSET_HAVE }) { return(None, @decode_asset_have) };
+    let h = AssetHash::from_bytes(slice_bytes(b, 1usize, 32usize)) else {
+        return(None, @decode_asset_have)
+    };
+    Some(AssetHave {
+        hash: h,
+        total_bytes: load_be32(b, 33usize),
+        chunk_count: load_be32(b, 37usize)
+    })
+}
+
+pub fn encode_asset_chunk(c: &AssetChunk) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(49usize + c.payload.len());
+    Vec::push(&mut out, MSG_ASSET_CHUNK);
+    push_bytes(&mut out, &c.hash.bytes);
+    push_be32(&mut out, c.chunk_index);
+    push_be32(&mut out, c.total_chunks);
+    push_be32(&mut out, c.total_bytes);
+    push_be32(&mut out, c.payload.len() as u32);
+    push_bytes(&mut out, &c.payload);
+    out
+}
+
+pub fn decode_asset_chunk(b: &Vec<u8>) -> Option<AssetChunk> {
+    if(b.len() < 49usize or { b[0usize] != MSG_ASSET_CHUNK }) { return(None, @decode_asset_chunk) };
+    let h = AssetHash::from_bytes(slice_bytes(b, 1usize, 32usize)) else {
+        return(None, @decode_asset_chunk)
+    };
+    let chunk_index = load_be32(b, 33usize);
+    let total_chunks = load_be32(b, 37usize);
+    let total_bytes = load_be32(b, 41usize);
+    let plen = load_be32(b, 45usize) as usize;
+    if(plen > ASSET_CHUNK_BYTES or { 49usize + plen != b.len() }) {
+        return(None, @decode_asset_chunk)
+    };
+    Some(AssetChunk {
+        hash: h,
+        chunk_index: chunk_index,
+        total_chunks: total_chunks,
+        total_bytes: total_bytes,
+        payload: slice_bytes(b, 49usize, plen)
+    })
+}
+
+pub fn advertise_asset(store: &AssetStore, hash: &AssetHash) -> Option<AssetHave> {
+    match(store.byte_len(hash)) {
+        Some(len) => Some(AssetHave {
+            hash: hash.clone_hash(),
+            total_bytes: len as u32,
+            chunk_count: chunk_count_for_size(len)
+        }),
+        None => None
+    }
+}
+
+pub fn serve_asset_chunk(store: &mut AssetStore, want: &AssetWant) -> Option<AssetChunk> {
+    let data = store.get(&want.hash) else { return(None, @serve_asset_chunk) };
+    let total_bytes = data.len();
+    let total_chunks = chunk_count_for_size(total_bytes);
+    if(want.chunk_index >= total_chunks) { return(None, @serve_asset_chunk) };
+    let off = (want.chunk_index as usize) * ASSET_CHUNK_BYTES;
+    let rem = if(total_bytes > off) { total_bytes - off } else { 0usize };
+    let clen = if(rem > ASSET_CHUNK_BYTES) { ASSET_CHUNK_BYTES } else { rem };
+    Some(AssetChunk {
+        hash: want.hash.clone_hash(),
+        chunk_index: want.chunk_index,
+        total_chunks: total_chunks,
+        total_bytes: total_bytes as u32,
+        payload: slice_bytes(&data, off, clen)
+    })
+}
+
+// Reassembles incoming 16 KiB `AssetChunk` frames for a single asset and verifies its BLAKE3 hash.
+pub struct AssetAssembler {
+    pub expected_hash: AssetHash,
+    pub total_chunks: u32,
+    pub total_bytes: u32,
+    received_flags: Vec<Bool>,
+    chunks: Vec<Vec<u8>>,
+    received_count: u32
+}
+
+impl AssetAssembler {
+    pub fn new(expected_hash: AssetHash, total_bytes: u32, total_chunks: u32) -> AssetAssembler {
+        let tc = total_chunks as usize;
+        let mut flags: Vec<Bool> = Vec::with_capacity(tc);
+        let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(tc);
+        for(0..tc) {
+            _ => {
+                Vec::push(&mut flags, false);
+                Vec::push(&mut chunks, Vec::new());
+            }
+        };
+        AssetAssembler {
+            expected_hash: expected_hash,
+            total_chunks: total_chunks,
+            total_bytes: total_bytes,
+            received_flags: flags,
+            chunks: chunks,
+            received_count: 0u32
+        }
+    }
+
+    pub fn is_complete(self: &Self) -> Bool {
+        self.total_chunks > 0u32 and { self.received_count == self.total_chunks }
+    }
+
+    pub fn ingest_chunk(self: &mut Self, c: &AssetChunk) -> Bool {
+        if(not(c.hash.eq(&self.expected_hash))) { return(false, @ingest_chunk) };
+        if(c.total_chunks != self.total_chunks or { c.total_bytes != self.total_bytes }) {
+            return(false, @ingest_chunk)
+        };
+        let idx = c.chunk_index as usize;
+        if(idx >= self.chunks.len()) { return(false, @ingest_chunk) };
+        if(not(self.received_flags[idx])) {
+            self.received_flags[idx] = true;
+            self.received_count = self.received_count + 1u32;
+        };
+        self.chunks[idx] = slice_bytes(&c.payload, 0usize, c.payload.len());
+        true
+    }
+
+    // Reassemble all chunks and verify the resulting bytes match `expected_hash` via BLAKE3.
+    pub fn finish_and_verify(self: &Self) -> Option<Vec<u8>> {
+        if(not(self.is_complete())) { return(None, @finish_and_verify) };
+        let mut full: Vec<u8> = Vec::with_capacity(self.total_bytes as usize);
+        for(0..self.chunks.len()) { i => push_bytes(&mut full, &self.chunks[i]) };
+        if(full.len() != self.total_bytes as usize) { return(None, @finish_and_verify) };
+        let actual = AssetHash::from_data(&full);
+        if(actual.eq(&self.expected_hash)) { Some(full) } else { None }
+    }
+}

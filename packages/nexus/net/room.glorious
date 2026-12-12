@@ -1,0 +1,283 @@
+// `nexus_net::room` — Standard Iroh Relay `?room=<slug>` room routing (deterministic
+// 32-byte BLAKE3 room topic ID + invite URL builder) and bounded `DataModelSync` channel
+// for Tier 1 persistent DataModelOp deltas and Tier 2 ephemeral datagrams.
+// Pure Glorious, zero `unsafe`, standard Iroh Relay servers + regular Nexus peers only.
+
+use std::vec::{Vec};
+use iroh::crypto::{load_be32, load_be64, push_be32, push_be64, push_bytes, slice_bytes};
+use super::assets::{blake3, AssetHash};
+
+pub const DEFAULT_IROH_RELAY_URL: &str = "https://relay.iroh.network";
+pub const MAX_ROOM_SLUG_LEN: usize = 64usize;
+pub const DEFAULT_ROOM_SLUG: &str = "lobby";
+
+pub const DEFAULT_MAX_TIER1_QUEUE: usize = 512usize;
+pub const DEFAULT_MAX_TIER2_QUEUE: usize = 256usize;
+
+// Normalize an arbitrary user-entered room name into a URL-safe lowercase slug.
+pub fn normalize_room_slug(raw: &str) -> String {
+    let bs = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut prev_dash = true;
+    for(0..bs.len()) {
+        i => {
+            if(out.len() < MAX_ROOM_SLUG_LEN) {
+                let c = bs[i];
+                let lower = if(c >= 65u8 and { c <= 90u8 }) { c + 32u8 } else { c };
+                let is_alnum = (lower >= 97u8 and { lower <= 122u8 })
+                    or { lower >= 48u8 and { lower <= 57u8 } };
+                if(is_alnum) {
+                    Vec::push(&mut out, lower);
+                    prev_dash = false;
+                } else if(lower == 45u8 or { lower == 95u8 } or { lower == 32u8 }) {
+                    if(not(prev_dash)) {
+                        Vec::push(&mut out, 45u8);
+                        prev_dash = true;
+                    };
+                } else {};
+            };
+        }
+    };
+    while({ out.len() > 0usize and { out[out.len() - 1usize] == 45u8 } }) {
+        Vec::pop(&mut out);
+    };
+    if(out.len() == 0usize) {
+        String::from(DEFAULT_ROOM_SLUG)
+    } else {
+        String::from_utf8(out) else { String::from(DEFAULT_ROOM_SLUG) }
+    }
+}
+
+// Extract `?room=<slug>` or `&room=<slug>` from a URL or query string and normalize it.
+pub fn extract_room_from_query(url_or_query: &str) -> String {
+    let bs = url_or_query.as_bytes();
+    let n = bs.len();
+    let mut i: usize = 0usize;
+    while({ i + 5usize <= n }) {
+        let is_prefix = (i == 0usize) or { bs[i - 1usize] == 63u8 } or { bs[i - 1usize] == 38u8 };
+        if(is_prefix and { bs[i] == 114u8 } // 'r'
+            and { bs[i + 1usize] == 111u8 } // 'o'
+            and { bs[i + 2usize] == 111u8 } // 'o'
+            and { bs[i + 3usize] == 109u8 } // 'm'
+            and { bs[i + 4usize] == 61u8 }) // '='
+        {
+            let start = i + 5usize;
+            let mut end = start;
+            while({ end < n and { bs[end] != 38u8 } and { bs[end] != 35u8 } }) {
+                end = end + 1usize;
+            };
+            let mut raw: Vec<u8> = Vec::with_capacity(end - start);
+            for(start..end) { k => Vec::push(&mut raw, bs[k]) };
+            let extracted = String::from_utf8(raw) else { String::new() };
+            return(normalize_room_slug(String::as_str(&extracted)), @extract_room_from_query)
+        };
+        i = i + 1usize;
+    };
+    String::from(DEFAULT_ROOM_SLUG)
+}
+
+// Deterministic 32-byte BLAKE3 room topic ID derived from normalized `?room=<slug>`.
+pub fn room_topic_id(slug: &str) -> Vec<u8> {
+    let norm = normalize_room_slug(slug);
+    let mut preimage = String::from("nexus/room/v1:");
+    String::push_string(&mut preimage, &norm);
+    let bs = String::as_bytes(&preimage);
+    let mut buf: Vec<u8> = Vec::with_capacity(bs.len());
+    for(0..bs.len()) { i => Vec::push(&mut buf, bs[i]) };
+    blake3(&buf)
+}
+
+pub fn room_topic_hex(slug: &str) -> String {
+    let tid = room_topic_id(slug);
+    match(AssetHash::from_bytes(tid)) {
+        Some(h) => h.to_hex(),
+        None => String::new()
+    }
+}
+
+// Build a shareable `?room=<slug>` invite URL targeting a standard Iroh Relay server.
+pub fn build_invite_url(base_url: &str, slug: &str, relay_url: &str) -> String {
+    let norm = normalize_room_slug(slug);
+    let mut out = String::from(base_url);
+    let has_q = base_url.contains("?");
+    String::push_str(&mut out, if(has_q) { "&room=" } else { "?room=" });
+    String::push_string(&mut out, &norm);
+    if(relay_url.len() > 0usize) {
+        String::push_str(&mut out, "&relay=");
+        String::push_str(&mut out, relay_url);
+    };
+    out
+}
+
+pub struct RoomConfig {
+    pub slug: String,
+    pub topic_id: Vec<u8>,
+    pub relay_url: String,
+    pub max_peers: usize
+}
+
+impl RoomConfig {
+    pub fn from_slug(slug: &str, relay_url: &str) -> RoomConfig {
+        let norm = normalize_room_slug(slug);
+        let tid = room_topic_id(String::as_str(&norm));
+        let rurl = if(relay_url.len() > 0usize) { String::from(relay_url) }
+        else { String::from(DEFAULT_IROH_RELAY_URL) };
+        RoomConfig { slug: norm, topic_id: tid, relay_url: rurl, max_peers: 64usize }
+    }
+
+    pub fn from_url(url_or_query: &str, relay_url: &str) -> RoomConfig {
+        let slug = extract_room_from_query(url_or_query);
+        RoomConfig::from_slug(String::as_str(&slug), relay_url)
+    }
+
+    pub fn invite_url(self: &Self, base_url: &str) -> String {
+        build_invite_url(base_url, String::as_str(&self.slug), String::as_str(&self.relay_url))
+    }
+}
+
+// ---------------------------------------------------------------- Bounded DataModelSync Channel
+
+pub const EPHEMERAL_TRANSFORM: u8 = 1u8;
+pub const EPHEMERAL_GRAB: u8 = 2u8;
+pub const EPHEMERAL_VOICE: u8 = 3u8;
+pub const EPHEMERAL_EMOTE: u8 = 4u8;
+
+pub struct EphemeralDatagram {
+    pub kind: u8,
+    pub peer_id: u64,
+    pub seq: u32,
+    pub payload: Vec<u8>
+}
+
+pub fn encode_ephemeral_datagram(d: &EphemeralDatagram) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(17usize + d.payload.len());
+    Vec::push(&mut out, d.kind);
+    push_be64(&mut out, d.peer_id);
+    push_be32(&mut out, d.seq);
+    push_be32(&mut out, d.payload.len() as u32);
+    push_bytes(&mut out, &d.payload);
+    out
+}
+
+pub fn decode_ephemeral_datagram(b: &Vec<u8>) -> Option<EphemeralDatagram> {
+    if(b.len() < 17usize) { return(None, @decode_ephemeral_datagram) };
+    let kind = b[0usize];
+    let peer_id = load_be64(b, 1usize);
+    let seq = load_be32(b, 9usize);
+    let plen = load_be32(b, 13usize) as usize;
+    if(17usize + plen != b.len()) { return(None, @decode_ephemeral_datagram) };
+    Some(EphemeralDatagram {
+        kind: kind,
+        peer_id: peer_id,
+        seq: seq,
+        payload: slice_bytes(b, 17usize, plen)
+    })
+}
+
+// Strictly bounded Tier 1 (persistent DataModelOp deltas) + Tier 2 (ephemeral datagrams) sync queue.
+pub struct DataModelSync {
+    pub room_topic: Vec<u8>,
+    pub max_tier1_queue: usize,
+    pub max_tier2_queue: usize,
+    pub tier1_dropped: u64,
+    pub tier2_dropped: u64,
+    tier1_outbox: Vec<Vec<u8>>,
+    tier2_outbox: Vec<EphemeralDatagram>
+}
+
+impl DataModelSync {
+    pub fn new(room_topic: Vec<u8>) -> DataModelSync {
+        DataModelSync {
+            room_topic: room_topic,
+            max_tier1_queue: DEFAULT_MAX_TIER1_QUEUE,
+            max_tier2_queue: DEFAULT_MAX_TIER2_QUEUE,
+            tier1_dropped: 0u64,
+            tier2_dropped: 0u64,
+            tier1_outbox: Vec::new(),
+            tier2_outbox: Vec::new()
+        }
+    }
+
+    pub fn tier1_len(self: &Self) -> usize { self.tier1_outbox.len() }
+    pub fn tier2_len(self: &Self) -> usize { self.tier2_outbox.len() }
+
+    pub fn enqueue_tier1_delta(self: &mut Self, encoded_op: Vec<u8>) {
+        if(self.max_tier1_queue == 0usize) {
+            self.tier1_dropped = self.tier1_dropped + 1u64;
+            return((), @enqueue_tier1_delta)
+        };
+        if(self.tier1_outbox.len() >= self.max_tier1_queue) {
+            drop_oldest_bytes(&mut self.tier1_outbox);
+            self.tier1_dropped = self.tier1_dropped + 1u64;
+        };
+        Vec::push(&mut self.tier1_outbox, encoded_op);
+    }
+
+    pub fn enqueue_tier2_ephemeral(self: &mut Self, dgram: EphemeralDatagram) {
+        if(self.max_tier2_queue == 0usize) {
+            self.tier2_dropped = self.tier2_dropped + 1u64;
+            return((), @enqueue_tier2_ephemeral)
+        };
+        if(self.tier2_outbox.len() >= self.max_tier2_queue) {
+            drop_oldest_ephemeral(&mut self.tier2_outbox);
+            self.tier2_dropped = self.tier2_dropped + 1u64;
+        };
+        Vec::push(&mut self.tier2_outbox, dgram);
+    }
+
+    pub fn drain_tier1(self: &mut Self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(self.tier1_outbox.len());
+        for(0..self.tier1_outbox.len()) {
+            i =>
+                Vec::push(
+                    &mut out,
+                    slice_bytes(&self.tier1_outbox[i], 0usize, self.tier1_outbox[i].len())
+                )
+        };
+        Vec::clear(&mut self.tier1_outbox);
+        out
+    }
+
+    pub fn drain_tier2(self: &mut Self) -> Vec<EphemeralDatagram> {
+        let mut out: Vec<EphemeralDatagram> = Vec::with_capacity(self.tier2_outbox.len());
+        for(0..self.tier2_outbox.len()) {
+            i => {
+                let d = &self.tier2_outbox[i];
+                Vec::push(&mut out, EphemeralDatagram {
+                    kind: d.kind,
+                    peer_id: d.peer_id,
+                    seq: d.seq,
+                    payload: slice_bytes(&d.payload, 0usize, d.payload.len())
+                });
+            }
+        };
+        Vec::clear(&mut self.tier2_outbox);
+        out
+    }
+}
+
+fn drop_oldest_bytes(v: &mut Vec<Vec<u8>>) {
+    let n = v.len();
+    if(n == 0usize) { return((), @drop_oldest_bytes) };
+    let mut next: Vec<Vec<u8>> = Vec::with_capacity(n);
+    for(1..n) { i => Vec::push(&mut next, slice_bytes(&v[i], 0usize, v[i].len())) };
+    *v = next;
+}
+
+fn drop_oldest_ephemeral(v: &mut Vec<EphemeralDatagram>) {
+    let n = v.len();
+    if(n == 0usize) { return((), @drop_oldest_ephemeral) };
+    let mut next: Vec<EphemeralDatagram> = Vec::with_capacity(n);
+    for(1..n) {
+        i => {
+            let d = &v[i];
+            Vec::push(&mut next, EphemeralDatagram {
+                kind: d.kind,
+                peer_id: d.peer_id,
+                seq: d.seq,
+                payload: slice_bytes(&d.payload, 0usize, d.payload.len())
+            });
+        }
+    };
+    *v = next;
+}

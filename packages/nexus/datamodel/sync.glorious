@@ -1,0 +1,775 @@
+// `nexus_datamodel::sync` — Live LWW Delta Log (`DataModelOp`) + deterministic
+// big-endian binary codec for replication over `nexus_net`.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, int_wrapping_mul, f32_bits, f32_of};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Color};
+use super::slot::{SlotId, DataModelWorld};
+use super::component::{ComponentId, ComponentKind, clone_string, clone_component_kind};
+
+// ---------------------------------------------------------------- Lamport Clock & LWW
+
+pub struct LamportStamp {
+    pub clock: u64,
+    pub peer_id: u64
+}
+impl Use<[0, *]> for LamportStamp {}
+
+impl LamportStamp {
+    pub fn zero() -> LamportStamp { LamportStamp { clock: 0u64, peer_id: 0u64 } }
+    pub fn new(clock: u64, peer_id: u64) -> LamportStamp {
+        LamportStamp { clock: clock, peer_id: peer_id }
+    }
+
+    // Strict total order: higher Lamport clock wins; ties broken by higher `peer_id`.
+    pub fn is_newer_than(self: Self, other: LamportStamp) -> Bool {
+        if(self.clock > other.clock) { true }
+        else if(self.clock == other.clock) { self.peer_id > other.peer_id }
+        else { false }
+    }
+}
+
+// ---------------------------------------------------------------- DataModelOp
+
+pub enum DataModelOp {
+    CreateSlot(SlotId, String, Option<SlotId>, Vec3, Quat, Vec3, Bool, Bool, u64),
+    DeleteSlot(SlotId),
+    ReparentSlot(SlotId, Option<SlotId>),
+    SetTransform(SlotId, Vec3, Quat, Vec3),
+    SetActive(SlotId, Bool),
+    SetName(SlotId, String),
+    AttachComponent(ComponentId, SlotId, Bool, ComponentKind),
+    UpdateComponent(ComponentId, Bool, ComponentKind),
+    RemoveComponent(ComponentId)
+}
+
+pub struct StampedOp {
+    pub stamp: LamportStamp,
+    pub op: DataModelOp
+}
+
+pub fn clone_op(op: &DataModelOp) -> DataModelOp {
+    match(op) {
+        DataModelOp::CreateSlot(id, name, parent, pos, rot, sc, act, pers, owner) => {
+            DataModelOp::CreateSlot(
+                *id,
+                clone_string(name),
+                *parent,
+                *pos,
+                *rot,
+                *sc,
+                *act,
+                *pers,
+                *owner
+            )
+        },
+        DataModelOp::DeleteSlot(id) => DataModelOp::DeleteSlot(*id),
+        DataModelOp::ReparentSlot(id, np) => DataModelOp::ReparentSlot(*id, *np),
+        DataModelOp::SetTransform(id, pos, rot, sc) => {
+            DataModelOp::SetTransform(*id, *pos, *rot, *sc)
+        },
+        DataModelOp::SetActive(id, act) => DataModelOp::SetActive(*id, *act),
+        DataModelOp::SetName(id, name) => DataModelOp::SetName(*id, clone_string(name)),
+        DataModelOp::AttachComponent(cid, sid, en, kind) => {
+            DataModelOp::AttachComponent(*cid, *sid, *en, clone_component_kind(kind))
+        },
+        DataModelOp::UpdateComponent(cid, en, kind) => {
+            DataModelOp::UpdateComponent(*cid, *en, clone_component_kind(kind))
+        },
+        DataModelOp::RemoveComponent(cid) => DataModelOp::RemoveComponent(*cid)
+    }
+}
+
+pub fn clone_stamped_op(s: &StampedOp) -> StampedOp {
+    StampedOp { stamp: s.stamp, op: clone_op(&s.op) }
+}
+
+// ---------------------------------------------------------------- LWW Register Table & Sync Log
+
+// Field tags for per-register LWW tracking.
+const REG_SLOT_LIFE: u8 = 1u8;
+const REG_SLOT_PARENT: u8 = 2u8;
+const REG_SLOT_TRANSFORM: u8 = 3u8;
+const REG_SLOT_ACTIVE: u8 = 4u8;
+const REG_SLOT_NAME: u8 = 5u8;
+const REG_COMP_STATE: u8 = 6u8;
+
+struct LwwEntry {
+    target_id: u64,
+    field: u8,
+    stamp: LamportStamp
+}
+impl Use<[0, *]> for LwwEntry {}
+
+pub const DEFAULT_MAX_LOG_OPS: usize = 2048usize;
+pub const DEFAULT_MAX_LWW_ENTRIES: usize = 8192usize;
+
+pub struct DataModelSyncLog {
+    pub local_peer: u64,
+    pub clock: u64,
+    pub max_history: usize,
+    pub max_lww_entries: usize,
+    pub history: Vec<StampedOp>,
+    lww: Vec<LwwEntry>
+}
+
+impl DataModelSyncLog {
+    pub fn new(local_peer: u64) -> DataModelSyncLog {
+        DataModelSyncLog {
+            local_peer: local_peer,
+            clock: 0u64,
+            max_history: DEFAULT_MAX_LOG_OPS,
+            max_lww_entries: DEFAULT_MAX_LWW_ENTRIES,
+            history: Vec::new(),
+            lww: Vec::new()
+        }
+    }
+
+    pub fn next_stamp(self: &mut Self) -> LamportStamp {
+        self.clock = self.clock + 1u64;
+        LamportStamp::new(self.clock, self.local_peer)
+    }
+
+    pub fn observe_clock(self: &mut Self, remote_clock: u64) {
+        if(remote_clock > self.clock) { self.clock = remote_clock };
+    }
+
+    pub fn history_len(self: &Self) -> usize { self.history.len() }
+    pub fn lww_len(self: &Self) -> usize { self.lww.len() }
+
+    fn check_and_update_lww(
+        self: &mut Self,
+        target_id: u64,
+        field: u8,
+        stamp: LamportStamp
+    ) -> Bool {
+        for(0..self.lww.len()) {
+            i => {
+                if(self.lww[i].target_id == target_id and { self.lww[i].field == field }) {
+                    if(stamp.is_newer_than(self.lww[i].stamp)) {
+                        self.lww[i].stamp = stamp;
+                        return(true, @check_and_update_lww)
+                    } else {
+                        return(false, @check_and_update_lww)
+                    }
+                };
+            }
+        };
+        if(self.lww.len() >= self.max_lww_entries and { self.max_lww_entries > 0usize }) {
+            // Bounded eviction: drop oldest entry (index 0) to maintain flat memory.
+            evict_oldest_lww(&mut self.lww);
+        };
+        Vec::push(&mut self.lww, LwwEntry { target_id: target_id, field: field, stamp: stamp });
+        true
+    }
+
+    fn record_history(self: &mut Self, stamped: &StampedOp) {
+        if(self.max_history == 0usize) { return((), @record_history) };
+        if(self.history.len() >= self.max_history) {
+            evict_oldest_op(&mut self.history);
+        };
+        Vec::push(&mut self.history, clone_stamped_op(stamped));
+    }
+
+    // Stamp a local operation, apply it to `world`, and return the stamped op for broadcast.
+    pub fn emit_local(
+        self: &mut Self,
+        world: &mut DataModelWorld,
+        op: DataModelOp
+    ) -> Option<StampedOp> {
+        let stamp = self.next_stamp();
+        let stamped = StampedOp { stamp: stamp, op: op };
+        if(self.apply_op(world, &stamped)) { Some(stamped) } else { None }
+    }
+
+    // Apply a stamped op to `world` using deterministic LWW conflict resolution.
+    pub fn apply_op(self: &mut Self, world: &mut DataModelWorld, stamped: &StampedOp) -> Bool {
+        self.observe_clock(stamped.stamp.clock);
+        let st = stamped.stamp;
+        let applied = match(&stamped.op) {
+            DataModelOp::CreateSlot(id, name, parent, pos, rot, sc, act, pers, owner) => {
+                if(self.check_and_update_lww(id.raw, REG_SLOT_LIFE, st)) {
+                    world.create_slot_with_id(
+                        *id,
+                        clone_string(name),
+                        *parent,
+                        *pos,
+                        *rot,
+                        *sc,
+                        *act,
+                        *pers,
+                        *owner
+                    )
+                } else { false }
+            },
+            DataModelOp::DeleteSlot(id) => {
+                if(self.check_and_update_lww(id.raw, REG_SLOT_LIFE, st)) {
+                    world.delete_slot(*id)
+                } else { false }
+            },
+            DataModelOp::ReparentSlot(id, np) => {
+                if(self.check_and_update_lww(id.raw, REG_SLOT_PARENT, st)) {
+                    world.reparent(*id, *np)
+                } else { false }
+            },
+            DataModelOp::SetTransform(id, pos, rot, sc) => {
+                if(self.check_and_update_lww(id.raw, REG_SLOT_TRANSFORM, st)) {
+                    world.set_transform(*id, *pos, *rot, *sc)
+                } else { false }
+            },
+            DataModelOp::SetActive(id, act) => {
+                if(self.check_and_update_lww(id.raw, REG_SLOT_ACTIVE, st)) {
+                    world.set_active(*id, *act)
+                } else { false }
+            },
+            DataModelOp::SetName(id, name) => {
+                if(self.check_and_update_lww(id.raw, REG_SLOT_NAME, st)) {
+                    world.set_name(*id, clone_string(name))
+                } else { false }
+            },
+            DataModelOp::AttachComponent(cid, sid, en, kind) => {
+                if(self.check_and_update_lww(cid.raw, REG_COMP_STATE, st)) {
+                    world.attach_component_with_id(*cid, *sid, *en, clone_component_kind(kind))
+                } else { false }
+            },
+            DataModelOp::UpdateComponent(cid, en, kind) => {
+                if(self.check_and_update_lww(cid.raw, REG_COMP_STATE, st)) {
+                    world.update_component(*cid, *en, clone_component_kind(kind))
+                } else { false }
+            },
+            DataModelOp::RemoveComponent(cid) => {
+                if(self.check_and_update_lww(cid.raw, REG_COMP_STATE, st)) {
+                    world.remove_component(*cid)
+                } else { false }
+            }
+        };
+        if(applied) { self.record_history(stamped) };
+        applied
+    }
+}
+
+fn evict_oldest_lww(v: &mut Vec<LwwEntry>) {
+    let n = v.len();
+    if(n == 0usize) { return((), @evict_oldest_lww) };
+    let mut i: usize = 0usize;
+    while({ i + 1usize < n }) {
+        v[i] = v[i + 1usize];
+        i = i + 1usize;
+    };
+    Vec::pop(v);
+}
+
+fn evict_oldest_op(v: &mut Vec<StampedOp>) {
+    let n = v.len();
+    if(n == 0usize) { return((), @evict_oldest_op) };
+    // Shift left by cloning into a fresh vec? Better: swap-with-shift using Option-free rebuild
+    // keeping capacity bounded.
+    let mut next: Vec<StampedOp> = Vec::with_capacity(n);
+    let mut i: usize = 1usize;
+    while({ i < n }) {
+        Vec::push(&mut next, clone_stamped_op(&v[i]));
+        i = i + 1usize;
+    };
+    *v = next;
+}
+
+// ---------------------------------------------------------------- Binary Codec (Big-Endian)
+
+const OP_TAG_CREATE_SLOT: u8 = 1u8;
+const OP_TAG_DELETE_SLOT: u8 = 2u8;
+const OP_TAG_REPARENT_SLOT: u8 = 3u8;
+const OP_TAG_SET_TRANSFORM: u8 = 4u8;
+const OP_TAG_SET_ACTIVE: u8 = 5u8;
+const OP_TAG_SET_NAME: u8 = 6u8;
+const OP_TAG_ATTACH_COMP: u8 = 7u8;
+const OP_TAG_UPDATE_COMP: u8 = 8u8;
+const OP_TAG_REMOVE_COMP: u8 = 9u8;
+
+fn shl32(x: u32, s: u32) -> u32 { int_wrapping_mul(x, int_shl(1u32, s)) }
+fn shr32(x: u32, s: u32) -> u32 { int_shr(x, s) }
+fn shl64(x: u64, s: u32) -> u64 { int_wrapping_mul(x, int_shl(1u64, s as u64)) }
+fn shr64(x: u64, s: u32) -> u64 { int_shr(x, s as u64) }
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, int_and(shr32(v, 24u32), 255u32) as u8);
+    Vec::push(out, int_and(shr32(v, 16u32), 255u32) as u8);
+    Vec::push(out, int_and(shr32(v, 8u32), 255u32) as u8);
+    Vec::push(out, int_and(v, 255u32) as u8);
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    push_u32(out, int_and(shr64(v, 32u32), 4294967295u64) as u32);
+    push_u32(out, int_and(v, 4294967295u64) as u32);
+}
+
+fn push_i32(out: &mut Vec<u8>, v: i32) {
+    let x = v as i64;
+    let u = if(x < 0i64) { (x + 4294967296i64) as u32 } else { x as u32 };
+    push_u32(out, u);
+}
+
+fn push_f32(out: &mut Vec<u8>, v: f32) { push_u32(out, f32_bits(v) as u32) }
+fn push_bool(out: &mut Vec<u8>, v: Bool) { Vec::push(out, if(v) { 1u8 } else { 0u8 }) }
+
+fn push_vec3(out: &mut Vec<u8>, v: Vec3) {
+    push_f32(out, v.x);
+    push_f32(out, v.y);
+    push_f32(out, v.z);
+}
+
+fn push_quat(out: &mut Vec<u8>, q: Quat) {
+    push_f32(out, q.x);
+    push_f32(out, q.y);
+    push_f32(out, q.z);
+    push_f32(out, q.w);
+}
+
+fn push_color(out: &mut Vec<u8>, c: Color) {
+    push_f32(out, c.r);
+    push_f32(out, c.g);
+    push_f32(out, c.b);
+    push_f32(out, c.a);
+}
+
+fn push_opt_slot(out: &mut Vec<u8>, s: Option<SlotId>) {
+    match(s) {
+        Some(id) => {
+            Vec::push(out, 1u8);
+            push_u64(out, id.raw);
+        },
+        None => Vec::push(out, 0u8)
+    }
+}
+
+fn push_string(out: &mut Vec<u8>, s: &String) {
+    let bs = String::as_bytes(s);
+    let n = bs.len();
+    push_u32(out, n as u32);
+    for(0..n) { i => Vec::push(out, bs[i]) };
+}
+
+fn encode_component_kind(out: &mut Vec<u8>, k: &ComponentKind) {
+    match(k) {
+        ComponentKind::MeshRenderer(mesh, col, met, rough, cast) => {
+            Vec::push(out, 1u8);
+            push_string(out, mesh);
+            push_color(out, *col);
+            push_f32(out, *met);
+            push_f32(out, *rough);
+            push_bool(out, *cast);
+        },
+        ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid) => {
+            Vec::push(out, 2u8);
+            push_f32(out, *mass);
+            push_bool(out, *kin);
+            push_bool(out, *grav);
+            push_f32(out, *ld);
+            push_f32(out, *ad);
+            push_u64(out, *bid);
+        },
+        ComponentKind::Collider(sh, ext, trig, fr, rest) => {
+            Vec::push(out, 3u8);
+            Vec::push(out, *sh);
+            push_vec3(out, *ext);
+            push_bool(out, *trig);
+            push_f32(out, *fr);
+            push_f32(out, *rest);
+        },
+        ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest) => {
+            Vec::push(out, 4u8);
+            Vec::push(out, *jk);
+            push_opt_slot(out, *tgt);
+            push_vec3(out, *aa);
+            push_vec3(out, *ab);
+            push_vec3(out, *ax);
+            push_f32(out, *stiff);
+            push_f32(out, *damp);
+            push_f32(out, *rest);
+        },
+        ComponentKind::PointLight(col, inten, rng) => {
+            Vec::push(out, 5u8);
+            push_color(out, *col);
+            push_f32(out, *inten);
+            push_f32(out, *rng);
+        },
+        ComponentKind::MirrorSurface(w, h, res, refl) => {
+            Vec::push(out, 6u8);
+            push_f32(out, *w);
+            push_f32(out, *h);
+            push_u32(out, *res);
+            push_f32(out, *refl);
+        },
+        ComponentKind::AudioSource(hash, vol, sp, lp, maxd) => {
+            Vec::push(out, 7u8);
+            push_string(out, hash);
+            push_f32(out, *vol);
+            push_bool(out, *sp);
+            push_bool(out, *lp);
+            push_f32(out, *maxd);
+        },
+        ComponentKind::UiScreen(w, h, title, inter) => {
+            Vec::push(out, 8u8);
+            push_f32(out, *w);
+            push_f32(out, *h);
+            push_string(out, title);
+            push_bool(out, *inter);
+        },
+        ComponentKind::ScriptRunner(shash, entry, en) => {
+            Vec::push(out, 9u8);
+            push_string(out, shash);
+            push_string(out, entry);
+            push_bool(out, *en);
+        },
+        ComponentKind::AvatarPedestal(vrm, lbl, sc) => {
+            Vec::push(out, 10u8);
+            push_string(out, vrm);
+            push_string(out, lbl);
+            push_f32(out, *sc);
+        },
+        ComponentKind::ParticleEmitter(col, rate, life, spd, maxp) => {
+            Vec::push(out, 11u8);
+            push_color(out, *col);
+            push_f32(out, *rate);
+            push_f32(out, *life);
+            push_f32(out, *spd);
+            push_u32(out, *maxp);
+        },
+        ComponentKind::Grabbable(prio, two_h, holder) => {
+            Vec::push(out, 12u8);
+            push_i32(out, *prio);
+            push_bool(out, *two_h);
+            push_u64(out, *holder);
+        },
+        ComponentKind::SpawnPoint(rad, prio) => {
+            Vec::push(out, 13u8);
+            push_f32(out, *rad);
+            push_i32(out, *prio);
+        }
+    }
+}
+
+pub fn encode_stamped_op(stamped: &StampedOp) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_u64(&mut out, stamped.stamp.clock);
+    push_u64(&mut out, stamped.stamp.peer_id);
+    match(&stamped.op) {
+        DataModelOp::CreateSlot(id, name, parent, pos, rot, sc, act, pers, owner) => {
+            Vec::push(&mut out, OP_TAG_CREATE_SLOT);
+            push_u64(&mut out, id.raw);
+            push_string(&mut out, name);
+            push_opt_slot(&mut out, *parent);
+            push_vec3(&mut out, *pos);
+            push_quat(&mut out, *rot);
+            push_vec3(&mut out, *sc);
+            push_bool(&mut out, *act);
+            push_bool(&mut out, *pers);
+            push_u64(&mut out, *owner);
+        },
+        DataModelOp::DeleteSlot(id) => {
+            Vec::push(&mut out, OP_TAG_DELETE_SLOT);
+            push_u64(&mut out, id.raw);
+        },
+        DataModelOp::ReparentSlot(id, np) => {
+            Vec::push(&mut out, OP_TAG_REPARENT_SLOT);
+            push_u64(&mut out, id.raw);
+            push_opt_slot(&mut out, *np);
+        },
+        DataModelOp::SetTransform(id, pos, rot, sc) => {
+            Vec::push(&mut out, OP_TAG_SET_TRANSFORM);
+            push_u64(&mut out, id.raw);
+            push_vec3(&mut out, *pos);
+            push_quat(&mut out, *rot);
+            push_vec3(&mut out, *sc);
+        },
+        DataModelOp::SetActive(id, act) => {
+            Vec::push(&mut out, OP_TAG_SET_ACTIVE);
+            push_u64(&mut out, id.raw);
+            push_bool(&mut out, *act);
+        },
+        DataModelOp::SetName(id, name) => {
+            Vec::push(&mut out, OP_TAG_SET_NAME);
+            push_u64(&mut out, id.raw);
+            push_string(&mut out, name);
+        },
+        DataModelOp::AttachComponent(cid, sid, en, kind) => {
+            Vec::push(&mut out, OP_TAG_ATTACH_COMP);
+            push_u64(&mut out, cid.raw);
+            push_u64(&mut out, sid.raw);
+            push_bool(&mut out, *en);
+            encode_component_kind(&mut out, kind);
+        },
+        DataModelOp::UpdateComponent(cid, en, kind) => {
+            Vec::push(&mut out, OP_TAG_UPDATE_COMP);
+            push_u64(&mut out, cid.raw);
+            push_bool(&mut out, *en);
+            encode_component_kind(&mut out, kind);
+        },
+        DataModelOp::RemoveComponent(cid) => {
+            Vec::push(&mut out, OP_TAG_REMOVE_COMP);
+            push_u64(&mut out, cid.raw);
+        }
+    };
+    out
+}
+
+// ---------------------------------------------------------------- Binary Decoder
+
+struct Reader {
+    pos: usize
+}
+impl Use<[0, *]> for Reader {}
+
+fn read_u8(b: &Vec<u8>, r: &mut Reader) -> Option<u8> {
+    if(r.pos >= b.len()) { return(None, @read_u8) };
+    let v = b[r.pos];
+    r.pos = r.pos + 1usize;
+    Some(v)
+}
+
+fn read_bool(b: &Vec<u8>, r: &mut Reader) -> Option<Bool> {
+    match(read_u8(b, r)) {
+        Some(v) => Some(v != 0u8),
+        None => None
+    }
+}
+
+fn read_u32(b: &Vec<u8>, r: &mut Reader) -> Option<u32> {
+    if(r.pos + 4usize > b.len()) { return(None, @read_u32) };
+    let o = r.pos;
+    r.pos = o + 4usize;
+    Some(int_or(
+        int_or(shl32(b[o] as u32, 24u32), shl32(b[o + 1usize] as u32, 16u32)),
+        int_or(shl32(b[o + 2usize] as u32, 8u32), b[o + 3usize] as u32)
+    ))
+}
+
+fn read_u64(b: &Vec<u8>, r: &mut Reader) -> Option<u64> {
+    let hi = read_u32(b, r) else { return(None, @read_u64) };
+    let lo = read_u32(b, r) else { return(None, @read_u64) };
+    Some(int_or(shl64(hi as u64, 32u32), lo as u64))
+}
+
+fn read_i32(b: &Vec<u8>, r: &mut Reader) -> Option<i32> {
+    let u = read_u32(b, r) else { return(None, @read_i32) };
+    let x = u as i64;
+    Some(if(x >= 2147483648i64) { (x - 4294967296i64) as i32 } else { x as i32 })
+}
+
+fn read_f32(b: &Vec<u8>, r: &mut Reader) -> Option<f32> {
+    match(read_u32(b, r)) {
+        Some(bits) => Some(f32_of(bits as i64)),
+        None => None
+    }
+}
+
+fn read_vec3(b: &Vec<u8>, r: &mut Reader) -> Option<Vec3> {
+    let x = read_f32(b, r) else { return(None, @read_vec3) };
+    let y = read_f32(b, r) else { return(None, @read_vec3) };
+    let z = read_f32(b, r) else { return(None, @read_vec3) };
+    Some(Vec3::new(x, y, z))
+}
+
+fn read_quat(b: &Vec<u8>, r: &mut Reader) -> Option<Quat> {
+    let x = read_f32(b, r) else { return(None, @read_quat) };
+    let y = read_f32(b, r) else { return(None, @read_quat) };
+    let z = read_f32(b, r) else { return(None, @read_quat) };
+    let w = read_f32(b, r) else { return(None, @read_quat) };
+    Some(Quat { x: x, y: y, z: z, w: w })
+}
+
+fn read_color(b: &Vec<u8>, r: &mut Reader) -> Option<Color> {
+    let cr = read_f32(b, r) else { return(None, @read_color) };
+    let cg = read_f32(b, r) else { return(None, @read_color) };
+    let cb = read_f32(b, r) else { return(None, @read_color) };
+    let ca = read_f32(b, r) else { return(None, @read_color) };
+    Some(Color { r: cr, g: cg, b: cb, a: ca })
+}
+
+fn read_opt_slot(b: &Vec<u8>, r: &mut Reader) -> Option<Option<SlotId>> {
+    let tag = read_u8(b, r) else { return(None, @read_opt_slot) };
+    if(tag == 0u8) { Some(None) }
+    else if(tag == 1u8) {
+        match(read_u64(b, r)) {
+            Some(id) => Some(Some(SlotId::new(id))),
+            None => None
+        }
+    } else { None }
+}
+
+fn read_string(b: &Vec<u8>, r: &mut Reader) -> Option<String> {
+    let n = match(read_u32(b, r)) { Some(v) => v as usize, None => return(None, @read_string) };
+    if(n > 65536usize or { r.pos + n > b.len() }) { return(None, @read_string) };
+    let mut raw: Vec<u8> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut raw, b[r.pos + i]) };
+    r.pos = r.pos + n;
+    match(String::from_utf8(raw)) {
+        Ok(s) => Some(s),
+        Err(_) => None
+    }
+}
+
+fn decode_component_kind(b: &Vec<u8>, r: &mut Reader) -> Option<ComponentKind> {
+    let tag = read_u8(b, r) else { return(None, @decode_component_kind) };
+    if(tag == 1u8) {
+        let mesh = read_string(b, r) else { return(None, @decode_component_kind) };
+        let col = read_color(b, r) else { return(None, @decode_component_kind) };
+        let met = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let rough = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let cast = read_bool(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::MeshRenderer(mesh, col, met, rough, cast))
+    } else if(tag == 2u8) {
+        let mass = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let kin = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let grav = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let ld = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let ad = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let bid = read_u64(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid))
+    } else if(tag == 3u8) {
+        let sh = read_u8(b, r) else { return(None, @decode_component_kind) };
+        let ext = read_vec3(b, r) else { return(None, @decode_component_kind) };
+        let trig = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let fr = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let rest = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::Collider(sh, ext, trig, fr, rest))
+    } else if(tag == 4u8) {
+        let jk = read_u8(b, r) else { return(None, @decode_component_kind) };
+        let tgt = read_opt_slot(b, r) else { return(None, @decode_component_kind) };
+        let aa = read_vec3(b, r) else { return(None, @decode_component_kind) };
+        let ab = read_vec3(b, r) else { return(None, @decode_component_kind) };
+        let ax = read_vec3(b, r) else { return(None, @decode_component_kind) };
+        let stiff = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let damp = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let rest = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest))
+    } else if(tag == 5u8) {
+        let col = read_color(b, r) else { return(None, @decode_component_kind) };
+        let inten = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let rng = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::PointLight(col, inten, rng))
+    } else if(tag == 6u8) {
+        let w = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let h = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let res = read_u32(b, r) else { return(None, @decode_component_kind) };
+        let refl = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::MirrorSurface(w, h, res, refl))
+    } else if(tag == 7u8) {
+        let hash = read_string(b, r) else { return(None, @decode_component_kind) };
+        let vol = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let sp = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let lp = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let maxd = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::AudioSource(hash, vol, sp, lp, maxd))
+    } else if(tag == 8u8) {
+        let w = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let h = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let title = read_string(b, r) else { return(None, @decode_component_kind) };
+        let inter = read_bool(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::UiScreen(w, h, title, inter))
+    } else if(tag == 9u8) {
+        let shash = read_string(b, r) else { return(None, @decode_component_kind) };
+        let entry = read_string(b, r) else { return(None, @decode_component_kind) };
+        let en = read_bool(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::ScriptRunner(shash, entry, en))
+    } else if(tag == 10u8) {
+        let vrm = read_string(b, r) else { return(None, @decode_component_kind) };
+        let lbl = read_string(b, r) else { return(None, @decode_component_kind) };
+        let sc = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::AvatarPedestal(vrm, lbl, sc))
+    } else if(tag == 11u8) {
+        let col = read_color(b, r) else { return(None, @decode_component_kind) };
+        let rate = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let life = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let spd = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let maxp = read_u32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::ParticleEmitter(col, rate, life, spd, maxp))
+    } else if(tag == 12u8) {
+        let prio = read_i32(b, r) else { return(None, @decode_component_kind) };
+        let two_h = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let holder = read_u64(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::Grabbable(prio, two_h, holder))
+    } else if(tag == 13u8) {
+        let rad = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let prio = read_i32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::SpawnPoint(rad, prio))
+    } else { None }
+}
+
+pub fn decode_stamped_op(bytes: &Vec<u8>) -> Option<StampedOp> {
+    let mut r = Reader { pos: 0usize };
+    let clock = read_u64(bytes, &mut r) else { return(None, @decode_stamped_op) };
+    let peer = read_u64(bytes, &mut r) else { return(None, @decode_stamped_op) };
+    let tag = read_u8(bytes, &mut r) else { return(None, @decode_stamped_op) };
+    let stamp = LamportStamp::new(clock, peer);
+    if(tag == OP_TAG_CREATE_SLOT) {
+        let id = match(read_u64(bytes, &mut r)) {
+            Some(v) => SlotId::new(v), None => return(None, @decode_stamped_op)
+        };
+        let name = read_string(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let parent = read_opt_slot(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let pos = read_vec3(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let rot = read_quat(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let sc = read_vec3(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let act = read_bool(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let pers = read_bool(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let owner = read_u64(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        Some(StampedOp {
+            stamp: stamp,
+            op: DataModelOp::CreateSlot(id, name, parent, pos, rot, sc, act, pers, owner)
+        })
+    } else if(tag == OP_TAG_DELETE_SLOT) {
+        let id = match(read_u64(bytes, &mut r)) {
+            Some(v) => SlotId::new(v), None => return(None, @decode_stamped_op)
+        };
+        Some(StampedOp { stamp: stamp, op: DataModelOp::DeleteSlot(id) })
+    } else if(tag == OP_TAG_REPARENT_SLOT) {
+        let id = match(read_u64(bytes, &mut r)) {
+            Some(v) => SlotId::new(v), None => return(None, @decode_stamped_op)
+        };
+        let np = read_opt_slot(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        Some(StampedOp { stamp: stamp, op: DataModelOp::ReparentSlot(id, np) })
+    } else if(tag == OP_TAG_SET_TRANSFORM) {
+        let id = match(read_u64(bytes, &mut r)) {
+            Some(v) => SlotId::new(v), None => return(None, @decode_stamped_op)
+        };
+        let pos = read_vec3(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let rot = read_quat(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let sc = read_vec3(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        Some(StampedOp { stamp: stamp, op: DataModelOp::SetTransform(id, pos, rot, sc) })
+    } else if(tag == OP_TAG_SET_ACTIVE) {
+        let id = match(read_u64(bytes, &mut r)) {
+            Some(v) => SlotId::new(v), None => return(None, @decode_stamped_op)
+        };
+        let act = read_bool(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        Some(StampedOp { stamp: stamp, op: DataModelOp::SetActive(id, act) })
+    } else if(tag == OP_TAG_SET_NAME) {
+        let id = match(read_u64(bytes, &mut r)) {
+            Some(v) => SlotId::new(v), None => return(None, @decode_stamped_op)
+        };
+        let name = read_string(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        Some(StampedOp { stamp: stamp, op: DataModelOp::SetName(id, name) })
+    } else if(tag == OP_TAG_ATTACH_COMP) {
+        let cid = match(read_u64(bytes, &mut r)) {
+            Some(v) => ComponentId::new(v), None => return(None, @decode_stamped_op)
+        };
+        let sid = match(read_u64(bytes, &mut r)) {
+            Some(v) => SlotId::new(v), None => return(None, @decode_stamped_op)
+        };
+        let en = read_bool(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let kind = decode_component_kind(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        Some(StampedOp { stamp: stamp, op: DataModelOp::AttachComponent(cid, sid, en, kind) })
+    } else if(tag == OP_TAG_UPDATE_COMP) {
+        let cid = match(read_u64(bytes, &mut r)) {
+            Some(v) => ComponentId::new(v), None => return(None, @decode_stamped_op)
+        };
+        let en = read_bool(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        let kind = decode_component_kind(bytes, &mut r) else { return(None, @decode_stamped_op) };
+        Some(StampedOp { stamp: stamp, op: DataModelOp::UpdateComponent(cid, en, kind) })
+    } else if(tag == OP_TAG_REMOVE_COMP) {
+        let cid = match(read_u64(bytes, &mut r)) {
+            Some(v) => ComponentId::new(v), None => return(None, @decode_stamped_op)
+        };
+        Some(StampedOp { stamp: stamp, op: DataModelOp::RemoveComponent(cid) })
+    } else { None }
+}

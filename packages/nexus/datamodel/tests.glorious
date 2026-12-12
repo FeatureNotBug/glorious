@@ -1,0 +1,292 @@
+// `nexus_datamodel` verification suite (CPU-only, zero `unsafe`, Native + WASM):
+//   1. Slot hierarchy, world-space transform propagation, and cycle prevention.
+//   2. All 13 ComponentKind variants + binary DataModelOp encode/decode round-trips.
+//   3. Deterministic LWW convergence (out-of-order + equal-clock peer_id tiebreak).
+//   4. Inspector model: inspect_slot, list_tree_rows, format_inspector_summary,
+//      apply_field_edit, duplicate_slot_subtree, and world-preserving glue_slots.
+//   5. 1,000-tick flat-memory stability test (bounded sync log + LWW table).
+
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Color, HALF_PI, abs_f32};
+use nexus_datamodel::{SlotId, DataModelWorld, ComponentId, ComponentKind, COLLIDER_BOX, JOINT_HINGE,
+    LamportStamp, DataModelOp, StampedOp, DataModelSyncLog, encode_stamped_op, decode_stamped_op,
+    InspectorFieldEdit, inspect_slot, list_tree_rows, format_inspector_summary, apply_field_edit,
+    duplicate_slot_subtree, glue_slots, component_kind_tag};
+
+struct TestStats {
+    passed: i64,
+    failed: i64
+}
+
+fn check(st: &mut TestStats, name: &str, cond: Bool) / {Console} {
+    if(cond) {
+        st.passed = st.passed + 1i64;
+    } else {
+        st.failed = st.failed + 1i64;
+        println("  FAIL: " + name);
+    }
+}
+
+fn vec3_near(a: Vec3, b: Vec3, eps: f32) -> Bool {
+    abs_f32(a.x - b.x) < eps and { abs_f32(a.y - b.y) < eps } and { abs_f32(a.z - b.z) < eps }
+}
+
+fn test_hierarchy_and_transforms(st: &mut TestStats) / {Console} {
+    println("[1] Slot hierarchy, world transforms, and cycle prevention");
+    let mut w = DataModelWorld::new();
+    let crate_id = w.create_slot("Crate", None, true, 1u64);
+    let lantern_id = w.create_slot("Lantern", Some(crate_id), true, 1u64);
+    let flame_id = w.create_slot("Flame", Some(lantern_id), false, 1u64);
+
+    // Rotate crate 90 deg around +Y at (10, 0, 0) with scale 2.
+    let rot_y90 = Quat::from_axis_angle(Vec3::Y, HALF_PI);
+    w.set_transform(crate_id, Vec3::new(10.0f32, 0.0f32, 0.0f32), rot_y90, Vec3::splat(2.0f32));
+    // Place lantern at local (1, 0.5, 0) -> scaled (2, 1, 0) -> rotated around +Y by +90 deg: (0, 1, -2) + (10, 0, 0) = (10, 1, -2).
+    w.set_transform(lantern_id, Vec3::new(1.0f32, 0.5f32, 0.0f32), Quat::IDENTITY, Vec3::ONE);
+    w.set_transform(
+        flame_id,
+        Vec3::new(0.0f32, 0.25f32, 0.0f32),
+        Quat::IDENTITY,
+        Vec3::splat(0.5f32)
+    );
+
+    let wt_lantern = w.compute_world_transform(lantern_id);
+    let ok_lantern = match(wt_lantern) {
+        Some(wt) =>
+            vec3_near(wt.position, Vec3::new(10.0f32, 1.0f32, -2.0f32), 0.01f32)
+                and { vec3_near(wt.scale, Vec3::splat(2.0f32), 0.01f32) } and { wt.depth == 1u32 },
+        None => false
+    };
+    check(st, "lantern_world_transform_propagated", ok_lantern);
+
+    let all_wt = w.compute_world_transforms();
+    check(st, "compute_world_transforms_count", all_wt.len() == 3usize);
+    let ok_flame = match(w.compute_world_transform(flame_id)) {
+        Some(wt) =>
+            vec3_near(wt.position, Vec3::new(10.0f32, 1.5f32, -2.0f32), 0.01f32)
+                and { vec3_near(wt.scale, Vec3::ONE, 0.01f32) } and { wt.depth == 2u32 },
+        None => false
+    };
+    check(st, "flame_nested_world_transform", ok_flame);
+
+    // Cycle prevention: cannot parent crate to itself or to its descendant flame.
+    check(st, "reparent_self_rejected", not(w.reparent(crate_id, Some(crate_id))));
+    check(st, "reparent_cycle_rejected", not(w.reparent(crate_id, Some(flame_id))));
+    check(st, "reparent_valid_to_root", w.reparent(flame_id, None));
+
+    // Recursive delete removes crate + lantern (flame was moved to root so it survives).
+    check(st, "delete_subtree", w.delete_slot(crate_id));
+    check(st, "only_flame_survives", w.slot_count() == 1usize);
+}
+
+fn roundtrip_kind(kind: ComponentKind, expected_tag: u8) -> Bool {
+    let op = StampedOp {
+        stamp: LamportStamp::new(7u64, 42u64),
+        op: DataModelOp::AttachComponent(ComponentId::new(99u64), SlotId::new(1u64), true, kind)
+    };
+    let bytes = encode_stamped_op(&op);
+    match(decode_stamped_op(&bytes)) {
+        Some(dec) => {
+            if(dec.stamp.clock != 7u64 or { dec.stamp.peer_id != 42u64 }) {
+                return(false, @roundtrip_kind)
+            };
+            match(&dec.op) {
+                DataModelOp::AttachComponent(cid, sid, en, dk) => {
+                    cid.raw == 99u64 and { sid.raw == 1u64 } and { *en }
+                        and { component_kind_tag(dk) == expected_tag }
+                },
+                _ => false
+            }
+        },
+        None => false
+    }
+}
+
+fn test_components_and_codec(st: &mut TestStats) / {Console} {
+    println("[2] All 13 ComponentKind variants & DataModelOp binary codec");
+    let c = Color { r: 0.9f32, g: 0.5f32, b: 0.2f32, a: 1.0f32 };
+    check(st, "codec_mesh_renderer", roundtrip_kind(
+        ComponentKind::MeshRenderer(String::from("b3:abcd"), c, 0.2f32, 0.6f32, true), 1u8
+    ));
+    check(st, "codec_rigidbody", roundtrip_kind(
+        ComponentKind::RigidBody(5.0f32, false, true, 0.05f32, 0.05f32, 12u64), 2u8
+    ));
+    check(st, "codec_collider", roundtrip_kind(
+        ComponentKind::Collider(COLLIDER_BOX, Vec3::splat(0.5f32), false, 0.7f32, 0.1f32), 3u8
+    ));
+    check(st, "codec_joint", roundtrip_kind(
+        ComponentKind::Joint(
+            JOINT_HINGE,
+            Some(SlotId::new(2u64)),
+            Vec3::ZERO,
+            Vec3::Y,
+            Vec3::X,
+            100.0f32,
+            5.0f32,
+            0.0f32
+        ),
+        4u8
+    ));
+    check(st, "codec_point_light", roundtrip_kind(
+        ComponentKind::PointLight(c, 3.5f32, 12.0f32), 5u8
+    ));
+    check(st, "codec_mirror_surface", roundtrip_kind(
+        ComponentKind::MirrorSurface(2.0f32, 3.0f32, 1024u32, 0.95f32), 6u8
+    ));
+    check(st, "codec_audio_source", roundtrip_kind(
+        ComponentKind::AudioSource(String::from("b3:audio"), 0.8f32, true, true, 25.0f32), 7u8
+    ));
+    check(st, "codec_ui_screen", roundtrip_kind(
+        ComponentKind::UiScreen(1.6f32, 0.9f32, String::from("Inspector"), true), 8u8
+    ));
+    check(st, "codec_script_runner", roundtrip_kind(
+        ComponentKind::ScriptRunner(String::from("b3:wasm"), String::from("tick"), true), 9u8
+    ));
+    check(st, "codec_avatar_pedestal", roundtrip_kind(
+        ComponentKind::AvatarPedestal(String::from("b3:vrm"), String::from("Robot"), 1.0f32), 10u8
+    ));
+    check(st, "codec_particle_emitter", roundtrip_kind(
+        ComponentKind::ParticleEmitter(c, 30.0f32, 1.5f32, 2.0f32, 256u32), 11u8
+    ));
+    check(st, "codec_grabbable", roundtrip_kind(
+        ComponentKind::Grabbable(1i32, true, 77u64), 12u8
+    ));
+    check(st, "codec_spawn_point", roundtrip_kind(
+        ComponentKind::SpawnPoint(1.5f32, 10i32), 13u8
+    ));
+}
+
+fn test_lww_convergence(st: &mut TestStats) / {Console} {
+    println("[3] Two-peer deterministic LWW convergence");
+    let mut world_a = DataModelWorld::new();
+    let mut log_a = DataModelSyncLog::new(10u64);
+    let mut world_b = DataModelWorld::new();
+    let mut log_b = DataModelSyncLog::new(20u64);
+
+    let s1 = SlotId::new(100u64);
+    let create = StampedOp {
+        stamp: LamportStamp::new(1u64, 10u64),
+        op: DataModelOp::CreateSlot(
+            s1,
+            String::from("Crate"),
+            None,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            Vec3::ONE,
+            true,
+            true,
+            10u64
+        )
+    };
+    let wire_create = encode_stamped_op(&create);
+    let dec_create = decode_stamped_op(&wire_create) else { create };
+    log_a.apply_op(&mut world_a, &dec_create);
+    log_b.apply_op(&mut world_b, &dec_create);
+
+    // Concurrent edits at identical Lamport clock = 5: peer 20 must win deterministically on BOTH peers!
+    let edit_p10 = StampedOp {
+        stamp: LamportStamp::new(5u64, 10u64),
+        op: DataModelOp::SetName(s1, String::from("FromPeer10"))
+    };
+    let edit_p20 = StampedOp {
+        stamp: LamportStamp::new(5u64, 20u64),
+        op: DataModelOp::SetName(s1, String::from("FromPeer20"))
+    };
+    // Peer A receives p10 then p20; Peer B receives p20 then p10.
+    log_a.apply_op(&mut world_a, &edit_p10);
+    log_a.apply_op(&mut world_a, &edit_p20);
+    log_b.apply_op(&mut world_b, &edit_p20);
+    log_b.apply_op(&mut world_b, &edit_p10);
+
+    let na = world_a.slot_name(s1) else { String::new() };
+    let nb = world_b.slot_name(s1) else { String::new() };
+    check(st, "lww_peer_a_converges_to_peer20", String::as_str(&na) == "FromPeer20");
+    check(st, "lww_peer_b_converges_to_peer20", String::as_str(&nb) == "FromPeer20");
+}
+
+fn test_inspector_and_glue(st: &mut TestStats) / {Console} {
+    println("[4] Inspector model, subtree duplication, and world-preserving glue");
+    let mut w = DataModelWorld::new();
+    let crate_id = w.create_slot("Crate", None, true, 1u64);
+    let lantern_id = w.create_slot("Lantern", None, true, 1u64);
+    w.set_transform(
+        crate_id,
+        Vec3::new(4.0f32, 0.0f32, 0.0f32),
+        Quat::from_axis_angle(Vec3::Y, HALF_PI),
+        Vec3::ONE
+    );
+    w.set_transform(lantern_id, Vec3::new(4.0f32, 2.0f32, 1.0f32), Quat::IDENTITY, Vec3::ONE);
+    w.attach_component(lantern_id, ComponentKind::PointLight(Color::WHITE, 2.0f32, 8.0f32));
+
+    // Glue lantern onto rotated crate: its world position must stay (4, 2, 1)!
+    check(st, "glue_slots_succeeds", glue_slots(&mut w, lantern_id, crate_id));
+    let wt_after = match(w.compute_world_transform(lantern_id)) {
+        Some(wt) => vec3_near(wt.position, Vec3::new(4.0f32, 2.0f32, 1.0f32), 0.01f32),
+        None => false
+    };
+    check(st, "glue_preserves_world_position", wt_after);
+
+    let summary = format_inspector_summary(&w, lantern_id);
+    check(st, "inspector_summary_contains_light", String::as_str(&summary).contains("PointLight"));
+
+    let rows = list_tree_rows(&w);
+    check(
+        st,
+        "tree_rows_depth_order",
+        rows.len() == 2usize and { rows[0].depth == 0u32 } and { rows[1].depth == 1u32 }
+    );
+
+    let edit_op = apply_field_edit(
+        &mut w,
+        crate_id,
+        InspectorFieldEdit::SetName(String::from("HeavyCrate"))
+    );
+    check(st, "apply_field_edit_returns_op", edit_op.is_some());
+    let dup = duplicate_slot_subtree(&mut w, crate_id, 2u64);
+    check(
+        st, "duplicate_subtree_doubles_slots_and_comps",
+        dup.is_some() and { w.slot_count() == 4usize } and { w.component_count() == 2usize }
+    );
+    let info = inspect_slot(&w, crate_id);
+    check(st, "inspect_slot_valid", info.is_some());
+}
+
+fn test_1000_tick_flat_memory(st: &mut TestStats) / {Console} {
+    println("[5] 1,000-tick flat-memory stability test");
+    let mut w = DataModelWorld::new();
+    let mut log = DataModelSyncLog::new(1u64);
+    log.max_history = 128usize;
+    log.max_lww_entries = 256usize;
+
+    let root = w.create_slot("WorldRoot", None, true, 1u64);
+    let prop = w.create_slot("DynamicProp", Some(root), false, 1u64);
+    for(0..1000usize) {
+        tick => {
+            let x = (tick as f32) * 0.01f32;
+            let op = DataModelOp::SetTransform(
+                prop, Vec3::new(x, 1.0f32, 0.0f32), Quat::IDENTITY, Vec3::ONE
+            );
+            log.emit_local(&mut w, op);
+            let _ = w.compute_world_transforms();
+        }
+    };
+    check(st, "stability_history_bounded", log.history_len() <= 128usize);
+    check(st, "stability_lww_bounded", log.lww_len() <= 256usize);
+    check(st, "stability_slot_count_flat", w.slot_count() == 2usize);
+    check(st, "stability_clock_advanced", log.clock == 1000u64);
+}
+
+fn main() {
+    run_host(fn() {
+        let mut st = TestStats { passed: 0i64, failed: 0i64 };
+        test_hierarchy_and_transforms(&mut st);
+        test_components_and_codec(&mut st);
+        test_lww_convergence(&mut st);
+        test_inspector_and_glue(&mut st);
+        test_1000_tick_flat_memory(&mut st);
+        println("nexus_datamodel tests: passed=" + st.passed.to_string() + " failed="
+            + st.failed.to_string());
+        if(st.failed > 0i64) { exit(1i32) };
+    })
+}

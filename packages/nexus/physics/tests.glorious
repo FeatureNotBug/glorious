@@ -11,7 +11,7 @@ use covey_math::{Vec3, Vec4, Quat, Transform, AABB, Ray, Triangle, Sphere, abs_f
     sin_cos, to_radians, tan};
 use nexus_physics::{WorldBvh, Contact, closest_point_on_triangle, segment_triangle_closest,
     sphere_triangle_contact, capsule_aabb_contact, PhysicsWorld, RigidBody, Shape, collide_shapes,
-    CharacterController, CharacterInput, CameraRig};
+    CharacterController, CharacterInput, CameraRig, JointKind, RayHit, WORLD_BODY, raycast_world};
 
 const DT: f32 = 0.016666668f32;
 
@@ -1146,6 +1146,130 @@ fn test_camera_spring_arm() / Console + Process {
         + "), relaxes, orbits, clamps pitch, zooms into first person");
 }
 
+fn test_joints_and_raycast_world() / {Console, Process} {
+    // 1. Fixed joint (weld): two stacked boxes welded together stay locked under impulse & gravity.
+    let mut wf = PhysicsWorld::new();
+    wf.allow_sleep = false;
+    let a = wf.add_body(RigidBody::dynamic(
+        Shape::Box(Vec3::splat(0.5f32)),
+        Vec3::new(0.0f32, 5.0f32, 0.0f32),
+        2.0f32
+    ));
+    let b = wf.add_body(RigidBody::dynamic(
+        Shape::Box(Vec3::splat(0.5f32)),
+        Vec3::new(1.5f32, 5.0f32, 0.0f32),
+        2.0f32
+    ));
+    let jid_fixed = wf.add_joint(
+        a,
+        b,
+        Vec3::new(0.75f32, 0.0f32, 0.0f32),
+        Vec3::new(-0.75f32, 0.0f32, 0.0f32),
+        JointKind::Fixed(Quat::IDENTITY)
+    );
+    wf.apply_impulse(a, Vec3::new(0.0f32, 4.0f32, 2.0f32));
+    for(0..120) { _i => wf.step(DT) };
+    let pa = wf.body(a).transform.translation;
+    let pb = wf.body(b).transform.translation;
+    let weld_dist = (pb - pa).length();
+    check(abs_f32(weld_dist - 1.5f32) < 0.08f32, "fixed joint preserves body separation");
+    check(wf.remove_joint(jid_fixed) and { wf.joint_count() == 0usize }, "remove_joint works");
+
+    // 2. Hinge joint: door pinned to world Y-axis spins freely while pivot stays anchored.
+    let mut wh = PhysicsWorld::new();
+    wh.allow_sleep = false;
+    wh.gravity = Vec3::ZERO;
+    let door = wh.add_body(RigidBody::dynamic(
+        Shape::Box(Vec3::new(1.0f32, 1.0f32, 0.1f32)),
+        Vec3::new(1.0f32, 1.0f32, 0.0f32),
+        4.0f32
+    ));
+    wh.add_joint(
+        door,
+        WORLD_BODY,
+        Vec3::new(-1.0f32, 0.0f32, 0.0f32),
+        Vec3::new(0.0f32, 1.0f32, 0.0f32),
+        JointKind::Hinge(Vec3::Y, Vec3::Y)
+    );
+    wh.apply_impulse_at_point(
+        door,
+        Vec3::new(0.0f32, 0.0f32, 6.0f32),
+        Vec3::new(2.0f32, 1.0f32, 0.0f32)
+    );
+    for(0..60) { _i => wh.step(DT) };
+    let db = wh.body(door);
+    let world_pivot = db.transform.translation
+        + db.transform.rotation.mul_vec3(Vec3::new(-1.0f32, 0.0f32, 0.0f32));
+    check(
+        (world_pivot - Vec3::new(0.0f32, 1.0f32, 0.0f32)).length() < 0.08f32,
+        "hinge pivot stays anchored"
+    );
+    check(abs_f32(db.angular_velocity.y) > 0.2f32, "hinge spins freely around Y axis");
+
+    // 3. Spring joint: damped pendulum hangs from world anchor without exploding.
+    let mut ws = PhysicsWorld::new();
+    ws.allow_sleep = false;
+    let bob = ws.add_body(RigidBody::dynamic(
+        Shape::Sphere(0.25f32),
+        Vec3::new(0.0f32, 3.0f32, 0.0f32),
+        1.0f32
+    ));
+    ws.add_joint(
+        bob,
+        WORLD_BODY,
+        Vec3::ZERO,
+        Vec3::new(0.0f32, 5.0f32, 0.0f32),
+        JointKind::Spring(1.5f32, 120.0f32, 14.0f32)
+    );
+    for(0..1000) { _i => ws.step(DT) };
+    let bp = ws.body(bob).transform.translation;
+    let spring_dist = (Vec3::new(0.0f32, 5.0f32, 0.0f32) - bp).length();
+    // Equilibrium stretch: rest_len (1.5) + m*g/k (9.81/120 ~= 0.082) ~= 1.582 m.
+    check(
+        spring_dist > 1.4f32 and { spring_dist < 1.8f32 },
+        "spring settles stably over 1000 ticks"
+    );
+
+    // 4. raycast_world: Toolgun ray hits closer dynamic body before distant static wall.
+    let mut wr = PhysicsWorld::new();
+    let _wall = wr.statics.add_aabb(AABB::from_center_half_extents(
+        Vec3::new(0.0f32, 0.0f32, 10.0f32),
+        Vec3::new(5.0f32, 5.0f32, 0.5f32)
+    ));
+    wr.build_statics();
+    let mut prop = RigidBody::dynamic(
+        Shape::Box(Vec3::splat(0.5f32)),
+        Vec3::new(0.0f32, 0.0f32, 4.0f32),
+        1.0f32
+    );
+    prop.entity_id = 777u64;
+    let prop_id = wr.add_body(prop);
+
+    let hit_prop = raycast_world(&wr, Vec3::ZERO, Vec3::new(0.0f32, 0.0f32, 1.0f32), 20.0f32);
+    let prop_ok = match(hit_prop) {
+        Some(h) =>
+            not(h.is_static) and { h.body_id == prop_id } and { h.entity_id == 777u64 }
+                and { abs_f32(h.t - 3.5f32) < 0.05f32 },
+        None => false
+    };
+    check(prop_ok, "raycast_world hits closer dynamic prop with entity_id");
+
+    // Offset ray misses prop and hits the static wall at z = 9.5.
+    let hit_wall = raycast_world(
+        &wr,
+        Vec3::new(2.0f32, 0.0f32, 0.0f32),
+        Vec3::new(0.0f32, 0.0f32, 1.0f32),
+        20.0f32
+    );
+    let wall_ok = match(hit_wall) {
+        Some(h) =>
+            h.is_static and { h.body_id == WORLD_BODY } and { abs_f32(h.t - 9.5f32) < 0.05f32 },
+        None => false
+    };
+    check(wall_ok, "raycast_world falls through to static BVH wall");
+    println("ok: Fixed, Hinge, Spring joints (1000-tick stable) + raycast_world");
+}
+
 fn main() {
     run_host() {
         test_bvh();
@@ -1165,6 +1289,7 @@ fn main() {
         test_character_crouch();
         test_character_push_box();
         test_camera_spring_arm();
+        test_joints_and_raycast_world();
         println("nexus_physics: all tests passed");
     }
 }

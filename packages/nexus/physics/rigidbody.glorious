@@ -12,6 +12,7 @@ use covey_math::{abs_f32, sqrt_f32, min_f32, max_f32, clamp_f32, Vec3, Quat, Tra
 use super::bvh::{WorldBvh, WorldRayHit, StaticPrim, Contact, ray_intersect_aabb_hit,
     closest_point_on_triangle, closest_points_segments, closest_point_on_segment,
     sphere_aabb_contact, sphere_triangle_contact, capsule_triangle_contact, segment_aabb_closest_t};
+use super::joints::{JointId, JointKind, Joint, RayHit};
 
 // Sentinel body index used for contacts against the static world BVH.
 pub const WORLD_BODY: usize = 2147483647;
@@ -949,6 +950,8 @@ pub struct PhysicsWorld {
     pub sleep_angular_threshold: f32,
     pub sleep_time: f32,
     pub step_count: u64,
+    pub joints: Vec<Joint>,
+    next_joint_raw: u64,
     contacts: Vec<SolverContact>,
     cache: Vec<CachedImpulse>
 }
@@ -975,10 +978,52 @@ impl PhysicsWorld {
             sleep_angular_threshold: 0.1f32,
             sleep_time: 0.5f32,
             step_count: 0u64,
+            joints: Vec::new(),
+            next_joint_raw: 1u64,
             contacts: Vec::new(),
             cache: Vec::new()
         }
     }
+
+    pub fn add_joint(
+        self: &mut Self,
+        body_a: usize,
+        body_b: usize,
+        local_anchor_a: Vec3,
+        local_anchor_b: Vec3,
+        kind: JointKind
+    ) -> JointId {
+        let id = JointId::new(self.next_joint_raw);
+        self.next_joint_raw = self.next_joint_raw + 1u64;
+        Vec::push(&mut self.joints, Joint {
+            id: id,
+            body_a: body_a,
+            body_b: body_b,
+            local_anchor_a: local_anchor_a,
+            local_anchor_b: local_anchor_b,
+            kind: kind,
+            enabled: true
+        });
+        if(body_a < self.bodies.len()) { self.wake_body(body_a) };
+        if(body_b < self.bodies.len()) { self.wake_body(body_b) };
+        id
+    }
+
+    pub fn remove_joint(self: &mut Self, id: JointId) -> Bool {
+        let mut i: usize = 0usize;
+        while({ i < self.joints.len() }) {
+            if(self.joints[i].id.raw == id.raw) {
+                let last = self.joints.len() - 1usize;
+                if(i < last) { self.joints[i] = self.joints[last] };
+                Vec::pop(&mut self.joints);
+                return(true, @remove_joint)
+            };
+            i = i + 1usize;
+        };
+        false
+    }
+
+    pub fn joint_count(self: &Self) -> usize { self.joints.len() }
 
     pub fn add_body(self: &mut Self, body: RigidBody) -> usize {
         let mut b = body;
@@ -1180,7 +1225,38 @@ impl PhysicsWorld {
             };
         };
 
-        // 6. Sequential impulses.
+        // 5b. Wake coupled bodies connected by active joints.
+        let nj = self.joints.len();
+        for(0..nj) {
+            ji => {
+                let jt = self.joints[ji];
+                if(jt.enabled and { jt.body_a < n }) {
+                    let a_awake = self.bodies[jt.body_a].is_awake_dynamic()
+                        or { self.bodies[jt.body_a].is_kinematic() };
+                    let b_valid = jt.body_b < n;
+                    let b_awake = if(b_valid) {
+                        self.bodies[jt.body_b].is_awake_dynamic()
+                            or { self.bodies[jt.body_b].is_kinematic() }
+                    } else { false };
+                    if(a_awake and { b_valid } and { self.bodies[jt.body_b].is_dynamic() }
+                        and { self.bodies[jt.body_b].sleeping }) {
+                        self.bodies[jt.body_b].sleeping = false;
+                        self.bodies[jt.body_b].sleep_timer = 0.0f32;
+                        sb[jt.body_b].inv_mass = self.bodies[jt.body_b].inv_mass;
+                        sb[jt.body_b].inv_i = self.bodies[jt.body_b].inv_inertia_world;
+                    };
+                    if(b_awake and { self.bodies[jt.body_a].is_dynamic() }
+                        and { self.bodies[jt.body_a].sleeping }) {
+                        self.bodies[jt.body_a].sleeping = false;
+                        self.bodies[jt.body_a].sleep_timer = 0.0f32;
+                        sb[jt.body_a].inv_mass = self.bodies[jt.body_a].inv_mass;
+                        sb[jt.body_a].inv_i = self.bodies[jt.body_a].inv_inertia_world;
+                    };
+                };
+            }
+        };
+
+        // 6. Sequential impulses (contacts + joints, strictly O(contacts + joints)).
         for(0..self.solver_iterations) {
             _it =>
                 for(0..nc) {
@@ -1213,6 +1289,21 @@ impl PhysicsWorld {
                         ct.acc_n = new_n;
                         apply_pair_impulse(&mut sb, ct.a, ct.b, ct.ra, ct.rb, ct.normal.scale(dn));
                         self.contacts[c] = ct;
+                };
+                for(0..nj) {
+                    ji => {
+                        let jt = self.joints[ji];
+                        if(jt.enabled and { jt.body_a < n }) {
+                            solve_joint_iteration(
+                                &self.bodies,
+                                &mut sb,
+                                n,
+                                jt,
+                                dt,
+                                self.baumgarte
+                            );
+                        };
+                    }
                 };
         };
 
@@ -1425,4 +1516,172 @@ fn apply_pair_impulse(sb: &mut Vec<SolverBody>, a: usize, b: usize, ra: Vec3, rb
     bb.w = bb.w - bb.inv_i.mul_vec3(rb.cross(p));
     sb[a] = ba;
     sb[b] = bb;
+}
+
+fn angular_effective_mass(ba: SolverBody, bb: SolverBody, axis: Vec3) -> f32 {
+    let k = axis.dot(ba.inv_i.mul_vec3(axis)) + axis.dot(bb.inv_i.mul_vec3(axis));
+    if(k > 0.0000001f32) { 1.0f32 / k } else { 0.0f32 }
+}
+
+fn apply_angular_pair_impulse(sb: &mut Vec<SolverBody>, a: usize, b: usize, tau: Vec3) {
+    let mut ba = sb[a];
+    let mut bb = sb[b];
+    ba.w = ba.w + ba.inv_i.mul_vec3(tau);
+    bb.w = bb.w - bb.inv_i.mul_vec3(tau);
+    sb[a] = ba;
+    sb[b] = bb;
+}
+
+fn solve_point_anchor_3dof(
+    sb: &mut Vec<SolverBody>,
+    a: usize,
+    b: usize,
+    ra: Vec3,
+    rb: Vec3,
+    pos_err: Vec3,
+    baumgarte: f32,
+    dt: f32
+) {
+    let bias = pos_err.scale(baumgarte / dt);
+    let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+    for(0..3usize) {
+        k => {
+            let u = axes[k];
+            let vrel = relative_velocity(sb, a, b, ra, rb);
+            let m = effective_mass(sb[a], sb[b], ra, rb, u);
+            let j = (0.0f32 - (vrel.dot(u) + bias.dot(u))) * m;
+            apply_pair_impulse(sb, a, b, ra, rb, u.scale(j));
+        }
+    };
+}
+
+fn solve_joint_iteration(
+    bodies: &Vec<RigidBody>,
+    sb: &mut Vec<SolverBody>,
+    n: usize,
+    jt: Joint,
+    dt: f32,
+    baumgarte: f32
+) {
+    let a = jt.body_a;
+    let b_is_body = jt.body_b < n;
+    let b = if(b_is_body) { jt.body_b } else { n };
+    let body_a = bodies[a];
+    let ra = body_a.transform.rotation.mul_vec3(jt.local_anchor_a);
+    let pa = body_a.transform.translation + ra;
+    let rot_b = if(b_is_body) { bodies[b].transform.rotation } else { Quat::IDENTITY };
+    let rb = if(b_is_body) { rot_b.mul_vec3(jt.local_anchor_b) } else { Vec3::ZERO };
+    let pb = if(b_is_body) { bodies[b].transform.translation + rb } else { jt.local_anchor_b };
+
+    match(jt.kind) {
+        JointKind::Fixed(rel_rot) => {
+            solve_point_anchor_3dof(sb, a, b, ra, rb, pa - pb, baumgarte, dt);
+            let target_b = (body_a.transform.rotation * rel_rot).normalize();
+            let mut q_err = target_b * rot_b.conjugate();
+            if(q_err.w < 0.0f32) {
+                q_err = Quat { x: -q_err.x, y: -q_err.y, z: -q_err.z, w: -q_err.w };
+            };
+            let ang_err = Vec3::new(q_err.x, q_err.y, q_err.z).scale(2.0f32);
+            let axes = [Vec3::X, Vec3::Y, Vec3::Z];
+            for(0..3usize) {
+                k => {
+                    let u = axes[k];
+                    let w_rel = (sb[a].w - sb[b].w).dot(u);
+                    let m_ang = angular_effective_mass(sb[a], sb[b], u);
+                    let bias = (baumgarte / dt) * (0.0f32 - ang_err.dot(u));
+                    let j = (0.0f32 - (w_rel + bias)) * m_ang;
+                    apply_angular_pair_impulse(sb, a, b, u.scale(j));
+                }
+            };
+        },
+        JointKind::Hinge(local_axis_a, local_axis_b) => {
+            solve_point_anchor_3dof(sb, a, b, ra, rb, pa - pb, baumgarte, dt);
+            let axis_a = body_a.transform.rotation.mul_vec3(local_axis_a).normalize();
+            let axis_b = rot_b.mul_vec3(local_axis_b).normalize();
+            let (t1, t2) = tangent_basis(axis_a);
+            let err = axis_a.cross(axis_b);
+            let perp = [t1, t2];
+            for(0..2usize) {
+                k => {
+                    let u = perp[k];
+                    let w_rel = (sb[a].w - sb[b].w).dot(u);
+                    let m_ang = angular_effective_mass(sb[a], sb[b], u);
+                    let bias = (baumgarte / dt) * err.dot(u);
+                    let j = (0.0f32 - (w_rel + bias)) * m_ang;
+                    apply_angular_pair_impulse(sb, a, b, u.scale(j));
+                }
+            };
+        },
+        JointKind::Spring(rest_len, stiffness, damping) => {
+            let delta = pb - pa;
+            let dist = delta.length();
+            if(dist > 0.0001f32) {
+                let dir = delta.scale(1.0f32 / dist);
+                let stretch = dist - rest_len;
+                let denom = damping + dt * stiffness;
+                if(denom > 0.000001f32) {
+                    let gamma = 1.0f32 / (dt * denom);
+                    let bias = (stiffness / denom) * stretch;
+                    let ba = sb[a];
+                    let bb = sb[b];
+                    let rxa = ra.cross(dir);
+                    let rxb = rb.cross(dir);
+                    let inv_m = ba.inv_mass + bb.inv_mass + rxa.dot(ba.inv_i.mul_vec3(rxa))
+                        + rxb.dot(bb.inv_i.mul_vec3(rxb));
+                    let m_eff = 1.0f32 / (inv_m + gamma);
+                    // `v_rel = (v_b - v_a) . dir` = `-relative_velocity(a, b) . dir`
+                    let v_rel = (0.0f32 - relative_velocity(sb, a, b, ra, rb).dot(dir));
+                    let lambda = (0.0f32 - m_eff) * (v_rel + bias);
+                    // Apply `-lambda * dir` to A and `+lambda * dir` to B.
+                    apply_pair_impulse(sb, a, b, ra, rb, dir.scale(0.0f32 - lambda));
+                };
+            };
+        }
+    }
+}
+
+// Unified Toolgun / DevTip Inspector Laser / Avatar Pedestal / 3D UI Screen raycast.
+// Tests both dynamic/kinematic/static rigid bodies and the static world BVH, returning the closest hit.
+pub fn raycast_world(
+    world: &PhysicsWorld,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32
+) -> Option<RayHit> {
+    let len_sq = dir.length_sq();
+    if(len_sq < 0.0000001f32 or { max_dist <= 0.0f32 }) { return(None, @raycast_world) };
+    let ray = Ray::new(origin, dir.normalize());
+    let mut best: Option<RayHit> = None;
+    let mut best_t = max_dist;
+
+    if(world.raycast_static(ray, best_t)) {
+        sh => {
+            best_t = sh.t;
+            best = Some(RayHit {
+                body_id: WORLD_BODY,
+                entity_id: 0u64,
+                point: sh.point,
+                normal: sh.normal,
+                t: sh.t,
+                is_static: true
+            });
+        }
+    };
+
+    if(world.raycast_bodies(ray, best_t)) {
+        bh => {
+            if(bh.t <= best_t) {
+                best = Some(RayHit {
+                    body_id: bh.body,
+                    entity_id: world.bodies[bh.body].entity_id,
+                    point: bh.point,
+                    normal: bh.normal,
+                    t: bh.t,
+                    is_static: false
+                });
+            };
+        }
+    };
+
+    best
 }
