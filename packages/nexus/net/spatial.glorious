@@ -1,0 +1,648 @@
+// Spatial Sharding, Interest Management & 10k-Person Crowd LOD for `nexus_net`.
+//
+//   - 64 m x 64 m cells `(cx, cz)`, each with a deterministic 32-byte gossip
+//     `CellTopicId = SHA-256("nexus:cell-topic:v1" || world_id || cx || cz)`.
+//   - `InterestWindow`: current cell + 8 neighbours, velocity look-ahead
+//     pre-subscription and clean unsubscription on leave.
+//   - Dynamic crowd subdivision: once a viewer's window exceeds the mesh
+//     threshold (32 peers) only the nearest K (24) stay on full-rate 20 Hz direct
+//     P2P; the rest are packed per quadtree leaf into quantized 12-byte
+//     `CrowdLodEntry` batches (5 Hz near / 2 Hz far) and the remotest leaves are
+//     folded into single aggregate entries. `BandwidthEstimator` counts the real
+//     encoded bytes, so per-peer downlink stays bounded at 10,000 avatars.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, sqrt_f32};
+use iroh::crypto::{sha256, push_be64, push_bytes};
+use super::wire::{CellCoord, CrowdLodEntry, CrowdLodBatch, encode_crowd_lod_batch, push_i32_be,
+    AVATAR_POSE_WIRE_BYTES, CROWD_FLAG_AGGREGATE};
+
+// ---------------------------------------------------------------- Constants
+
+pub const CELL_SIZE_M: f32 = 64.0f32;
+pub const DEFAULT_MESH_THRESHOLD: usize = 32usize;
+pub const DEFAULT_NEAR_K: usize = 24usize;
+pub const FULL_RATE_HZ: usize = 20usize;
+pub const LOD_NEAR_RATE_HZ: usize = 5usize;
+pub const LOD_FAR_RATE_HZ: usize = 2usize;
+pub const QUADTREE_LEAF_CAPACITY: usize = 32usize;
+pub const QUADTREE_MAX_DEPTH: u32 = 6u32;
+// Per-datagram QUIC short header + AEAD tag + Iroh relay frame overhead.
+pub const TRANSPORT_OVERHEAD_BYTES: usize = 48usize;
+// Per-peer downlink budget: 1 Mbit/s.
+pub const PEER_DOWNLINK_BUDGET_BYTES_PER_SEC: usize = 131072usize;
+
+// ---------------------------------------------------------------- Cell Coordinates
+
+fn floor_to_i32(x: f32) -> i32 { f64::floor(x as f64) as i32 }
+
+pub fn world_to_cell(pos: Vec3) -> CellCoord {
+    CellCoord::new(floor_to_i32(pos.x / CELL_SIZE_M), floor_to_i32(pos.z / CELL_SIZE_M))
+}
+
+pub fn cell_origin(c: CellCoord) -> Vec3 {
+    Vec3::new((c.cx as f32) * CELL_SIZE_M, 0.0f32, (c.cz as f32) * CELL_SIZE_M)
+}
+
+pub fn cell_center(c: CellCoord) -> Vec3 {
+    let o = cell_origin(c);
+    Vec3::new(o.x + CELL_SIZE_M * 0.5f32, 0.0f32, o.z + CELL_SIZE_M * 0.5f32)
+}
+
+// Chebyshev ring distance between two cells.
+pub fn cell_ring_distance(a: CellCoord, b: CellCoord) -> i32 {
+    let dx = if(a.cx > b.cx) { a.cx - b.cx } else { b.cx - a.cx };
+    let dz = if(a.cz > b.cz) { a.cz - b.cz } else { b.cz - a.cz };
+    if(dx > dz) { dx } else { dz }
+}
+
+// The 3 x 3 interest block: the cell itself first, then its 8 neighbours.
+pub fn neighbor_cells(c: CellCoord) -> Vec<CellCoord> {
+    let mut out: Vec<CellCoord> = Vec::with_capacity(9usize);
+    Vec::push(&mut out, c);
+    for(0..3) {
+        j =>
+            for(0..3) {
+                i =>
+                    let dx = (i as i32) - 1i32;
+                    let dz = (j as i32) - 1i32;
+                    if(dx != 0i32 or { dz != 0i32 }) {
+                        Vec::push(&mut out, CellCoord::new(c.cx + dx, c.cz + dz))
+                    };
+            }
+    };
+    out
+}
+
+pub fn contains_cell(cells: &Vec<CellCoord>, c: CellCoord) -> Bool {
+    for(0..cells.len()) { i => if(cells[i] == c) { return(true, @contains_cell) }; };
+    false
+}
+
+// Deterministic 32-byte gossip topic for one spatial cell of one world.
+pub fn cell_topic_id(world_id: u64, c: CellCoord) -> Vec<u8> {
+    let mut msg: Vec<u8> = Vec::with_capacity(40usize);
+    let dom = "nexus:cell-topic:v1".as_bytes();
+    for(0..dom.len()) { i => Vec::push(&mut msg, dom[i]) };
+    push_be64(&mut msg, world_id);
+    push_i32_be(&mut msg, c.cx);
+    push_i32_be(&mut msg, c.cz);
+    sha256(&msg)
+}
+
+// ---------------------------------------------------------------- Interest Window
+
+pub struct InterestDelta {
+    pub subscribe: Vec<CellCoord>,
+    pub unsubscribe: Vec<CellCoord>
+}
+
+impl InterestDelta {
+    pub fn is_empty(self: &Self) -> Bool {
+        self.subscribe.len() == 0 and { self.unsubscribe.len() == 0 }
+    }
+}
+
+// Cells wanted at `pos` moving at `vel`: the 3 x 3 block around the current cell,
+// plus the 3 x 3 block around the cell reached after `lookahead_s` seconds.
+pub fn desired_cells(pos: Vec3, vel: Vec3, lookahead_s: f32) -> Vec<CellCoord> {
+    let here = world_to_cell(pos);
+    let mut out = neighbor_cells(here);
+    let ahead = world_to_cell(pos + vel.scale(lookahead_s));
+    if(not(ahead == here)) {
+        let more = neighbor_cells(ahead);
+        for(0..more.len()) {
+            i =>
+                if(not(contains_cell(&out, more[i]))) { Vec::push(&mut out, more[i]) };
+        };
+    };
+    out
+}
+
+pub struct InterestWindow {
+    pub world_id: u64,
+    pub center: CellCoord,
+    pub predicted: CellCoord,
+    pub subscribed: Vec<CellCoord>,
+    pub lookahead_s: f32,
+    pub total_subscribes: usize,
+    pub total_unsubscribes: usize
+}
+
+impl InterestWindow {
+    pub fn new(world_id: u64, lookahead_s: f32) -> InterestWindow {
+        InterestWindow {
+            world_id: world_id,
+            center: CellCoord::new(0i32, 0i32),
+            predicted: CellCoord::new(0i32, 0i32),
+            subscribed: Vec::new(),
+            lookahead_s: lookahead_s,
+            total_subscribes: 0usize,
+            total_unsubscribes: 0usize
+        }
+    }
+
+    // Recompute the wanted set and return what to (un)subscribe.
+    pub fn update(self: &mut Self, pos: Vec3, vel: Vec3) -> InterestDelta {
+        let want = desired_cells(pos, vel, self.lookahead_s);
+        let mut sub: Vec<CellCoord> = Vec::new();
+        let mut unsub: Vec<CellCoord> = Vec::new();
+        for(0..want.len()) {
+            i =>
+                if(not(contains_cell(&self.subscribed, want[i]))) { Vec::push(&mut sub, want[i]) };
+        };
+        for(0..self.subscribed.len()) {
+            i =>
+                if(not(contains_cell(&want, self.subscribed[i]))) {
+                    Vec::push(&mut unsub, self.subscribed[i])
+                };
+        };
+        self.center = world_to_cell(pos);
+        self.predicted = world_to_cell(pos + vel.scale(self.lookahead_s));
+        self.subscribed = want;
+        self.total_subscribes = self.total_subscribes + sub.len();
+        self.total_unsubscribes = self.total_unsubscribes + unsub.len();
+        InterestDelta { subscribe: sub, unsubscribe: unsub }
+    }
+
+    pub fn is_subscribed(self: &Self, c: CellCoord) -> Bool { contains_cell(&self.subscribed, c) }
+
+    pub fn topics(self: &Self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(self.subscribed.len());
+        for(0..self.subscribed.len()) {
+            i =>
+                Vec::push(&mut out, cell_topic_id(self.world_id, self.subscribed[i]))
+        };
+        out
+    }
+}
+
+// ---------------------------------------------------------------- Crowd Model
+
+pub struct CrowdAvatar {
+    pub node_id: u64,
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub anim_state: u8,
+    pub flags: u8
+}
+impl Use<[0, *]> for CrowdAvatar {}
+
+pub struct CrowdConfig {
+    pub mesh_threshold: usize,
+    pub near_k: usize,
+    pub leaf_capacity: usize,
+    pub max_depth: u32,
+    // Individually-tracked LOD avatars within this radius tick at 5 Hz, else 2 Hz.
+    pub lod_near_radius_m: f32,
+    // Beyond this radius (or past `max_individual_lod`) avatars are aggregated.
+    pub individual_radius_m: f32,
+    pub max_individual_lod: usize,
+    pub downlink_budget: usize
+}
+impl Use<[0, *]> for CrowdConfig {}
+
+pub fn default_crowd_config() -> CrowdConfig {
+    CrowdConfig {
+        mesh_threshold: DEFAULT_MESH_THRESHOLD,
+        near_k: DEFAULT_NEAR_K,
+        leaf_capacity: QUADTREE_LEAF_CAPACITY,
+        max_depth: QUADTREE_MAX_DEPTH,
+        lod_near_radius_m: 32.0f32,
+        individual_radius_m: 96.0f32,
+        max_individual_lod: 512usize,
+        downlink_budget: PEER_DOWNLINK_BUDGET_BYTES_PER_SEC
+    }
+}
+
+pub enum CrowdMode {
+    DirectMesh,
+    Subdivided
+}
+
+pub fn crowd_mode(population: usize, cfg: &CrowdConfig) -> CrowdMode {
+    if(population > cfg.mesh_threshold) { CrowdMode::Subdivided } else { CrowdMode::DirectMesh }
+}
+
+pub fn horizontal_dist_sq(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x;
+    let dz = a.z - b.z;
+    dx * dx + dz * dz
+}
+
+struct DistIdx {
+    d2: f32,
+    idx: usize
+}
+impl Use<[0, *]> for DistIdx {}
+
+pub struct TierSelection {
+    pub crowded: Bool,
+    pub window_population: usize,
+    // Nearest neighbours on full-rate direct P2P (sorted nearest first).
+    pub full: Vec<usize>,
+    // Individually-tracked quantized LOD avatars (sorted nearest first).
+    pub lod: Vec<usize>,
+    // Remote avatars folded into per-leaf aggregate entries.
+    pub aggregated: Vec<usize>
+}
+
+// Nearest-K + LOD tier selection over every avatar inside the viewer's interest
+// window (`viewer_id` itself is skipped).
+pub fn select_tiers(
+    viewer_id: u64,
+    viewer_pos: Vec3,
+    window: &Vec<CellCoord>,
+    avatars: &Vec<CrowdAvatar>,
+    cfg: &CrowdConfig
+) -> TierSelection {
+    let mut cands: Vec<DistIdx> = Vec::with_capacity(avatars.len());
+    for(0..avatars.len()) {
+        i =>
+            let a = avatars[i];
+            if(a.node_id != viewer_id and { contains_cell(window, world_to_cell(a.pos)) }) {
+                Vec::push(&mut cands, DistIdx { d2: horizontal_dist_sq(a.pos, viewer_pos), idx: i })
+            };
+    };
+    Vec::sort_by(&mut cands, fn(x, y) { x.d2 < y.d2 or { x.d2 == y.d2 and { x.idx < y.idx } } });
+    let n = cands.len();
+    let crowded = n > cfg.mesh_threshold;
+    let mut full: Vec<usize> = Vec::new();
+    let mut lod: Vec<usize> = Vec::new();
+    let mut agg: Vec<usize> = Vec::new();
+    let r2 = cfg.individual_radius_m * cfg.individual_radius_m;
+    for(0..n) {
+        k =>
+            let c = cands[k];
+            if(not(crowded) or { k < cfg.near_k }) { Vec::push(&mut full, c.idx) }
+            else if(lod.len() < cfg.max_individual_lod and { c.d2 <= r2 }) {
+                Vec::push(&mut lod, c.idx)
+            }
+            else { Vec::push(&mut agg, c.idx) };
+    };
+    TierSelection {
+        crowded: crowded,
+        window_population: n,
+        full: full,
+        lod: lod,
+        aggregated: agg
+    }
+}
+
+// ---------------------------------------------------------------- Hierarchical Quadtree Subdivision
+
+// Quadrant path: bits 15..13 hold the depth (0..6), then 2 bits per level from
+// bit 11 downwards (quadrant 0 = -x-z, 1 = +x-z, 2 = -x+z, 3 = +x+z).
+pub fn quad_path_depth(path: u16) -> u32 { ((path as u32) / 8192u32) % 8u32 }
+
+pub fn quad_path_quadrant(path: u16, level: u32) -> u32 {
+    let shift = 10u32 - 2u32 * level;
+    let mut div = 1u32;
+    for(0..shift) { _ => div = div * 2u32 };
+    ((path as u32) / div) % 4u32
+}
+
+pub fn quad_path_child(path: u16, quadrant: u32) -> u16 {
+    let depth = quad_path_depth(path);
+    let low = (path as u32) % 8192u32;
+    let shift = 10u32 - 2u32 * depth;
+    let mut mul = 1u32;
+    for(0..shift) { _ => mul = mul * 2u32 };
+    ((depth + 1u32) * 8192u32 + low + quadrant * mul) as u16
+}
+
+pub struct QuadLeaf {
+    pub cell: CellCoord,
+    pub path: u16,
+    pub min_x: f32,
+    pub min_z: f32,
+    pub size: f32,
+    pub members: Vec<usize>
+}
+
+impl QuadLeaf {
+    pub fn depth(self: &Self) -> u32 { quad_path_depth(self.path) }
+
+    pub fn center(self: &Self) -> Vec3 {
+        Vec3::new(self.min_x + self.size * 0.5f32, 0.0f32, self.min_z + self.size * 0.5f32)
+    }
+}
+
+fn subdivide(
+    out: &mut Vec<QuadLeaf>,
+    avatars: &Vec<CrowdAvatar>,
+    members: Vec<usize>,
+    cell: CellCoord,
+    path: u16,
+    min_x: f32,
+    min_z: f32,
+    size: f32,
+    cfg: &CrowdConfig
+) {
+    if(members.len() <= cfg.leaf_capacity or { quad_path_depth(path) >= cfg.max_depth }) {
+        if(members.len() > 0usize) {
+            Vec::push(
+                out,
+                QuadLeaf {
+                    cell: cell,
+                    path: path,
+                    min_x: min_x,
+                    min_z: min_z,
+                    size: size,
+                    members: members
+                }
+            )
+        };
+        return((), @subdivide)
+    };
+    let half = size * 0.5f32;
+    let mx = min_x + half;
+    let mz = min_z + half;
+    let mut q0: Vec<usize> = Vec::new();
+    let mut q1: Vec<usize> = Vec::new();
+    let mut q2: Vec<usize> = Vec::new();
+    let mut q3: Vec<usize> = Vec::new();
+    for(0..members.len()) {
+        i =>
+            let m = members[i];
+            let p = avatars[m].pos;
+            let east = p.x >= mx;
+            let south = p.z >= mz;
+            if(south) {
+                if(east) { Vec::push(&mut q3, m) } else { Vec::push(&mut q2, m) }
+            } else {
+                if(east) { Vec::push(&mut q1, m) } else { Vec::push(&mut q0, m) }
+            };
+    };
+    subdivide(out, avatars, q0, cell, quad_path_child(path, 0u32), min_x, min_z, half, cfg);
+    subdivide(out, avatars, q1, cell, quad_path_child(path, 1u32), mx, min_z, half, cfg);
+    subdivide(out, avatars, q2, cell, quad_path_child(path, 2u32), min_x, mz, half, cfg);
+    subdivide(out, avatars, q3, cell, quad_path_child(path, 3u32), mx, mz, half, cfg)
+}
+
+// Adaptive quadtree over the given members of one cell: leaves hold at most
+// `leaf_capacity` avatars (or reach `max_depth`).
+pub fn build_cell_quadtree(
+    cell: CellCoord,
+    avatars: &Vec<CrowdAvatar>,
+    members: &Vec<usize>,
+    cfg: &CrowdConfig
+) -> Vec<QuadLeaf> {
+    let mut out: Vec<QuadLeaf> = Vec::new();
+    let o = cell_origin(cell);
+    let mut own: Vec<usize> = Vec::with_capacity(members.len());
+    for(0..members.len()) { i => Vec::push(&mut own, members[i]) };
+    subdivide(&mut out, avatars, own, cell, 0u16, o.x, o.z, CELL_SIZE_M, cfg);
+    out
+}
+
+// Group avatar indices by the cell they stand in.
+pub struct CellBucket {
+    pub cell: CellCoord,
+    pub members: Vec<usize>
+}
+
+pub fn bucket_by_cell(avatars: &Vec<CrowdAvatar>, indices: &Vec<usize>) -> Vec<CellBucket> {
+    let mut out: Vec<CellBucket> = Vec::new();
+    for(0..indices.len()) {
+        i =>
+            let m = indices[i];
+            let c = world_to_cell(avatars[m].pos);
+            let mut found = false;
+            for(0..out.len()) {
+                b =>
+                    if(not(found) and { out[b].cell == c }) {
+                        Vec::push(&mut out[b].members, m);
+                        found = true
+                    };
+            };
+            if(not(found)) {
+                let mut ms: Vec<usize> = Vec::new();
+                Vec::push(&mut ms, m);
+                Vec::push(&mut out, CellBucket { cell: c, members: ms })
+            };
+    };
+    out
+}
+
+// ---------------------------------------------------------------- Quantized LOD Packing
+
+pub fn crowd_entry_for(a: CrowdAvatar, cell: CellCoord) -> CrowdLodEntry {
+    let o = cell_origin(cell);
+    CrowdLodEntry {
+        peer_short: (a.node_id % 4294967296u64) as u32,
+        local_x: a.pos.x - o.x,
+        local_y: a.pos.y,
+        local_z: a.pos.z - o.z,
+        yaw: a.yaw,
+        anim_state: a.anim_state,
+        flags: a.flags % 4u8
+    }
+}
+
+// One aggregate entry summarising a whole leaf: centroid + head-count.
+pub fn aggregate_entry_for(leaf: &QuadLeaf, avatars: &Vec<CrowdAvatar>) -> CrowdLodEntry {
+    let o = cell_origin(leaf.cell);
+    let mut sx = 0.0f32;
+    let mut sy = 0.0f32;
+    let mut sz = 0.0f32;
+    let n = leaf.members.len();
+    for(0..n) {
+        i =>
+            let p = avatars[leaf.members[i]].pos;
+            sx = sx + p.x;
+            sy = sy + p.y;
+            sz = sz + p.z
+    };
+    let inv = 1.0f32 / (n as f32);
+    CrowdLodEntry {
+        peer_short: n as u32,
+        local_x: sx * inv - o.x,
+        local_y: sy * inv,
+        local_z: sz * inv - o.z,
+        yaw: 0.0f32,
+        anim_state: 0u8,
+        flags: CROWD_FLAG_AGGREGATE
+    }
+}
+
+pub struct ScheduledBatch {
+    pub batch: CrowdLodBatch,
+    pub rate_hz: usize,
+    pub wire_bytes: usize,
+    pub aggregate: Bool
+}
+
+// ---------------------------------------------------------------- Bandwidth Estimator
+
+pub struct BandwidthEstimator {
+    pub bytes_per_sec: usize,
+    pub messages_per_sec: usize,
+    pub full_streams: usize,
+    pub lod_entries: usize,
+    pub aggregate_entries: usize,
+    pub represented_avatars: usize
+}
+
+impl BandwidthEstimator {
+    pub fn new() -> BandwidthEstimator {
+        BandwidthEstimator {
+            bytes_per_sec: 0usize,
+            messages_per_sec: 0usize,
+            full_streams: 0usize,
+            lod_entries: 0usize,
+            aggregate_entries: 0usize,
+            represented_avatars: 0usize
+        }
+    }
+
+    // A message stream of `wire_bytes` payload sent `rate_hz` times a second.
+    pub fn add_stream(self: &mut Self, wire_bytes: usize, rate_hz: usize) {
+        self.bytes_per_sec = self.bytes_per_sec + (wire_bytes + TRANSPORT_OVERHEAD_BYTES) * rate_hz;
+        self.messages_per_sec = self.messages_per_sec + rate_hz
+    }
+
+    pub fn within_budget(self: &Self, budget: usize) -> Bool { self.bytes_per_sec <= budget }
+}
+
+// What a naive full mesh would cost one peer: every other avatar at 20 Hz.
+pub fn naive_full_mesh_bytes_per_sec(population: usize) -> usize {
+    if(population == 0usize) { 0usize } else {
+        (population - 1usize) * (AVATAR_POSE_WIRE_BYTES + TRANSPORT_OVERHEAD_BYTES) * FULL_RATE_HZ
+    }
+}
+
+// ---------------------------------------------------------------- Per-Viewer Crowd Plan
+
+pub struct CrowdPlan {
+    pub selection: TierSelection,
+    pub batches: Vec<ScheduledBatch>,
+    pub leaves: usize,
+    pub max_leaf_depth: u32,
+    pub bandwidth: BandwidthEstimator
+}
+
+fn push_leaf_batch(
+    out: &mut Vec<ScheduledBatch>,
+    bw: &mut BandwidthEstimator,
+    cell: CellCoord,
+    path: u16,
+    tick: u32,
+    entries: Vec<CrowdLodEntry>,
+    rate_hz: usize,
+    aggregate: Bool
+) {
+    let batch = CrowdLodBatch { cell: cell, quadrant_path: path, tick: tick, entries: entries };
+    let bytes = encode_crowd_lod_batch(&batch).len();
+    bw.add_stream(bytes, rate_hz);
+    Vec::push(
+        out,
+        ScheduledBatch { batch: batch, rate_hz: rate_hz, wire_bytes: bytes, aggregate: aggregate }
+    )
+}
+
+// Full per-viewer downlink plan: nearest-K full poses, quadtree-leaf LOD batches
+// (5 Hz near / 2 Hz far), and one aggregate batch per cell for the remotest
+// leaves. Every batch is really encoded so the bandwidth figure is exact.
+pub fn plan_crowd_for_viewer(
+    viewer_id: u64,
+    viewer_pos: Vec3,
+    window: &Vec<CellCoord>,
+    avatars: &Vec<CrowdAvatar>,
+    cfg: &CrowdConfig,
+    tick: u32
+) -> CrowdPlan {
+    let sel = select_tiers(viewer_id, viewer_pos, window, avatars, cfg);
+    let mut bw = BandwidthEstimator::new();
+    let mut batches: Vec<ScheduledBatch> = Vec::new();
+    let mut leaves = 0usize;
+    let mut max_depth = 0u32;
+    for(0..sel.full.len()) { _ => bw.add_stream(AVATAR_POSE_WIRE_BYTES, FULL_RATE_HZ) };
+    bw.full_streams = sel.full.len();
+    bw.represented_avatars = sel.full.len();
+
+    // Individually-tracked LOD avatars: quadtree leaves per cell, one batch per leaf.
+    let near2 = cfg.lod_near_radius_m * cfg.lod_near_radius_m;
+    let lod_cells = bucket_by_cell(avatars, &sel.lod);
+    for(0..lod_cells.len()) {
+        b =>
+            let cell = lod_cells[b].cell;
+            let members = &lod_cells[b].members;
+            let tree = build_cell_quadtree(cell, avatars, members, cfg);
+            for(0..tree.len()) {
+                l =>
+                    let leaf = &tree[l];
+                    leaves = leaves + 1usize;
+                    if(leaf.depth() > max_depth) { max_depth = leaf.depth() };
+                    let mut entries: Vec<CrowdLodEntry> = Vec::with_capacity(leaf.members.len());
+                    let mut nearest = 1.0e30f32;
+                    for(0..leaf.members.len()) {
+                        i =>
+                            let a = avatars[leaf.members[i]];
+                            let d2 = horizontal_dist_sq(a.pos, viewer_pos);
+                            if(d2 < nearest) { nearest = d2 };
+                            Vec::push(&mut entries, crowd_entry_for(a, cell))
+                    };
+                    let rate = if(nearest <= near2) { LOD_NEAR_RATE_HZ } else { LOD_FAR_RATE_HZ };
+                    bw.lod_entries = bw.lod_entries + entries.len();
+                    bw.represented_avatars = bw.represented_avatars + entries.len();
+                    push_leaf_batch(
+                        &mut batches,
+                        &mut bw,
+                        cell,
+                        leaf.path,
+                        tick,
+                        entries,
+                        rate,
+                        false
+                    )
+            };
+    };
+
+    // Remote avatars: one aggregate entry per quadtree leaf, one batch per cell.
+    let agg_cells = bucket_by_cell(avatars, &sel.aggregated);
+    for(0..agg_cells.len()) {
+        b =>
+            let cell = agg_cells[b].cell;
+            let members = &agg_cells[b].members;
+            let tree = build_cell_quadtree(cell, avatars, members, cfg);
+            let mut entries: Vec<CrowdLodEntry> = Vec::with_capacity(tree.len());
+            for(0..tree.len()) {
+                l =>
+                    let leaf = &tree[l];
+                    leaves = leaves + 1usize;
+                    if(leaf.depth() > max_depth) { max_depth = leaf.depth() };
+                    bw.represented_avatars = bw.represented_avatars + leaf.members.len();
+                    Vec::push(&mut entries, aggregate_entry_for(leaf, avatars))
+            };
+            bw.aggregate_entries = bw.aggregate_entries + entries.len();
+            push_leaf_batch(&mut batches, &mut bw, cell, 0u16, tick, entries, LOD_FAR_RATE_HZ, true)
+    };
+
+    CrowdPlan {
+        selection: sel,
+        batches: batches,
+        leaves: leaves,
+        max_leaf_depth: max_depth,
+        bandwidth: bw
+    }
+}
+
+// Uplink of one crowded peer: its pose to each full-rate neighbour + one LOD
+// copy to the cell's Lighthouse / volunteer aggregator.
+pub fn uplink_bytes_per_sec(full_neighbors: usize) -> usize {
+    let mut bw = BandwidthEstimator::new();
+    for(0..full_neighbors) { _ => bw.add_stream(AVATAR_POSE_WIRE_BYTES, FULL_RATE_HZ) };
+    bw.add_stream(AVATAR_POSE_WIRE_BYTES, LOD_NEAR_RATE_HZ);
+    bw.bytes_per_sec
+}
+
+pub fn distance_m(a: Vec3, b: Vec3) -> f32 { sqrt_f32(horizontal_dist_sq(a, b)) }
+
+// `a || b`, used to build topic-scoped gossip keys.
+pub fn concat_bytes(a: &Vec<u8>, b: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(a.len() + b.len());
+    push_bytes(&mut out, a);
+    push_bytes(&mut out, b);
+    out
+}

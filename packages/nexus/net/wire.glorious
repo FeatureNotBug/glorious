@@ -1,0 +1,990 @@
+// Compact Binary Codecs & Quantization for `nexus_net` (Tier 1 & Tier 2).
+//
+// Zero-`unsafe`, deterministic big-endian binary framing shared identically by
+// Native QUIC UDP peers and Browser WASM peers over standard Iroh Relay frames:
+//   - Tier 2 (Ephemeral Shared Sim State, never hits disk):
+//       * `AvatarPose`:      49 bytes (budget <= 64 bytes)
+//       * `PropKinematics`:  47 bytes (smallest-three 32-bit quaternion!)
+//       * `CrowdLodEntry`:   12 bytes/avatar (budget <= 16 bytes)
+//       * `CrowdLodBatch`:   17 + 12*N bytes
+//       * `CellAnnounce`:    50 bytes
+//   - Tier 1 (Persistent World State, Ed25519-signed & Merkle-synced):
+//       * `CellOp`:          PlaceProp, MoveProp, RemoveProp, SetParcelScript, SetParcelAcl
+//       * `MerkleSyncReq`:   (cell, merkle_root, known_op_hashes)
+//       * `MerkleSyncResp`:  (cell, merkle_root, missing_ops)
+
+use std::intrinsics::{int_and, int_or, f32_bits, f32_of};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, PI, TAU, HALF_PI, abs_f32, sqrt_f32, clamp_f32, wrap_angle};
+use iroh::crypto::{shl16, shl32, shr32, load_be32, load_be64, push_be16, push_be32, push_be64,
+    push_bytes, slice_bytes, sha256};
+
+// ---------------------------------------------------------------- Protocol Constants & Message Tags
+
+pub const NEXUS_ALPN: &str = "nexus/world/1";
+
+pub const MSG_AVATAR_POSE: u8 = 0x01u8;
+pub const MSG_PROP_KINEMATICS: u8 = 0x02u8;
+pub const MSG_CROWD_LOD_BATCH: u8 = 0x03u8;
+pub const MSG_CELL_ANNOUNCE: u8 = 0x04u8;
+
+pub const MSG_MERKLE_SYNC_REQ: u8 = 0x10u8;
+pub const MSG_MERKLE_SYNC_RESP: u8 = 0x11u8;
+pub const MSG_CELL_OP_PUSH: u8 = 0x12u8;
+
+pub const OP_PLACE_PROP: u8 = 0x01u8;
+pub const OP_MOVE_PROP: u8 = 0x02u8;
+pub const OP_REMOVE_PROP: u8 = 0x03u8;
+pub const OP_SET_PARCEL_SCRIPT: u8 = 0x04u8;
+pub const OP_SET_PARCEL_ACL: u8 = 0x05u8;
+
+pub const AVATAR_POSE_WIRE_BYTES: usize = 49usize;
+pub const PROP_KINEMATICS_WIRE_BYTES: usize = 47usize;
+pub const CROWD_LOD_ENTRY_WIRE_BYTES: usize = 12usize;
+pub const CROWD_LOD_HEADER_WIRE_BYTES: usize = 17usize;
+pub const CELL_ANNOUNCE_WIRE_BYTES: usize = 50usize;
+
+// `AvatarPose.flags` bits.
+pub const POSE_FLAG_GROUNDED: u8 = 1u8;
+pub const POSE_FLAG_SPEAKING: u8 = 2u8;
+pub const POSE_FLAG_SEATED: u8 = 4u8;
+pub const POSE_FLAG_TELEPORTED: u8 = 8u8;
+
+// `CrowdLodEntry.flags` (3 bits): an aggregate entry summarises a whole quadtree
+// leaf of distant avatars; its `peer_short` then carries the leaf's head-count.
+pub const CROWD_FLAG_SPEAKING: u8 = 1u8;
+pub const CROWD_FLAG_SEATED: u8 = 2u8;
+pub const CROWD_FLAG_AGGREGATE: u8 = 4u8;
+
+const VEL_QUANT_MAX: f32 = 64.0f32;
+const LOD_Y_QUANT_MAX: f32 = 512.0f32;
+const INV_SQRT2: f32 = 0.70710678f32;
+
+// ---------------------------------------------------------------- Portable Binary Primitives
+
+pub fn load_be16(b: &Vec<u8>, o: usize) -> u16 {
+    int_or(shl16(b[o] as u16, 8u32), b[o + 1usize] as u16)
+}
+
+pub fn push_i8(out: &mut Vec<u8>, v: i8) {
+    let x = v as i64;
+    let u = if(x < 0i64) { (x + 256i64) as u8 } else { x as u8 };
+    Vec::push(out, u)
+}
+
+pub fn load_i8(b: &Vec<u8>, o: usize) -> i8 {
+    let x = b[o] as i64;
+    if(x >= 128i64) { (x - 256i64) as i8 } else { x as i8 }
+}
+
+pub fn push_i16_be(out: &mut Vec<u8>, v: i16) {
+    let x = v as i64;
+    let u = if(x < 0i64) { (x + 65536i64) as u16 } else { x as u16 };
+    push_be16(out, u)
+}
+
+pub fn load_i16_be(b: &Vec<u8>, o: usize) -> i16 {
+    let x = load_be16(b, o) as i64;
+    if(x >= 32768i64) { (x - 65536i64) as i16 } else { x as i16 }
+}
+
+pub fn push_i32_be(out: &mut Vec<u8>, v: i32) {
+    let x = v as i64;
+    let u = if(x < 0i64) { (x + 4294967296i64) as u32 } else { x as u32 };
+    push_be32(out, u)
+}
+
+pub fn load_i32_be(b: &Vec<u8>, o: usize) -> i32 {
+    let x = load_be32(b, o) as i64;
+    if(x >= 2147483648i64) { (x - 4294967296i64) as i32 } else { x as i32 }
+}
+
+pub fn push_f32_be(out: &mut Vec<u8>, v: f32) {
+    let bits = int_and(f32_bits(v), 4294967295i64) as u32;
+    push_be32(out, bits)
+}
+
+pub fn load_f32_be(b: &Vec<u8>, o: usize) -> f32 {
+    let bits = load_be32(b, o) as i64;
+    f32_of(bits)
+}
+
+pub fn push_vec3_f32(out: &mut Vec<u8>, v: Vec3) {
+    push_f32_be(out, v.x);
+    push_f32_be(out, v.y);
+    push_f32_be(out, v.z)
+}
+
+pub fn load_vec3_f32(b: &Vec<u8>, o: usize) -> Vec3 {
+    Vec3::new(load_f32_be(b, o), load_f32_be(b, o + 4usize), load_f32_be(b, o + 8usize))
+}
+
+pub fn node_id_short(node_id32: &Vec<u8>) -> u64 {
+    if(node_id32.len() >= 8usize) { load_be64(node_id32, 0usize) } else { 0u64 }
+}
+
+pub fn node_id_short32(node_id32: &Vec<u8>) -> u32 {
+    if(node_id32.len() >= 4usize) { load_be32(node_id32, 0usize) } else { 0u32 }
+}
+
+// ---------------------------------------------------------------- Quantized Scalar & Quaternion Packing
+
+fn round_to_i64(x: f64) -> i64 {
+    if(x >= 0.0) { f64::floor(x + 0.5) as i64 } else { (0.0 - f64::floor(0.5 - x)) as i64 }
+}
+
+pub fn quantize_f32_i16(val: f32, max_abs: f32) -> i16 {
+    let clamped = clamp_f32(val, 0.0f32 - max_abs, max_abs);
+    let scaled = (clamped as f64) / (max_abs as f64) * 32767.0;
+    let mut r = round_to_i64(scaled);
+    if(r > 32767i64) { r = 32767i64 };
+    if(r < -32767i64) { r = -32767i64 };
+    r as i16
+}
+
+pub fn dequantize_i16_f32(q: i16, max_abs: f32) -> f32 {
+    ((q as f64) / 32767.0 * (max_abs as f64)) as f32
+}
+
+pub fn quantize_u16_range(val: f32, min_v: f32, max_v: f32) -> u16 {
+    let clamped = clamp_f32(val, min_v, max_v);
+    let t = ((clamped - min_v) as f64) / ((max_v - min_v) as f64);
+    let mut r = round_to_i64(t * 65535.0);
+    if(r < 0i64) { r = 0i64 };
+    if(r > 65535i64) { r = 65535i64 };
+    r as u16
+}
+
+pub fn dequantize_u16_range(q: u16, min_v: f32, max_v: f32) -> f32 {
+    let t = (q as f64) / 65535.0;
+    ((min_v as f64) + t * ((max_v - min_v) as f64)) as f32
+}
+
+pub fn quantize_angle_u16(rad: f32) -> u16 {
+    let w = wrap_angle(rad);
+    quantize_u16_range(w, 0.0f32 - PI, PI)
+}
+
+pub fn dequantize_angle_u16(q: u16) -> f32 {
+    dequantize_u16_range(q, 0.0f32 - PI, PI)
+}
+
+pub fn quantize_angle_u8(rad: f32) -> u8 {
+    let w = wrap_angle(rad);
+    let t = ((w + PI) as f64) / (TAU as f64);
+    let mut r = round_to_i64(t * 255.0);
+    if(r < 0i64) { r = 0i64 };
+    if(r > 255i64) { r = 255i64 };
+    r as u8
+}
+
+pub fn dequantize_angle_u8(q: u8) -> f32 {
+    let t = (q as f64) / 255.0;
+    (t * (TAU as f64) - (PI as f64)) as f32
+}
+
+pub fn quantize_pitch_i8(rad: f32) -> i8 {
+    let clamped = clamp_f32(rad, 0.0f32 - HALF_PI, HALF_PI);
+    let scaled = (clamped as f64) / (HALF_PI as f64) * 127.0;
+    let mut r = round_to_i64(scaled);
+    if(r > 127i64) { r = 127i64 };
+    if(r < -127i64) { r = -127i64 };
+    r as i8
+}
+
+pub fn dequantize_pitch_i8(q: i8) -> f32 {
+    ((q as f64) / 127.0 * (HALF_PI as f64)) as f32
+}
+
+fn quantize_quat_comp10(v: f32) -> u32 {
+    let clamped = clamp_f32(v, 0.0f32 - INV_SQRT2, INV_SQRT2);
+    let t = ((clamped + INV_SQRT2) as f64) / (2.0 * (INV_SQRT2 as f64));
+    let mut r = round_to_i64(t * 1023.0);
+    if(r < 0i64) { r = 0i64 };
+    if(r > 1023i64) { r = 1023i64 };
+    r as u32
+}
+
+fn dequantize_quat_comp10(q: u32) -> f32 {
+    let t = (q as f64) / 1023.0;
+    (t * (2.0 * (INV_SQRT2 as f64)) - (INV_SQRT2 as f64)) as f32
+}
+
+// Smallest-three unit quaternion packing into 32 bits:
+//   [31..30]: largest component index (0=x, 1=y, 2=z, 3=w)
+//   [29..20]: first remaining component (10-bit quantized in [-1/sqrt2, +1/sqrt2])
+//   [19..10]: second remaining component
+//   [9..0]:   third remaining component
+pub fn pack_quat_u32(q_in: Quat) -> u32 {
+    let q = q_in.normalize();
+    let ax = abs_f32(q.x);
+    let ay = abs_f32(q.y);
+    let az = abs_f32(q.z);
+    let aw = abs_f32(q.w);
+
+    let mut max_idx = 0u32;
+    let mut max_abs = ax;
+    let mut sign = if(q.x < 0.0f32) { -1.0f32 } else { 1.0f32 };
+    if(ay > max_abs) {
+        max_idx = 1u32; max_abs = ay; sign = if(q.y < 0.0f32) { -1.0f32 } else { 1.0f32 }
+    };
+    if(az > max_abs) {
+        max_idx = 2u32; max_abs = az; sign = if(q.z < 0.0f32) { -1.0f32 } else { 1.0f32 }
+    };
+    if(aw > max_abs) {
+        max_idx = 3u32; sign = if(q.w < 0.0f32) { -1.0f32 } else { 1.0f32 }
+    };
+
+    let (a, b, c) = if(max_idx == 0u32) {
+        (q.y * sign, q.z * sign, q.w * sign)
+    } else if(max_idx == 1u32) {
+        (q.x * sign, q.z * sign, q.w * sign)
+    } else if(max_idx == 2u32) {
+        (q.x * sign, q.y * sign, q.w * sign)
+    } else {
+        (q.x * sign, q.y * sign, q.z * sign)
+    };
+
+    let qa = quantize_quat_comp10(a);
+    let qb = quantize_quat_comp10(b);
+    let qc = quantize_quat_comp10(c);
+    int_or(
+        int_or(shl32(max_idx, 30u32), shl32(qa, 20u32)),
+        int_or(shl32(qb, 10u32), qc)
+    )
+}
+
+pub fn unpack_quat_u32(bits: u32) -> Quat {
+    let max_idx = int_and(shr32(bits, 30u32), 3u32);
+    let a = dequantize_quat_comp10(int_and(shr32(bits, 20u32), 1023u32));
+    let b = dequantize_quat_comp10(int_and(shr32(bits, 10u32), 1023u32));
+    let c = dequantize_quat_comp10(int_and(bits, 1023u32));
+    let rem = 1.0f32 - (a * a + b * b + c * c);
+    let d = if(rem > 0.0f32) { sqrt_f32(rem) } else { 0.0f32 };
+    let q = if(max_idx == 0u32) {
+        Quat::from_xyzw(d, a, b, c)
+    } else if(max_idx == 1u32) {
+        Quat::from_xyzw(a, d, b, c)
+    } else if(max_idx == 2u32) {
+        Quat::from_xyzw(a, b, d, c)
+    } else {
+        Quat::from_xyzw(a, b, c, d)
+    };
+    q.normalize()
+}
+
+// ---------------------------------------------------------------- Spatial Cell Coordinate
+
+pub struct CellCoord {
+    pub cx: i32,
+    pub cz: i32
+}
+impl Use<[0, *]> for CellCoord {}
+
+impl Eq for CellCoord {
+    fn ==(a: CellCoord, b: CellCoord) -> Bool { a.cx == b.cx and { a.cz == b.cz } }
+}
+
+impl CellCoord {
+    pub fn new(cx: i32, cz: i32) -> CellCoord { CellCoord { cx: cx, cz: cz } }
+}
+
+// ---------------------------------------------------------------- Tier 2 Ephemeral Sim Messages
+
+// Compact 49-byte avatar pose datagram (never persisted to disk).
+pub struct AvatarPose {
+    pub node_id: u64,
+    pub seq: u32,
+    pub timestamp_ms: u32,
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub head_pitch: f32,
+    pub vel: Vec3,
+    pub flags: u8,
+    pub anim_state: u16,
+    pub vrm_hash: u64
+}
+impl Use<[0, *]> for AvatarPose {}
+
+pub fn encode_avatar_pose(p: &AvatarPose) -> Vec<u8> {
+    let mut out = Vec::with_capacity(AVATAR_POSE_WIRE_BYTES);
+    Vec::push(&mut out, MSG_AVATAR_POSE);
+    push_be64(&mut out, p.node_id);
+    push_be32(&mut out, p.seq);
+    push_be32(&mut out, p.timestamp_ms);
+    push_vec3_f32(&mut out, p.pos);
+    push_i16_be(&mut out, quantize_f32_i16(p.vel.x, VEL_QUANT_MAX));
+    push_i16_be(&mut out, quantize_f32_i16(p.vel.y, VEL_QUANT_MAX));
+    push_i16_be(&mut out, quantize_f32_i16(p.vel.z, VEL_QUANT_MAX));
+    push_be16(&mut out, quantize_angle_u16(p.yaw));
+    push_i8(&mut out, quantize_pitch_i8(p.head_pitch));
+    Vec::push(&mut out, p.flags);
+    push_be16(&mut out, p.anim_state);
+    push_be64(&mut out, p.vrm_hash);
+    out
+}
+
+pub fn decode_avatar_pose(buf: &Vec<u8>) -> Option<AvatarPose> {
+    if(buf.len() < AVATAR_POSE_WIRE_BYTES or { buf[0usize] != MSG_AVATAR_POSE }) {
+        return(None, @decode_avatar_pose)
+    };
+    let node_id = load_be64(buf, 1usize);
+    let seq = load_be32(buf, 9usize);
+    let timestamp_ms = load_be32(buf, 13usize);
+    let pos = load_vec3_f32(buf, 17usize);
+    let vx = dequantize_i16_f32(load_i16_be(buf, 29usize), VEL_QUANT_MAX);
+    let vy = dequantize_i16_f32(load_i16_be(buf, 31usize), VEL_QUANT_MAX);
+    let vz = dequantize_i16_f32(load_i16_be(buf, 33usize), VEL_QUANT_MAX);
+    let yaw = dequantize_angle_u16(load_be16(buf, 35usize));
+    let head_pitch = dequantize_pitch_i8(load_i8(buf, 37usize));
+    let flags = buf[38usize];
+    let anim_state = load_be16(buf, 39usize);
+    let vrm_hash = load_be64(buf, 41usize);
+    Some(AvatarPose {
+        node_id: node_id,
+        seq: seq,
+        timestamp_ms: timestamp_ms,
+        pos: pos,
+        yaw: yaw,
+        head_pitch: head_pitch,
+        vel: Vec3::new(vx, vy, vz),
+        flags: flags,
+        anim_state: anim_state,
+        vrm_hash: vrm_hash
+    })
+}
+
+// Compact 47-byte dynamic prop physics/kinematics update (never persisted).
+pub struct PropKinematics {
+    pub entity_id: u64,
+    pub lease_peer: u64,
+    pub seq: u32,
+    pub timestamp_ms: u32,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub vel: Vec3
+}
+impl Use<[0, *]> for PropKinematics {}
+
+pub fn encode_prop_kinematics(k: &PropKinematics) -> Vec<u8> {
+    let mut out = Vec::with_capacity(PROP_KINEMATICS_WIRE_BYTES);
+    Vec::push(&mut out, MSG_PROP_KINEMATICS);
+    push_be64(&mut out, k.entity_id);
+    push_be64(&mut out, k.lease_peer);
+    push_be32(&mut out, k.seq);
+    push_be32(&mut out, k.timestamp_ms);
+    push_vec3_f32(&mut out, k.pos);
+    push_be32(&mut out, pack_quat_u32(k.rot));
+    push_i16_be(&mut out, quantize_f32_i16(k.vel.x, VEL_QUANT_MAX));
+    push_i16_be(&mut out, quantize_f32_i16(k.vel.y, VEL_QUANT_MAX));
+    push_i16_be(&mut out, quantize_f32_i16(k.vel.z, VEL_QUANT_MAX));
+    out
+}
+
+pub fn decode_prop_kinematics(buf: &Vec<u8>) -> Option<PropKinematics> {
+    if(buf.len() < PROP_KINEMATICS_WIRE_BYTES or { buf[0usize] != MSG_PROP_KINEMATICS }) {
+        return(None, @decode_prop_kinematics)
+    };
+    let entity_id = load_be64(buf, 1usize);
+    let lease_peer = load_be64(buf, 9usize);
+    let seq = load_be32(buf, 17usize);
+    let timestamp_ms = load_be32(buf, 21usize);
+    let pos = load_vec3_f32(buf, 25usize);
+    let rot = unpack_quat_u32(load_be32(buf, 37usize));
+    let vx = dequantize_i16_f32(load_i16_be(buf, 41usize), VEL_QUANT_MAX);
+    let vy = dequantize_i16_f32(load_i16_be(buf, 43usize), VEL_QUANT_MAX);
+    let vz = dequantize_i16_f32(load_i16_be(buf, 45usize), VEL_QUANT_MAX);
+    Some(PropKinematics {
+        entity_id: entity_id,
+        lease_peer: lease_peer,
+        seq: seq,
+        timestamp_ms: timestamp_ms,
+        pos: pos,
+        rot: rot,
+        vel: Vec3::new(vx, vy, vz)
+    })
+}
+
+// Ultra-compact 12-byte crowd LOD avatar summary for 10,000-person scaling.
+pub struct CrowdLodEntry {
+    pub peer_short: u32,
+    pub local_x: f32,
+    pub local_y: f32,
+    pub local_z: f32,
+    pub yaw: f32,
+    pub anim_state: u8,
+    pub flags: u8
+}
+impl Use<[0, *]> for CrowdLodEntry {}
+
+pub fn push_crowd_lod_entry(out: &mut Vec<u8>, e: &CrowdLodEntry) {
+    push_be32(out, e.peer_short);
+    push_be16(out, quantize_u16_range(e.local_x, 0.0f32, 64.0f32));
+    push_i16_be(out, quantize_f32_i16(e.local_y, LOD_Y_QUANT_MAX));
+    push_be16(out, quantize_u16_range(e.local_z, 0.0f32, 64.0f32));
+    Vec::push(out, quantize_angle_u8(e.yaw));
+    let af = int_or(int_and(e.anim_state, 31u8), int_and(e.flags, 7u8) * 32u8);
+    Vec::push(out, af)
+}
+
+pub fn load_crowd_lod_entry(buf: &Vec<u8>, o: usize) -> CrowdLodEntry {
+    let peer_short = load_be32(buf, o);
+    let local_x = dequantize_u16_range(load_be16(buf, o + 4usize), 0.0f32, 64.0f32);
+    let local_y = dequantize_i16_f32(load_i16_be(buf, o + 6usize), LOD_Y_QUANT_MAX);
+    let local_z = dequantize_u16_range(load_be16(buf, o + 8usize), 0.0f32, 64.0f32);
+    let yaw = dequantize_angle_u8(buf[o + 10usize]);
+    let af = buf[o + 11usize];
+    let anim_state = int_and(af, 31u8);
+    let flags = af / 32u8;
+    CrowdLodEntry {
+        peer_short: peer_short,
+        local_x: local_x,
+        local_y: local_y,
+        local_z: local_z,
+        yaw: yaw,
+        anim_state: anim_state,
+        flags: flags
+    }
+}
+
+pub fn encode_crowd_lod_entry(e: &CrowdLodEntry) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CROWD_LOD_ENTRY_WIRE_BYTES);
+    push_crowd_lod_entry(&mut out, e);
+    out
+}
+
+pub struct CrowdLodBatch {
+    pub cell: CellCoord,
+    pub quadrant_path: u16,
+    pub tick: u32,
+    pub entries: Vec<CrowdLodEntry>
+}
+
+pub fn encode_crowd_lod_batch(b: &CrowdLodBatch) -> Vec<u8> {
+    let n = b.entries.len();
+    let mut out = Vec::with_capacity(CROWD_LOD_HEADER_WIRE_BYTES + n * CROWD_LOD_ENTRY_WIRE_BYTES);
+    Vec::push(&mut out, MSG_CROWD_LOD_BATCH);
+    push_i32_be(&mut out, b.cell.cx);
+    push_i32_be(&mut out, b.cell.cz);
+    push_be16(&mut out, b.quadrant_path);
+    push_be32(&mut out, b.tick);
+    push_be16(&mut out, n as u16);
+    for(0usize..n) { i => push_crowd_lod_entry(&mut out, &b.entries[i]) };
+    out
+}
+
+pub fn decode_crowd_lod_batch(buf: &Vec<u8>) -> Option<CrowdLodBatch> {
+    if(buf.len() < CROWD_LOD_HEADER_WIRE_BYTES or { buf[0usize] != MSG_CROWD_LOD_BATCH }) {
+        return(None, @decode_crowd_lod_batch)
+    };
+    let cx = load_i32_be(buf, 1usize);
+    let cz = load_i32_be(buf, 5usize);
+    let quadrant_path = load_be16(buf, 9usize);
+    let tick = load_be32(buf, 11usize);
+    let count = load_be16(buf, 15usize) as usize;
+    let expected = CROWD_LOD_HEADER_WIRE_BYTES + count * CROWD_LOD_ENTRY_WIRE_BYTES;
+    if(buf.len() < expected) { return(None, @decode_crowd_lod_batch) };
+    let mut entries: Vec<CrowdLodEntry> = Vec::with_capacity(count);
+    for(0usize..count) {
+        i =>
+            let off = CROWD_LOD_HEADER_WIRE_BYTES + i * CROWD_LOD_ENTRY_WIRE_BYTES;
+            Vec::push(&mut entries, load_crowd_lod_entry(buf, off))
+    };
+    Some(CrowdLodBatch {
+        cell: CellCoord::new(cx, cz),
+        quadrant_path: quadrant_path,
+        tick: tick,
+        entries: entries
+    })
+}
+
+// 50-byte peer presence & Lighthouse role announcement on a cell topic.
+pub struct CellAnnounce {
+    pub node_id: Vec<u8>,
+    pub cell: CellCoord,
+    pub is_lighthouse: Bool,
+    pub vrm_hash: u64
+}
+
+pub fn encode_cell_announce(a: &CellAnnounce) -> Vec<u8> {
+    let mut out = Vec::with_capacity(CELL_ANNOUNCE_WIRE_BYTES);
+    Vec::push(&mut out, MSG_CELL_ANNOUNCE);
+    push_bytes(&mut out, &a.node_id);
+    push_i32_be(&mut out, a.cell.cx);
+    push_i32_be(&mut out, a.cell.cz);
+    Vec::push(&mut out, if(a.is_lighthouse) { 1u8 } else { 0u8 });
+    push_be64(&mut out, a.vrm_hash);
+    out
+}
+
+pub fn decode_cell_announce(buf: &Vec<u8>) -> Option<CellAnnounce> {
+    if(buf.len() < CELL_ANNOUNCE_WIRE_BYTES or { buf[0usize] != MSG_CELL_ANNOUNCE }) {
+        return(None, @decode_cell_announce)
+    };
+    let node_id = slice_bytes(buf, 1usize, 32usize);
+    let cx = load_i32_be(buf, 33usize);
+    let cz = load_i32_be(buf, 37usize);
+    let is_lh = buf[41usize] != 0u8;
+    let vrm_hash = load_be64(buf, 42usize);
+    Some(CellAnnounce {
+        node_id: node_id,
+        cell: CellCoord::new(cx, cz),
+        is_lighthouse: is_lh,
+        vrm_hash: vrm_hash
+    })
+}
+
+// ---------------------------------------------------------------- Tier 1 Persistent Cell Ops & Merkle Sync
+
+pub enum CellOpKind {
+    PlaceProp { prop_id: u64, asset_hash: Vec<u8>, pos: Vec3, rot: Quat, scale: Vec3 },
+    MoveProp { prop_id: u64, pos: Vec3, rot: Quat, scale: Vec3 },
+    RemoveProp { prop_id: u64 },
+    SetParcelScript { parcel_id: u32, script_hash: Vec<u8>, entry_symbol: String },
+    SetParcelAcl {
+        parcel_id: u32,
+        owner_pubkey: Vec<u8>,
+        writers: Vec<Vec<u8>>,
+        public_build: Bool
+    }
+}
+
+pub fn clone_cell_op_kind(k: &CellOpKind) -> CellOpKind {
+    match(k) {
+        CellOpKind::PlaceProp { prop_id, asset_hash, pos, rot, scale } =>
+            CellOpKind::PlaceProp {
+                prop_id: *prop_id,
+                asset_hash: slice_bytes(asset_hash, 0usize, asset_hash.len()),
+                pos: *pos,
+                rot: *rot,
+                scale: *scale
+            },
+        CellOpKind::MoveProp { prop_id, pos, rot, scale } =>
+            CellOpKind::MoveProp { prop_id: *prop_id, pos: *pos, rot: *rot, scale: *scale },
+        CellOpKind::RemoveProp { prop_id } => CellOpKind::RemoveProp { prop_id: *prop_id },
+        CellOpKind::SetParcelScript { parcel_id, script_hash, entry_symbol } =>
+            CellOpKind::SetParcelScript {
+                parcel_id: *parcel_id,
+                script_hash: slice_bytes(script_hash, 0usize, script_hash.len()),
+                entry_symbol: String::from(entry_symbol.as_str())
+            },
+        CellOpKind::SetParcelAcl { parcel_id, owner_pubkey, writers, public_build } =>
+            let mut ws: Vec<Vec<u8>> = Vec::with_capacity(writers.len());
+            for(0usize..writers.len()) {
+                i =>
+                    Vec::push(&mut ws, slice_bytes(&writers[i], 0usize, writers[i].len()))
+            };
+            CellOpKind::SetParcelAcl {
+                parcel_id: *parcel_id,
+                owner_pubkey: slice_bytes(owner_pubkey, 0usize, owner_pubkey.len()),
+                writers: ws,
+                public_build: *public_build
+            }
+    }
+}
+
+pub struct CellOp {
+    pub world_id: u64,
+    pub cell: CellCoord,
+    pub parcel_id: u32,
+    pub lamport_ts: u64,
+    pub author_pubkey: Vec<u8>,
+    pub kind: CellOpKind,
+    pub signature: Vec<u8>
+}
+
+pub fn clone_cell_op(op: &CellOp) -> CellOp {
+    CellOp {
+        world_id: op.world_id,
+        cell: op.cell,
+        parcel_id: op.parcel_id,
+        lamport_ts: op.lamport_ts,
+        author_pubkey: slice_bytes(&op.author_pubkey, 0usize, op.author_pubkey.len()),
+        kind: clone_cell_op_kind(&op.kind),
+        signature: slice_bytes(&op.signature, 0usize, op.signature.len())
+    }
+}
+
+fn push_quat_f32(out: &mut Vec<u8>, q: Quat) {
+    push_f32_be(out, q.x);
+    push_f32_be(out, q.y);
+    push_f32_be(out, q.z);
+    push_f32_be(out, q.w)
+}
+
+fn load_quat_f32(b: &Vec<u8>, o: usize) -> Quat {
+    Quat::from_xyzw(
+        load_f32_be(b, o),
+        load_f32_be(b, o + 4usize),
+        load_f32_be(b, o + 8usize),
+        load_f32_be(b, o + 12usize)
+    )
+}
+
+// Canonical unsigned payload bytes covered by the author's Ed25519 signature.
+pub fn encode_cell_op_unsigned(op: &CellOp) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128usize);
+    // Domain separator prevents cross-protocol signature replay.
+    let dom = "nexus:op:v1".as_bytes();
+    for(0usize..dom.len()) { i => Vec::push(&mut out, dom[i]) };
+    push_be64(&mut out, op.world_id);
+    push_i32_be(&mut out, op.cell.cx);
+    push_i32_be(&mut out, op.cell.cz);
+    push_be32(&mut out, op.parcel_id);
+    push_be64(&mut out, op.lamport_ts);
+    push_bytes(&mut out, &op.author_pubkey);
+    match(&op.kind) {
+        CellOpKind::PlaceProp { prop_id, asset_hash, pos, rot, scale } =>
+            Vec::push(&mut out, OP_PLACE_PROP);
+            push_be64(&mut out, *prop_id);
+            push_bytes(&mut out, asset_hash);
+            push_vec3_f32(&mut out, *pos);
+            push_quat_f32(&mut out, *rot);
+            push_vec3_f32(&mut out, *scale),
+        CellOpKind::MoveProp { prop_id, pos, rot, scale } =>
+            Vec::push(&mut out, OP_MOVE_PROP);
+            push_be64(&mut out, *prop_id);
+            push_vec3_f32(&mut out, *pos);
+            push_quat_f32(&mut out, *rot);
+            push_vec3_f32(&mut out, *scale),
+        CellOpKind::RemoveProp { prop_id } =>
+            Vec::push(&mut out, OP_REMOVE_PROP);
+            push_be64(&mut out, *prop_id),
+        CellOpKind::SetParcelScript { parcel_id, script_hash, entry_symbol } =>
+            Vec::push(&mut out, OP_SET_PARCEL_SCRIPT);
+            push_be32(&mut out, *parcel_id);
+            push_bytes(&mut out, script_hash);
+            let sb = entry_symbol.as_bytes();
+            push_be16(&mut out, sb.len() as u16);
+            for(0usize..sb.len()) { i => Vec::push(&mut out, sb[i]) },
+        CellOpKind::SetParcelAcl { parcel_id, owner_pubkey, writers, public_build } =>
+            Vec::push(&mut out, OP_SET_PARCEL_ACL);
+            push_be32(&mut out, *parcel_id);
+            push_bytes(&mut out, owner_pubkey);
+            push_be16(&mut out, writers.len() as u16);
+            for(0usize..writers.len()) { i => push_bytes(&mut out, &writers[i]) };
+            Vec::push(&mut out, if(*public_build) { 1u8 } else { 0u8 })
+    };
+    out
+}
+
+pub fn encode_cell_op(op: &CellOp) -> Vec<u8> {
+    let mut out = encode_cell_op_unsigned(op);
+    push_bytes(&mut out, &op.signature);
+    out
+}
+
+pub fn decode_cell_op_at(buf: &Vec<u8>, start: usize) -> Option<(CellOp, usize)> {
+    // Domain (11) + world_id (8) + cx (4) + cz (4) + parcel_id (4) + lamport (8) + pubkey (32) + kind (1)
+    if(start + 72usize > buf.len()) { return(None, @decode_cell_op_at) };
+    let dom = "nexus:op:v1".as_bytes();
+    for(0usize..dom.len()) {
+        i =>
+            if(buf[start + i] != dom[i]) { return(None, @decode_cell_op_at) };
+    };
+    let mut pos = start + 11usize;
+    let world_id = load_be64(buf, pos);
+    pos = pos + 8usize;
+    let cx = load_i32_be(buf, pos);
+    pos = pos + 4usize;
+    let cz = load_i32_be(buf, pos);
+    pos = pos + 4usize;
+    let parcel_id = load_be32(buf, pos);
+    pos = pos + 4usize;
+    let lamport_ts = load_be64(buf, pos);
+    pos = pos + 8usize;
+    let author_pubkey = slice_bytes(buf, pos, 32usize);
+    pos = pos + 32usize;
+    let tag = buf[pos];
+    pos = pos + 1usize;
+
+    let kind = if(tag == OP_PLACE_PROP) {
+        if(pos + 8usize + 32usize + 12usize + 16usize + 12usize > buf.len()) {
+            return(None, @decode_cell_op_at)
+        };
+        let prop_id = load_be64(buf, pos);
+        pos = pos + 8usize;
+        let asset_hash = slice_bytes(buf, pos, 32usize);
+        pos = pos + 32usize;
+        let p = load_vec3_f32(buf, pos);
+        pos = pos + 12usize;
+        let r = load_quat_f32(buf, pos);
+        pos = pos + 16usize;
+        let sc = load_vec3_f32(buf, pos);
+        pos = pos + 12usize;
+        CellOpKind::PlaceProp {
+            prop_id: prop_id,
+            asset_hash: asset_hash,
+            pos: p,
+            rot: r,
+            scale: sc
+        }
+    } else if(tag == OP_MOVE_PROP) {
+        if(pos + 8usize + 12usize + 16usize + 12usize > buf.len()) {
+            return(None, @decode_cell_op_at)
+        };
+        let prop_id = load_be64(buf, pos);
+        pos = pos + 8usize;
+        let p = load_vec3_f32(buf, pos);
+        pos = pos + 12usize;
+        let r = load_quat_f32(buf, pos);
+        pos = pos + 16usize;
+        let sc = load_vec3_f32(buf, pos);
+        pos = pos + 12usize;
+        CellOpKind::MoveProp { prop_id: prop_id, pos: p, rot: r, scale: sc }
+    } else if(tag == OP_REMOVE_PROP) {
+        if(pos + 8usize > buf.len()) { return(None, @decode_cell_op_at) };
+        let prop_id = load_be64(buf, pos);
+        pos = pos + 8usize;
+        CellOpKind::RemoveProp { prop_id: prop_id }
+    } else if(tag == OP_SET_PARCEL_SCRIPT) {
+        if(pos + 4usize + 32usize + 2usize > buf.len()) { return(None, @decode_cell_op_at) };
+        let pid = load_be32(buf, pos);
+        pos = pos + 4usize;
+        let script_hash = slice_bytes(buf, pos, 32usize);
+        pos = pos + 32usize;
+        let slen = load_be16(buf, pos) as usize;
+        pos = pos + 2usize;
+        if(pos + slen > buf.len()) { return(None, @decode_cell_op_at) };
+        let sbytes = slice_bytes(buf, pos, slen);
+        pos = pos + slen;
+        let entry_symbol = String::from_utf8(sbytes) else {
+            _ => return(None, @decode_cell_op_at)
+        };
+        CellOpKind::SetParcelScript {
+            parcel_id: pid,
+            script_hash: script_hash,
+            entry_symbol: entry_symbol
+        }
+    } else if(tag == OP_SET_PARCEL_ACL) {
+        if(pos + 4usize + 32usize + 2usize > buf.len()) { return(None, @decode_cell_op_at) };
+        let pid = load_be32(buf, pos);
+        pos = pos + 4usize;
+        let owner_pubkey = slice_bytes(buf, pos, 32usize);
+        pos = pos + 32usize;
+        let wcount = load_be16(buf, pos) as usize;
+        pos = pos + 2usize;
+        if(pos + wcount * 32usize + 1usize > buf.len()) { return(None, @decode_cell_op_at) };
+        let mut writers: Vec<Vec<u8>> = Vec::with_capacity(wcount);
+        for(0usize..wcount) {
+            _ =>
+                Vec::push(&mut writers, slice_bytes(buf, pos, 32usize));
+                pos = pos + 32usize
+        };
+        let public_build = buf[pos] != 0u8;
+        pos = pos + 1usize;
+        CellOpKind::SetParcelAcl {
+            parcel_id: pid,
+            owner_pubkey: owner_pubkey,
+            writers: writers,
+            public_build: public_build
+        }
+    } else {
+        return(None, @decode_cell_op_at)
+    };
+
+    if(pos + 64usize > buf.len()) { return(None, @decode_cell_op_at) };
+    let signature = slice_bytes(buf, pos, 64usize);
+    pos = pos + 64usize;
+    Some((
+        CellOp {
+            world_id: world_id,
+            cell: CellCoord::new(cx, cz),
+            parcel_id: parcel_id,
+            lamport_ts: lamport_ts,
+            author_pubkey: author_pubkey,
+            kind: kind,
+            signature: signature
+        },
+        pos
+    ))
+}
+
+pub fn decode_cell_op(buf: &Vec<u8>) -> Option<CellOp> {
+    match(decode_cell_op_at(buf, 0usize)) {
+        Some((op, _)) => Some(op),
+        None => None
+    }
+}
+
+pub fn cell_op_hash(op: &CellOp) -> Vec<u8> {
+    let encoded = encode_cell_op(op);
+    sha256(&encoded)
+}
+
+// ---------------------------------------------------------------- Merkle Sync Wire Messages
+
+pub struct MerkleSyncReq {
+    pub cell: CellCoord,
+    pub merkle_root: Vec<u8>,
+    pub known_op_hashes: Vec<Vec<u8>>
+}
+
+pub struct MerkleSyncResp {
+    pub cell: CellCoord,
+    pub merkle_root: Vec<u8>,
+    pub missing_ops: Vec<CellOp>
+}
+
+pub fn encode_merkle_sync_req(req: &MerkleSyncReq) -> Vec<u8> {
+    let n = req.known_op_hashes.len();
+    let mut out = Vec::with_capacity(43usize + n * 32usize);
+    Vec::push(&mut out, MSG_MERKLE_SYNC_REQ);
+    push_i32_be(&mut out, req.cell.cx);
+    push_i32_be(&mut out, req.cell.cz);
+    push_bytes(&mut out, &req.merkle_root);
+    push_be16(&mut out, n as u16);
+    for(0usize..n) { i => push_bytes(&mut out, &req.known_op_hashes[i]) };
+    out
+}
+
+pub fn decode_merkle_sync_req(buf: &Vec<u8>) -> Option<MerkleSyncReq> {
+    if(buf.len() < 43usize or { buf[0usize] != MSG_MERKLE_SYNC_REQ }) {
+        return(None, @decode_merkle_sync_req)
+    };
+    let cx = load_i32_be(buf, 1usize);
+    let cz = load_i32_be(buf, 5usize);
+    let merkle_root = slice_bytes(buf, 9usize, 32usize);
+    let count = load_be16(buf, 41usize) as usize;
+    if(buf.len() < 43usize + count * 32usize) { return(None, @decode_merkle_sync_req) };
+    let mut hashes: Vec<Vec<u8>> = Vec::with_capacity(count);
+    for(0usize..count) {
+        i =>
+            Vec::push(&mut hashes, slice_bytes(buf, 43usize + i * 32usize, 32usize))
+    };
+    Some(MerkleSyncReq {
+        cell: CellCoord::new(cx, cz),
+        merkle_root: merkle_root,
+        known_op_hashes: hashes
+    })
+}
+
+pub fn encode_merkle_sync_resp(resp: &MerkleSyncResp) -> Vec<u8> {
+    let n = resp.missing_ops.len();
+    let mut out = Vec::with_capacity(64usize + n * 160usize);
+    Vec::push(&mut out, MSG_MERKLE_SYNC_RESP);
+    push_i32_be(&mut out, resp.cell.cx);
+    push_i32_be(&mut out, resp.cell.cz);
+    push_bytes(&mut out, &resp.merkle_root);
+    push_be16(&mut out, n as u16);
+    for(0usize..n) {
+        i =>
+            let op_bytes = encode_cell_op(&resp.missing_ops[i]);
+            push_be32(&mut out, op_bytes.len() as u32);
+            push_bytes(&mut out, &op_bytes)
+    };
+    out
+}
+
+pub fn decode_merkle_sync_resp(buf: &Vec<u8>) -> Option<MerkleSyncResp> {
+    if(buf.len() < 43usize or { buf[0usize] != MSG_MERKLE_SYNC_RESP }) {
+        return(None, @decode_merkle_sync_resp)
+    };
+    let cx = load_i32_be(buf, 1usize);
+    let cz = load_i32_be(buf, 5usize);
+    let merkle_root = slice_bytes(buf, 9usize, 32usize);
+    let count = load_be16(buf, 41usize) as usize;
+    let mut pos = 43usize;
+    let mut ops: Vec<CellOp> = Vec::with_capacity(count);
+    for(0usize..count) {
+        _ =>
+            if(pos + 4usize > buf.len()) { return(None, @decode_merkle_sync_resp) };
+            let olen = load_be32(buf, pos) as usize;
+            pos = pos + 4usize;
+            if(pos + olen > buf.len()) { return(None, @decode_merkle_sync_resp) };
+            let op_slice = slice_bytes(buf, pos, olen);
+            let op = decode_cell_op(&op_slice) else { return(None, @decode_merkle_sync_resp) };
+            Vec::push(&mut ops, op);
+            pos = pos + olen
+    };
+    Some(MerkleSyncResp {
+        cell: CellCoord::new(cx, cz),
+        merkle_root: merkle_root,
+        missing_ops: ops
+    })
+}
+
+pub fn encode_cell_op_push(op: &CellOp) -> Vec<u8> {
+    let body = encode_cell_op(op);
+    let mut out = Vec::with_capacity(1usize + body.len());
+    Vec::push(&mut out, MSG_CELL_OP_PUSH);
+    push_bytes(&mut out, &body);
+    out
+}
+
+pub fn decode_cell_op_push(buf: &Vec<u8>) -> Option<CellOp> {
+    if(buf.len() < 2usize or { buf[0usize] != MSG_CELL_OP_PUSH }) {
+        return(None, @decode_cell_op_push)
+    };
+    match(decode_cell_op_at(buf, 1usize)) {
+        Some((op, _)) => Some(op),
+        None => None
+    }
+}
+
+// ---------------------------------------------------------------- Unified Wire Message Envelope
+
+pub enum NexusWireMsg {
+    AvatarPose(AvatarPose),
+    PropKinematics(PropKinematics),
+    CrowdLodBatch(CrowdLodBatch),
+    CellAnnounce(CellAnnounce),
+    MerkleSyncReq(MerkleSyncReq),
+    MerkleSyncResp(MerkleSyncResp),
+    CellOpPush(CellOp)
+}
+
+pub fn encode_wire_msg(msg: &NexusWireMsg) -> Vec<u8> {
+    match(msg) {
+        NexusWireMsg::AvatarPose(p) => encode_avatar_pose(p),
+        NexusWireMsg::PropKinematics(k) => encode_prop_kinematics(k),
+        NexusWireMsg::CrowdLodBatch(b) => encode_crowd_lod_batch(b),
+        NexusWireMsg::CellAnnounce(a) => encode_cell_announce(a),
+        NexusWireMsg::MerkleSyncReq(r) => encode_merkle_sync_req(r),
+        NexusWireMsg::MerkleSyncResp(r) => encode_merkle_sync_resp(r),
+        NexusWireMsg::CellOpPush(op) => encode_cell_op_push(op)
+    }
+}
+
+pub fn decode_wire_msg(buf: &Vec<u8>) -> Option<NexusWireMsg> {
+    if(buf.len() == 0usize) { return(None, @decode_wire_msg) };
+    let tag = buf[0usize];
+    if(tag == MSG_AVATAR_POSE) {
+        match(decode_avatar_pose(buf)) {
+            Some(p) => Some(NexusWireMsg::AvatarPose(p)),
+            None => None
+        }
+    } else if(tag == MSG_PROP_KINEMATICS) {
+        match(decode_prop_kinematics(buf)) {
+            Some(k) => Some(NexusWireMsg::PropKinematics(k)),
+            None => None
+        }
+    } else if(tag == MSG_CROWD_LOD_BATCH) {
+        match(decode_crowd_lod_batch(buf)) {
+            Some(b) => Some(NexusWireMsg::CrowdLodBatch(b)),
+            None => None
+        }
+    } else if(tag == MSG_CELL_ANNOUNCE) {
+        match(decode_cell_announce(buf)) {
+            Some(a) => Some(NexusWireMsg::CellAnnounce(a)),
+            None => None
+        }
+    } else if(tag == MSG_MERKLE_SYNC_REQ) {
+        match(decode_merkle_sync_req(buf)) {
+            Some(r) => Some(NexusWireMsg::MerkleSyncReq(r)),
+            None => None
+        }
+    } else if(tag == MSG_MERKLE_SYNC_RESP) {
+        match(decode_merkle_sync_resp(buf)) {
+            Some(r) => Some(NexusWireMsg::MerkleSyncResp(r)),
+            None => None
+        }
+    } else if(tag == MSG_CELL_OP_PUSH) {
+        match(decode_cell_op_push(buf)) {
+            Some(op) => Some(NexusWireMsg::CellOpPush(op)),
+            None => None
+        }
+    } else {
+        None
+    }
+}

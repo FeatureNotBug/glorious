@@ -1,0 +1,1293 @@
+// `NexusNetSession`: one peer of the spatially-sharded world, speaking ONLY the
+// standard `packages/iroh` stack: every peer pair runs a real RFC 9000 QUIC v1 +
+// TLS 1.3 connection (mutual Ed25519 NodeId authentication), and every QUIC
+// packet travels inside a standard Iroh/DERP relay `SendPacket` / `RecvPacket`
+// frame. Native UDP peers and Browser WASM peers (relay over WebSocket) are
+// therefore byte-identical: there is no custom Web bridge.
+//
+//   - `NetTransport` effect: moves relay frames (`net_send` / `net_recv`) and
+//     provides time; `run_mock_relay` is a deterministic multi-peer handler
+//     backed by the real `iroh::relay::RelayServer` router.
+//   - Tier 2 (ephemeral, never persisted): `AvatarPose` / `PropKinematics` /
+//     `CrowdLodBatch` / `CellAnnounce` as unreliable QUIC DATAGRAM frames, with
+//     `RemoteAvatarInterp` jitter buffering, Hermite interpolation and bounded
+//     dead-reckoning.
+//   - Tier 1 (persistent): signed `CellOp` push + Merkle delta sync on a reliable
+//     QUIC stream, verified into the session's `WorldStore`.
+//   - Seamless cell handoff (interest window re-subscription + re-announce) and
+//     Lighthouse region-pinning mode (stores/answers pinned cells, gossips
+//     announces and op pushes, fans out quantized crowd LOD batches).
+
+use std::vec::{Vec};
+use covey_math::{Vec3, angle_diff, wrap_angle};
+use iroh::crypto::{sha256, slice_bytes, ct_eq, push_bytes, push_be32, push_be64, load_be32,
+    load_be64};
+use iroh::quic::{QuicConn, new_quic_client, new_quic_server, quic_open_uni, quic_stream_send,
+    quic_stream_recv, quic_send_datagram, quic_recv_datagram, quic_on_datagram, quic_on_timeout,
+    quic_poll_transmit, quic_close};
+use iroh::relay::{RelayFrame, RelayServer, encode_relay_frame, decode_relay_frame, new_relay_server,
+    relay_register, relay_send, relay_poll};
+use super::wire::{NEXUS_ALPN, CellCoord, AvatarPose, PropKinematics, CrowdLodBatch, CellAnnounce,
+    CellOp, NexusWireMsg, encode_avatar_pose, encode_prop_kinematics, encode_crowd_lod_batch,
+    encode_cell_announce, encode_merkle_sync_req, encode_merkle_sync_resp, encode_cell_op_push,
+    decode_wire_msg, CROWD_FLAG_AGGREGATE};
+use super::spatial::{InterestWindow, CrowdAvatar, CrowdConfig, default_crowd_config, world_to_cell,
+    neighbor_cells, contains_cell, cell_ring_distance, horizontal_dist_sq, plan_crowd_for_viewer,
+    DEFAULT_NEAR_K, LOD_NEAR_RATE_HZ};
+use super::merkle::{NodeKeypair, WorldStore, OpReject, SyncReport, sign_cell_op};
+use super::wire::{CellOpKind};
+use covey_math::{Quat};
+
+// ---------------------------------------------------------------- Transport Effect
+
+pub effect NetTransport {
+    // Hand one encoded Iroh relay frame (`SendPacket(dst, quic_packet)`) to the relay link.
+    [1, 1] net_send(src: Vec<u8>, frame: Vec<u8>) -> ()
+    // Every relay frame (`RecvPacket(src, quic_packet)`) waiting for `node`.
+    [1, 1] net_recv(node: Vec<u8>) -> Vec<Vec<u8>>
+    [1, 1] net_now_ms() -> i64
+    // Yield to the host event loop for `ms` (frame pacing).
+    [1, 1] net_sleep_ms(ms: i64) -> ()
+}
+
+// Deterministic multi-peer relay network over the real `iroh::relay` router.
+pub struct MockRelayNet {
+    pub relay: RelayServer,
+    pub clock_ms: i64,
+    pub offline: Vec<Vec<u8>>,
+    pub frames_sent: usize,
+    pub bytes_sent: usize,
+    pub frames_dropped: usize,
+    pub drop_every: usize,
+    seq: usize
+}
+
+impl MockRelayNet {
+    pub fn new() -> MockRelayNet {
+        MockRelayNet {
+            relay: new_relay_server(),
+            clock_ms: 1000i64,
+            offline: Vec::new(),
+            frames_sent: 0usize,
+            bytes_sent: 0usize,
+            frames_dropped: 0usize,
+            drop_every: 0usize,
+            seq: 0usize
+        }
+    }
+
+    pub fn register(self: &mut Self, node_id: &Vec<u8>) {
+        relay_register(&mut self.relay, node_id);
+        self.set_online(node_id)
+    }
+
+    pub fn is_offline(self: &Self, node_id: &Vec<u8>) -> Bool {
+        for(0..self.offline.len()) {
+            i =>
+                if(ct_eq(&self.offline[i], node_id)) { return(true, @is_offline) };
+        };
+        false
+    }
+
+    // A peer disconnecting: its relay link goes away and queued frames are lost.
+    pub fn set_offline(self: &mut Self, node_id: &Vec<u8>) {
+        if(not(self.is_offline(node_id))) {
+            Vec::push(&mut self.offline, slice_bytes(node_id, 0usize, node_id.len()));
+            discard(relay_poll(&mut self.relay, node_id))
+        };
+    }
+
+    pub fn set_online(self: &mut Self, node_id: &Vec<u8>) {
+        let mut keep: Vec<Vec<u8>> = Vec::new();
+        for(0..self.offline.len()) {
+            i =>
+                if(not(ct_eq(&self.offline[i], node_id))) {
+                    Vec::push(
+                        &mut keep,
+                        slice_bytes(&self.offline[i], 0usize, self.offline[i].len())
+                    )
+                };
+        };
+        self.offline = keep
+    }
+
+    pub fn deliver(self: &mut Self, src: &Vec<u8>, frame: &Vec<u8>) {
+        self.seq = self.seq + 1usize;
+        if(self.is_offline(src)) { return((), @deliver) };
+        let dst_offline = match(decode_relay_frame(frame, 0usize)) {
+            Some((RelayFrame::SendPacket(dst, _), _)) => self.is_offline(&dst),
+            _ => true
+        };
+        if(dst_offline
+            or { self.drop_every > 0usize and { self.seq % self.drop_every == 0usize } }) {
+            self.frames_dropped = self.frames_dropped + 1usize;
+            return((), @deliver)
+        };
+        if(relay_send(&mut self.relay, src, frame)) {
+            self.frames_sent = self.frames_sent + 1usize;
+            self.bytes_sent = self.bytes_sent + frame.len()
+        } else {
+            self.frames_dropped = self.frames_dropped + 1usize
+        }
+    }
+
+    pub fn poll(self: &mut Self, node: &Vec<u8>) -> Vec<Vec<u8>> {
+        if(self.is_offline(node)) { return(Vec::new(), @poll) };
+        relay_poll(&mut self.relay, node)
+    }
+}
+
+pub fn run_mock_relay<R, F, E: EffectRow>(net: &mut MockRelayNet, body: F) -> R / E
+where
+    F: Fn<(), Output = R, Effects = NetTransport + E> + Use<[0, 1]>,
+    R: Use<[1, 1]>
+{
+    handle body() {
+        v => v,
+        net_send(src, frame) => net.deliver(&src, &frame),
+        net_recv(node) => net.poll(&node),
+        net_now_ms() => net.clock_ms,
+        net_sleep_ms(ms) => net.clock_ms = net.clock_ms + ms
+    }
+}
+
+// ---------------------------------------------------------------- Tier 2 Interpolation
+
+pub struct PoseSample {
+    pub ts_ms: i64,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32,
+    pub head_pitch: f32
+}
+impl Use<[0, *]> for PoseSample {}
+
+pub const INTERP_DELAY_MS: i64 = 100i64;
+pub const MAX_EXTRAPOLATE_MS: i64 = 250i64;
+const INTERP_HISTORY: usize = 16usize;
+
+fn seq_newer(a: u32, b: u32) -> Bool {
+    // RFC 1982 serial-number arithmetic over u32.
+    let d = ((a as u64) + 4294967296u64 - (b as u64)) % 4294967296u64;
+    d != 0u64 and { d < 2147483648u64 }
+}
+
+pub fn hermite(p0: Vec3, v0: Vec3, p1: Vec3, v1: Vec3, t: f32, dt_s: f32) -> Vec3 {
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let h00 = 2.0f32 * t3 - 3.0f32 * t2 + 1.0f32;
+    let h10 = t3 - 2.0f32 * t2 + t;
+    let h01 = 3.0f32 * t2 - 2.0f32 * t3;
+    let h11 = t3 - t2;
+    p0.scale(h00) + v0.scale(h10 * dt_s) + p1.scale(h01) + v1.scale(h11 * dt_s)
+}
+
+// Jitter buffer + smooth interpolation / bounded dead-reckoning of one remote avatar.
+pub struct RemoteAvatarInterp {
+    pub node_id: u64,
+    pub samples: Vec<PoseSample>,
+    pub last_seq: u32,
+    pub has_seq: Bool,
+    pub clock_offset_ms: i64,
+    pub has_offset: Bool,
+    pub delay_ms: i64,
+    pub anim_state: u16,
+    pub flags: u8,
+    pub vrm_hash: u64,
+    pub cell: CellCoord,
+    pub last_rx_ms: i64,
+    pub received: usize,
+    pub stale_dropped: usize
+}
+
+impl RemoteAvatarInterp {
+    pub fn new(node_id: u64, delay_ms: i64) -> RemoteAvatarInterp {
+        RemoteAvatarInterp {
+            node_id: node_id,
+            samples: Vec::new(),
+            last_seq: 0u32,
+            has_seq: false,
+            clock_offset_ms: 0i64,
+            has_offset: false,
+            delay_ms: delay_ms,
+            anim_state: 0u16,
+            flags: 0u8,
+            vrm_hash: 0u64,
+            cell: CellCoord::new(0i32, 0i32),
+            last_rx_ms: 0i64,
+            received: 0usize,
+            stale_dropped: 0usize
+        }
+    }
+
+    // Buffer a pose; stale / duplicate sequence numbers are rejected.
+    pub fn push(self: &mut Self, p: &AvatarPose, local_rx_ms: i64) -> Bool {
+        if(self.has_seq and { not(seq_newer(p.seq, self.last_seq)) }) {
+            self.stale_dropped = self.stale_dropped + 1usize;
+            return(false, @push)
+        };
+        self.has_seq = true;
+        self.last_seq = p.seq;
+        let ts = p.timestamp_ms as i64;
+        let off = local_rx_ms - ts;
+        if(not(self.has_offset) or { off < self.clock_offset_ms }) {
+            self.clock_offset_ms = off;
+            self.has_offset = true
+        };
+        let s = PoseSample {
+            ts_ms: ts,
+            pos: p.pos,
+            vel: p.vel,
+            yaw: p.yaw,
+            head_pitch: p.head_pitch
+        };
+        let mut at = self.samples.len();
+        while({ at > 0usize and { self.samples[at - 1usize].ts_ms > ts } }) { at = at - 1usize };
+        Vec::insert(&mut self.samples, at, s);
+        if(self.samples.len() > INTERP_HISTORY) { discard(Vec::remove(&mut self.samples, 0usize)) };
+        self.anim_state = p.anim_state;
+        self.flags = p.flags;
+        self.vrm_hash = p.vrm_hash;
+        self.cell = world_to_cell(p.pos);
+        self.last_rx_ms = local_rx_ms;
+        self.received = self.received + 1usize;
+        true
+    }
+
+    // Rendered pose at local time `local_now_ms` (sender clock - delay).
+    pub fn sample_at(self: &Self, local_now_ms: i64) -> Option<PoseSample> {
+        let n = self.samples.len();
+        if(n == 0usize) { return(None, @sample_at) };
+        let render = local_now_ms - self.clock_offset_ms - self.delay_ms;
+        let first = self.samples[0usize];
+        if(render <= first.ts_ms) { return(Some(first), @sample_at) };
+        for(0..n - 1usize) {
+            k =>
+                let a = self.samples[k];
+                let b = self.samples[k + 1usize];
+                if(render >= a.ts_ms and { render < b.ts_ms }) {
+                    let span = b.ts_ms - a.ts_ms;
+                    let t = ((render - a.ts_ms) as f32) / (span as f32);
+                    let dt_s = (span as f32) / 1000.0f32;
+                    let pos = hermite(a.pos, a.vel, b.pos, b.vel, t, dt_s);
+                    let yaw = wrap_angle(a.yaw + angle_diff(a.yaw, b.yaw) * t);
+                    let pitch = a.head_pitch + (b.head_pitch - a.head_pitch) * t;
+                    return(
+                        Some(PoseSample {
+                            ts_ms: render,
+                            pos: pos,
+                            vel: a.vel.lerp(b.vel, t),
+                            yaw: yaw,
+                            head_pitch: pitch
+                        }),
+                        @sample_at
+                    )
+                };
+        };
+        // Past the newest sample: dead-reckon, but never more than MAX_EXTRAPOLATE_MS.
+        let last = self.samples[n - 1usize];
+        let ahead = render - last.ts_ms;
+        let capped = if(ahead > MAX_EXTRAPOLATE_MS) { MAX_EXTRAPOLATE_MS } else { ahead };
+        let dt_s = (capped as f32) / 1000.0f32;
+        Some(PoseSample {
+            ts_ms: render,
+            pos: last.pos + last.vel.scale(dt_s),
+            vel: last.vel,
+            yaw: last.yaw,
+            head_pitch: last.head_pitch
+        })
+    }
+}
+
+// ---------------------------------------------------------------- Peer Links (QUIC over Iroh relay)
+
+const KNOCK_MAGIC: u64 = 0x4e584b4e4f434b31u64; // "NXKNOCK1"
+const KNOCK_INTERVAL_MS: i64 = 200i64;
+
+fn node_lt(a: &Vec<u8>, b: &Vec<u8>) -> Bool {
+    for(0..a.len()) {
+        i =>
+            if(a[i] < b[i]) { return(true, @node_lt) };
+            if(a[i] > b[i]) { return(false, @node_lt) };
+    };
+    false
+}
+
+fn derive_bytes(label: &str, a: &Vec<u8>, b: &Vec<u8>, epoch: u64) -> Vec<u8> {
+    let lb = label.as_bytes();
+    let mut v: Vec<u8> = Vec::with_capacity(lb.len() + a.len() + b.len() + 8usize);
+    for(0..lb.len()) { i => Vec::push(&mut v, lb[i]) };
+    push_bytes(&mut v, a);
+    push_bytes(&mut v, b);
+    push_be64(&mut v, epoch);
+    sha256(&v)
+}
+
+fn clone_bytes(v: &Vec<u8>) -> Vec<u8> { slice_bytes(v, 0usize, v.len()) }
+
+pub fn short_of(node_id: &Vec<u8>) -> u64 {
+    if(node_id.len() >= 8usize) { load_be64(node_id, 0usize) } else { 0u64 }
+}
+
+pub struct PeerLink {
+    pub remote: Vec<u8>,
+    pub remote_short: u64,
+    pub conn: QuicConn,
+    pub is_client: Bool,
+    pub send_stream: u64,
+    pub recv_stream: u64,
+    pub rx_buf: Vec<u8>,
+    pub authenticated: Bool,
+    pub auth_failed: Bool,
+    pub announced: Bool,
+    pub last_knock_ms: i64,
+    // App messages held until the remote NodeId is TLS-authenticated.
+    pending_reliable: Vec<Vec<u8>>,
+    pub dgrams_tx: usize,
+    pub dgrams_rx: usize,
+    pub tier1_tx: usize,
+    pub tier1_rx: usize
+}
+
+// Deterministic pairwise QUIC setup: the lexicographically smaller NodeId is the
+// client; both sides derive the same connection IDs from the two NodeIds.
+pub fn new_peer_link(kp: &NodeKeypair, remote: &Vec<u8>, epoch: u64) -> PeerLink {
+    let me = &kp.public;
+    let i_am_client = node_lt(me, remote);
+    // Connection IDs depend on the pair only; TLS secrets also on this boot's epoch.
+    let cids = if(i_am_client) { derive_bytes("nexus:quic-cids", me, remote, 0u64) } else {
+        derive_bytes("nexus:quic-cids", remote, me, 0u64)
+    };
+    let cli_cid = slice_bytes(&cids, 0usize, 8usize);
+    let init_dcid = slice_bytes(&cids, 8usize, 8usize);
+    let srv_cid = slice_bytes(&cids, 16usize, 8usize);
+    let xsk = derive_bytes("nexus:x25519", &kp.seed, remote, epoch);
+    let rnd = derive_bytes("nexus:tls-random", &kp.seed, remote, epoch);
+    let mut conn = if(i_am_client) {
+        new_quic_client(&kp.seed, &xsk, &rnd, &cli_cid, &init_dcid, NEXUS_ALPN)
+    } else {
+        let mut alpns: Vec<String> = Vec::new();
+        Vec::push(&mut alpns, String::from(NEXUS_ALPN));
+        new_quic_server(&kp.seed, &xsk, &rnd, &srv_cid, &init_dcid, &cli_cid, alpns)
+    };
+    let send_stream = quic_open_uni(&mut conn);
+    let recv_stream = if(i_am_client) { 3u64 } else { 2u64 };
+    PeerLink {
+        remote: clone_bytes(remote),
+        remote_short: short_of(remote),
+        conn: conn,
+        is_client: i_am_client,
+        send_stream: send_stream,
+        recv_stream: recv_stream,
+        rx_buf: Vec::new(),
+        authenticated: false,
+        auth_failed: false,
+        announced: false,
+        last_knock_ms: -1000000i64,
+        pending_reliable: Vec::new(),
+        dgrams_tx: 0usize,
+        dgrams_rx: 0usize,
+        tier1_tx: 0usize,
+        tier1_rx: 0usize
+    }
+}
+
+fn knock_payload() -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(8usize);
+    push_be64(&mut v, KNOCK_MAGIC);
+    v
+}
+
+fn is_knock(p: &Vec<u8>) -> Bool { p.len() == 8usize and { load_be64(p, 0usize) == KNOCK_MAGIC } }
+
+fn frame_reliable(msg: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(msg.len() + 4usize);
+    push_be32(&mut out, msg.len() as u32);
+    push_bytes(&mut out, msg);
+    out
+}
+
+// ---------------------------------------------------------------- Session
+
+pub struct PeerInfo {
+    pub node_id: Vec<u8>,
+    pub short: u64,
+    pub cell: CellCoord,
+    pub is_lighthouse: Bool,
+    pub vrm_hash: u64,
+    pub last_seen_ms: i64
+}
+
+pub struct SessionStats {
+    pub poses_sent: usize,
+    pub poses_recv: usize,
+    pub poses_spoofed: usize,
+    pub announces_recv: usize,
+    pub handoffs: usize,
+    pub ops_pushed: usize,
+    pub ops_accepted: usize,
+    pub ops_rejected: usize,
+    pub bad_signatures: usize,
+    pub unauthorized: usize,
+    pub sync_reqs_sent: usize,
+    pub sync_resps_recv: usize,
+    pub lod_batches_sent: usize,
+    pub lod_batches_recv: usize,
+    pub lod_entries_recv: usize,
+    pub lod_aggregate_heads: usize,
+    pub kinematics_recv: usize,
+    pub kinematics_rejected: usize,
+    pub auth_failures: usize,
+    pub packets_tx: usize,
+    pub bytes_tx: usize
+}
+
+fn new_stats() -> SessionStats {
+    SessionStats {
+        poses_sent: 0usize,
+        poses_recv: 0usize,
+        poses_spoofed: 0usize,
+        announces_recv: 0usize,
+        handoffs: 0usize,
+        ops_pushed: 0usize,
+        ops_accepted: 0usize,
+        ops_rejected: 0usize,
+        bad_signatures: 0usize,
+        unauthorized: 0usize,
+        sync_reqs_sent: 0usize,
+        sync_resps_recv: 0usize,
+        lod_batches_sent: 0usize,
+        lod_batches_recv: 0usize,
+        lod_entries_recv: 0usize,
+        lod_aggregate_heads: 0usize,
+        kinematics_recv: 0usize,
+        kinematics_rejected: 0usize,
+        auth_failures: 0usize,
+        packets_tx: 0usize,
+        bytes_tx: 0usize
+    }
+}
+
+pub struct NexusNetSession {
+    pub keypair: NodeKeypair,
+    pub node_id: Vec<u8>,
+    pub short_id: u64,
+    pub world_id: u64,
+    pub is_lighthouse: Bool,
+    pub pinned: Vec<CellCoord>,
+    pub links: Vec<PeerLink>,
+    pub peers: Vec<PeerInfo>,
+    pub interest: InterestWindow,
+    pub store: WorldStore,
+    pub remotes: Vec<RemoteAvatarInterp>,
+    pub props_kin: Vec<PropKinematics>,
+    pub crowd_cfg: CrowdConfig,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32,
+    pub head_pitch: f32,
+    pub anim_state: u16,
+    pub flags: u8,
+    pub vrm_hash: u64,
+    pub seq: u32,
+    pub now_ms: i64,
+    pub stats: SessionStats,
+    pub epoch: u64,
+    last_announce_ms: i64,
+    last_lh_pose_ms: i64,
+    last_lod_ms: i64,
+    lod_round: usize,
+    joined: Bool
+}
+
+impl NexusNetSession {
+    pub fn new(keypair: NodeKeypair, world_id: u64, authority: &Vec<u8>) -> NexusNetSession {
+        let node_id = keypair.clone_public();
+        let short = short_of(&node_id);
+        NexusNetSession {
+            keypair: keypair,
+            node_id: node_id,
+            short_id: short,
+            world_id: world_id,
+            is_lighthouse: false,
+            pinned: Vec::new(),
+            links: Vec::new(),
+            peers: Vec::new(),
+            interest: InterestWindow::new(world_id, 1.0f32),
+            store: WorldStore::new(world_id, authority),
+            remotes: Vec::new(),
+            props_kin: Vec::new(),
+            crowd_cfg: default_crowd_config(),
+            pos: Vec3::ZERO,
+            vel: Vec3::ZERO,
+            yaw: 0.0f32,
+            head_pitch: 0.0f32,
+            anim_state: 0u16,
+            flags: 0u8,
+            vrm_hash: 0u64,
+            seq: 0u32,
+            now_ms: 0i64,
+            stats: new_stats(),
+            epoch: 0u64,
+            last_announce_ms: -1000000i64,
+            last_lh_pose_ms: -1000000i64,
+            last_lod_ms: -1000000i64,
+            lod_round: 0usize,
+            joined: false
+        }
+    }
+
+    // Lighthouse region-pinning mode: a stationary (volunteer or dedicated) peer
+    // that keeps every Tier 1 cell within `radius` rings of `center` online.
+    pub fn new_lighthouse(
+        keypair: NodeKeypair,
+        world_id: u64,
+        authority: &Vec<u8>,
+        center: CellCoord,
+        radius: i32
+    ) -> NexusNetSession {
+        let mut s = NexusNetSession::new(keypair, world_id, authority);
+        s.is_lighthouse = true;
+        let mut cells: Vec<CellCoord> = Vec::new();
+        let side = 2i32 * radius + 1i32;
+        for(0..(side as usize)) {
+            j =>
+                for(0..(side as usize)) {
+                    i =>
+                        Vec::push(
+                            &mut cells,
+                            CellCoord::new(
+                                center.cx - radius + (i as i32),
+                                center.cz - radius + (j as i32)
+                            )
+                        )
+                }
+        };
+        for(0..cells.len()) { i => discard(s.store.cell_index(cells[i])) };
+        s.interest.subscribed = clone_cells(&cells);
+        s.interest.center = center;
+        s.pinned = cells;
+        s
+    }
+
+    pub fn holds_cell(self: &Self, c: CellCoord) -> Bool {
+        if(self.is_lighthouse) { contains_cell(&self.pinned, c) } else {
+            self.interest.is_subscribed(c) or { self.store.find_cell(c).is_some() }
+        }
+    }
+
+    pub fn add_bootstrap_peer(self: &mut Self, node_id: &Vec<u8>) {
+        discard(self.ensure_link(node_id));
+    }
+
+    pub fn set_local_pose(self: &mut Self, pos: Vec3, vel: Vec3, yaw: f32, head_pitch: f32) {
+        self.pos = pos;
+        self.vel = vel;
+        self.yaw = yaw;
+        self.head_pitch = head_pitch
+    }
+
+    pub fn current_cell(self: &Self) -> CellCoord { world_to_cell(self.pos) }
+
+    // ------------------------------------------------ directory & links
+
+    pub fn link_index(self: &Self, remote: &Vec<u8>) -> Option<usize> {
+        for(0..self.links.len()) {
+            i =>
+                if(ct_eq(&self.links[i].remote, remote)) { return(Some(i), @link_index) };
+        };
+        None
+    }
+
+    pub fn ensure_link(self: &mut Self, remote: &Vec<u8>) -> usize {
+        self.link_index(remote) else {
+            Vec::push(&mut self.links, new_peer_link(&self.keypair, remote, self.epoch));
+            self.links.len() - 1usize
+        }
+    }
+
+    pub fn is_authenticated_with(self: &Self, remote: &Vec<u8>) -> Bool {
+        match(self.link_index(remote)) { Some(i) => self.links[i].authenticated, None => false }
+    }
+
+    pub fn authenticated_links(self: &Self) -> usize {
+        let mut n = 0usize;
+        for(0..self.links.len()) { i => if(self.links[i].authenticated) { n = n + 1usize }; };
+        n
+    }
+
+    fn peer_index(self: &Self, node_id: &Vec<u8>) -> Option<usize> {
+        for(0..self.peers.len()) {
+            i =>
+                if(ct_eq(&self.peers[i].node_id, node_id)) { return(Some(i), @peer_index) };
+        };
+        None
+    }
+
+    fn peer_is_lighthouse(self: &Self, node_id: &Vec<u8>) -> Bool {
+        match(self.peer_index(node_id)) { Some(i) => self.peers[i].is_lighthouse, None => false }
+    }
+
+    pub fn remote_index(self: &Self, short: u64) -> Option<usize> {
+        for(0..self.remotes.len()) {
+            i =>
+                if(self.remotes[i].node_id == short) { return(Some(i), @remote_index) };
+        };
+        None
+    }
+
+    // Interpolated render position of a remote avatar at the current time.
+    pub fn remote_render(self: &Self, short: u64) -> Option<PoseSample> {
+        match(self.remote_index(short)) {
+            Some(i) => self.remotes[i].sample_at(self.now_ms),
+            None => None
+        }
+    }
+
+    fn send_dgram(self: &mut Self, li: usize, msg: &Vec<u8>) {
+        if(self.links[li].authenticated) {
+            quic_send_datagram(&mut self.links[li].conn, msg);
+            self.links[li].dgrams_tx = self.links[li].dgrams_tx + 1usize
+        };
+    }
+
+    fn send_reliable(self: &mut Self, li: usize, msg: &Vec<u8>) {
+        let framed = frame_reliable(msg);
+        self.links[li].tier1_tx = self.links[li].tier1_tx + 1usize;
+        if(self.links[li].authenticated) {
+            let sid = self.links[li].send_stream;
+            quic_stream_send(&mut self.links[li].conn, sid, &framed, false)
+        } else {
+            Vec::push(&mut self.links[li].pending_reliable, framed)
+        }
+    }
+
+    fn announce_msg(self: &Self) -> Vec<u8> {
+        encode_cell_announce(
+            &CellAnnounce {
+                node_id: clone_bytes(&self.node_id),
+                cell: if(self.is_lighthouse) { self.interest.center } else { self.current_cell() },
+                is_lighthouse: self.is_lighthouse,
+                vrm_hash: self.vrm_hash
+            }
+        )
+    }
+
+    fn announce_all(self: &mut Self) {
+        let msg = self.announce_msg();
+        for(0..self.links.len()) { i => self.send_dgram(i, &msg) };
+    }
+
+    fn request_sync(self: &mut Self, li: usize, c: CellCoord) {
+        let ci = self.store.cell_index(c);
+        let req = self.store.cells[ci].build_sync_req();
+        let msg = encode_merkle_sync_req(&req);
+        self.send_reliable(li, &msg);
+        self.stats.sync_reqs_sent = self.stats.sync_reqs_sent + 1usize
+    }
+
+    // Adversarial / tooling hooks: raw bytes on an authenticated link, bypassing
+    // local validation (used to prove that receivers verify everything).
+    pub fn send_raw_tier1(self: &mut Self, remote: &Vec<u8>, msg: &Vec<u8>) -> Bool {
+        match(self.link_index(remote)) {
+            Some(li) => self.send_reliable(li, msg); true,
+            None => false
+        }
+    }
+
+    pub fn send_raw_tier2(self: &mut Self, remote: &Vec<u8>, msg: &Vec<u8>) -> Bool {
+        match(self.link_index(remote)) {
+            Some(li) => self.send_dgram(li, msg); self.links[li].authenticated,
+            None => false
+        }
+    }
+
+    // ------------------------------------------------ Tier 1 public API
+
+    // Sign + apply + push a prop placement into the cell under `pos`.
+    pub fn place_prop(
+        self: &mut Self,
+        parcel_id: u32,
+        prop_id: u64,
+        asset_hash: &Vec<u8>,
+        pos: Vec3,
+        rot: Quat
+    ) -> Result<Vec<u8>, OpReject> {
+        let cell = world_to_cell(pos);
+        let kind = CellOpKind::PlaceProp {
+            prop_id: prop_id,
+            asset_hash: clone_bytes(asset_hash),
+            pos: pos,
+            rot: rot,
+            scale: Vec3::ONE
+        };
+        self.sign_and_push(cell, parcel_id, kind)
+    }
+
+    pub fn move_prop(
+        self: &mut Self,
+        cell: CellCoord,
+        parcel_id: u32,
+        prop_id: u64,
+        pos: Vec3,
+        rot: Quat
+    ) -> Result<Vec<u8>, OpReject> {
+        let kind = CellOpKind::MoveProp { prop_id: prop_id, pos: pos, rot: rot, scale: Vec3::ONE };
+        self.sign_and_push(cell, parcel_id, kind)
+    }
+
+    pub fn sign_and_push(
+        self: &mut Self,
+        cell: CellCoord,
+        parcel_id: u32,
+        kind: CellOpKind
+    ) -> Result<Vec<u8>, OpReject> {
+        let ci = self.store.cell_index(cell);
+        let ts = self.store.cells[ci].next_lamport();
+        let op = sign_cell_op(&self.keypair, self.world_id, cell, parcel_id, ts, kind);
+        self.push_signed_op(&op)
+    }
+
+    // Apply an (externally) signed op locally, then push it to every peer link.
+    pub fn push_signed_op(self: &mut Self, op: &CellOp) -> Result<Vec<u8>, OpReject> {
+        let r = self.store.apply_op(op);
+        match(&r) {
+            Ok(_) =>
+                let msg = encode_cell_op_push(op);
+                for(0..self.links.len()) { i => self.send_reliable(i, &msg) };
+                self.stats.ops_pushed = self.stats.ops_pushed + 1usize,
+            Err(_) => ()
+        };
+        r
+    }
+
+    // Tier 2 dynamic prop state; only the lease holder may publish it.
+    pub fn send_prop_kinematics(self: &mut Self, k: &PropKinematics) {
+        let msg = encode_prop_kinematics(k);
+        for(0..self.links.len()) { i => self.send_dgram(i, &msg) };
+    }
+
+    pub fn prop_kinematics(self: &Self, entity_id: u64) -> Option<PropKinematics> {
+        for(0..self.props_kin.len()) {
+            i =>
+                if(self.props_kin[i].entity_id == entity_id) {
+                    return(Some(self.props_kin[i]), @prop_kinematics)
+                };
+        };
+        None
+    }
+
+    // ------------------------------------------------ the frame loop
+
+    // One network frame: ingest relay frames, drain QUIC links, run interest
+    // management / handoff, publish Tier 2 state, and flush QUIC packets.
+    pub fn tick(self: &mut Self) / {NetTransport} {
+        let now = net_now_ms();
+        self.now_ms = now;
+        let frames = net_recv(clone_bytes(&self.node_id));
+        for(0..frames.len()) {
+            f =>
+                match(decode_relay_frame(&frames[f], 0usize)) {
+                    Some((RelayFrame::RecvPacket(src, data), _)) =>
+                        self.on_packet(&src, &data, now),
+                    _ => ()
+                }
+        };
+        for(0..self.links.len()) { i => self.drain_link(i, now) };
+        self.update_interest(now);
+        self.publish_tier2(now);
+        self.flush(now)
+    }
+
+    // Leave the world: close every QUIC connection (CONNECTION_CLOSE flushed).
+    pub fn disconnect(self: &mut Self) / {NetTransport} {
+        let now = net_now_ms();
+        for(0..self.links.len()) { i => quic_close(&mut self.links[i].conn, 0u64, "leave") };
+        self.flush(now);
+        self.links = Vec::new()
+    }
+
+    fn on_packet(self: &mut Self, src: &Vec<u8>, data: &Vec<u8>, now: i64) {
+        if(src.len() != 32usize) { return((), @on_packet) };
+        if(is_knock(data)) {
+            discard(self.ensure_link(src));
+            return((), @on_packet)
+        };
+        let li = self.ensure_link(src);
+        discard(quic_on_datagram(&mut self.links[li].conn, data, now))
+    }
+
+    fn drain_link(self: &mut Self, li: usize, now: i64) {
+        // TLS 1.3 mutual NodeId authentication gate.
+        if(self.links[li].conn.established and { not(self.links[li].authenticated) }
+            and { not(self.links[li].auth_failed) }) {
+            if(ct_eq(&self.links[li].conn.peer_node_id, &self.links[li].remote)) {
+                self.links[li].authenticated = true;
+                let held = replace(&mut self.links[li].pending_reliable, Vec::new());
+                let sid = self.links[li].send_stream;
+                for(0..held.len()) {
+                    k => quic_stream_send(&mut self.links[li].conn, sid, &held[k], false)
+                };
+                let msg = self.announce_msg();
+                self.send_dgram(li, &msg);
+                self.links[li].announced = true
+            } else {
+                self.links[li].auth_failed = true;
+                self.stats.auth_failures = self.stats.auth_failures + 1usize
+            };
+        };
+        if(not(self.links[li].authenticated)) { return((), @drain_link) };
+        let src = clone_bytes(&self.links[li].remote);
+        let mut dgrams: Vec<Vec<u8>> = Vec::new();
+        let mut more = true;
+        while({ more }) {
+            match(quic_recv_datagram(&mut self.links[li].conn)) {
+                Some(d) => Vec::push(&mut dgrams, d),
+                None => more = false
+            }
+        };
+        let rs = self.links[li].recv_stream;
+        let (chunk, _) = quic_stream_recv(&mut self.links[li].conn, rs);
+        let mut buf = replace(&mut self.links[li].rx_buf, Vec::new());
+        push_bytes(&mut buf, &chunk);
+        let mut msgs: Vec<Vec<u8>> = Vec::new();
+        let mut parsing = true;
+        while({ parsing }) {
+            let buf_len = buf.len();
+            if(buf_len < 4usize) { parsing = false } else {
+                let mlen = load_be32(&buf, 0usize) as usize;
+                if(buf_len < 4usize + mlen) { parsing = false } else {
+                    let m = slice_bytes(&buf, 4usize, mlen);
+                    Vec::push(&mut msgs, m);
+                    buf = slice_bytes(&buf, 4usize + mlen, buf_len - 4usize - mlen)
+                }
+            }
+        };
+        self.links[li].rx_buf = buf;
+        self.links[li].dgrams_rx = self.links[li].dgrams_rx + dgrams.len();
+        self.links[li].tier1_rx = self.links[li].tier1_rx + msgs.len();
+        for(0..dgrams.len()) { k => self.on_message(li, &src, &dgrams[k], now, false) };
+        for(0..msgs.len()) { k => self.on_message(li, &src, &msgs[k], now, true) };
+    }
+
+    fn on_message(
+        self: &mut Self,
+        li: usize,
+        src: &Vec<u8>,
+        bytes: &Vec<u8>,
+        now: i64,
+        reliable: Bool
+    ) {
+        let msg = decode_wire_msg(bytes) else { return((), @on_message) };
+        match(msg) {
+            NexusWireMsg::AvatarPose(p) => if(not(reliable)) { self.on_pose(src, &p, now) };,
+            NexusWireMsg::PropKinematics(k) => if(not(reliable)) { self.on_kinematics(src, &k) };,
+            NexusWireMsg::CrowdLodBatch(b) => if(not(reliable)) { self.on_lod_batch(&b) };,
+            NexusWireMsg::CellAnnounce(a) =>
+                if(not(reliable)) { self.on_announce(li, src, &a, now) };,
+            NexusWireMsg::MerkleSyncReq(req) =>
+                if(reliable and { self.holds_cell(req.cell) }) {
+                    let ci = self.store.cell_index(req.cell);
+                    let resp = self.store.cells[ci].answer_sync_req(&req);
+                    let out = encode_merkle_sync_resp(&resp);
+                    self.send_reliable(li, &out);
+                    // Anti-entropy in the other direction: pull what only they have.
+                    let mut they_have_more = false;
+                    for(0..req.known_op_hashes.len()) {
+                        j =>
+                            if(not(self.store.cells[ci].contains_hash(&req.known_op_hashes[j]))) {
+                                they_have_more = true
+                            };
+                    };
+                    if(they_have_more) { self.request_sync(li, req.cell) };
+                };,
+            NexusWireMsg::MerkleSyncResp(resp) =>
+                if(reliable and { self.holds_cell(resp.cell) }) {
+                    self.stats.sync_resps_recv = self.stats.sync_resps_recv + 1usize;
+                    let ci = self.store.cell_index(resp.cell);
+                    let rep = self.store.cells[ci].apply_sync_resp(&resp);
+                    self.note_report(&rep)
+                };,
+            NexusWireMsg::CellOpPush(op) =>
+                if(reliable and { self.holds_cell(op.cell) }) {
+                    let r = self.store.apply_op(&op);
+                    let mut rep = SyncReport::new();
+                    rep.note(&r);
+                    self.note_report(&rep);
+                    // Lighthouses gossip accepted ops on to every other peer.
+                    if(r.is_ok() and { self.is_lighthouse }) {
+                        let fwd = encode_cell_op_push(&op);
+                        for(0..self.links.len()) {
+                            i =>
+                                if(i != li) { self.send_reliable(i, &fwd) };
+                        };
+                    };
+                };
+        }
+    }
+
+    fn note_report(self: &mut Self, rep: &SyncReport) {
+        self.stats.ops_accepted = self.stats.ops_accepted + rep.accepted;
+        self.stats.bad_signatures = self.stats.bad_signatures + rep.bad_signatures;
+        self.stats.unauthorized = self.stats.unauthorized + rep.unauthorized;
+        self.stats.ops_rejected = self.stats.ops_rejected + rep.bad_signatures + rep.unauthorized
+            + rep.other_rejects
+    }
+
+    fn on_pose(self: &mut Self, src: &Vec<u8>, p: &AvatarPose, now: i64) {
+        // The QUIC link is NodeId-authenticated: a peer may only speak for itself.
+        if(p.node_id != short_of(src)) {
+            self.stats.poses_spoofed = self.stats.poses_spoofed + 1usize;
+            return((), @on_pose)
+        };
+        let c = world_to_cell(p.pos);
+        if(not(self.interest.is_subscribed(c))) { return((), @on_pose) };
+        let ri = self.remote_index(p.node_id) else {
+            Vec::push(&mut self.remotes, RemoteAvatarInterp::new(p.node_id, INTERP_DELAY_MS));
+            self.remotes.len() - 1usize
+        };
+        if(self.remotes[ri].push(p, now)) {
+            self.stats.poses_recv = self.stats.poses_recv + 1usize
+        };
+        if(self.peer_index(src)) {
+            pi =>
+                self.peers[pi].cell = c;
+                self.peers[pi].last_seen_ms = now
+        };
+    }
+
+    fn on_kinematics(self: &mut Self, src: &Vec<u8>, k: &PropKinematics) {
+        if(k.lease_peer != short_of(src)) {
+            self.stats.kinematics_rejected = self.stats.kinematics_rejected + 1usize;
+            return((), @on_kinematics)
+        };
+        for(0..self.props_kin.len()) {
+            i =>
+                if(self.props_kin[i].entity_id == k.entity_id) {
+                    if(seq_newer(k.seq, self.props_kin[i].seq)) {
+                        self.props_kin[i] = *k;
+                        self.stats.kinematics_recv = self.stats.kinematics_recv + 1usize
+                    };
+                    return((), @on_kinematics)
+                };
+        };
+        Vec::push(&mut self.props_kin, *k);
+        self.stats.kinematics_recv = self.stats.kinematics_recv + 1usize
+    }
+
+    fn on_lod_batch(self: &mut Self, b: &CrowdLodBatch) {
+        if(not(self.interest.is_subscribed(b.cell))) { return((), @on_lod_batch) };
+        self.stats.lod_batches_recv = self.stats.lod_batches_recv + 1usize;
+        for(0..b.entries.len()) {
+            i =>
+                let e = b.entries[i];
+                if(e.flags % 8u8 >= CROWD_FLAG_AGGREGATE) {
+                    self.stats.lod_aggregate_heads = self.stats.lod_aggregate_heads
+                        + (e.peer_short as usize)
+                } else {
+                    self.stats.lod_entries_recv = self.stats.lod_entries_recv + 1usize
+                };
+        }
+    }
+
+    fn on_announce(self: &mut Self, li: usize, src: &Vec<u8>, a: &CellAnnounce, now: i64) {
+        self.stats.announces_recv = self.stats.announces_recv + 1usize;
+        if(a.node_id.len() != 32usize or { ct_eq(&a.node_id, &self.node_id) }) {
+            return((), @on_announce)
+        };
+        let direct = ct_eq(&a.node_id, src);
+        let first = match(self.peer_index(&a.node_id)) {
+            Some(pi) =>
+                self.peers[pi].cell = a.cell;
+                self.peers[pi].is_lighthouse = a.is_lighthouse;
+                self.peers[pi].last_seen_ms = now;
+                false,
+            None =>
+                Vec::push(
+                    &mut self.peers,
+                    PeerInfo {
+                        node_id: clone_bytes(&a.node_id),
+                        short: short_of(&a.node_id),
+                        cell: a.cell,
+                        is_lighthouse: a.is_lighthouse,
+                        vrm_hash: a.vrm_hash,
+                        last_seen_ms: now
+                    }
+                );
+                true
+        };
+        if(direct and { first }) {
+            // First contact: pull Tier 1 state for every cell we hold/subscribe.
+            let cells = if(self.is_lighthouse) { clone_cells(&self.pinned) } else {
+                clone_cells(&self.interest.subscribed)
+            };
+            if(a.is_lighthouse or { not(self.is_lighthouse) }) {
+                for(0..cells.len()) { i => self.request_sync(li, cells[i]) };
+            };
+        };
+        if(direct and { self.is_lighthouse }) {
+            // Gossip fan-out: introduce the announcer to everyone else.
+            let fwd = encode_cell_announce(a);
+            for(0..self.links.len()) { i => if(i != li) { self.send_dgram(i, &fwd) }; };
+        };
+        // Learned about a nearby peer through gossip: open a direct P2P link.
+        if(not(direct) and { not(self.is_lighthouse) }
+            and { self.interest.is_subscribed(a.cell) }) {
+            discard(self.ensure_link(&a.node_id))
+        };
+    }
+
+    // ------------------------------------------------ interest & handoff
+
+    fn update_interest(self: &mut Self, now: i64) {
+        if(self.is_lighthouse) {
+            if(not(self.joined)) { self.joined = true };
+            if(now - self.last_announce_ms >= 1000i64) {
+                self.last_announce_ms = now;
+                self.announce_all()
+            };
+            return((), @update_interest)
+        };
+        let old_center = self.interest.center;
+        let delta = self.interest.update(self.pos, self.vel);
+        let crossed = self.joined and { not(old_center == self.interest.center) };
+        if(crossed) {
+            // Seamless handoff: announce the new cell immediately.
+            self.stats.handoffs = self.stats.handoffs + 1usize;
+            self.last_announce_ms = now;
+            self.announce_all()
+        } else if(now - self.last_announce_ms >= 1000i64) {
+            self.last_announce_ms = now;
+            self.announce_all()
+        } else {};
+        self.joined = true;
+        // Newly subscribed cells: pull their Tier 1 state from lighthouses / peers.
+        for(0..delta.subscribe.len()) {
+            k =>
+                let c = delta.subscribe[k];
+                discard(self.store.cell_index(c));
+                for(0..self.links.len()) {
+                    i =>
+                        if(self.links[i].authenticated) { self.request_sync(i, c) };
+                };
+        };
+        // Cells left behind: forget the ephemeral avatars standing there.
+        if(delta.unsubscribe.len() > 0usize) {
+            let mut keep: Vec<RemoteAvatarInterp> = Vec::new();
+            let old = replace(&mut self.remotes, Vec::new());
+            for(0..old.len()) {
+                i =>
+                    if(self.interest.is_subscribed(old[i].cell)) {
+                        Vec::push(&mut keep, clone_interp(&old[i]))
+                    };
+            };
+            self.remotes = keep
+        };
+    }
+
+    fn local_pose(self: &mut Self, now: i64) -> AvatarPose {
+        self.seq = self.seq + 1u32;
+        AvatarPose {
+            node_id: self.short_id,
+            seq: self.seq,
+            timestamp_ms: (now % 4294967296i64) as u32,
+            pos: self.pos,
+            yaw: self.yaw,
+            head_pitch: self.head_pitch,
+            vel: self.vel,
+            flags: self.flags,
+            anim_state: self.anim_state,
+            vrm_hash: self.vrm_hash
+        }
+    }
+
+    fn publish_tier2(self: &mut Self, now: i64) {
+        if(self.is_lighthouse) {
+            self.lighthouse_fanout(now);
+            return((), @publish_tier2)
+        };
+        let pose = self.local_pose(now);
+        let msg = encode_avatar_pose(&pose);
+        // Full-rate targets: peers standing in the interest window, nearest K
+        // only once the window is crowded.
+        let mut cands: Vec<(usize, f32)> = Vec::new();
+        for(0..self.links.len()) {
+            i =>
+                if(self.links[i].authenticated) {
+                    if(self.peer_index(&self.links[i].remote)) {
+                        pi =>
+                            if(not(self.peers[pi].is_lighthouse)
+                                and { self.interest.is_subscribed(self.peers[pi].cell) }) {
+                                let d2 = match(self.remote_index(self.peers[pi].short)) {
+                                    Some(ri) =>
+                                        match(self.remotes[ri].sample_at(now)) {
+                                            Some(s) => horizontal_dist_sq(s.pos, self.pos),
+                                            None => 0.0f32
+                                        },
+                                    None => 0.0f32
+                                };
+                                Vec::push(&mut cands, (i, d2))
+                            };
+                    };
+                };
+        };
+        if(cands.len() > self.crowd_cfg.mesh_threshold) {
+            Vec::sort_by(&mut cands, fn(x, y) { x.1 < y.1 });
+            Vec::truncate(&mut cands, DEFAULT_NEAR_K)
+        };
+        for(0..cands.len()) {
+            k =>
+                let (li, _) = cands[k];
+                self.send_dgram(li, &msg);
+                self.stats.poses_sent = self.stats.poses_sent + 1usize
+        };
+        // LOD-rate copy to Lighthouses, which aggregate the crowd for everyone.
+        if(now - self.last_lh_pose_ms >= (1000usize / LOD_NEAR_RATE_HZ) as i64) {
+            self.last_lh_pose_ms = now;
+            for(0..self.links.len()) {
+                i =>
+                    if(self.links[i].authenticated
+                        and { self.peer_is_lighthouse(&self.links[i].remote) }) {
+                        self.send_dgram(i, &msg)
+                    };
+            };
+        };
+    }
+
+    // Lighthouses ingest poses without an interest filter (they own the region).
+    pub fn lighthouse_ingest_pose(self: &mut Self, p: &AvatarPose, now: i64) {
+        let ri = self.remote_index(p.node_id) else {
+            Vec::push(&mut self.remotes, RemoteAvatarInterp::new(p.node_id, INTERP_DELAY_MS));
+            self.remotes.len() - 1usize
+        };
+        discard(self.remotes[ri].push(p, now))
+    }
+
+    pub fn crowd_snapshot(self: &Self) -> Vec<CrowdAvatar> {
+        let mut out: Vec<CrowdAvatar> = Vec::with_capacity(self.remotes.len());
+        for(0..self.remotes.len()) {
+            i =>
+                let r = &self.remotes[i];
+                if(r.samples.len() > 0usize) {
+                    let s = r.samples[r.samples.len() - 1usize];
+                    Vec::push(
+                        &mut out,
+                        CrowdAvatar {
+                            node_id: r.node_id,
+                            pos: s.pos,
+                            yaw: s.yaw,
+                            anim_state: (r.anim_state % 32u16) as u8,
+                            flags: 0u8
+                        }
+                    )
+                };
+        };
+        out
+    }
+
+    // Volunteer / Lighthouse crowd aggregation: per subscriber, nearest-K stay on
+    // direct P2P, everyone else is shipped as quadtree LOD batches (5 Hz / 2 Hz).
+    fn lighthouse_fanout(self: &mut Self, now: i64) {
+        if(now - self.last_lod_ms < (1000usize / LOD_NEAR_RATE_HZ) as i64) {
+            return((), @lighthouse_fanout)
+        };
+        self.last_lod_ms = now;
+        self.lod_round = self.lod_round + 1usize;
+        let far_round = self.lod_round % 5usize == 0usize or { self.lod_round % 5usize == 2usize };
+        let crowd = self.crowd_snapshot();
+        if(crowd.len() <= self.crowd_cfg.mesh_threshold) { return((), @lighthouse_fanout) };
+        for(0..self.links.len()) {
+            li =>
+                if(self.links[li].authenticated) {
+                    let short = self.links[li].remote_short;
+                    if(self.remote_index(short)) {
+                        ri =>
+                            if(self.remotes[ri].samples.len() > 0usize) {
+                                let vpos = self.remotes[ri].samples[self.remotes[ri].samples.len()
+                                    - 1usize].pos;
+                                let window = neighbor_cells(world_to_cell(vpos));
+                                let plan = plan_crowd_for_viewer(
+                                    short,
+                                    vpos,
+                                    &window,
+                                    &crowd,
+                                    &self.crowd_cfg,
+                                    self.lod_round as u32
+                                );
+                                for(0..plan.batches.len()) {
+                                    b =>
+                                        let sb = &plan.batches[b];
+                                        if(sb.rate_hz >= LOD_NEAR_RATE_HZ or { far_round }) {
+                                            let bytes = encode_crowd_lod_batch(&sb.batch);
+                                            self.send_dgram(li, &bytes);
+                                            self.stats.lod_batches_sent = self.stats.lod_batches_sent
+                                                + 1usize
+                                        };
+                                };
+                            };
+                    };
+                };
+        }
+    }
+
+    // ------------------------------------------------ egress
+
+    fn flush(self: &mut Self, now: i64) / {NetTransport} {
+        for(0..self.links.len()) {
+            i =>
+                quic_on_timeout(&mut self.links[i].conn, now);
+                // Server-role side nudges the client-role side to dial (like DISCO CallMeMaybe).
+                if(not(self.links[i].is_client) and { not(self.links[i].conn.established) }
+                    and { now - self.links[i].last_knock_ms >= KNOCK_INTERVAL_MS }) {
+                    self.links[i].last_knock_ms = now;
+                    let kf = encode_relay_frame(
+                        &RelayFrame::SendPacket(clone_bytes(&self.links[i].remote), knock_payload())
+                    );
+                    net_send(clone_bytes(&self.node_id), kf)
+                };
+                let pkts = quic_poll_transmit(&mut self.links[i].conn, now);
+                for(0..pkts.len()) {
+                    k =>
+                        let frame = encode_relay_frame(
+                            &RelayFrame::SendPacket(
+                                clone_bytes(&self.links[i].remote),
+                                clone_bytes(&pkts[k])
+                            )
+                        );
+                        self.stats.packets_tx = self.stats.packets_tx + 1usize;
+                        self.stats.bytes_tx = self.stats.bytes_tx + frame.len();
+                        net_send(clone_bytes(&self.node_id), frame)
+                };
+        }
+    }
+}
+
+fn clone_cells(v: &Vec<CellCoord>) -> Vec<CellCoord> {
+    let mut out: Vec<CellCoord> = Vec::with_capacity(v.len());
+    for(0..v.len()) { i => Vec::push(&mut out, v[i]) };
+    out
+}
+
+fn clone_interp(r: &RemoteAvatarInterp) -> RemoteAvatarInterp {
+    let mut s: Vec<PoseSample> = Vec::with_capacity(r.samples.len());
+    for(0..r.samples.len()) { i => Vec::push(&mut s, r.samples[i]) };
+    RemoteAvatarInterp {
+        node_id: r.node_id,
+        samples: s,
+        last_seq: r.last_seq,
+        has_seq: r.has_seq,
+        clock_offset_ms: r.clock_offset_ms,
+        has_offset: r.has_offset,
+        delay_ms: r.delay_ms,
+        anim_state: r.anim_state,
+        flags: r.flags,
+        vrm_hash: r.vrm_hash,
+        cell: r.cell,
+        last_rx_ms: r.last_rx_ms,
+        received: r.received,
+        stale_dropped: r.stale_dropped
+    }
+}
+
+// Ring distance helper re-exported for handoff diagnostics.
+pub fn cells_apart(a: CellCoord, b: CellCoord) -> i32 { cell_ring_distance(a, b) }
