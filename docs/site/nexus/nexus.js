@@ -226,7 +226,9 @@ class WebGpuRenderer {
     this.targetW = 0;
     this.targetH = 0;
     this.msaaTex = null;
+    this.msaaView = null;
     this.depthTex = null;
+    this.depthView = null;
 
     // Static GPU caches (updated ONLY when `assetEpoch` or `resetEpoch` changes)
     this.syncedEpoch = -1;
@@ -467,12 +469,14 @@ class WebGpuRenderer {
       format: this.format,
       usage: GPUTextureUsage.RENDER_ATTACHMENT
     });
+    this.msaaView = this.msaaTex.createView();
     this.depthTex = this.device.createTexture({
       size: [w, h, 1],
       sampleCount: this.sampleCount,
       format: "depth24plus",
       usage: GPUTextureUsage.RENDER_ATTACHMENT
     });
+    this.depthView = this.depthTex.createView();
   }
 
   getMaterialBindGroup(texKey) {
@@ -644,7 +648,7 @@ class WebGpuRenderer {
     const pass = encoder.beginRenderPass({
       colorAttachments: [
         {
-          view: this.msaaTex.createView(),
+          view: this.msaaView,
           resolveTarget: this.ctx.getCurrentTexture().createView(),
           clearValue: { r: 0.12, g: 0.24, b: 0.48, a: 1.0 },
           loadOp: "clear",
@@ -652,7 +656,7 @@ class WebGpuRenderer {
         }
       ],
       depthStencilAttachment: {
-        view: this.depthTex.createView(),
+        view: this.depthView,
         depthClearValue: 1.0,
         depthLoadOp: "clear",
         depthStoreOp: "discard"
@@ -1007,18 +1011,31 @@ class WebGl2Renderer {
     gl.uniform1i(gl.getUniformLocation(this.meshProg, "u_base_tex"), 0);
     gl.uniform1i(gl.getUniformLocation(this.meshProg, "u_bones"), 1);
 
-    // UBOs
+    // Pre-sized dynamic UBOs (updated in place via `bufferSubData`, grown only if needed)
     this.camUbo = gl.createBuffer();
-    this.skyUbo = gl.createBuffer();
-    this.lightsUbo = gl.createBuffer();
-    this.matUbo = gl.createBuffer();
-    this.drawUbo = gl.createBuffer();
+    this.camUboCap = 256;
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.camUbo);
+    gl.bufferData(gl.UNIFORM_BUFFER, this.camUboCap, gl.DYNAMIC_DRAW);
 
+    this.skyUbo = gl.createBuffer();
+    this.skyUboCap = 128;
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.skyUbo);
+    gl.bufferData(gl.UNIFORM_BUFFER, this.skyUboCap, gl.DYNAMIC_DRAW);
+
+    this.lightsUbo = gl.createBuffer();
     gl.bindBuffer(gl.UNIFORM_BUFFER, this.lightsUbo);
     gl.bufferData(gl.UNIFORM_BUFFER, 256, gl.DYNAMIC_DRAW);
 
-    // Bone palette RGBA32F texture (4 x boneCount)
+    this.matUbo = gl.createBuffer();
+
+    this.drawUbo = gl.createBuffer();
+    this.drawUboCap = 32768;
+    gl.bindBuffer(gl.UNIFORM_BUFFER, this.drawUbo);
+    gl.bufferData(gl.UNIFORM_BUFFER, this.drawUboCap, gl.DYNAMIC_DRAW);
+
+    // Bone palette RGBA32F texture (4 x boneTexCap, updated in place via `texSubImage2D`)
     this.boneTex = gl.createTexture();
+    this.boneTexCap = 0;
     gl.bindTexture(gl.TEXTURE_2D, this.boneTex);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
@@ -1036,8 +1053,10 @@ class WebGl2Renderer {
     this.skyVao = gl.createVertexArray();
     this.lineVao = gl.createVertexArray();
     this.lineVbo = gl.createBuffer();
+    this.lineVboCap = 4096;
     gl.bindVertexArray(this.lineVao);
     gl.bindBuffer(gl.ARRAY_BUFFER, this.lineVbo);
+    gl.bufferData(gl.ARRAY_BUFFER, this.lineVboCap, gl.DYNAMIC_DRAW);
     gl.enableVertexAttribArray(0);
     gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 28, 0);
     gl.enableVertexAttribArray(1);
@@ -1152,6 +1171,18 @@ class WebGl2Renderer {
     this.syncedResetEpoch = resetEpoch;
   }
 
+  uploadDynamicBuf(target, buf, bytes, capProp) {
+    const gl = this.gl;
+    gl.bindBuffer(target, buf);
+    if (bytes.byteLength === 0) return;
+    if (bytes.byteLength > this[capProp]) {
+      const nextCap = Math.max(bytes.byteLength, this[capProp] * 2);
+      gl.bufferData(target, nextCap, gl.DYNAMIC_DRAW);
+      this[capProp] = nextCap;
+    }
+    gl.bufferSubData(target, 0, bytes);
+  }
+
   render(wasm, epoch) {
     const gl = this.gl;
     const w = this.canvas.width;
@@ -1171,13 +1202,11 @@ class WebGl2Renderer {
     const packetCount = ex.nexus_packet_count();
     const packets = wasm.viewU32(ex.nexus_packets_ptr(), packetCount * PACKET_WORDS);
 
-    // Upload per-frame UBOs
-    gl.bindBuffer(gl.UNIFORM_BUFFER, this.camUbo);
-    gl.bufferData(gl.UNIFORM_BUFFER, camBytes, gl.DYNAMIC_DRAW);
+    // Upload per-frame UBOs in place (zero per-frame GPU reallocation)
+    this.uploadDynamicBuf(gl.UNIFORM_BUFFER, this.camUbo, camBytes, "camUboCap");
     gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this.camUbo);
 
-    gl.bindBuffer(gl.UNIFORM_BUFFER, this.skyUbo);
-    gl.bufferData(gl.UNIFORM_BUFFER, skyBytes, gl.DYNAMIC_DRAW);
+    this.uploadDynamicBuf(gl.UNIFORM_BUFFER, this.skyUbo, skyBytes, "skyUboCap");
     gl.bindBufferBase(gl.UNIFORM_BUFFER, 3, this.skyUbo);
 
     if (lightsBytes.byteLength > 0) {
@@ -1187,15 +1216,21 @@ class WebGl2Renderer {
     }
     gl.bindBufferBase(gl.UNIFORM_BUFFER, 4, this.lightsUbo);
 
-    gl.bindBuffer(gl.UNIFORM_BUFFER, this.drawUbo);
-    gl.bufferData(gl.UNIFORM_BUFFER, drawsBytes, gl.DYNAMIC_DRAW);
+    this.uploadDynamicBuf(gl.UNIFORM_BUFFER, this.drawUbo, drawsBytes, "drawUboCap");
 
-    // Upload bone palette RGBA32F texture (4 x boneCount)
-    const boneCount = Math.max(1, bonesLen >>> 6);
-    const boneFloats = new Float32Array(wasm.memory.buffer, bonesPtr >>> 0, boneCount * 16);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.boneTex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 4, boneCount, 0, gl.RGBA, gl.FLOAT, boneFloats);
+    // Upload bone palette RGBA32F texture (4 x boneCount) in place via `texSubImage2D`
+    const boneCount = bonesLen >>> 6;
+    if (bonesPtr && boneCount > 0) {
+      const boneFloats = new Float32Array(wasm.memory.buffer, bonesPtr >>> 0, boneCount * 16);
+      gl.activeTexture(gl.TEXTURE1);
+      gl.bindTexture(gl.TEXTURE_2D, this.boneTex);
+      if (boneCount > this.boneTexCap) {
+        const nextRows = Math.max(boneCount, this.boneTexCap * 2, 64);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 4, nextRows, 0, gl.RGBA, gl.FLOAT, null);
+        this.boneTexCap = nextRows;
+      }
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, boneCount, gl.RGBA, gl.FLOAT, boneFloats);
+    }
 
     gl.viewport(0, 0, w, h);
     gl.clearColor(0.12, 0.24, 0.48, 1.0);
@@ -1261,8 +1296,7 @@ class WebGl2Renderer {
       gl.depthFunc(gl.LEQUAL);
       gl.useProgram(this.lineProg);
       gl.bindVertexArray(this.lineVao);
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.lineVbo);
-      gl.bufferData(gl.ARRAY_BUFFER, linesBytes, gl.DYNAMIC_DRAW);
+      this.uploadDynamicBuf(gl.ARRAY_BUFFER, this.lineVbo, linesBytes, "lineVboCap");
       gl.drawArrays(gl.LINES, 0, lineVerts);
       gl.depthMask(true);
     }

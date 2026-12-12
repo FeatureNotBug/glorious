@@ -16,6 +16,9 @@ pub const SPACE_APP: usize = 2;
 const MAX_PACKET_PAYLOAD: usize = 1160;
 const INITIAL_CWND: usize = 14720; // 10 * MSS
 const MIN_CWND: usize = 2400;
+const MAX_RX_PNS: usize = 64;
+const MAX_IN_FLIGHT_SENT: usize = 256;
+const MAX_DATAGRAM_QUEUE: usize = 256;
 
 // ---------------------------------------------------------------- Ordered Byte Reassembler (CRYPTO & STREAM)
 
@@ -131,41 +134,51 @@ fn new_space() -> PacketSpace {
 
 fn record_rx_pn(sp: &mut PacketSpace, pn: u64, ack_eliciting: Bool) {
     if(not(sp.has_rx) or { pn > sp.largest_rx_pn }) { sp.largest_rx_pn = pn; sp.has_rx = true };
-    let mut dup = false;
-    for(0..sp.rx_pns.len()) { i => if(sp.rx_pns[i] == pn) { dup = true }; };
-    if(not(dup)) { Vec::push(&mut sp.rx_pns, pn) };
     if(ack_eliciting) { sp.ack_needed = true };
+    let n = sp.rx_pns.len();
+    if(n == 0) {
+        Vec::push(&mut sp.rx_pns, pn);
+        return((), @record_rx_pn)
+    };
+    if(pn > sp.rx_pns[n - 1]) {
+        Vec::push(&mut sp.rx_pns, pn);
+        if(sp.rx_pns.len() > MAX_RX_PNS) { discard(Vec::remove(&mut sp.rx_pns, 0)) };
+        return((), @record_rx_pn)
+    };
+    if(pn == sp.rx_pns[n - 1] or { n >= MAX_RX_PNS and { pn <= sp.rx_pns[0] } }) {
+        return((), @record_rx_pn)
+    };
+    // Out-of-order insertion into sorted ascending `rx_pns` (bounded <= MAX_RX_PNS)
+    let mut at = n;
+    while({ at > 0 and { sp.rx_pns[at - 1] >= pn } }) {
+        if(sp.rx_pns[at - 1] == pn) { return((), @record_rx_pn) };
+        at = at - 1
+    };
+    Vec::insert(&mut sp.rx_pns, at, pn);
+    if(sp.rx_pns.len() > MAX_RX_PNS) { discard(Vec::remove(&mut sp.rx_pns, 0)) };
 }
 
 fn build_ack_frame(sp: &PacketSpace) -> Option<Frame> {
-    if(not(sp.has_rx) or { sp.rx_pns.len() == 0 }) { return(None, @build_ack_frame) };
-    // Sort received PNs descending (insertion sort on small ACK history)
-    let mut pns = Vec::with_capacity(sp.rx_pns.len());
-    for(0..sp.rx_pns.len()) { i => Vec::push(&mut pns, sp.rx_pns[i]) };
-    for(0..pns.len()) {
-        i =>
-            let mut j = i;
-            while({ j > 0 and { pns[j] > pns[j - 1] } }) {
-                let tmp = pns[j]; pns[j] = pns[j - 1]; pns[j - 1] = tmp; j = j - 1
-            }
-    };
-    let largest = pns[0];
+    let n = sp.rx_pns.len();
+    if(not(sp.has_rx) or { n == 0 }) { return(None, @build_ack_frame) };
+    // `sp.rx_pns` is maintained sorted ascending and bounded to `MAX_RX_PNS`.
+    let largest = sp.rx_pns[n - 1];
     let mut first_range = 0u64;
-    let mut idx = 1usize;
-    while({ idx < pns.len() and { pns[idx] + 1u64 == pns[idx - 1] } }) {
+    let mut idx = n - 1;
+    while({ idx > 0 and { sp.rx_pns[idx - 1] + 1u64 == sp.rx_pns[idx] } }) {
         first_range = first_range + 1u64;
-        idx = idx + 1
+        idx = idx - 1
     };
     let mut ranges: Vec<AckRange> = Vec::new();
-    while({ idx < pns.len() and { ranges.len() < 16 } }) {
-        let prev_lo = pns[idx - 1];
-        let cur_hi = pns[idx];
+    while({ idx > 0 and { ranges.len() < 16 } }) {
+        let prev_lo = sp.rx_pns[idx];
+        idx = idx - 1;
+        let cur_hi = sp.rx_pns[idx];
         let gap = (prev_lo - cur_hi) - 2u64;
         let mut rlen = 0u64;
-        idx = idx + 1;
-        while({ idx < pns.len() and { pns[idx] + 1u64 == pns[idx - 1] } }) {
+        while({ idx > 0 and { sp.rx_pns[idx - 1] + 1u64 == sp.rx_pns[idx] } }) {
             rlen = rlen + 1u64;
-            idx = idx + 1
+            idx = idx - 1
         };
         Vec::push(&mut ranges, AckRange { gap: gap, len: rlen })
     };
@@ -433,22 +446,13 @@ pub fn quic_stream_recv(c: &mut QuicConn, sid: u64) -> (Vec<u8>, Bool) {
 }
 
 pub fn quic_send_datagram(c: &mut QuicConn, data: &Vec<u8>) {
+    if(c.tx_datagrams.len() >= MAX_DATAGRAM_QUEUE) { discard(Vec::remove(&mut c.tx_datagrams, 0)) };
     Vec::push(&mut c.tx_datagrams, slice_bytes(data, 0, data.len()))
 }
 
 pub fn quic_recv_datagram(c: &mut QuicConn) -> Option<Vec<u8>> {
     if(c.rx_datagrams.len() == 0) { return(None, @quic_recv_datagram) };
-    let out = slice_bytes(&c.rx_datagrams[0], 0, c.rx_datagrams[0].len());
-    let mut rest: Vec<Vec<u8>> = Vec::with_capacity(c.rx_datagrams.len() - 1);
-    for(0..c.rx_datagrams.len() - 1) {
-        i =>
-            Vec::push(
-                &mut rest,
-                slice_bytes(&c.rx_datagrams[i + 1], 0, c.rx_datagrams[i + 1].len())
-            )
-    };
-    c.rx_datagrams = rest;
-    Some(out)
+    Vec::remove(&mut c.rx_datagrams, 0)
 }
 
 pub fn quic_start_path_challenge(c: &mut QuicConn, token8: &Vec<u8>) {
@@ -514,15 +518,36 @@ fn update_rtt(c: &mut QuicConn, sample_ms: i64) {
 }
 
 fn pop_frame(v: &mut Vec<Frame>) -> Frame {
-    let f = clone_frame(&v[0]);
-    let mut rest: Vec<Frame> = Vec::with_capacity(v.len() - 1);
-    for(0..v.len() - 1) {
-        k =>
-            let r = &v[k + 1];
-            Vec::push(&mut rest, clone_frame(r))
+    Vec::remove(v, 0) else { Frame::Padding }
+}
+
+fn filter_retransmittable(frames: &Vec<Frame>) -> Vec<Frame> {
+    let mut out: Vec<Frame> = Vec::new();
+    for(0..frames.len()) {
+        i =>
+            let fr = &frames[i];
+            if(is_retransmittable(fr)) { Vec::push(&mut out, clone_frame(fr)) };
     };
-    *v = rest;
-    f
+    out
+}
+
+fn compact_sent(sp: &mut PacketSpace) {
+    let mut i = 0usize;
+    while({ i < sp.sent.len() }) {
+        if(sp.sent[i].acked or { sp.sent[i].lost }) {
+            discard(Vec::remove(&mut sp.sent, i))
+        } else {
+            i = i + 1
+        }
+    };
+}
+
+fn find_datagram_only_sent(sent: &Vec<SentPacket>) -> Option<usize> {
+    for(0..sent.len()) {
+        i =>
+            if(sent[i].frames.len() == 0) { return(Some(i), @find_datagram_only_sent) };
+    };
+    None
 }
 
 fn mark_sent_lost(sp: &mut PacketSpace, i: usize) -> (usize, usize) {
@@ -542,6 +567,32 @@ fn mark_sent_lost(sp: &mut PacketSpace, i: usize) -> (usize, usize) {
             Vec::push(&mut sp.retransmit_frames, clone_frame(fr))
     };
     (sz, n_re)
+}
+
+fn push_sent(c: &mut QuicConn, sp_idx: usize, pkt: SentPacket) {
+    if(c.spaces[sp_idx].sent.len() >= MAX_IN_FLIGHT_SENT) {
+        match(find_datagram_only_sent(&c.spaces[sp_idx].sent)) {
+            Some(evict_idx) =>
+                let old_sz = c.spaces[sp_idx].sent[evict_idx].size;
+                if(not(c.spaces[sp_idx].sent[evict_idx].acked)
+                    and { not(c.spaces[sp_idx].sent[evict_idx].lost) }
+                    and { c.spaces[sp_idx].sent[evict_idx].ack_eliciting }) {
+                    c.bytes_in_flight = if(c.bytes_in_flight > old_sz) {
+                        c.bytes_in_flight - old_sz
+                    } else { 0 };
+                };
+                discard(Vec::remove(&mut c.spaces[sp_idx].sent, evict_idx)),
+            None =>
+                if(not(c.spaces[sp_idx].sent[0].acked) and { not(c.spaces[sp_idx].sent[0].lost) }) {
+                    let (lsz, n_re) = mark_sent_lost(&mut c.spaces[sp_idx], 0);
+                    c.bytes_in_flight = if(c.bytes_in_flight > lsz) { c.bytes_in_flight - lsz }
+                    else { 0 };
+                    c.stats_retransmits = c.stats_retransmits + n_re
+                };
+                discard(Vec::remove(&mut c.spaces[sp_idx].sent, 0))
+        };
+    };
+    Vec::push(&mut c.spaces[sp_idx].sent, pkt)
 }
 
 fn process_ack(
@@ -587,6 +638,7 @@ fn process_ack(
                 } else { () }
             };
     };
+    compact_sent(&mut c.spaces[sp_idx]);
     let freed = acked_bytes + lost_bytes;
     c.bytes_in_flight = if(c.bytes_in_flight > freed) { c.bytes_in_flight - freed } else { 0 };
     if(newly_acked_largest_sent_ms >= 0) {
@@ -715,6 +767,9 @@ pub fn quic_on_datagram(c: &mut QuicConn, datagram: &Vec<u8>, now_ms: i64) -> Bo
                                             c.established = true,
                                         Frame::Datagram(d) =>
                                             ack_eliciting = true;
+                                            if(c.rx_datagrams.len() >= MAX_DATAGRAM_QUEUE) {
+                                                discard(Vec::remove(&mut c.rx_datagrams, 0))
+                                            };
                                             Vec::push(
                                                 &mut c.rx_datagrams,
                                                 slice_bytes(d, 0, d.len())
@@ -745,7 +800,22 @@ pub fn quic_on_timeout(c: &mut QuicConn, now_ms: i64) {
         let mult = if(c.pto_count == 0) { 1 } else if(c.pto_count == 1) { 2 } else { 4 };
         base * mult
     };
-    if(now_ms - c.last_tx_ms < pto) { return((), @quic_on_timeout) };
+    let mut oldest_sent_ms = c.last_tx_ms;
+    let mut has_unacked = false;
+    for(0..3) {
+        sp_idx =>
+            if(c.spaces[sp_idx].sent.len() > 0) {
+                let sm0 = c.spaces[sp_idx].sent[0].sent_ms;
+                if(not(has_unacked) or { sm0 < oldest_sent_ms }) {
+                    oldest_sent_ms = sm0;
+                    has_unacked = true
+                };
+            };
+    };
+    if(not(has_unacked)) { return((), @quic_on_timeout) };
+    if(now_ms - c.last_tx_ms < pto and { now_ms - oldest_sent_ms < pto * 4 }) {
+        return((), @quic_on_timeout)
+    };
     let mut requeued = false;
     for(0..3) {
         sp_idx =>
@@ -764,7 +834,8 @@ pub fn quic_on_timeout(c: &mut QuicConn, now_ms: i64) {
                         c.stats_retransmits = c.stats_retransmits + n_re;
                         if(n_re > 0) { requeued = true };
                     };
-            }
+            };
+            compact_sent(&mut c.spaces[sp_idx])
     };
     if(requeued) { c.pto_count = c.pto_count + 1 };
 }
@@ -849,11 +920,14 @@ pub fn quic_poll_transmit(c: &mut QuicConn, now_ms: i64) -> Vec<Vec<u8>> {
                             None => Vec::new()
                         };
                         let psz = pkt.len();
-                        if(ack_eliciting) { c.bytes_in_flight = c.bytes_in_flight + psz };
-                        Vec::push(&mut c.spaces[sp_idx].sent, SentPacket {
-                            pn: pn, sent_ms: now_ms, size: psz, ack_eliciting: ack_eliciting,
-                            acked: false, lost: false, frames: frames
-                        });
+                        if(ack_eliciting) {
+                            c.bytes_in_flight = c.bytes_in_flight + psz;
+                            let re_frames = filter_retransmittable(&frames);
+                            push_sent(c, sp_idx, SentPacket {
+                                pn: pn, sent_ms: now_ms, size: psz, ack_eliciting: true,
+                                acked: false, lost: false, frames: re_frames
+                            });
+                        };
                         c.last_tx_ms = now_ms;
                         c.stats_tx_pkts = c.stats_tx_pkts + 1;
                         if(coalesced.len() + pkt.len() <= 1280) {
@@ -911,16 +985,7 @@ pub fn quic_poll_transmit(c: &mut QuicConn, now_ms: i64) -> Vec<Vec<u8>> {
                 c.tx_datagrams.len() > 0
                     and { payload.len() + c.tx_datagrams[0].len() + 8 < MAX_PACKET_PAYLOAD }
             }) {
-                let d = slice_bytes(&c.tx_datagrams[0], 0, c.tx_datagrams[0].len());
-                let mut rest: Vec<Vec<u8>> = Vec::new();
-                for(0..c.tx_datagrams.len() - 1) {
-                    k =>
-                        Vec::push(
-                            &mut rest,
-                            slice_bytes(&c.tx_datagrams[k + 1], 0, c.tx_datagrams[k + 1].len())
-                        )
-                };
-                c.tx_datagrams = rest;
+                let d = Vec::remove(&mut c.tx_datagrams, 0) else { Vec::new() };
                 let df = Frame::Datagram(d);
                 encode_frame(&mut payload, &df);
                 Vec::push(&mut frames, df);
@@ -975,11 +1040,14 @@ pub fn quic_poll_transmit(c: &mut QuicConn, now_ms: i64) -> Vec<Vec<u8>> {
                     None => Vec::new()
                 };
                 let psz = pkt.len();
-                if(ack_eliciting) { c.bytes_in_flight = c.bytes_in_flight + psz };
-                Vec::push(&mut c.spaces[SPACE_APP].sent, SentPacket {
-                    pn: pn, sent_ms: now_ms, size: psz, ack_eliciting: ack_eliciting,
-                    acked: false, lost: false, frames: frames
-                });
+                if(ack_eliciting) {
+                    c.bytes_in_flight = c.bytes_in_flight + psz;
+                    let re_frames = filter_retransmittable(&frames);
+                    push_sent(c, SPACE_APP, SentPacket {
+                        pn: pn, sent_ms: now_ms, size: psz, ack_eliciting: true,
+                        acked: false, lost: false, frames: re_frames
+                    });
+                };
                 c.last_tx_ms = now_ms;
                 c.stats_tx_pkts = c.stats_tx_pkts + 1;
                 Vec::push(&mut out_dgrams, pkt);
