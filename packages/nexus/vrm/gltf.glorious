@@ -1,0 +1,1372 @@
+// glTF 2.0 / GLB loader for Nexus VRM avatars: binary GLB container (JSON + BIN chunks),
+// base64 data URIs, buffer views & (sparse) accessors, triangle meshes with skinning
+// attributes and morph targets, PBR metallic-roughness materials, embedded PNG/JPEG textures,
+// the node hierarchy (TRS `Transform`s), skins with inverse bind matrices, and the CPU-side
+// world-transform / skin-matrix / skinning / morph evaluation used by the VRM runtime.
+
+use std::vec::{Vec};
+use std::json::{Json};
+use covey_math::{Vec2, Vec3, Vec4, Quat, Mat4, Transform};
+use super::image::{RgbaImage, decode_image};
+
+// `glTF` little-endian magic, and the two chunk tags (`JSON`, `BIN\0`).
+pub const GLB_MAGIC: u32 = 1179937895u32;
+pub const GLB_CHUNK_JSON: u32 = 1313821514u32;
+pub const GLB_CHUNK_BIN: u32 = 5130562u32;
+
+// Accessor component types.
+pub const COMP_I8: u32 = 5120u32;
+pub const COMP_U8: u32 = 5121u32;
+pub const COMP_I16: u32 = 5122u32;
+pub const COMP_U16: u32 = 5123u32;
+pub const COMP_U32: u32 = 5125u32;
+pub const COMP_F32: u32 = 5126u32;
+
+// =========================================================================
+// Little-endian byte readers & writers
+// =========================================================================
+
+#[inline(always)]
+pub fn rd_u8(d: &Vec<u8>, o: usize) -> u32 { d[o] as u32 }
+
+#[inline(always)]
+pub fn rd_u16_le(d: &Vec<u8>, o: usize) -> u32 { (d[o] as u32) | ((d[o + 1] as u32) << 8u32) }
+
+#[inline(always)]
+pub fn rd_u32_le(d: &Vec<u8>, o: usize) -> u32 {
+    (d[o] as u32) | ((d[o + 1] as u32) << 8u32) | ((d[o + 2] as u32) << 16u32)
+        | ((d[o + 3] as u32) << 24u32)
+}
+
+pub fn rd_f32_le(d: &Vec<u8>, o: usize) -> f32 { f32_from_bits(rd_u32_le(d, o)) }
+
+pub fn f32_from_bits(b: u32) -> f32 { f32::from_bits(b) }
+
+pub fn f32_to_bits(x: f32) -> u32 { f32::to_bits(x) }
+
+pub fn push_u16_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 255u32) as u8);
+    out.push(((v >> 8u32) & 255u32) as u8);
+}
+
+pub fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 255u32) as u8);
+    out.push(((v >> 8u32) & 255u32) as u8);
+    out.push(((v >> 16u32) & 255u32) as u8);
+    out.push(((v >> 24u32) & 255u32) as u8);
+}
+
+pub fn push_f32_le(out: &mut Vec<u8>, v: f32) { push_u32_le(out, f32_to_bits(v)) }
+
+fn text(s: &str) -> String { String::from(s) }
+
+// =========================================================================
+// JSON helpers (numbers are kept as text by `std::json`)
+// =========================================================================
+
+fn pow10_f64(e: i64) -> f64 {
+    let mut r = 1.0;
+    let n = if(e < 0) { 0 - e } else { e };
+    for(0..n) { _ => r = r * 10.0 };
+    r
+}
+
+// Parse an RFC 8259 number (`-? int frac? exp?`) to `f64`.
+pub fn parse_json_number(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut neg = false;
+    if(i < n and { b[i] == 45u8 }) {
+        neg = true;
+        i = i + 1
+    };
+    let mut mant = 0.0;
+    let mut digits = 0;
+    let mut exp10 = 0i64;
+    while({ i < n and { b[i] >= 48u8 } and { b[i] <= 57u8 } }) {
+        mant = mant * 10.0 + ((b[i] - 48u8) as f64);
+        digits = digits + 1;
+        i = i + 1
+    };
+    if(i < n and { b[i] == 46u8 }) {
+        i = i + 1;
+        while({ i < n and { b[i] >= 48u8 } and { b[i] <= 57u8 } }) {
+            mant = mant * 10.0 + ((b[i] - 48u8) as f64);
+            exp10 = exp10 - 1;
+            digits = digits + 1;
+            i = i + 1
+        };
+    };
+    if(i < n and { b[i] == 101u8 or { b[i] == 69u8 } }) {
+        i = i + 1;
+        let mut eneg = false;
+        if(i < n and { b[i] == 45u8 or { b[i] == 43u8 } }) {
+            eneg = b[i] == 45u8;
+            i = i + 1
+        };
+        let mut e = 0i64;
+        let mut edigits = 0;
+        while({ i < n and { b[i] >= 48u8 } and { b[i] <= 57u8 } }) {
+            e = e * 10 + ((b[i] - 48u8) as i64);
+            edigits = edigits + 1;
+            i = i + 1
+        };
+        if(edigits == 0) { return(None, @parse_json_number) };
+        exp10 = if(eneg) { exp10 - e } else { exp10 + e };
+    };
+    if(digits == 0 or { i != n }) { None } else {
+        let mag = if(exp10 < 0) { mant / pow10_f64(exp10) } else { mant * pow10_f64(exp10) };
+        Some(if(neg) { 0.0 - mag } else { mag })
+    }
+}
+
+pub fn json_num(v: &Json) -> Option<f64> {
+    match(v) { Json::Number(n) => parse_json_number(n.as_str()), _ => None }
+}
+
+pub fn json_f32(v: &Json, dflt: f32) -> f32 {
+    match(json_num(v)) { Some(x) => x as f32, None => dflt }
+}
+
+pub fn json_i64(v: &Json, dflt: i64) -> i64 {
+    match(json_num(v)) { Some(x) => x as i64, None => dflt }
+}
+
+pub fn jget_f32(obj: &Json, key: &str, dflt: f32) -> f32 {
+    match(Json::get(obj, key)) { Some(v) => json_f32(v, dflt), None => dflt }
+}
+
+pub fn jget_i64(obj: &Json, key: &str, dflt: i64) -> i64 {
+    match(Json::get(obj, key)) { Some(v) => json_i64(v, dflt), None => dflt }
+}
+
+pub fn jget_bool(obj: &Json, key: &str, dflt: Bool) -> Bool {
+    match(Json::get(obj, key)) { Some(v) => Json::as_bool(v) else { dflt }, None => dflt }
+}
+
+pub fn jget_str(obj: &Json, key: &str) -> String {
+    match(Json::get(obj, key)) {
+        Some(v) => String::from(Json::as_str(v) else { "" }),
+        None => String::new()
+    }
+}
+
+pub fn jhas(obj: &Json, key: &str) -> Bool { Json::get(obj, key).is_some() }
+
+// Length of the array member `key` (0 when absent or not an array).
+pub fn jarr_len(obj: &Json, key: &str) -> usize {
+    match(Json::get(obj, key)) {
+        Some(v) => match(Json::as_array(v)) { Some(a) => a.len(), None => 0 },
+        None => 0
+    }
+}
+
+// Element `i` of the array member `key`.
+pub fn jarr_at<'a>(obj: &'a Json, key: &str, i: usize) -> Option<&'a Json> {
+    match(Json::get(obj, key)) {
+        Some(v) => match(v) {
+            Json::Array(items) => if(i < items.len()) { Some(&items[i]) } else { None },
+            _ => None
+        },
+        None => None
+    }
+}
+
+// Element `i` of an array value.
+pub fn json_at<'a>(v: &'a Json, i: usize) -> Option<&'a Json> {
+    match(v) {
+        Json::Array(items) => if(i < items.len()) { Some(&items[i]) } else { None },
+        _ => None
+    }
+}
+
+pub fn json_len(v: &Json) -> usize { match(v) { Json::Array(items) => items.len(), _ => 0 } }
+
+// Number of members of an object value.
+pub fn json_member_count(v: &Json) -> usize {
+    match(v) { Json::Object(members) => members.len(), _ => 0 }
+}
+
+// Member `i` (name, value) of an object value.
+pub fn json_member_at<'a>(v: &'a Json, i: usize) -> Option<(&'a str, &'a Json)> {
+    match(v) {
+        Json::Object(members) => if(i < members.len()) {
+            let m = &members[i];
+            Some((m.0.as_str(), &m.1))
+        } else { None },
+        _ => None
+    }
+}
+
+// Follow a path of object keys (`["extensions", "VRMC_vrm", "humanoid"]`).
+pub fn json_path<'a>(root: &'a Json, keys: &Vec<&str>) -> Option<&'a Json> {
+    let mut cur = root;
+    for(0..keys.len()) {
+        k => cur = Json::get(cur, keys[k]) else { @json_path(None) };
+    };
+    Some(cur)
+}
+
+// Numeric array element `i` of an array value.
+pub fn json_f32_at(v: &Json, i: usize, dflt: f32) -> f32 {
+    match(json_at(v, i)) { Some(x) => json_f32(x, dflt), None => dflt }
+}
+
+pub fn jget_vec3(obj: &Json, key: &str, dflt: Vec3) -> Vec3 {
+    match(Json::get(obj, key)) {
+        Some(a) => if(json_len(a) >= 3) {
+            Vec3::new(
+                json_f32_at(a, 0, dflt.x),
+                json_f32_at(a, 1, dflt.y),
+                json_f32_at(a, 2, dflt.z)
+            )
+        } else { dflt },
+        None => dflt
+    }
+}
+
+pub fn jget_vec4(obj: &Json, key: &str, dflt: Vec4) -> Vec4 {
+    match(Json::get(obj, key)) {
+        Some(a) => if(json_len(a) >= 4) {
+            Vec4::new(
+                json_f32_at(a, 0, dflt.x),
+                json_f32_at(a, 1, dflt.y),
+                json_f32_at(a, 2, dflt.z),
+                json_f32_at(a, 3, dflt.w)
+            )
+        } else if(json_len(a) == 3) {
+            Vec4::new(
+                json_f32_at(a, 0, dflt.x),
+                json_f32_at(a, 1, dflt.y),
+                json_f32_at(a, 2, dflt.z),
+                dflt.w
+            )
+        } else { dflt },
+        None => dflt
+    }
+}
+
+// `{ "x": .., "y": .., "z": .. }` objects (VRM 0.x vectors).
+pub fn json_xyz(v: &Json, dflt: Vec3) -> Vec3 {
+    Vec3::new(jget_f32(v, "x", dflt.x), jget_f32(v, "y", dflt.y), jget_f32(v, "z", dflt.z))
+}
+
+// =========================================================================
+// Base64 (RFC 4648) for `data:` URIs
+// =========================================================================
+
+fn b64_value(c: u8) -> i64 {
+    let x = c as i64;
+    if(x >= 65 and { x <= 90 }) { x - 65 }
+    else if(x >= 97 and { x <= 122 }) { x - 71 }
+    else if(x >= 48 and { x <= 57 }) { x + 4 }
+    else if(x == 43 or { x == 45 }) { 62 }
+    else if(x == 47 or { x == 95 }) { 63 }
+    else { -1 }
+}
+
+pub fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() * 3 / 4 + 3);
+    let mut acc = 0u32;
+    let mut nbits = 0u32;
+    for(0..b.len()) {
+        i =>
+            let c = b[i];
+            if(c == 61u8 or { c == 10u8 } or { c == 13u8 } or { c == 32u8 }) { () } else {
+                let v = b64_value(c);
+                if(v < 0) { return(Err(text("base64: invalid character")), @base64_decode) };
+                acc = ((acc << 6u32) | (v as u32)) & 16777215u32;
+                nbits = nbits + 6u32;
+                if(nbits >= 8u32) {
+                    nbits = nbits - 8u32;
+                    out.push(((acc >> nbits) & 255u32) as u8);
+                };
+            };
+    };
+    Ok(out)
+}
+
+pub fn base64_encode(data: &Vec<u8>) -> String {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let n = data.len();
+    let mut i = 0usize;
+    while({ i + 2 < n }) {
+        let v = (data[i] as u32) << 16u32 | (data[i + 1] as u32) << 8u32 | (data[i + 2] as u32);
+        out.push(alphabet[((v >> 18u32) & 63u32) as usize]);
+        out.push(alphabet[((v >> 12u32) & 63u32) as usize]);
+        out.push(alphabet[((v >> 6u32) & 63u32) as usize]);
+        out.push(alphabet[(v & 63u32) as usize]);
+        i = i + 3
+    };
+    if(n - i == 1) {
+        let v = (data[i] as u32) << 16u32;
+        out.push(alphabet[((v >> 18u32) & 63u32) as usize]);
+        out.push(alphabet[((v >> 12u32) & 63u32) as usize]);
+        out.push(61u8);
+        out.push(61u8);
+    } else if(n - i == 2) {
+        let v = (data[i] as u32) << 16u32 | (data[i + 1] as u32) << 8u32;
+        out.push(alphabet[((v >> 18u32) & 63u32) as usize]);
+        out.push(alphabet[((v >> 12u32) & 63u32) as usize]);
+        out.push(alphabet[((v >> 6u32) & 63u32) as usize]);
+        out.push(61u8);
+    } else { () };
+    String::from_utf8(out) else { _ => String::new() }
+}
+
+// Payload of a `data:[<mime>][;base64],<payload>` URI.
+pub fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
+    if(not(uri.starts_with("data:"))) {
+        return(Err(text("external URIs are not supported: ") + uri), @decode_data_uri)
+    };
+    let (head, payload) = uri.split_once(",") else {
+        @decode_data_uri(Err(text("malformed data URI")))
+    };
+    if(head.ends_with(";base64")) { base64_decode(payload) } else {
+        let mut out: Vec<u8> = Vec::new();
+        let pb = payload.as_bytes();
+        for(0..pb.len()) { i => out.push(pb[i]) };
+        Ok(out)
+    }
+}
+
+// =========================================================================
+// Document model
+// =========================================================================
+
+pub struct BufferView { pub buffer: usize, pub offset: usize, pub length: usize, pub stride: usize }
+impl Use<[0, *]> for BufferView {}
+
+pub struct Vertex {
+    pub pos: Vec3,
+    pub normal: Vec3,
+    pub uv: Vec2,
+    pub joints: [u16; 4],
+    pub weights: Vec4
+}
+impl Use<[0, *]> for Vertex {}
+
+impl Vertex {
+    pub const DEFAULT: Vertex = Vertex {
+        pos: Vec3::ZERO,
+        normal: Vec3::ZERO,
+        uv: Vec2::ZERO,
+        joints: [0u16, 0u16, 0u16, 0u16],
+        weights: Vec4 { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 0.0f32 }
+    };
+}
+
+// One morph target: per-vertex position & normal displacements.
+pub struct MorphTarget { pub positions: Vec<Vec3>, pub normals: Vec<Vec3> }
+
+pub enum PrimitiveMode { Points, Lines, LineLoop, LineStrip, Triangles, TriangleStrip, TriangleFan }
+impl Use<[0, *]> for PrimitiveMode {}
+
+pub struct Primitive {
+    pub vertices: Vec<Vertex>,
+    pub indices: Vec<u32>,
+    pub material: i64,
+    pub mode: PrimitiveMode,
+    pub skinned: Bool,
+    pub targets: Vec<MorphTarget>
+}
+
+pub struct Mesh {
+    pub name: String,
+    pub primitives: Vec<Primitive>,
+    pub weights: Vec<f32>,
+    pub target_names: Vec<String>
+}
+
+pub enum AlphaMode { Opaque, Mask, Blend }
+impl Use<[0, *]> for AlphaMode {}
+
+// `{ index, texCoord }` texture slot (`index == -1` when unset).
+pub struct TextureSlot { pub index: i64, pub tex_coord: i64, pub scale: f32 }
+impl Use<[0, *]> for TextureSlot {}
+
+impl TextureSlot {
+    pub const NONE: TextureSlot = TextureSlot { index: -1, tex_coord: 0, scale: 1.0f32 };
+    pub fn is_set(self: Self) -> Bool { self.index >= 0 }
+}
+
+pub struct Material {
+    pub name: String,
+    pub base_color_factor: Vec4,
+    pub base_color_texture: TextureSlot,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub metallic_roughness_texture: TextureSlot,
+    pub normal_texture: TextureSlot,
+    pub occlusion_texture: TextureSlot,
+    pub emissive_texture: TextureSlot,
+    pub emissive_factor: Vec3,
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: Bool,
+    pub unlit: Bool
+}
+
+pub struct Texture { pub source: i64, pub sampler: i64 }
+impl Use<[0, *]> for Texture {}
+
+pub struct Image { pub name: String, pub mime_type: String, pub image: RgbaImage }
+
+pub struct Node {
+    pub name: String,
+    pub parent: i64,
+    pub children: Vec<usize>,
+    pub local: Transform,
+    pub mesh: i64,
+    pub skin: i64,
+    pub weights: Vec<f32>
+}
+
+pub struct Skin {
+    pub name: String,
+    pub joints: Vec<usize>,
+    pub inverse_bind_matrices: Vec<Mat4>,
+    pub skeleton: i64
+}
+
+pub struct Gltf {
+    pub json: Json,
+    pub buffers: Vec<Vec<u8>>,
+    pub views: Vec<BufferView>,
+    pub nodes: Vec<Node>,
+    pub meshes: Vec<Mesh>,
+    pub materials: Vec<Material>,
+    pub textures: Vec<Texture>,
+    pub images: Vec<Image>,
+    pub skins: Vec<Skin>,
+    pub scene_roots: Vec<usize>
+}
+
+// =========================================================================
+// Accessors
+// =========================================================================
+
+pub fn component_size(ct: u32) -> usize {
+    if(ct == COMP_I8 or { ct == COMP_U8 }) { 1 }
+    else if(ct == COMP_I16 or { ct == COMP_U16 }) { 2 }
+    else if(ct == COMP_U32 or { ct == COMP_F32 }) { 4 }
+    else { 0 }
+}
+
+pub fn type_components(t: &str) -> usize {
+    if(t == "SCALAR") { 1 }
+    else if(t == "VEC2") { 2 }
+    else if(t == "VEC3") { 3 }
+    else if(t == "VEC4") { 4 }
+    else if(t == "MAT2") { 4 }
+    else if(t == "MAT3") { 9 }
+    else if(t == "MAT4") { 16 }
+    else { 0 }
+}
+
+fn sext8(v: u32) -> f32 { if(v >= 128u32) { (v as f32) - 256.0f32 } else { v as f32 } }
+
+fn sext16(v: u32) -> f32 { if(v >= 32768u32) { (v as f32) - 65536.0f32 } else { v as f32 } }
+
+fn max_f(a: f32, b: f32) -> f32 { if(a > b) { a } else { b } }
+
+// One component as `f32`, applying the glTF normalization rules when `normalized`.
+pub fn read_component_f32(d: &Vec<u8>, o: usize, ct: u32, normalized: Bool) -> f32 {
+    if(ct == COMP_F32) { rd_f32_le(d, o) }
+    else if(ct == COMP_U8) {
+        let v = rd_u8(d, o) as f32;
+        if(normalized) { v / 255.0f32 } else { v }
+    }
+    else if(ct == COMP_I8) {
+        let v = sext8(rd_u8(d, o));
+        if(normalized) { max_f(v / 127.0f32, -1.0f32) } else { v }
+    }
+    else if(ct == COMP_U16) {
+        let v = rd_u16_le(d, o) as f32;
+        if(normalized) { v / 65535.0f32 } else { v }
+    }
+    else if(ct == COMP_I16) {
+        let v = sext16(rd_u16_le(d, o));
+        if(normalized) { max_f(v / 32767.0f32, -1.0f32) } else { v }
+    }
+    else if(ct == COMP_U32) { rd_u32_le(d, o) as f32 }
+    else { 0.0f32 }
+}
+
+pub fn read_component_u32(d: &Vec<u8>, o: usize, ct: u32) -> u32 {
+    if(ct == COMP_U8 or { ct == COMP_I8 }) { rd_u8(d, o) }
+    else if(ct == COMP_U16 or { ct == COMP_I16 }) { rd_u16_le(d, o) }
+    else if(ct == COMP_U32) { rd_u32_le(d, o) }
+    else if(ct == COMP_F32) {
+        let f = rd_f32_le(d, o);
+        if(f > 0.0f32) { f as u32 } else { 0u32 }
+    }
+    else { 0u32 }
+}
+
+struct AccessorInfo {
+    view: i64,
+    offset: usize,
+    count: usize,
+    comp_type: u32,
+    ncomp: usize,
+    normalized: Bool
+}
+impl Use<[0, *]> for AccessorInfo {}
+
+fn accessor_info(doc: &Gltf, idx: usize) -> Result<AccessorInfo, String> {
+    let acc = jarr_at(&doc.json, "accessors", idx) else {
+        @accessor_info(Err(text("accessor index out of range: ") + idx.to_string().as_str()))
+    };
+    let ct = jget_i64(acc, "componentType", 0) as u32;
+    let ncomp = type_components(jget_str(acc, "type").as_str());
+    if(component_size(ct) == 0 or { ncomp == 0 }) {
+        return(Err(text("accessor has an invalid componentType/type")), @accessor_info)
+    };
+    Ok(AccessorInfo {
+        view: jget_i64(acc, "bufferView", -1),
+        offset: jget_i64(acc, "byteOffset", 0) as usize,
+        count: jget_i64(acc, "count", 0) as usize,
+        comp_type: ct,
+        ncomp: ncomp,
+        normalized: jget_bool(acc, "normalized", false)
+    })
+}
+
+// Byte span `(buffer, start, stride)` for element 0 of an accessor in view `view`.
+fn view_span(
+    doc: &Gltf,
+    view: usize,
+    extra_offset: usize,
+    elem_size: usize,
+    count: usize
+) -> Result<(usize, usize, usize), String> {
+    if(view >= doc.views.len()) { return(Err(text("bufferView index out of range")), @view_span) };
+    let bv = doc.views[view];
+    if(bv.buffer >= doc.buffers.len()) {
+        return(Err(text("buffer index out of range")), @view_span)
+    };
+    let stride = if(bv.stride > 0) { bv.stride } else { elem_size };
+    let start = bv.offset + extra_offset;
+    let need = if(count == 0) { 0 } else { (count - 1) * stride + elem_size };
+    if(extra_offset + need > bv.length or { start + need > doc.buffers[bv.buffer].len() }) {
+        return(Err(text("accessor reads past the end of its bufferView")), @view_span)
+    };
+    Ok((bv.buffer, start, stride))
+}
+
+// Dense + sparse accessor contents as `count * ncomp` floats (glTF normalization applied).
+pub fn read_accessor_f32(doc: &Gltf, idx: usize) -> Result<(Vec<f32>, usize), String> {
+    let info = accessor_info(doc, idx) else { e => @read_accessor_f32(Err(e)) };
+    let csize = component_size(info.comp_type);
+    let elem = csize * info.ncomp;
+    let mut out: Vec<f32> = Vec::with_capacity(info.count * info.ncomp);
+    if(info.view >= 0) {
+        let (bi, start, stride) = view_span(doc, info.view as usize, info.offset, elem, info.count)
+        else {
+            e => @read_accessor_f32(Err(e))
+        };
+        let buf = &doc.buffers[bi];
+        for(0..info.count) {
+            i =>
+                let base = start + i * stride;
+                for(0..info.ncomp) {
+                    c =>
+                        out.push(read_component_f32(
+                            buf,
+                            base + c * csize,
+                            info.comp_type,
+                            info.normalized
+                        ))
+                };
+        };
+    } else { Vec::resize(&mut out, info.count * info.ncomp, 0.0f32) };
+    // Sparse substitution.
+    let acc = jarr_at(&doc.json, "accessors", idx) else {
+        @read_accessor_f32(Ok((out, info.ncomp)))
+    };
+    match(Json::get(acc, "sparse")) {
+        Some(sp) =>
+            let scount = jget_i64(sp, "count", 0) as usize;
+            let si = Json::get(sp, "indices") else {
+                @read_accessor_f32(Err(text("sparse without indices")))
+            };
+            let sv = Json::get(sp, "values") else {
+                @read_accessor_f32(Err(text("sparse without values")))
+            };
+            let ict = jget_i64(si, "componentType", 0) as u32;
+            let isz = component_size(ict);
+            let (ib, istart, _) = view_span(
+                doc,
+                jget_i64(si, "bufferView", -1) as usize,
+                jget_i64(si, "byteOffset", 0) as usize,
+                isz,
+                scount
+            ) else { e => @read_accessor_f32(Err(e)) };
+            let (vb, vstart, _) = view_span(
+                doc,
+                jget_i64(sv, "bufferView", -1) as usize,
+                jget_i64(sv, "byteOffset", 0) as usize,
+                elem,
+                scount
+            ) else { e => @read_accessor_f32(Err(e)) };
+            for(0..scount) {
+                k =>
+                    let target = read_component_u32(
+                        &doc.buffers[ib],
+                        istart + k * isz,
+                        ict
+                    ) as usize;
+                    if(target >= info.count) {
+                        return(Err(text("sparse index out of range")), @read_accessor_f32)
+                    };
+                    for(0..info.ncomp) {
+                        c =>
+                            out[target * info.ncomp + c] = read_component_f32(
+                                &doc.buffers[vb],
+                                vstart + k * elem + c * csize,
+                                info.comp_type,
+                                info.normalized
+                            )
+                    };
+            };
+            Ok((out, info.ncomp)),
+        None => Ok((out, info.ncomp))
+    }
+}
+
+// Integer accessor contents (indices, joints) as `count * ncomp` values.
+pub fn read_accessor_u32(doc: &Gltf, idx: usize) -> Result<(Vec<u32>, usize), String> {
+    let info = accessor_info(doc, idx) else { e => @read_accessor_u32(Err(e)) };
+    let csize = component_size(info.comp_type);
+    let elem = csize * info.ncomp;
+    let mut out: Vec<u32> = Vec::with_capacity(info.count * info.ncomp);
+    if(info.view < 0) {
+        Vec::resize(&mut out, info.count * info.ncomp, 0u32);
+        return(Ok((out, info.ncomp)), @read_accessor_u32)
+    };
+    let (bi, start, stride) = view_span(doc, info.view as usize, info.offset, elem, info.count)
+    else {
+        e => @read_accessor_u32(Err(e))
+    };
+    let buf = &doc.buffers[bi];
+    for(0..info.count) {
+        i =>
+            let base = start + i * stride;
+            for(0..info.ncomp) {
+                c => out.push(read_component_u32(buf, base + c * csize, info.comp_type))
+            };
+    };
+    Ok((out, info.ncomp))
+}
+
+fn read_vec3s(doc: &Gltf, idx: usize) -> Result<Vec<Vec3>, String> {
+    let (f, n) = read_accessor_f32(doc, idx) else { e => @read_vec3s(Err(e)) };
+    if(n != 3) { return(Err(text("expected a VEC3 accessor")), @read_vec3s) };
+    let count = f.len() / 3;
+    let mut out: Vec<Vec3> = Vec::with_capacity(count);
+    for(0..count) { i => out.push(Vec3::new(f[i * 3], f[i * 3 + 1], f[i * 3 + 2])) };
+    Ok(out)
+}
+
+// =========================================================================
+// Parsing
+// =========================================================================
+
+fn parse_texture_slot(obj: &Json, key: &str) -> TextureSlot {
+    match(Json::get(obj, key)) {
+        Some(t) => TextureSlot {
+            index: jget_i64(t, "index", -1),
+            tex_coord: jget_i64(t, "texCoord", 0),
+            scale: if(jhas(t, "scale")) { jget_f32(t, "scale", 1.0f32) } else {
+                jget_f32(t, "strength", 1.0f32)
+            }
+        },
+        None => TextureSlot::NONE
+    }
+}
+
+fn parse_material(m: &Json) -> Material {
+    let pbr = Json::get(m, "pbrMetallicRoughness");
+    let (bcf, bct, mf, rf, mrt) = match(pbr) {
+        Some(p) => (
+            jget_vec4(p, "baseColorFactor", Vec4::ONE),
+            parse_texture_slot(p, "baseColorTexture"),
+            jget_f32(p, "metallicFactor", 1.0f32),
+            jget_f32(p, "roughnessFactor", 1.0f32),
+            parse_texture_slot(p, "metallicRoughnessTexture")
+        ),
+        None => (Vec4::ONE, TextureSlot::NONE, 1.0f32, 1.0f32, TextureSlot::NONE)
+    };
+    let am = jget_str(m, "alphaMode");
+    let unlit = match(Json::get(m, "extensions")) {
+        Some(e) => jhas(e, "KHR_materials_unlit"),
+        None => false
+    };
+    Material {
+        name: jget_str(m, "name"),
+        base_color_factor: bcf,
+        base_color_texture: bct,
+        metallic_factor: mf,
+        roughness_factor: rf,
+        metallic_roughness_texture: mrt,
+        normal_texture: parse_texture_slot(m, "normalTexture"),
+        occlusion_texture: parse_texture_slot(m, "occlusionTexture"),
+        emissive_texture: parse_texture_slot(m, "emissiveTexture"),
+        emissive_factor: jget_vec3(m, "emissiveFactor", Vec3::ZERO),
+        alpha_mode: if(am.as_str() == "MASK") { AlphaMode::Mask }
+        else if(am.as_str() == "BLEND") {
+            AlphaMode::Blend
+        } else { AlphaMode::Opaque },
+        alpha_cutoff: jget_f32(m, "alphaCutoff", 0.5f32),
+        double_sided: jget_bool(m, "doubleSided", false),
+        unlit: unlit
+    }
+}
+
+// Decompose an affine column-major matrix into TRS (handles mirrored bases).
+pub fn decompose_mat4(m: Mat4) -> Transform {
+    let mut x = m.c0.xyz();
+    let y = m.c1.xyz();
+    let z = m.c2.xyz();
+    let mut sx = x.length();
+    let sy = y.length();
+    let sz = z.length();
+    if(x.cross(y).dot(z) < 0.0f32) {
+        sx = 0.0f32 - sx;
+        x = -x
+    };
+    let rx = if(sx != 0.0f32) { x.scale(1.0f32 / x.length()) } else { Vec3::X };
+    let ry = if(sy > 0.0f32) { y.scale(1.0f32 / sy) } else { Vec3::Y };
+    let rz = if(sz > 0.0f32) { z.scale(1.0f32 / sz) } else { Vec3::Z };
+    Transform {
+        translation: m.c3.xyz(),
+        rotation: Quat::from_basis(rx, ry, rz),
+        scale: Vec3::new(sx, sy, sz)
+    }
+}
+
+fn mat4_from_floats(f: &Vec<f32>, base: usize) -> Mat4 {
+    Mat4 {
+        c0: Vec4::new(f[base], f[base + 1], f[base + 2], f[base + 3]),
+        c1: Vec4::new(f[base + 4], f[base + 5], f[base + 6], f[base + 7]),
+        c2: Vec4::new(f[base + 8], f[base + 9], f[base + 10], f[base + 11]),
+        c3: Vec4::new(f[base + 12], f[base + 13], f[base + 14], f[base + 15])
+    }
+}
+
+fn parse_node(n: &Json) -> Node {
+    let local = match(Json::get(n, "matrix")) {
+        Some(mj) => if(json_len(mj) == 16) {
+            let mut f: Vec<f32> = Vec::new();
+            for(0..16) { i => f.push(json_f32_at(mj, i, 0.0f32)) };
+            decompose_mat4(mat4_from_floats(&f, 0))
+        } else { Transform::IDENTITY },
+        None =>
+            let r = jget_vec4(n, "rotation", Vec4::W);
+            Transform {
+                translation: jget_vec3(n, "translation", Vec3::ZERO),
+                rotation: Quat::from_xyzw(r.x, r.y, r.z, r.w).normalize(),
+                scale: jget_vec3(n, "scale", Vec3::ONE)
+            }
+    };
+    let mut children: Vec<usize> = Vec::new();
+    for(0..jarr_len(n, "children")) {
+        i => if(jarr_at(n, "children", i)) { c => children.push(json_i64(c, 0) as usize) };
+    };
+    let mut weights: Vec<f32> = Vec::new();
+    for(0..jarr_len(n, "weights")) {
+        i => if(jarr_at(n, "weights", i)) { w => weights.push(json_f32(w, 0.0f32)) };
+    };
+    Node {
+        name: jget_str(n, "name"),
+        parent: -1,
+        children: children,
+        local: local,
+        mesh: jget_i64(n, "mesh", -1),
+        skin: jget_i64(n, "skin", -1),
+        weights: weights
+    }
+}
+
+fn mode_of(m: i64) -> PrimitiveMode {
+    match(m) {
+        0 => PrimitiveMode::Points,
+        1 => PrimitiveMode::Lines,
+        2 => PrimitiveMode::LineLoop,
+        3 => PrimitiveMode::LineStrip,
+        5 => PrimitiveMode::TriangleStrip,
+        6 => PrimitiveMode::TriangleFan,
+        _ => PrimitiveMode::Triangles
+    }
+}
+
+// Area-weighted smooth vertex normals for triangle lists lacking `NORMAL`.
+pub fn compute_smooth_normals(verts: &mut Vec<Vertex>, indices: &Vec<u32>) {
+    let n = verts.len();
+    let mut acc: Vec<Vec3> = Vec::filled(n, Vec3::ZERO);
+    let tris = indices.len() / 3;
+    for(0..tris) {
+        t =>
+            let a = indices[t * 3] as usize;
+            let b = indices[t * 3 + 1] as usize;
+            let c = indices[t * 3 + 2] as usize;
+            if(a < n and { b < n } and { c < n }) {
+                let fnrm = (verts[b].pos - verts[a].pos).cross(verts[c].pos - verts[a].pos);
+                acc[a] = acc[a] + fnrm;
+                acc[b] = acc[b] + fnrm;
+                acc[c] = acc[c] + fnrm;
+            };
+    };
+    for(0..n) { i => verts[i].normal = acc[i].normalize_or(Vec3::Y) };
+}
+
+fn parse_primitive(doc: &Gltf, p: &Json) -> Result<Primitive, String> {
+    let attrs = Json::get(p, "attributes") else {
+        @parse_primitive(Err(text("primitive without attributes")))
+    };
+    let pos_idx = jget_i64(attrs, "POSITION", -1);
+    if(pos_idx < 0) { return(Err(text("primitive without POSITION")), @parse_primitive) };
+    let positions = read_vec3s(doc, pos_idx as usize) else { e => @parse_primitive(Err(e)) };
+    let count = positions.len();
+    let mut verts: Vec<Vertex> = Vec::filled(count, Vertex::DEFAULT);
+    for(0..count) { i => verts[i].pos = positions[i] };
+    let nrm_idx = jget_i64(attrs, "NORMAL", -1);
+    if(nrm_idx >= 0) {
+        let normals = read_vec3s(doc, nrm_idx as usize) else { e => @parse_primitive(Err(e)) };
+        if(normals.len() != count) { return(Err(text("NORMAL count mismatch")), @parse_primitive) };
+        for(0..count) { i => verts[i].normal = normals[i] };
+    };
+    let uv_idx = jget_i64(attrs, "TEXCOORD_0", -1);
+    if(uv_idx >= 0) {
+        let (uv, nc) = read_accessor_f32(doc, uv_idx as usize) else {
+            e => @parse_primitive(Err(e))
+        };
+        if(nc != 2 or { uv.len() != count * 2 }) {
+            return(Err(text("TEXCOORD_0 must be VEC2 with one entry per vertex")), @parse_primitive)
+        };
+        for(0..count) { i => verts[i].uv = Vec2::new(uv[i * 2], uv[i * 2 + 1]) };
+    };
+    let j_idx = jget_i64(attrs, "JOINTS_0", -1);
+    let w_idx = jget_i64(attrs, "WEIGHTS_0", -1);
+    let skinned = j_idx >= 0 and { w_idx >= 0 };
+    if(skinned) {
+        let (js, jc) = read_accessor_u32(doc, j_idx as usize) else {
+            e => @parse_primitive(Err(e))
+        };
+        let (ws, wc) = read_accessor_f32(doc, w_idx as usize) else {
+            e => @parse_primitive(Err(e))
+        };
+        if(jc != 4 or { wc != 4 } or { js.len() != count * 4 } or { ws.len() != count * 4 }) {
+            return(Err(text("JOINTS_0/WEIGHTS_0 must be VEC4 per vertex")), @parse_primitive)
+        };
+        for(0..count) {
+            i =>
+                verts[i].joints = [
+                    js[i * 4] as u16,
+                    js[i * 4 + 1] as u16,
+                    js[i * 4 + 2] as u16,
+                    js[i * 4 + 3] as u16
+                ];
+                let w = Vec4::new(ws[i * 4], ws[i * 4 + 1], ws[i * 4 + 2], ws[i * 4 + 3]);
+                let sum = w.x + w.y + w.z + w.w;
+                verts[i].weights = if(sum > 0.000001f32) { w.scale(1.0f32 / sum) } else { Vec4::X };
+        };
+    };
+    let mode = mode_of(jget_i64(p, "mode", 4));
+    let ind_idx = jget_i64(p, "indices", -1);
+    let indices = if(ind_idx >= 0) {
+        let (ix, _) = read_accessor_u32(doc, ind_idx as usize) else {
+            e => @parse_primitive(Err(e))
+        };
+        for(0..ix.len()) {
+            i =>
+                if(ix[i] as usize >= count) {
+                    return(Err(text("vertex index out of range")), @parse_primitive)
+                };
+        };
+        ix
+    } else {
+        let mut seq: Vec<u32> = Vec::with_capacity(count);
+        for(0..count) { i => seq.push(i as u32) };
+        seq
+    };
+    if(nrm_idx < 0) {
+        match(mode) {
+            PrimitiveMode::Triangles => compute_smooth_normals(&mut verts, &indices),
+            _ => ()
+        }
+    };
+    let mut targets: Vec<MorphTarget> = Vec::new();
+    for(0..jarr_len(p, "targets")) {
+        t =>
+            let tj = jarr_at(p, "targets", t) else {
+                @parse_primitive(Err(text("bad morph target")))
+            };
+            let tp = jget_i64(tj, "POSITION", -1);
+            let tn = jget_i64(tj, "NORMAL", -1);
+            let dp = if(tp >= 0) {
+                read_vec3s(doc, tp as usize) else { e => @parse_primitive(Err(e)) }
+            } else {
+                Vec::filled(count, Vec3::ZERO)
+            };
+            let dn = if(tn >= 0) {
+                read_vec3s(doc, tn as usize) else { e => @parse_primitive(Err(e)) }
+            } else {
+                Vec::filled(count, Vec3::ZERO)
+            };
+            if(dp.len() != count or { dn.len() != count }) {
+                return(Err(text("morph target count mismatch")), @parse_primitive)
+            };
+            targets.push(MorphTarget { positions: dp, normals: dn });
+    };
+    Ok(Primitive {
+        vertices: verts,
+        indices: indices,
+        material: jget_i64(p, "material", -1),
+        mode: mode,
+        skinned: skinned,
+        targets: targets
+    })
+}
+
+fn parse_mesh(doc: &Gltf, m: &Json) -> Result<Mesh, String> {
+    let mut prims: Vec<Primitive> = Vec::new();
+    for(0..jarr_len(m, "primitives")) {
+        i =>
+            let pj = jarr_at(m, "primitives", i) else { @parse_mesh(Err(text("bad primitive"))) };
+            let prim = parse_primitive(doc, pj) else { e => @parse_mesh(Err(e)) };
+            prims.push(prim);
+    };
+    let mut weights: Vec<f32> = Vec::new();
+    for(0..jarr_len(m, "weights")) {
+        i => if(jarr_at(m, "weights", i)) { w => weights.push(json_f32(w, 0.0f32)) };
+    };
+    let mut names: Vec<String> = Vec::new();
+    if(Json::get(m, "extras")) {
+        ex => for(0..jarr_len(ex, "targetNames")) {
+            i => if(jarr_at(ex, "targetNames", i)) {
+                s => names.push(String::from(Json::as_str(s) else { "" }))
+            };
+        }
+    };
+    Ok(Mesh { name: jget_str(m, "name"), primitives: prims, weights: weights, target_names: names })
+}
+
+fn parse_skin(doc: &Gltf, s: &Json) -> Result<Skin, String> {
+    let mut joints: Vec<usize> = Vec::new();
+    for(0..jarr_len(s, "joints")) {
+        i => if(jarr_at(s, "joints", i)) {
+            j =>
+                let ji = json_i64(j, -1);
+                if(ji < 0 or { ji as usize >= doc.nodes.len() }) {
+                    return(Err(text("skin joint out of range")), @parse_skin)
+                };
+                joints.push(ji as usize)
+        };
+    };
+    let ibm_idx = jget_i64(s, "inverseBindMatrices", -1);
+    let mut ibms: Vec<Mat4> = Vec::new();
+    if(ibm_idx >= 0) {
+        let (f, nc) = read_accessor_f32(doc, ibm_idx as usize) else { e => @parse_skin(Err(e)) };
+        if(nc != 16 or { f.len() / 16 < joints.len() }) {
+            return(Err(text("inverseBindMatrices must be MAT4 per joint")), @parse_skin)
+        };
+        for(0..joints.len()) { i => ibms.push(mat4_from_floats(&f, i * 16)) };
+    } else { for(0..joints.len()) { _ => ibms.push(Mat4::IDENTITY) } };
+    Ok(Skin {
+        name: jget_str(s, "name"),
+        joints: joints,
+        inverse_bind_matrices: ibms,
+        skeleton: jget_i64(s, "skeleton", -1)
+    })
+}
+
+fn bytes_of_view(doc: &Gltf, view: usize) -> Result<Vec<u8>, String> {
+    let (bi, start, _) = view_span(
+        doc,
+        view,
+        0,
+        1,
+        if(view < doc.views.len()) { doc.views[view].length } else { 0 }
+    )
+    else { e => @bytes_of_view(Err(e)) };
+    let len = doc.views[view].length;
+    let src = &doc.buffers[bi];
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    for(0..len) { i => out.push(src[start + i]) };
+    Ok(out)
+}
+
+fn parse_image(doc: &Gltf, im: &Json, idx: usize) -> Result<Image, String> {
+    let bytes = if(jhas(im, "bufferView")) {
+        bytes_of_view(doc, jget_i64(im, "bufferView", 0) as usize) else {
+            e => @parse_image(Err(e))
+        }
+    } else if(jhas(im, "uri")) {
+        decode_data_uri(jget_str(im, "uri").as_str()) else { e => @parse_image(Err(e)) }
+    } else { return(Err(text("image without bufferView or uri")), @parse_image) };
+    let img = decode_image(&bytes) else {
+        e => @parse_image(Err(text("image ") + idx.to_string().as_str() + ": " + e.as_str()))
+    };
+    Ok(Image { name: jget_str(im, "name"), mime_type: jget_str(im, "mimeType"), image: img })
+}
+
+// Parse a GLB (binary glTF 2.0) container.
+pub fn parse_glb(data: &Vec<u8>) -> Result<Gltf, String> {
+    if(data.len() < 20) { return(Err(text("GLB: file too short")), @parse_glb) };
+    if(rd_u32_le(data, 0) != GLB_MAGIC) {
+        return(Err(text("GLB: bad magic (expected 'glTF')")), @parse_glb)
+    };
+    if(rd_u32_le(data, 4) != 2u32) {
+        return(Err(text("GLB: unsupported container version")), @parse_glb)
+    };
+    let total = rd_u32_le(data, 8) as usize;
+    if(total > data.len() or { total < 20 }) {
+        return(Err(text("GLB: bad total length")), @parse_glb)
+    };
+    let mut off = 12usize;
+    let mut json_bytes: Vec<u8> = Vec::new();
+    let mut have_json = false;
+    let mut bin: Vec<u8> = Vec::new();
+    let mut have_bin = false;
+    while({ off + 8 <= total }) {
+        let clen = rd_u32_le(data, off) as usize;
+        let ctype = rd_u32_le(data, off + 4);
+        let start = off + 8;
+        if(start + clen > total) {
+            return(Err(text("GLB: chunk exceeds file length")), @parse_glb)
+        };
+        if(ctype == GLB_CHUNK_JSON and { not(have_json) }) {
+            for(0..clen) { i => json_bytes.push(data[start + i]) };
+            have_json = true
+        } else if(ctype == GLB_CHUNK_BIN and { not(have_bin) }) {
+            bin = Vec::with_capacity(clen);
+            for(0..clen) { i => bin.push(data[start + i]) };
+            have_bin = true
+        } else { () };
+        off = start + ((clen + 3) / 4) * 4
+    };
+    if(not(have_json)) { return(Err(text("GLB: missing JSON chunk")), @parse_glb) };
+    let json_text = String::from_utf8(json_bytes) else {
+        _ => @parse_glb(Err(text("GLB: JSON is not UTF-8")))
+    };
+    parse_gltf(json_text.as_str(), bin)
+}
+
+// Parse glTF JSON text with an optional GLB-embedded binary buffer.
+pub fn parse_gltf(json_text: &str, bin: Vec<u8>) -> Result<Gltf, String> {
+    let json = Json::parse(json_text) else {
+        e =>
+            @parse_gltf(Err(text("glTF JSON error at byte ") + e.at.to_string().as_str() + ": "
+                + e.what))
+    };
+    match(Json::get(&json, "asset")) {
+        Some(a) => if(not(jget_str(a, "version").as_str().starts_with("2"))) {
+            return(Err(text("unsupported glTF asset version")), @parse_gltf)
+        },
+        None => return(Err(text("glTF without asset")), @parse_gltf)
+    };
+    let mut doc = Gltf {
+        json: json,
+        buffers: Vec::new(),
+        views: Vec::new(),
+        nodes: Vec::new(),
+        meshes: Vec::new(),
+        materials: Vec::new(),
+        textures: Vec::new(),
+        images: Vec::new(),
+        skins: Vec::new(),
+        scene_roots: Vec::new()
+    };
+    let nbuf = jarr_len(&doc.json, "buffers");
+    let first_is_bin = match(jarr_at(&doc.json, "buffers", 0)) {
+        Some(b0) => not(jhas(b0, "uri")),
+        None => false
+    };
+    if(first_is_bin) {
+        let b0len = match(jarr_at(&doc.json, "buffers", 0)) {
+            Some(b0) => jget_i64(b0, "byteLength", 0) as usize,
+            None => 0
+        };
+        if(bin.len() < b0len) {
+            return(
+                Err(text("buffer 0 has no uri and the GLB BIN chunk is missing or short")),
+                @parse_gltf
+            )
+        };
+        doc.buffers.push(bin);
+    };
+    for(0..nbuf) {
+        i => if(i > 0 or { not(first_is_bin) }) {
+            let bj = jarr_at(&doc.json, "buffers", i) else { @parse_gltf(Err(text("bad buffer"))) };
+            let blen = jget_i64(bj, "byteLength", 0) as usize;
+            if(not(jhas(bj, "uri"))) { return(Err(text("buffer without uri")), @parse_gltf) };
+            let data = decode_data_uri(jget_str(bj, "uri").as_str()) else {
+                e => @parse_gltf(Err(e))
+            };
+            if(data.len() < blen) {
+                return(Err(text("buffer shorter than byteLength")), @parse_gltf)
+            };
+            doc.buffers.push(data);
+        };
+    };
+    for(0..jarr_len(&doc.json, "bufferViews")) {
+        i =>
+            let v = jarr_at(&doc.json, "bufferViews", i) else {
+                @parse_gltf(Err(text("bad bufferView")))
+            };
+            let bv = BufferView {
+                buffer: jget_i64(v, "buffer", 0) as usize,
+                offset: jget_i64(v, "byteOffset", 0) as usize,
+                length: jget_i64(v, "byteLength", 0) as usize,
+                stride: jget_i64(v, "byteStride", 0) as usize
+            };
+            if(bv.buffer >= doc.buffers.len()
+                or { bv.offset + bv.length > doc.buffers[bv.buffer].len() }) {
+                return(Err(text("bufferView out of buffer range")), @parse_gltf)
+            };
+            doc.views.push(bv);
+    };
+    // Nodes + parent links.
+    let nn = jarr_len(&doc.json, "nodes");
+    for(0..nn) {
+        i =>
+            let nj = jarr_at(&doc.json, "nodes", i) else { @parse_gltf(Err(text("bad node"))) };
+            let node = parse_node(nj);
+            doc.nodes.push(node);
+    };
+    for(0..nn) {
+        i =>
+            for(0..doc.nodes[i].children.len()) {
+                k =>
+                    let c = doc.nodes[i].children[k];
+                    if(c >= nn or { c == i }) {
+                        return(Err(text("node child out of range")), @parse_gltf)
+                    };
+                    if(doc.nodes[c].parent >= 0) {
+                        return(Err(text("node has more than one parent")), @parse_gltf)
+                    };
+                    doc.nodes[c].parent = i as i64;
+            };
+    };
+    // Scene roots (default scene, else all parentless nodes).
+    let scene_idx = jget_i64(&doc.json, "scene", 0) as usize;
+    let mut roots: Vec<usize> = Vec::new();
+    match(jarr_at(&doc.json, "scenes", scene_idx)) {
+        Some(sc) => for(0..jarr_len(sc, "nodes")) {
+            i => if(jarr_at(sc, "nodes", i)) { r => roots.push(json_i64(r, 0) as usize) };
+        },
+        None => for(0..nn) { i => if(doc.nodes[i].parent < 0) { roots.push(i) }; }
+    };
+    doc.scene_roots = roots;
+    for(0..jarr_len(&doc.json, "materials")) {
+        i =>
+            let mj = jarr_at(&doc.json, "materials", i) else {
+                @parse_gltf(Err(text("bad material")))
+            };
+            let mat = parse_material(mj);
+            doc.materials.push(mat);
+    };
+    for(0..jarr_len(&doc.json, "textures")) {
+        i =>
+            let tj = jarr_at(&doc.json, "textures", i) else {
+                @parse_gltf(Err(text("bad texture")))
+            };
+            let tex = Texture {
+                source: jget_i64(tj, "source", -1),
+                sampler: jget_i64(tj, "sampler", -1)
+            };
+            doc.textures.push(tex);
+    };
+    let mut images: Vec<Image> = Vec::new();
+    for(0..jarr_len(&doc.json, "images")) {
+        i =>
+            let ij = jarr_at(&doc.json, "images", i) else { @parse_gltf(Err(text("bad image"))) };
+            let img = parse_image(&doc, ij, i) else { e => @parse_gltf(Err(e)) };
+            images.push(img);
+    };
+    doc.images = images;
+    let mut meshes: Vec<Mesh> = Vec::new();
+    for(0..jarr_len(&doc.json, "meshes")) {
+        i =>
+            let mj = jarr_at(&doc.json, "meshes", i) else { @parse_gltf(Err(text("bad mesh"))) };
+            let mesh = parse_mesh(&doc, mj) else { e => @parse_gltf(Err(e)) };
+            meshes.push(mesh);
+    };
+    doc.meshes = meshes;
+    let mut skins: Vec<Skin> = Vec::new();
+    for(0..jarr_len(&doc.json, "skins")) {
+        i =>
+            let sj = jarr_at(&doc.json, "skins", i) else { @parse_gltf(Err(text("bad skin"))) };
+            let skin = parse_skin(&doc, sj) else { e => @parse_gltf(Err(e)) };
+            skins.push(skin);
+    };
+    doc.skins = skins;
+    for(0..nn) {
+        i =>
+            let nd = &doc.nodes[i];
+            if(nd.mesh >= doc.meshes.len() as i64 or { nd.skin >= doc.skins.len() as i64 }) {
+                return(Err(text("node mesh/skin index out of range")), @parse_gltf)
+            };
+    };
+    Ok(doc)
+}
+
+// =========================================================================
+// Scene evaluation
+// =========================================================================
+
+impl Gltf {
+    pub fn node_count(self: &Self) -> usize { self.nodes.len() }
+
+    pub fn find_node(self: &Self, name: &str) -> Option<usize> {
+        for(0..self.nodes.len()) {
+            i => if(self.nodes[i].name.as_str() == name) { return(Some(i), @find_node) };
+        };
+        None
+    }
+
+    // The rest-pose local transforms of every node.
+    pub fn rest_locals(self: &Self) -> Vec<Transform> {
+        let mut out: Vec<Transform> = Vec::with_capacity(self.nodes.len());
+        for(0..self.nodes.len()) { i => out.push(self.nodes[i].local) };
+        out
+    }
+
+    pub fn parents(self: &Self) -> Vec<i64> {
+        let mut out: Vec<i64> = Vec::with_capacity(self.nodes.len());
+        for(0..self.nodes.len()) { i => out.push(self.nodes[i].parent) };
+        out
+    }
+
+    // Decoded RGBA texture referenced by a texture index.
+    pub fn texture_image(self: &Self, texture: i64) -> Option<&RgbaImage> {
+        if(texture < 0 or { texture as usize >= self.textures.len() }) {
+            return(None, @texture_image)
+        };
+        let src = self.textures[texture as usize].source;
+        if(src < 0 or { src as usize >= self.images.len() }) { None } else {
+            Some(&self.images[src as usize].image)
+        }
+    }
+}
+
+// Parents-before-children traversal order of a node forest given parent links.
+pub fn hierarchy_order(parents: &Vec<i64>) -> Vec<usize> {
+    let n = parents.len();
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut placed: Vec<Bool> = Vec::filled(n, false);
+    let mut progress = true;
+    while({ order.len() < n and { progress } }) {
+        progress = false;
+        for(0..n) {
+            i => if(not(placed[i])) {
+                let p = parents[i];
+                if(p < 0 or { p as usize >= n } or { placed[p as usize] }) {
+                    placed[i] = true;
+                    order.push(i);
+                    progress = true
+                };
+            };
+        };
+    };
+    order
+}
+
+// World matrices of every node from local TRS transforms and parent links.
+pub fn compute_world_transforms(parents: &Vec<i64>, locals: &Vec<Transform>) -> Vec<Mat4> {
+    let n = locals.len();
+    let mut world: Vec<Mat4> = Vec::filled(n, Mat4::IDENTITY);
+    let order = hierarchy_order(parents);
+    for(0..order.len()) {
+        k =>
+            let i = order[k];
+            let p = parents[i];
+            let lm = locals[i].to_mat4();
+            world[i] = if(p >= 0 and { (p as usize) < n }) { world[p as usize] * lm } else { lm };
+    };
+    world
+}
+
+// World TRS transforms (uniform-scale hierarchies) used by SpringBones & IK.
+pub fn compute_world_trs(parents: &Vec<i64>, locals: &Vec<Transform>) -> Vec<Transform> {
+    let n = locals.len();
+    let mut world: Vec<Transform> = Vec::filled(n, Transform::IDENTITY);
+    let order = hierarchy_order(parents);
+    for(0..order.len()) {
+        k =>
+            let i = order[k];
+            let p = parents[i];
+            world[i] = if(p >= 0 and { (p as usize) < n }) { world[p as usize] * locals[i] }
+            else { locals[i] };
+    };
+    world
+}
+
+// Joint matrices `world(joint) * inverseBind(joint)` for skin `skin` (model space).
+pub fn compute_skin_matrices(skin: &Skin, world: &Vec<Mat4>) -> Vec<Mat4> {
+    let mut out: Vec<Mat4> = Vec::with_capacity(skin.joints.len());
+    for(0..skin.joints.len()) {
+        i =>
+            let j = skin.joints[i];
+            let wm = if(j < world.len()) { world[j] } else { Mat4::IDENTITY };
+            out.push(wm * skin.inverse_bind_matrices[i]);
+    };
+    out
+}
+
+// Linear-blend skin one vertex: returns `(position, normal)`.
+pub fn skin_vertex(v: Vertex, joint_mats: &Vec<Mat4>) -> (Vec3, Vec3) {
+    let ws = [v.weights.x, v.weights.y, v.weights.z, v.weights.w];
+    let mut p = Vec3::ZERO;
+    let mut nrm = Vec3::ZERO;
+    let mut total = 0.0f32;
+    for(0..4) {
+        k =>
+            let w = ws[k];
+            let j = v.joints[k] as usize;
+            if(w > 0.0f32 and { j < joint_mats.len() }) {
+                let m = joint_mats[j];
+                p = p + m.transform_point(v.pos).scale(w);
+                nrm = nrm + m.transform_dir(v.normal).scale(w);
+                total = total + w
+            };
+    };
+    if(total <= 0.0f32) { (v.pos, v.normal) } else {
+        (p.scale(1.0f32 / total), nrm.normalize_or(v.normal))
+    }
+}
+
+// Morphed positions of a primitive for the given morph weights.
+pub fn morph_positions(prim: &Primitive, weights: &Vec<f32>) -> Vec<Vec3> {
+    let n = prim.vertices.len();
+    let mut out: Vec<Vec3> = Vec::with_capacity(n);
+    for(0..n) { i => out.push(prim.vertices[i].pos) };
+    for(0..prim.targets.len()) {
+        t =>
+            let w = if(t < weights.len()) { weights[t] } else { 0.0f32 };
+            if(w != 0.0f32) {
+                for(0..n) { i => out[i] = out[i] + prim.targets[t].positions[i].scale(w) };
+            };
+    };
+    out
+}
+
+// True when the upper-left 3x3 of `m` is orthonormal (a pure rotation, no scale/shear).
+pub fn is_orthonormal_3x3(m: Mat4, eps: f32) -> Bool {
+    let a = m.c0.xyz();
+    let b = m.c1.xyz();
+    let c = m.c2.xyz();
+    let ok_len = max_f(
+        max_f(abs_f(a.length() - 1.0f32), abs_f(b.length() - 1.0f32)),
+        abs_f(c.length() - 1.0f32)
+    ) < eps;
+    let ok_dot = abs_f(a.dot(b)) < eps and { abs_f(b.dot(c)) < eps } and { abs_f(a.dot(c)) < eps };
+    ok_len and { ok_dot } and { a.cross(b).dot(c) > 0.0f32 }
+}
+
+fn abs_f(x: f32) -> f32 { if(x < 0.0f32) { 0.0f32 - x } else { x } }

@@ -1,0 +1,743 @@
+// VRM SpringBones (VRM 0.x `secondaryAnimation` & VRM 1.0 `VRMC_springBone`) Verlet solver
+// with sphere / capsule collider repulsion, plus procedural humanoid locomotion: gait
+// cycle, analytic 2-bone leg IK, arm swing, spine lean, head + eye look-at, jumping, and
+// automatic blinking, producing a normalized `VrmPose` for any VRM.
+
+use std::vec::{Vec};
+use std::json::{Json};
+use covey_math::{Vec3, Quat, Transform, clamp_f32, lerp_f32, smoothstep, sin, cos, sqrt_f32,
+    to_radians, PI, TAU};
+use super::gltf::{compute_world_trs, jget_f32, jget_i64, jget_str, jget_vec3, jarr_len, jarr_at,
+    jhas, json_i64, json_xyz};
+use super::vrm::{VrmModel, HumanoidBone, HumanoidRig, VrmPose, ExpressionPreset, yaw_pitch_of,
+    HUMANOID_BONE_COUNT};
+
+fn text(s: &str) -> String { String::from(s) }
+
+// =========================================================================
+// SpringBone data
+// =========================================================================
+
+// Sphere (`capsule == false`) or capsule collider attached to `node`, offsets in node space.
+pub struct SpringCollider {
+    pub node: usize,
+    pub capsule: Bool,
+    pub offset: Vec3,
+    pub end: Vec3,
+    pub radius: f32
+}
+impl Use<[0, *]> for SpringCollider {}
+
+pub struct ColliderGroup { pub name: String, pub colliders: Vec<usize> }
+
+// One simulated joint: the bone from `node` towards its tail (`tail_node`, or a virtual
+// 7cm tail for VRM 0.x leaf bones when `tail_node == -1`).
+pub struct SpringJoint {
+    pub node: usize,
+    pub tail_node: i64,
+    pub stiffness: f32,
+    pub gravity_power: f32,
+    pub gravity_dir: Vec3,
+    pub drag: f32,
+    pub hit_radius: f32,
+    pub initial_local_rot: Quat,
+    pub bone_axis: Vec3,
+    pub tail_local: Vec3,
+    pub length: f32,
+    pub current_tail: Vec3,
+    pub prev_tail: Vec3
+}
+impl Use<[0, *]> for SpringJoint {}
+
+pub struct SpringChain {
+    pub name: String,
+    pub joints: Vec<usize>,
+    pub collider_groups: Vec<usize>,
+    pub center: i64
+}
+
+pub struct SpringBoneSystem {
+    pub joints: Vec<SpringJoint>,
+    pub chains: Vec<SpringChain>,
+    pub colliders: Vec<SpringCollider>,
+    pub groups: Vec<ColliderGroup>,
+    pub initialized: Bool
+}
+
+fn new_joint(
+    node: usize,
+    tail_node: i64,
+    stiffness: f32,
+    gravity_power: f32,
+    gravity_dir: Vec3,
+    drag: f32,
+    hit_radius: f32
+) -> SpringJoint {
+    SpringJoint {
+        node: node,
+        tail_node: tail_node,
+        stiffness: stiffness,
+        gravity_power: gravity_power,
+        gravity_dir: gravity_dir.normalize_or(Vec3::DOWN),
+        drag: clamp_f32(drag, 0.0f32, 1.0f32),
+        hit_radius: hit_radius,
+        initial_local_rot: Quat::IDENTITY,
+        bone_axis: Vec3::Y,
+        tail_local: Vec3::Y,
+        length: 0.0f32,
+        current_tail: Vec3::ZERO,
+        prev_tail: Vec3::ZERO
+    }
+}
+
+fn index_list(obj: &Json, key: &str) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for(0..jarr_len(obj, key)) {
+        i => if(jarr_at(obj, key, i)) {
+            v =>
+                let x = json_i64(v, -1);
+                if(x >= 0) { out.push(x as usize) };
+        };
+    };
+    out
+}
+
+// Closest point to `p` on segment `[a, b]`.
+pub fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ab = b - a;
+    let lsq = ab.length_sq();
+    if(lsq < 0.0000001f32) { a } else {
+        a + ab.scale(clamp_f32((p - a).dot(ab) / lsq, 0.0f32, 1.0f32))
+    }
+}
+
+impl SpringBoneSystem {
+    pub fn empty() -> SpringBoneSystem {
+        SpringBoneSystem {
+            joints: Vec::new(),
+            chains: Vec::new(),
+            colliders: Vec::new(),
+            groups: Vec::new(),
+            initialized: false
+        }
+    }
+
+    // Parse VRM 1.0 `VRMC_springBone` or VRM 0.x `VRM.secondaryAnimation`.
+    pub fn from_model(model: &VrmModel) -> Result<SpringBoneSystem, String> {
+        let ext = Json::get(&model.gltf.json, "extensions") else {
+            @from_model(Ok(SpringBoneSystem::empty()))
+        };
+        let nn = model.gltf.nodes.len();
+        let mut sys = SpringBoneSystem::empty();
+        if(jhas(ext, "VRMC_springBone")) {
+            let sb = Json::get(ext, "VRMC_springBone") else { @from_model(Ok(sys)) };
+            for(0..jarr_len(sb, "colliders")) {
+                i => if(jarr_at(sb, "colliders", i)) {
+                    cj =>
+                        let node = jget_i64(cj, "node", -1);
+                        if(node < 0 or { node as usize >= nn }) {
+                            return(Err(text("spring collider node out of range")), @from_model)
+                        };
+                        let shape = Json::get(cj, "shape") else {
+                            @from_model(Err(text("collider without shape")))
+                        };
+                        let col = match(Json::get(shape, "capsule")) {
+                            Some(c) => SpringCollider {
+                                node: node as usize,
+                                capsule: true,
+                                offset: jget_vec3(c, "offset", Vec3::ZERO),
+                                end: jget_vec3(c, "tail", Vec3::ZERO),
+                                radius: jget_f32(c, "radius", 0.0f32)
+                            },
+                            None => match(Json::get(shape, "sphere")) {
+                                Some(s) =>
+                                    let off = jget_vec3(s, "offset", Vec3::ZERO);
+                                    SpringCollider {
+                                        node: node as usize,
+                                        capsule: false,
+                                        offset: off,
+                                        end: off,
+                                        radius: jget_f32(s, "radius", 0.0f32)
+                                    },
+                                None =>
+                                    return(
+                                        Err(text("collider shape must be sphere or capsule")),
+                                        @from_model
+                                    )
+                            }
+                        };
+                        sys.colliders.push(col)
+                };
+            };
+            for(0..jarr_len(sb, "colliderGroups")) {
+                i => if(jarr_at(sb, "colliderGroups", i)) {
+                    gj =>
+                        let cols = index_list(gj, "colliders");
+                        for(0..cols.len()) {
+                            k => if(cols[k] >= sys.colliders.len()) {
+                                return(
+                                    Err(text("collider group references a missing collider")),
+                                    @from_model
+                                )
+                            };
+                        };
+                        sys.groups.push(ColliderGroup {
+                            name: jget_str(gj, "name"),
+                            colliders: cols
+                        })
+                };
+            };
+            for(0..jarr_len(sb, "springs")) {
+                s => if(jarr_at(sb, "springs", s)) {
+                    spj =>
+                        let nj = jarr_len(spj, "joints");
+                        let mut ids: Vec<usize> = Vec::new();
+                        for(0..nj) {
+                            k => if(k + 1 < nj) {
+                                let jj = jarr_at(spj, "joints", k) else {
+                                    @from_model(Err(text("bad joint")))
+                                };
+                                let next = jarr_at(spj, "joints", k + 1) else {
+                                    @from_model(Err(text("bad joint")))
+                                };
+                                let node = jget_i64(jj, "node", -1);
+                                let tail_n = jget_i64(next, "node", -1);
+                                if(node < 0 or { node as usize >= nn } or { tail_n < 0 }
+                                    or { tail_n as usize >= nn }) {
+                                    return(Err(text("spring joint node out of range")), @from_model)
+                                };
+                                ids.push(sys.joints.len());
+                                sys.joints.push(new_joint(
+                                    node as usize,
+                                    tail_n,
+                                    jget_f32(jj, "stiffness", 1.0f32),
+                                    jget_f32(jj, "gravityPower", 0.0f32),
+                                    jget_vec3(jj, "gravityDir", Vec3::DOWN),
+                                    jget_f32(jj, "dragForce", 0.5f32),
+                                    jget_f32(jj, "hitRadius", 0.0f32)
+                                ));
+                            };
+                        };
+                        let groups = index_list(spj, "colliderGroups");
+                        for(0..groups.len()) {
+                            k => if(groups[k] >= sys.groups.len()) {
+                                return(
+                                    Err(text("spring references a missing collider group")),
+                                    @from_model
+                                )
+                            };
+                        };
+                        sys.chains.push(SpringChain {
+                            name: jget_str(spj, "name"),
+                            joints: ids,
+                            collider_groups: groups,
+                            center: jget_i64(spj, "center", -1)
+                        })
+                };
+            };
+        } else if(jhas(ext, "VRM")) {
+            let v = Json::get(ext, "VRM") else { @from_model(Ok(sys)) };
+            let sa = Json::get(v, "secondaryAnimation") else { @from_model(Ok(sys)) };
+            // VRM 0.x stores Unity-handed vectors: negate Z like three-vrm / UniVRM do.
+            for(0..jarr_len(sa, "colliderGroups")) {
+                g => if(jarr_at(sa, "colliderGroups", g)) {
+                    gj =>
+                        let node = jget_i64(gj, "node", -1);
+                        if(node < 0 or { node as usize >= nn }) {
+                            return(Err(text("collider group node out of range")), @from_model)
+                        };
+                        let mut cols: Vec<usize> = Vec::new();
+                        for(0..jarr_len(gj, "colliders")) {
+                            k => if(jarr_at(gj, "colliders", k)) {
+                                cj =>
+                                    let o = match(Json::get(cj, "offset")) {
+                                        Some(oj) => json_xyz(oj, Vec3::ZERO),
+                                        None => Vec3::ZERO
+                                    };
+                                    let off = Vec3::new(o.x, o.y, 0.0f32 - o.z);
+                                    cols.push(sys.colliders.len());
+                                    sys.colliders.push(SpringCollider {
+                                        node: node as usize,
+                                        capsule: false,
+                                        offset: off,
+                                        end: off,
+                                        radius: jget_f32(cj, "radius", 0.0f32)
+                                    })
+                            };
+                        };
+                        sys.groups.push(ColliderGroup { name: String::new(), colliders: cols })
+                };
+            };
+            for(0..jarr_len(sa, "boneGroups")) {
+                g => if(jarr_at(sa, "boneGroups", g)) {
+                    bg =>
+                        let stiffness = jget_f32(
+                            bg,
+                            "stiffiness",
+                            jget_f32(bg, "stiffness", 1.0f32)
+                        );
+                        let gpow = jget_f32(bg, "gravityPower", 0.0f32);
+                        let graw = match(Json::get(bg, "gravityDir")) {
+                            Some(gd) => json_xyz(gd, Vec3::DOWN),
+                            None => Vec3::DOWN
+                        };
+                        let gdir = Vec3::new(graw.x, graw.y, 0.0f32 - graw.z);
+                        let drag = jget_f32(bg, "dragForce", 0.4f32);
+                        let hit = jget_f32(bg, "hitRadius", 0.02f32);
+                        let groups = index_list(bg, "colliderGroups");
+                        for(0..groups.len()) {
+                            k => if(groups[k] >= sys.groups.len()) {
+                                return(
+                                    Err(text("bone group references a missing collider group")),
+                                    @from_model
+                                )
+                            };
+                        };
+                        let roots = index_list(bg, "bones");
+                        for(0..roots.len()) {
+                            r =>
+                                if(roots[r] >= nn) {
+                                    return(Err(text("spring bone root out of range")), @from_model)
+                                };
+                                let mut ids: Vec<usize> = Vec::new();
+                                // Depth-first (parents before children) over the root's subtree.
+                                let mut stack: Vec<usize> = Vec::new();
+                                stack.push(roots[r]);
+                                while({ stack.len() > 0 }) {
+                                    let node = stack.pop() else { 0usize };
+                                    let kids = &model.gltf.nodes[node].children;
+                                    let tail_n = if(kids.len() > 0) { kids[0] as i64 } else { -1 };
+                                    ids.push(sys.joints.len());
+                                    sys.joints.push(new_joint(
+                                        node,
+                                        tail_n,
+                                        stiffness,
+                                        gpow,
+                                        gdir,
+                                        drag,
+                                        hit
+                                    ));
+                                    let mut k = kids.len();
+                                    while({ k > 0 }) {
+                                        k = k - 1;
+                                        stack.push(kids[k])
+                                    };
+                                };
+                                sys.chains.push(SpringChain {
+                                    name: jget_str(bg, "comment"),
+                                    joints: ids,
+                                    collider_groups: copy_usizes(&groups),
+                                    center: jget_i64(bg, "center", -1)
+                                });
+                        }
+                };
+            };
+        } else { () };
+        Ok(sys)
+    }
+
+    // Capture rest directions / lengths / tails from the current pose.
+    pub fn reset(self: &mut Self, parents: &Vec<i64>, locals: &Vec<Transform>) {
+        let world = compute_world_trs(parents, locals);
+        for(0..self.joints.len()) {
+            j =>
+                let mut jt = self.joints[j];
+                let node = jt.node;
+                let head = world[node].translation;
+                let tail_local = if(jt.tail_node >= 0) { locals[jt.tail_node as usize].translation }
+                else {
+                    let p = parents[node];
+                    let delta = if(p >= 0) { head - world[p as usize].translation }
+                    else { Vec3::Y };
+                    let child_world = head + delta.normalize_or(Vec3::Y).scale(0.07f32);
+                    world[node].inverse().transform_point(child_world)
+                };
+                jt.tail_local = tail_local;
+                jt.bone_axis = tail_local.normalize_or(Vec3::Y);
+                jt.initial_local_rot = locals[node].rotation;
+                let tail_world = world[node].transform_point(tail_local);
+                jt.length = (tail_world - head).length();
+                jt.current_tail = tail_world;
+                jt.prev_tail = tail_world;
+                self.joints[j] = jt;
+        };
+        self.initialized = true;
+    }
+
+    // World-space tail positions (for debugging / tests).
+    pub fn tails(self: &Self) -> Vec<Vec3> {
+        let mut out: Vec<Vec3> = Vec::with_capacity(self.joints.len());
+        for(0..self.joints.len()) { j => out.push(self.joints[j].current_tail) };
+        out
+    }
+
+    // Push `p` out of every collider of `chain` (sphere or capsule), radius `hit` added.
+    fn collide(self: &Self, chain: usize, world: &Vec<Transform>, p: Vec3, hit: f32) -> Vec3 {
+        let mut q = p;
+        let groups = &self.chains[chain].collider_groups;
+        for(0..groups.len()) {
+            g =>
+                let cols = &self.groups[groups[g]].colliders;
+                for(0..cols.len()) {
+                    c =>
+                        let col = self.colliders[cols[c]];
+                        let w = world[col.node];
+                        let a = w.transform_point(col.offset);
+                        let center = if(col.capsule) {
+                            closest_point_on_segment(q, a, w.transform_point(col.end))
+                        } else { a };
+                        let r = col.radius * w.scale.x + hit;
+                        let d = q - center;
+                        let dist = d.length();
+                        if(dist < r) {
+                            q = center + d.normalize_or(Vec3::Y).scale(r)
+                        };
+                };
+        };
+        q
+    }
+
+    // Advance the simulation by `dt` seconds, writing joint rotations into `locals`.
+    pub fn step(self: &mut Self, parents: &Vec<i64>, locals: &mut Vec<Transform>, dt: f32) {
+        if(not(self.initialized)) { self.reset(parents, locals) };
+        let mut world = compute_world_trs(parents, locals);
+        for(0..self.chains.len()) {
+            ch =>
+                for(0..self.chains[ch].joints.len()) {
+                    k =>
+                        let ji = self.chains[ch].joints[k];
+                        let mut jt = self.joints[ji];
+                        let node = jt.node;
+                        let p = parents[node];
+                        let parent_world = if(p >= 0) { world[p as usize] } else {
+                            Transform::IDENTITY
+                        };
+                        let mut local = locals[node];
+                        local.rotation = jt.initial_local_rot;
+                        let head = (parent_world * local).translation;
+                        let rest_rot = (parent_world.rotation * jt.initial_local_rot).normalize();
+                        let rest_dir = rest_rot.mul_vec3(jt.bone_axis);
+                        let inertia = (jt.current_tail - jt.prev_tail).scale(1.0f32 - jt.drag);
+                        let mut next = jt.current_tail + inertia + rest_dir.scale(jt.stiffness * dt)
+                            + jt.gravity_dir.scale(jt.gravity_power * dt);
+                        next = head + (next - head).normalize_or(rest_dir).scale(jt.length);
+                        for(0..4) {
+                            _ =>
+                                next = self.collide(ch, &world, next, jt.hit_radius);
+                                next = head + (next - head).normalize_or(rest_dir).scale(jt.length);
+                        };
+                        jt.prev_tail = jt.current_tail;
+                        jt.current_tail = next;
+                        let world_rot = (Quat::from_rotation_arc(rest_dir, next - head)
+                            * rest_rot).normalize();
+                        local.rotation = (parent_world.rotation.inverse() * world_rot).normalize();
+                        locals[node] = local;
+                        world[node] = parent_world * local;
+                        self.joints[ji] = jt;
+                };
+        };
+    }
+}
+
+fn copy_usizes(v: &Vec<usize>) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::with_capacity(v.len());
+    for(0..v.len()) { i => out.push(v[i]) };
+    out
+}
+
+// =========================================================================
+// Analytic 2-bone IK
+// =========================================================================
+
+// Result of a 2-bone solve: world-space delta rotations for the upper & lower bones
+// plus the solved joint (knee/elbow) and end-effector positions.
+pub struct TwoBoneIk {
+    pub upper: Quat,
+    pub lower: Quat,
+    pub joint: Vec3,
+    pub end: Vec3,
+    pub reached: Bool
+}
+impl Use<[0, *]> for TwoBoneIk {}
+
+// Solve chain `a -> b -> c` so `c` reaches `target`, bending towards `pole` (a direction).
+pub fn solve_two_bone_ik(a: Vec3, b: Vec3, c: Vec3, target: Vec3, pole: Vec3) -> TwoBoneIk {
+    let l1 = (b - a).length();
+    let l2 = (c - b).length();
+    let to_t = target - a;
+    let dist = to_t.length();
+    let dir = to_t.normalize_or((c - a).normalize_or(Vec3::DOWN));
+    let max_reach = l1 + l2 - 0.00001f32;
+    let min_reach = (l1 - l2).abs() + 0.00001f32;
+    let d = clamp_f32(dist, min_reach, max_reach);
+    let along = (l1 * l1 - l2 * l2 + d * d) / (2.0f32 * d);
+    let h = sqrt_f32(if(l1 * l1 - along * along > 0.0f32) { l1 * l1 - along * along }
+    else { 0.0f32 });
+    let pp = pole - dir.scale(pole.dot(dir));
+    let cur = (b - a) - dir.scale((b - a).dot(dir));
+    let bend = if(pp.length() > 0.0001f32) { pp.normalize() } else { cur.normalize_or(Vec3::Z) };
+    let joint = a + dir.scale(along) + bend.scale(h);
+    let end = a + dir.scale(d);
+    let r1 = Quat::from_rotation_arc(b - a, joint - a);
+    let c_rot = r1.mul_vec3(c - b);
+    let r2 = Quat::from_rotation_arc(c_rot, end - joint);
+    TwoBoneIk { upper: r1, lower: r2, joint: joint, end: end, reached: dist <= l1 + l2 + 0.0001f32 }
+}
+
+trait AbsF { fn abs(Self) -> Self; }
+impl AbsF for f32 { fn abs(x: f32) -> f32 { if(x < 0.0f32) { 0.0f32 - x } else { x } } }
+
+// =========================================================================
+// Procedural locomotion
+// =========================================================================
+
+pub struct Locomotion {
+    pub phase: f32,
+    pub speed: f32,
+    pub air: f32,
+    pub last_time: f32,
+    pub started: Bool,
+    pub blink_start: f32,
+    pub next_blink: f32,
+    pub rng: u32,
+    pub look_yaw: f32,
+    pub look_pitch: f32,
+    pub walk_speed: f32,
+    pub run_speed: f32
+}
+
+fn bone_at(i: usize) -> HumanoidBone { HumanoidBone::from_index(i) else { HumanoidBone::Hips } }
+
+fn approach(cur: f32, target: f32, rate: f32) -> f32 {
+    cur + (target - cur) * clamp_f32(rate, 0.0f32, 1.0f32)
+}
+
+impl Locomotion {
+    pub fn new() -> Locomotion {
+        Locomotion {
+            phase: 0.0f32,
+            speed: 0.0f32,
+            air: 0.0f32,
+            last_time: 0.0f32,
+            started: false,
+            blink_start: -10.0f32,
+            next_blink: 1.5f32,
+            rng: 2463534242u32,
+            look_yaw: 0.0f32,
+            look_pitch: 0.0f32,
+            walk_speed: 1.4f32,
+            run_speed: 4.0f32
+        }
+    }
+
+    fn rand01(self: &mut Self) -> f32 {
+        let x = ((self.rng as u64) * 1664525u64 + 1013904223u64) & 4294967295u64;
+        self.rng = x as u32;
+        ((x >> 8u64) as f32) / 16777216.0f32
+    }
+
+    // Leg length (upper + lower) of the rig's left leg.
+    pub fn leg_length(rig: &HumanoidRig) -> f32 {
+        (rig.rest_position(HumanoidBone::LeftLowerLeg)
+            - rig.rest_position(HumanoidBone::LeftUpperLeg)).length()
+            + (rig.rest_position(HumanoidBone::LeftFoot)
+                - rig.rest_position(HumanoidBone::LeftLowerLeg)).length()
+    }
+
+    // Drive a normalized pose from avatar-space `velocity` (m/s), `grounded`, a look
+    // direction, and absolute `time` (s): walk/run gait with leg IK, arm swing, lean,
+    // jump tuck, head + eye look-at, and blinking.
+    pub fn update(
+        self: &mut Self,
+        rig: &HumanoidRig,
+        velocity: Vec3,
+        grounded: Bool,
+        look_dir: Vec3,
+        time: f32
+    ) -> VrmPose {
+        let dt = if(self.started) { clamp_f32(time - self.last_time, 0.0f32, 0.1f32) }
+        else { 1.0f32 / 60.0f32 };
+        self.started = true;
+        self.last_time = time;
+        let planar = Vec3::new(velocity.x, 0.0f32, velocity.z);
+        let s = planar.length();
+        self.speed = approach(self.speed, s, dt * 8.0f32);
+        self.air = approach(self.air, if(grounded) { 0.0f32 } else { 1.0f32 }, dt * 10.0f32);
+        let fwd = rig.forward();
+        let right = rig.right();
+        let dir = planar.normalize_or(fwd);
+        let leg = Locomotion::leg_length(rig);
+        let run = smoothstep(self.walk_speed, self.run_speed, self.speed);
+        let amp = smoothstep(0.02f32, 0.35f32, self.speed) * (1.0f32 - self.air);
+        let cycle = leg * lerp_f32(1.6f32, 2.6f32, run);
+        if(grounded) {
+            self.phase = self.phase + dt * self.speed / cycle;
+            self.phase = self.phase - (self.phase as i64) as f32;
+        };
+        let mut deltas: Vec<Quat> = Vec::filled(HUMANOID_BONE_COUNT, Quat::IDENTITY);
+        let mut set: Vec<Bool> = Vec::filled(HUMANOID_BONE_COUNT, false);
+        // --- torso: hips twist + bob, spine lean, chest counter-twist.
+        let twist = to_radians(6.0f32) * amp * sin(TAU * self.phase);
+        let q_hips = Quat::from_axis_angle(Vec3::UP, twist);
+        deltas[HumanoidBone::Hips.index()] = q_hips;
+        set[HumanoidBone::Hips.index()] = true;
+        let lean_axis = Vec3::UP.cross(dir).normalize_or(right);
+        let lean = to_radians(lerp_f32(4.0f32, 14.0f32, run)) * amp;
+        let q_spine = Quat::from_axis_angle(lean_axis, lean) * q_hips;
+        deltas[HumanoidBone::Spine.index()] = q_spine;
+        set[HumanoidBone::Spine.index()] = true;
+        let q_chest = Quat::from_axis_angle(Vec3::UP, 0.0f32 - twist * 1.6f32) * q_spine;
+        deltas[HumanoidBone::Chest.index()] = q_chest;
+        set[HumanoidBone::Chest.index()] = true;
+        let bob = leg
+            * (0.035f32 * amp * (0.5f32 - 0.5f32 * cos(2.0f32 * TAU * self.phase))
+                + 0.06f32 * run * amp);
+        let hips_offset = Vec3::new(0.0f32, 0.0f32 - bob + self.air * 0.04f32 * leg, 0.0f32);
+        // --- head & eyes look-at.
+        let (yaw, pitch) = yaw_pitch_of(look_dir.normalize_or(fwd), rig.facing);
+        self.look_yaw = approach(
+            self.look_yaw,
+            clamp_f32(yaw, -60.0f32, 60.0f32) * 0.7f32,
+            dt * 12.0f32
+        );
+        self.look_pitch = approach(
+            self.look_pitch,
+            clamp_f32(pitch, -40.0f32, 40.0f32) * 0.7f32,
+            dt * 12.0f32
+        );
+        let q_head = (Quat::from_axis_angle(Vec3::UP, to_radians(self.look_yaw))
+            * Quat::from_axis_angle(right, to_radians(self.look_pitch))).normalize();
+        let q_neck = Quat::IDENTITY.slerp(q_head, 0.4f32);
+        deltas[HumanoidBone::Neck.index()] = q_neck;
+        set[HumanoidBone::Neck.index()] = true;
+        deltas[HumanoidBone::Head.index()] = q_head;
+        set[HumanoidBone::Head.index()] = true;
+        let eyes = rig.look_at.evaluate(yaw - self.look_yaw, pitch - self.look_pitch, rig.facing);
+        deltas[HumanoidBone::LeftEye.index()] = q_head * eyes.left_eye;
+        set[HumanoidBone::LeftEye.index()] = true;
+        deltas[HumanoidBone::RightEye.index()] = q_head * eyes.right_eye;
+        set[HumanoidBone::RightEye.index()] = true;
+        // --- arms: lower from T-pose, swing opposite to legs, bend elbows.
+        let swing_amp = to_radians(lerp_f32(16.0f32, 40.0f32, run)) * amp;
+        let down = to_radians(lerp_f32(72.0f32, 25.0f32, self.air));
+        let elbow = to_radians(lerp_f32(12.0f32, 70.0f32, run) * (1.0f32 - self.air)
+            + 35.0f32 * self.air);
+        for(0..2) {
+            side =>
+                let (ub, lb) = if(side == 0) {
+                    (HumanoidBone::LeftUpperArm, HumanoidBone::LeftLowerArm)
+                } else {
+                    (HumanoidBone::RightUpperArm, HumanoidBone::RightLowerArm)
+                };
+                if(rig.has(ub) and { rig.has(lb) }) {
+                    let d = (rig.rest_position(lb) - rig.rest_position(ub)).normalize_or(
+                        Vec3::DOWN
+                    );
+                    let target = (d.scale(cos(down)) + Vec3::DOWN.scale(sin(down))).normalize_or(
+                        Vec3::DOWN
+                    );
+                    let r_down = Quat::from_rotation_arc(d, target);
+                    let leg_phase = if(side == 0) { self.phase } else { self.phase + 0.5f32 };
+                    let swing = 0.0f32 - swing_amp * cos(TAU * leg_phase);
+                    let q_upper = (Quat::from_axis_angle(right, swing) * r_down).normalize();
+                    deltas[ub.index()] = q_upper;
+                    set[ub.index()] = true;
+                    deltas[lb.index()] = (Quat::from_axis_angle(right, elbow)
+                        * q_upper).normalize();
+                    set[lb.index()] = true;
+                };
+        };
+        // --- inherit deltas for unset bones, then evaluate torso to find hip joints.
+        for(0..HUMANOID_BONE_COUNT) {
+            b => if(not(set[b])) {
+                let pb = rig.parent_bone[b];
+                deltas[b] = if(pb >= 0) { deltas[pb as usize] } else { Quat::IDENTITY };
+            };
+        };
+        let mut pose = VrmPose::rest();
+        pose.hips_offset = hips_offset;
+        rig.deltas_to_pose(&deltas, &mut pose);
+        let world = compute_world_trs(&rig.parents, &rig.apply_pose(&pose));
+        // --- legs: gait foot targets + 2-bone IK.
+        let step_h = leg * lerp_f32(0.10f32, 0.18f32, run);
+        let stride = cycle * 0.25f32 * amp;
+        for(0..2) {
+            side =>
+                let (ub, lb, fb, tb) = if(side == 0) {
+                    (
+                        HumanoidBone::LeftUpperLeg,
+                        HumanoidBone::LeftLowerLeg,
+                        HumanoidBone::LeftFoot,
+                        HumanoidBone::LeftToes
+                    )
+                } else {
+                    (
+                        HumanoidBone::RightUpperLeg,
+                        HumanoidBone::RightLowerLeg,
+                        HumanoidBone::RightFoot,
+                        HumanoidBone::RightToes
+                    )
+                };
+                let ph = if(side == 0) { self.phase } else {
+                    let sub = if(self.phase >= 0.5f32) { 1.0f32 } else { 0.0f32 };
+                    self.phase + 0.5f32 - sub
+                };
+                let (along, lift) = if(ph < 0.5f32) { (stride * (1.0f32 - 4.0f32 * ph), 0.0f32) }
+                else {
+                    let t = (ph - 0.5f32) * 2.0f32;
+                    (
+                        stride * (-1.0f32 + 2.0f32 * smoothstep(0.0f32, 1.0f32, t)),
+                        step_h * amp * sin(PI * t)
+                    )
+                };
+                let foot_rest = rig.rest_position(fb);
+                let tuck = Vec3::UP.scale(self.air * 0.35f32 * leg)
+                    + fwd.scale(self.air * 0.12f32 * leg);
+                let target = foot_rest + dir.scale(along) + Vec3::UP.scale(lift) + tuck;
+                let a_rest = rig.rest_position(ub);
+                let b_rest = rig.rest_position(lb);
+                let a_now = world[rig.node(ub) as usize].translation;
+                let b0 = a_now + q_hips.mul_vec3(b_rest - a_rest);
+                let c0 = b0 + q_hips.mul_vec3(foot_rest - b_rest);
+                let ik = solve_two_bone_ik(a_now, b0, c0, target, fwd);
+                let q_upper = (ik.upper * q_hips).normalize();
+                let q_lower = (ik.lower * q_upper).normalize();
+                deltas[ub.index()] = q_upper;
+                deltas[lb.index()] = q_lower;
+                deltas[fb.index()] = q_hips;
+                deltas[tb.index()] = q_hips;
+                if(side == 0) { pose.left_foot_target = target } else {
+                    pose.right_foot_target = target
+                };
+        };
+        rig.deltas_to_pose(&deltas, &mut pose);
+        // --- expressions: blink, look weights, surprise while airborne.
+        if(time >= self.next_blink) {
+            self.blink_start = time;
+            self.next_blink = time + 2.0f32 + self.rand01() * 4.0f32;
+        };
+        let bt = (time - self.blink_start) / 0.16f32;
+        let blink = if(bt >= 0.0f32 and { bt < 1.0f32 }) { sin(PI * bt) } else { 0.0f32 };
+        pose.expressions[ExpressionPreset::Blink.index()] = blink;
+        pose.expressions[ExpressionPreset::LookUp.index()] = eyes.look_up;
+        pose.expressions[ExpressionPreset::LookDown.index()] = eyes.look_down;
+        pose.expressions[ExpressionPreset::LookLeft.index()] = eyes.look_left;
+        pose.expressions[ExpressionPreset::LookRight.index()] = eyes.look_right;
+        pose.expressions[ExpressionPreset::Surprised.index()] = 0.5f32 * self.air;
+        pose
+    }
+}
+
+// Per-expression weights for `model.expressions` from a pose's preset weights.
+pub fn pose_expression_weights(model: &VrmModel, pose: &VrmPose) -> Vec<f32> {
+    let mut w: Vec<f32> = Vec::filled(model.expressions.len(), 0.0f32);
+    for(0..model.expressions.len()) {
+        i =>
+            let p = model.expressions[i].preset.index();
+            if(p < pose.expressions.len() and { p < 18 }) { w[i] = pose.expressions[p] };
+    };
+    w
+}
+
+// Unused-bone helper kept public for callers iterating bones by index.
+pub fn humanoid_bone(i: usize) -> HumanoidBone { bone_at(i) }
