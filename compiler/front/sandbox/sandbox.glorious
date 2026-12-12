@@ -1,0 +1,482 @@
+// Static sandbox enforcement (`--sandbox` mode) for Glorious front-end sources.
+//
+// Statically rejects memory-unsafe constructs, FFI, raw pointers, host OS/GPU
+// modules, and ambient host I/O effects in user source files while allowing pure
+// Glorious code and sandbox-safe effects (`Alloc`, `ScriptHost`, `WorldApi`,
+// `Log`, `Time`, `Rand`, `Clock`, `Entropy`, etc.).
+
+use std::vec::{Vec};
+use crate::front::lex::{Kind as TokenKind};
+use crate::front::syntax::{Kind, Tree, TREE_NONE, each_child, each_own_tok, own_has_text};
+use crate::front::names::{Program, K_EFFECT, W_DECL};
+use crate::front::render::{Severity, RichDiag, rich_diag, add_label, add_help,
+    render_front_ariadne};
+
+const SANDBOX_EFFECT_HELP: &'static str = "sandboxed code may use pure code or sandbox-safe effects (Alloc, ScriptHost, WorldApi, Log, Time, Rand)";
+
+fn is_disallowed_std_submod(sub: &str) -> Bool {
+    sub == "process" or { sub == "fs" } or { sub == "net" } or { sub == "env" } or { sub == "c" }
+        or { sub == "vulkan" } or { sub == "cuda" } or { sub == "ptr" } or { sub == "host" }
+        or { sub == "io" } or { sub == "thread" }
+}
+
+fn is_disallowed_ptr_intrinsic(name: &str) -> Bool {
+    name.starts_with("ptr_") or { name == "transmute" } or { name == "addr_of" }
+}
+
+fn is_disallowed_effect_name(name: &str) -> Bool {
+    name == "IO" or { name == "Io" } or { name == "Fs" } or { name == "FS" } or { name == "Net" }
+        or { name == "Proc" } or { name == "Process" } or { name == "Env" }
+        or { name == "FileRead" } or { name == "FileWrite" } or { name == "FileList" }
+        or { name == "FileChange" } or { name == "FileMetadata" } or { name == "FileAppend" }
+        or { name == "FileRename" } or { name == "FileHandle" } or { name == "ChildProcess" }
+        or { name == "ProcessEnvironment" } or { name == "ProcessEnvironmentList" }
+        or { name == "ProcessEnvironmentChange" } or { name == "ProcessArgs" }
+        or { name == "Diagnostic" } or { name == "Console" }
+}
+
+struct SeenKey {
+    file: usize,
+    start: usize,
+    end: usize,
+    code: &'static str
+}
+
+impl Use<[0, *]> for SeenKey {}
+
+fn already_seen(seen: &Vec<SeenKey>, file: usize, start: usize, end: usize, code: &str) -> Bool {
+    for(0..seen.len()) {
+        i =>
+            let s = &seen[i];
+            if(s.file == file and { s.start == start } and { s.end == end }
+                and { s.code == code }) {
+                return(true, @already_seen)
+            };
+    };
+    false
+}
+
+fn push_diag(
+    out: &mut Vec<RichDiag>,
+    seen: &mut Vec<SeenKey>,
+    file: usize,
+    start: usize,
+    end: usize,
+    code: &'static str,
+    msg: String,
+    label: String,
+    help: &str
+) {
+    if(already_seen(seen, file, start, end, code)) { return((), @push_diag) };
+    Vec::push(seen, SeenKey { file: file, start: start, end: end, code: code });
+    let mut rd = rich_diag(Severity::Error, code, msg);
+    add_label(&mut rd, file, start, end, label, true);
+    if(help.len() > 0) { add_help(&mut rd, String::from(help)) };
+    Vec::push(out, rd)
+}
+
+fn collect_ident_segs(t: &Tree, n: usize) -> Vec<(String, usize, usize)> {
+    let mut segs: Vec<(String, usize, usize)> = Vec::new();
+    each_own_tok(t, n) {
+        i =>
+            if(t.tokens[i].kind == TokenKind::Ident) {
+                Vec::push(
+                    &mut segs,
+                    (String::from(Tree::token_text(t, i)), t.tokens[i].start, t.tokens[i].end)
+                )
+            };
+    };
+    segs
+}
+
+fn check_path_segs(
+    file: usize,
+    segs: &Vec<(String, usize, usize)>,
+    out: &mut Vec<RichDiag>,
+    seen: &mut Vec<SeenKey>
+) {
+    if(segs.len() == 0) { return((), @check_path_segs) };
+    let first = segs[0].0.as_str();
+    let span_start = segs[0].1;
+    let span_end = segs[segs.len() - 1].2;
+    if(first == "ptr" and { segs.len() >= 2 }) {
+        push_diag(
+            out,
+            seen,
+            file,
+            span_start,
+            span_end,
+            "E0703",
+            String::from("raw pointer operation `ptr::*` is forbidden in `--sandbox` mode"),
+            String::from("raw pointer operation disallowed in sandbox"),
+            "use safe references or value types instead of `ptr::*`"
+        );
+        return((), @check_path_segs)
+    };
+    if(first == "std" and { segs.len() >= 2 }) {
+        let sub = segs[1].0.as_str();
+        if(sub == "ptr") {
+            push_diag(
+                out,
+                seen,
+                file,
+                span_start,
+                span_end,
+                "E0703",
+                String::from("raw pointer module `std::ptr` is forbidden in `--sandbox` mode"),
+                String::from("`std::ptr` is disallowed in sandbox"),
+                "remove raw pointer usage for sandboxed compilation"
+            )
+        } else if(is_disallowed_std_submod(sub)) {
+            let mod_name = "std::" + sub;
+            push_diag(
+                out,
+                seen,
+                file,
+                span_start,
+                span_end,
+                "E0704",
+                "host/FFI module `" + mod_name.as_str() + "` is forbidden in `--sandbox` mode",
+                "`" + mod_name.as_str() + "` is disallowed in sandbox",
+                "sandboxed code may only use pure std modules and capability effects"
+            )
+        } else if(sub == "intrinsics" and { segs.len() >= 3 }
+            and { is_disallowed_ptr_intrinsic(segs[2].0.as_str()) }) {
+            push_diag(
+                out,
+                seen,
+                file,
+                span_start,
+                span_end,
+                "E0703",
+                "raw pointer intrinsic `std::intrinsics::" + segs[2].0.as_str()
+                    + "` is forbidden in `--sandbox` mode",
+                String::from("raw pointer intrinsic disallowed in sandbox"),
+                "remove low-level pointer intrinsics for sandboxed compilation"
+            )
+        } else { () };
+    };
+}
+
+fn copy_seg_list(v: &Vec<(String, usize, usize)>) -> Vec<(String, usize, usize)> {
+    let mut out: Vec<(String, usize, usize)> = Vec::new();
+    for(0..v.len()) {
+        i =>
+            let item = &v[i];
+            Vec::push(&mut out, (clone(&item.0), item.1, item.2))
+    };
+    out
+}
+
+fn walk_use_tree(
+    file: usize,
+    t: &Tree,
+    u: usize,
+    prefix: Vec<(String, usize, usize)>,
+    out: &mut Vec<RichDiag>,
+    seen: &mut Vec<SeenKey>
+) {
+    let mut tok0 = TREE_NONE;
+    each_own_tok(t, u) { i => if(tok0 == TREE_NONE) { tok0 = i }; };
+    if(tok0 == TREE_NONE) { return((), @walk_use_tree) };
+    let first = Tree::token_text(t, tok0);
+    if(first == "{") {
+        each_child(t, u) {
+            c =>
+                if(t.nodes[c].kind == Kind::UseTree) {
+                    walk_use_tree(file, t, c, copy_seg_list(&prefix), out, seen)
+                };
+        }
+    } else if(first == "*") {
+        check_path_segs(file, &prefix, out, seen)
+    } else {
+        let mut next = prefix;
+        if(first != "self") {
+            Vec::push(&mut next, (String::from(first), t.tokens[tok0].start, t.tokens[tok0].end))
+        };
+        match(Tree::child(t, u, Kind::UseTree)) {
+            Some(rest) => walk_use_tree(file, t, rest, next, out, seen),
+            None => check_path_segs(file, &next, out, seen)
+        }
+    }
+}
+
+fn check_effect_row(
+    file: usize,
+    t: &Tree,
+    n: usize,
+    out: &mut Vec<RichDiag>,
+    seen: &mut Vec<SeenKey>
+) {
+    let mut checked_path = false;
+    each_child(t, n) {
+        c =>
+            if(t.nodes[c].kind == Kind::PathType) {
+                checked_path = true;
+                let segs = collect_ident_segs(t, c);
+                check_path_segs(file, &segs, out, seen);
+                if(segs.len() > 0) {
+                    let last = &segs[segs.len() - 1];
+                    if(is_disallowed_effect_name(last.0.as_str())) {
+                        let (s, e) = Tree::span(t, c);
+                        push_diag(
+                            out,
+                            seen,
+                            file,
+                            s,
+                            e,
+                            "E0705",
+                            "ambient host I/O effect `" + last.0.as_str()
+                                + "` is forbidden in `--sandbox` mode",
+                            "disallowed ambient effect `" + last.0.as_str() + "`",
+                            SANDBOX_EFFECT_HELP
+                        )
+                    };
+                };
+            };
+    };
+    if(not(checked_path)) {
+        each_own_tok(t, n) {
+            i =>
+                if(t.tokens[i].kind == TokenKind::Ident) {
+                    let name = Tree::token_text(t, i);
+                    if(is_disallowed_effect_name(name)) {
+                        push_diag(
+                            out,
+                            seen,
+                            file,
+                            t.tokens[i].start,
+                            t.tokens[i].end,
+                            "E0705",
+                            "ambient host I/O effect `" + name
+                                + "` is forbidden in `--sandbox` mode",
+                            "disallowed ambient effect `" + name + "`",
+                            SANDBOX_EFFECT_HELP
+                        )
+                    };
+                };
+        }
+    };
+}
+
+fn check_file_syntax(file: usize, t: &Tree, out: &mut Vec<RichDiag>, seen: &mut Vec<SeenKey>) {
+    for(0..t.nodes.len()) {
+        n =>
+            let k = t.nodes[n].kind;
+            if(k == Kind::UnsafeBlock) {
+                let (s, e) = Tree::span(t, n);
+                push_diag(
+                    out,
+                    seen,
+                    file,
+                    s,
+                    e,
+                    "E0701",
+                    String::from("`unsafe` block is forbidden in `--sandbox` mode"),
+                    String::from("`unsafe` block disallowed in sandbox"),
+                    "remove the `unsafe` block; sandboxed code must be memory-safe"
+                )
+            } else if(k == Kind::Fn or { k == Kind::TraitFn } or { k == Kind::Trait }
+                or { k == Kind::Impl }) {
+                if(own_has_text(t, n, "unsafe")) {
+                    let (s, e) = Tree::span(t, n);
+                    push_diag(
+                        out,
+                        seen,
+                        file,
+                        s,
+                        e,
+                        "E0701",
+                        String::from("`unsafe` declaration is forbidden in `--sandbox` mode"),
+                        String::from("`unsafe` declaration disallowed in sandbox"),
+                        "remove `unsafe` from this declaration for sandboxed compilation"
+                    )
+                };
+            } else if(k == Kind::Extern) {
+                let (s, e) = Tree::span(t, n);
+                push_diag(
+                    out,
+                    seen,
+                    file,
+                    s,
+                    e,
+                    "E0702",
+                    String::from("`extern` FFI declaration is forbidden in `--sandbox` mode"),
+                    String::from("`extern` FFI disallowed in sandbox"),
+                    "remove `extern` FFI blocks; use safe host capability effects instead"
+                )
+            } else if(k == Kind::ExternFn) {
+                let in_extern = match(Tree::parent(t, n)) {
+                    Some(par) => t.nodes[par].kind == Kind::Extern,
+                    None => false
+                };
+                if(not(in_extern)) {
+                    let (s, e) = Tree::span(t, n);
+                    push_diag(
+                        out,
+                        seen,
+                        file,
+                        s,
+                        e,
+                        "E0702",
+                        String::from("`extern fn` declaration is forbidden in `--sandbox` mode"),
+                        String::from("`extern fn` disallowed in sandbox"),
+                        "remove `extern fn`; use safe host capability effects instead"
+                    )
+                };
+            } else if(k == Kind::PtrType) {
+                let (s, e) = Tree::span(t, n);
+                push_diag(
+                    out,
+                    seen,
+                    file,
+                    s,
+                    e,
+                    "E0703",
+                    String::from("raw pointer type is forbidden in `--sandbox` mode"),
+                    String::from("raw pointer type (`*const`/`*mut`) disallowed in sandbox"),
+                    "use safe references (`&T`, `&mut T`) or value types instead of raw pointers"
+                )
+            } else if(k == Kind::Use) {
+                if(Tree::child(t, n, Kind::UseTree)) {
+                    u => walk_use_tree(file, t, u, Vec::new(), out, seen)
+                };
+            } else if(k == Kind::EffectRow) {
+                check_effect_row(file, t, n, out, seen)
+            } else if(k == Kind::NameExpr or { k == Kind::TypePathExpr }
+                or { k == Kind::PathType }) {
+                let segs = collect_ident_segs(t, n);
+                check_path_segs(file, &segs, out, seen)
+            } else { () };
+    }
+}
+
+fn check_resolved_refs(p: &Program, out: &mut Vec<RichDiag>, seen: &mut Vec<SeenKey>) {
+    for(0..p.refs.len()) {
+        i =>
+            let r = p.refs[i];
+            if(r.what == W_DECL and { r.file < p.files.len() } and { not(p.files[r.file].library) }
+                and { r.index < p.decls.len() }) {
+                let d = &p.decls[r.index];
+                if(d.home < p.modules.len()) {
+                    let mp = &p.modules[d.home].path;
+                    if(mp.len() >= 2 and { mp[0].as_str() == "std" }) {
+                        let sub = mp[1].as_str();
+                        if(sub == "ptr") {
+                            push_diag(
+                                out,
+                                seen,
+                                r.file,
+                                r.start,
+                                r.end,
+                                "E0703",
+                                "raw pointer item `std::ptr::" + d.name.as_str()
+                                    + "` is forbidden in `--sandbox` mode",
+                                String::from("raw pointer operation disallowed in sandbox"),
+                                "remove raw pointer usage for sandboxed compilation"
+                            )
+                        } else if(is_disallowed_std_submod(sub)) {
+                            push_diag(
+                                out,
+                                seen,
+                                r.file,
+                                r.start,
+                                r.end,
+                                "E0704",
+                                "host/FFI item `std::" + sub + "::" + d.name.as_str()
+                                    + "` is forbidden in `--sandbox` mode",
+                                "reference to disallowed module `std::" + sub + "`",
+                                "sandboxed code may only use pure std modules and capability effects"
+                            )
+                        } else if(sub == "intrinsics"
+                            and { is_disallowed_ptr_intrinsic(d.name.as_str()) }) {
+                            push_diag(
+                                out,
+                                seen,
+                                r.file,
+                                r.start,
+                                r.end,
+                                "E0703",
+                                "raw pointer intrinsic `std::intrinsics::" + d.name.as_str()
+                                    + "` is forbidden in `--sandbox` mode",
+                                String::from("raw pointer intrinsic disallowed in sandbox"),
+                                "remove low-level pointer intrinsics for sandboxed compilation"
+                            )
+                        } else { () };
+                    };
+                };
+                if(d.kind == K_EFFECT and { is_disallowed_effect_name(d.name.as_str()) }) {
+                    push_diag(
+                        out,
+                        seen,
+                        r.file,
+                        r.start,
+                        r.end,
+                        "E0705",
+                        "ambient host I/O effect `" + d.name.as_str()
+                            + "` is forbidden in `--sandbox` mode",
+                        "disallowed ambient effect `" + d.name.as_str() + "`",
+                        SANDBOX_EFFECT_HELP
+                    )
+                };
+            };
+    }
+}
+
+pub fn sandbox_rich_diags(p: &Program) -> Vec<RichDiag> {
+    let mut out: Vec<RichDiag> = Vec::new();
+    let mut seen: Vec<SeenKey> = Vec::new();
+    for(0..p.files.len()) {
+        f =>
+            let src = &p.files[f];
+            if(not(src.library)) { check_file_syntax(f, &src.tree, &mut out, &mut seen) };
+    };
+    check_resolved_refs(p, &mut out, &mut seen);
+    out
+}
+
+pub fn render_front_sandbox(path: &str, p: &Program, plain: Bool) -> String {
+    let ds = sandbox_rich_diags(p);
+    if(ds.len() == 0) { return(String::new(), @render_front_sandbox) };
+    if(plain) {
+        let mut out = String::new();
+        for(0..ds.len()) {
+            i =>
+                if(i > 0) { out.push('\n') };
+                let d = &ds[i];
+                let (mut l, mut c) = (1usize, 1usize);
+                if(d.labels.len() > 0 and { d.labels[0].file < p.files.len() }) {
+                    let (ll, cc) = Tree::line_col_at(
+                        &p.files[d.labels[0].file].tree,
+                        d.labels[0].start
+                    );
+                    l = ll;
+                    c = cc
+                };
+                out.push_str(path);
+                out.push_str(": ");
+                out.push_str((l as i64).to_string().as_str());
+                out.push(':');
+                out.push_str((c as i64).to_string().as_str());
+                out.push_str(": Error[");
+                out.push_str(d.code.as_str());
+                out.push_str("]: ");
+                out.push_str(d.message.as_str())
+        };
+        out
+    } else {
+        let rendered = render_front_ariadne(p, &ds, false);
+        if(rendered.len() > 0) { rendered } else {
+            let mut out = String::new();
+            for(0..ds.len()) {
+                i =>
+                    if(i > 0) { out.push('\n') };
+                    out.push_str("Error[");
+                    out.push_str(ds[i].code.as_str());
+                    out.push_str("]: ");
+                    out.push_str(ds[i].message.as_str())
+            };
+            out
+        }
+    }
+}

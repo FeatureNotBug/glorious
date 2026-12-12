@@ -1,0 +1,338 @@
+// End-to-end test suite for `nexus_script`:
+// - All 5 built-in Resonite/Neos-style example scripts (Spinner, HoverBob,
+//   InteractiveLamp, BouncePad, RainbowBeacon)
+// - Fuel exhaustion trap on infinite `while true {}` loops
+// - Call-depth & command-queue bounds
+// - Live hot-reload (`reload_script`) state preservation & compile-error safety
+// - Static sandbox rejection (`unsafe`, `extern`, `std::fs`, `ptr::*`)
+// - All 14 `ScriptCommand` variants, math/trig, helper recursion, string concat
+// - Deterministic execution across repeated runs
+// - Live `@gpu` uniform/shader-parameter snippet validator
+
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+use covey_math::{Vec3, abs_f32};
+use nexus_script::{DEFAULT_FUEL_LIMIT, ScriptVal, ScriptContext, ScriptCommand, ScriptStatus,
+    ScriptEngine, compile_script, builtin_examples, example_by_name, SCRIPT_SPINNER,
+    SCRIPT_HOVER_BOB, SCRIPT_INTERACTIVE_LAMP, SCRIPT_BOUNCE_PAD, SCRIPT_RAINBOW_BEACON,
+    validate_gpu_shader_snippet};
+
+fn check(cond: Bool, label: &str) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label);
+        exit(1i32)
+    };
+}
+
+fn check_near(got: f32, want: f32, eps: f32, label: &str) / Console + Process {
+    if(abs_f32(got - want) > eps) {
+        eprintln("FAIL: " + label);
+        exit(1i32)
+    };
+}
+
+fn test_builtin_examples() / Console + Process {
+    let all = builtin_examples();
+    check(all.len() == 5, "5 builtin examples");
+    check(example_by_name("Spinner").is_some(), "lookup Spinner");
+    check(example_by_name("HoverBob").is_some(), "lookup HoverBob");
+    check(example_by_name("InteractiveLamp").is_some(), "lookup InteractiveLamp");
+    check(example_by_name("BouncePad").is_some(), "lookup BouncePad");
+    check(example_by_name("RainbowBeacon").is_some(), "lookup RainbowBeacon");
+    check(example_by_name("Missing").is_none(), "lookup Missing is None");
+
+    // 1. Spinner
+    let mut eng = ScriptEngine::new();
+    check(eng.load_script(1u64, SCRIPT_SPINNER).is_ok(), "load Spinner");
+    let ctx = ScriptContext::new(
+        0.5f32, 0.016f32, Vec3::new(0.0f32, 1.0f32, 0.0f32), 5.0f32, false,
+        0u64
+    );
+    let t1 = eng.tick_slot(1u64, &ctx);
+    check(ScriptStatus::is_ok(&t1.status), "Spinner tick ok");
+    check(t1.commands.len() >= 4, "Spinner emits start + update commands");
+    let mut saw_rot = false;
+    let mut saw_ui = false;
+    for(0..t1.commands.len()) {
+        i =>
+            match(&t1.commands[i]) {
+                ScriptCommand::RotateBy(v) =>
+                    if(v.y > 0.0f32) { saw_rot = true };,
+                ScriptCommand::SetUiText(txt) =>
+                    if(txt.as_str() == "Spinner Active") { saw_ui = true };,
+                _ => ()
+            }
+    };
+    check(saw_rot, "Spinner emitted positive RotateBy");
+    check(saw_ui, "Spinner emitted SetUiText");
+
+    let ir = eng.trigger_interact(1u64, 42u64, &ctx);
+    check(ScriptStatus::is_ok(&ir.status), "Spinner interact ok");
+    let spd = eng.get_state_var(1u64, "speed") else { ScriptVal::Float(0.0f32) };
+    check(ScriptVal::as_f32(&spd) < 0.0f32, "Spinner reversed speed on interact");
+
+    // 2. HoverBob
+    check(eng.load_script(2u64, SCRIPT_HOVER_BOB).is_ok(), "load HoverBob");
+    let hctx = ScriptContext::new(
+        0.75f32, 0.016f32, Vec3::new(2.0f32, 3.0f32, -1.0f32), 4.0f32,
+        false, 0u64
+    );
+    let ht = eng.tick_slot(2u64, &hctx);
+    check(ScriptStatus::is_ok(&ht.status), "HoverBob tick ok");
+    let mut saw_pos = false;
+    for(0..ht.commands.len()) {
+        i =>
+            match(&ht.commands[i]) {
+                ScriptCommand::SetPosition(p) =>
+                    check_near(p.x, 2.0f32, 0.001f32, "HoverBob preserves x");
+                    check_near(p.z, -1.0f32, 0.001f32, "HoverBob preserves z");
+                    check(p.y > 3.0f32, "HoverBob bobs upward at t=0.75");
+                    saw_pos = true,
+                _ => ()
+            }
+    };
+    check(saw_pos, "HoverBob emitted SetPosition");
+
+    // 3. InteractiveLamp
+    check(eng.load_script(3u64, SCRIPT_INTERACTIVE_LAMP).is_ok(), "load InteractiveLamp");
+    let lt0 = eng.trigger_start(3u64, &ctx);
+    check(ScriptStatus::is_ok(&lt0.status), "Lamp start ok");
+    let lit0 = eng.get_state_var(3u64, "lit") else { ScriptVal::Bool(true) };
+    check(not(ScriptVal::as_bool(&lit0)), "Lamp starts off");
+
+    let li1 = eng.trigger_interact(3u64, 7u64, &ctx);
+    check(ScriptStatus::is_ok(&li1.status), "Lamp first interact ok");
+    let lit1 = eng.get_state_var(3u64, "lit") else { ScriptVal::Bool(false) };
+    check(ScriptVal::as_bool(&lit1), "Lamp turned on");
+    let mut saw_bright_light = false;
+    for(0..li1.commands.len()) {
+        i =>
+            match(&li1.commands[i]) {
+                ScriptCommand::SetLight(_, _, _, intensity, range) =>
+                    if(*intensity > 3.0f32 and { *range > 10.0f32 }) { saw_bright_light = true };,
+                _ => ()
+            }
+    };
+    check(saw_bright_light, "Lamp emits bright SetLight when ON");
+
+    let li2 = eng.trigger_interact(3u64, 7u64, &ctx);
+    check(ScriptStatus::is_ok(&li2.status), "Lamp second interact ok");
+    let lit2 = eng.get_state_var(3u64, "lit") else { ScriptVal::Bool(true) };
+    check(not(ScriptVal::as_bool(&lit2)), "Lamp turned off again");
+
+    // 4. BouncePad
+    check(eng.load_script(4u64, SCRIPT_BOUNCE_PAD).is_ok(), "load BouncePad");
+    let far_ctx = ScriptContext::new(0.0f32, 0.016f32, Vec3::ZERO, 5.0f32, false, 0u64);
+    let _ = eng.tick_slot(4u64, &far_ctx);
+    let l0 = eng.get_state_var(4u64, "launches") else { ScriptVal::Int(-1i64) };
+    check(ScriptVal::as_i64(&l0) == 0i64, "BouncePad idle when player far");
+
+    let near_ctx = ScriptContext::new(0.1f32, 0.016f32, Vec3::ZERO, 0.8f32, false, 0u64);
+    let bt = eng.tick_slot(4u64, &near_ctx);
+    check(ScriptStatus::is_ok(&bt.status), "BouncePad trigger ok");
+    let l1 = eng.get_state_var(4u64, "launches") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&l1) == 1i64, "BouncePad incremented launches");
+    let mut saw_imp = false;
+    let mut saw_part = false;
+    for(0..bt.commands.len()) {
+        i =>
+            match(&bt.commands[i]) {
+                ScriptCommand::ApplyImpulse(v) =>
+                    if(v.y > 9.0f32) { saw_imp = true };,
+                ScriptCommand::EmitParticles(cnt, _, _, _) =>
+                    if(*cnt == 24u32) { saw_part = true };,
+                _ => ()
+            }
+    };
+    check(saw_imp, "BouncePad emitted ApplyImpulse");
+    check(saw_part, "BouncePad emitted EmitParticles");
+
+    // Cooldown prevents double launch on immediate next tick
+    let bt2 = eng.tick_slot(4u64, &near_ctx);
+    check(ScriptStatus::is_ok(&bt2.status), "BouncePad cooldown tick ok");
+    let l2 = eng.get_state_var(4u64, "launches") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&l2) == 1i64, "BouncePad respects cooldown");
+
+    // 5. RainbowBeacon
+    check(eng.load_script(5u64, SCRIPT_RAINBOW_BEACON).is_ok(), "load RainbowBeacon");
+    let rt = eng.tick_slot(5u64, &ctx);
+    check(ScriptStatus::is_ok(&rt.status), "RainbowBeacon tick ok");
+    check(rt.commands.len() >= 4, "RainbowBeacon emits color/emissive/light/rotate");
+}
+
+fn test_fuel_and_bounds() / Console + Process {
+    let mut eng = ScriptEngine::new();
+    let ctx = ScriptContext::default_ctx();
+
+    // Infinite `while true {}` must immediately trap with FuelExhausted!
+    let inf_src = "let mut count: i64 = 0;\nfn on_update(dt: f32) {\n    while true {\n"
+        + "        count = count + 1;\n    }\n}\n";
+    check(eng.load_script(10u64, inf_src.as_str()).is_ok(), "compile infinite loop script");
+    let res = eng.tick_slot(10u64, &ctx);
+    check(ScriptStatus::is_fuel_exhausted(&res.status), "infinite loop traps with FuelExhausted");
+    check(res.fuel_used == DEFAULT_FUEL_LIMIT, "fuel_used equals DEFAULT_FUEL_LIMIT");
+
+    // Custom tight fuel cap
+    eng.set_fuel_limit(256u32);
+    let res2 = eng.tick_slot(10u64, &ctx);
+    check(ScriptStatus::is_fuel_exhausted(&res2.status), "tight fuel cap traps");
+    check(res2.fuel_used == 256u32, "fuel_used equals custom cap 256");
+
+    // Unbounded recursion traps with CallDepthExceeded
+    eng.set_fuel_limit(DEFAULT_FUEL_LIMIT);
+    let rec_src = "fn dive(n: i64) -> i64 {\n    return dive(n + 1);\n}\n"
+        + "fn on_update(dt: f32) {\n    let _ = dive(0);\n}\n";
+    check(eng.load_script(11u64, rec_src.as_str()).is_ok(), "compile unbounded recursion");
+    let rrec = eng.tick_slot(11u64, &ctx);
+    let is_depth = match(&rrec.status) { ScriptStatus::CallDepthExceeded => true, _ => false };
+    check(is_depth, "unbounded recursion traps with CallDepthExceeded");
+
+    // Command flood traps with CommandLimitExceeded
+    let flood_src = "fn on_update(dt: f32) {\n    let mut i: i64 = 0;\n"
+        + "    while (i < 200) {\n        log(\"spam\");\n        i += 1;\n    }\n}\n";
+    check(eng.load_script(12u64, flood_src.as_str()).is_ok(), "compile command flood");
+    let rflood = eng.tick_slot(12u64, &ctx);
+    let is_cmd_lim = match(&rflood.status) {
+        ScriptStatus::CommandLimitExceeded => true,
+        _ => false
+    };
+    check(is_cmd_lim, "command flood traps with CommandLimitExceeded");
+}
+
+fn test_live_hot_reload() / Console + Process {
+    let mut eng = ScriptEngine::new();
+    let ctx = ScriptContext::default_ctx();
+
+    let v1 = "let mut score: i64 = 0;\nlet mut label: String = \"v1\";\n"
+        + "fn on_update(dt: f32) {\n    score += 10;\n    set_ui_text(label + \": \" + score);\n}\n";
+    check(eng.load_script(20u64, v1.as_str()).is_ok(), "load v1");
+    let _ = eng.tick_slot(20u64, &ctx);
+    let _ = eng.tick_slot(20u64, &ctx);
+    let s1 = eng.get_state_var(20u64, "score") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&s1) == 20i64, "score is 20 after 2 ticks");
+
+    // Hot-reload v2: preserves `score` and `label`, adds `bonus`, changes increment to +100
+    let v2 = "let mut score: i64 = 0;\nlet mut label: String = \"default\";\n"
+        + "let mut bonus: i64 = 5;\nfn on_update(dt: f32) {\n    score += 100 + bonus;\n"
+        + "    set_ui_text(\"v2: \" + score);\n}\n";
+    match(eng.reload_script(20u64, v2.as_str())) {
+        Ok(preserved) => check(preserved == 2, "hot-reload preserved 2 state vars"),
+        Err(_) => check(false, "hot-reload v2 should succeed")
+    };
+    let s_after = eng.get_state_var(20u64, "score") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&s_after) == 20i64, "score preserved across hot-reload");
+    let t_v2 = eng.tick_slot(20u64, &ctx);
+    check(ScriptStatus::is_ok(&t_v2.status), "v2 tick ok");
+    let s_v2 = eng.get_state_var(20u64, "score") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&s_v2) == 125i64, "v2 ticked from preserved 20 -> 125");
+
+    // Broken v3 syntax error returns structured ScriptDiagnostic and keeps v2 alive!
+    let v3_bad = "let mut score: i64 = 0;\nfn on_update(dt: f32) {\n    score += (1 + ;\n}\n";
+    match(eng.reload_script(20u64, v3_bad.as_str())) {
+        Ok(_) => check(false, "broken v3 should fail to compile"),
+        Err(diag) =>
+            check(diag.line == 3, "diagnostic pinpoints line 3");
+            check(diag.col >= 1, "diagnostic has valid col");
+            check(diag.message.len() > 0, "diagnostic has message")
+    };
+    check(eng.last_error(20u64).is_some(), "slot recorded last_error");
+    // Previous working v2 script still executes cleanly!
+    let t_still_v2 = eng.tick_slot(20u64, &ctx);
+    check(ScriptStatus::is_ok(&t_still_v2.status), "v2 still alive after failed reload");
+    let s_v2b = eng.get_state_var(20u64, "score") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&s_v2b) == 230i64, "v2 continued from 125 -> 230");
+}
+
+fn test_sandbox_and_all_commands() / Console + Process {
+    // Reject unsafe/extern/std::fs/ptr::* in script compiler
+    check(compile_script("fn on_start() { unsafe { let x = 1; } }").is_err(), "reject unsafe");
+    check(compile_script("extern fn bad() {}").is_err(), "reject extern");
+    check(compile_script("fn on_start() { std::fs::read(); }").is_err(), "reject std::fs");
+    check(compile_script("fn on_start() { ptr::null(); }").is_err(), "reject ptr::");
+    check(compile_script("fn on_start(p: *const u8) {}").is_err(), "reject *const");
+
+    // Exercise helper functions, recursion, math builtins, and all 14 commands
+    let full_src = "fn fib(n: i64) -> i64 {\n    if (n <= 1) { return n; }\n"
+        + "    return fib(n - 1) + fib(n - 2);\n}\n" + "fn on_start() {\n    let f8 = fib(8);\n"
+        + "    let m = clamp(lerp(0.0, 10.0, 0.25), min(1.0, 2.0), max(2.0, 3.0));\n"
+        + "    let s = abs(-4.0) + sqrt(9.0) + cos(0.0) + sin(0.0);\n"
+        + "    set_position(1.0, m, s);\n    set_rotation(0.1, 0.2, 0.3);\n"
+        + "    set_scale(1.0, 2.0, 1.0);\n    move_by(0.5, 0.0, -0.5);\n"
+        + "    rotate_by(0.0, 0.25, 0.0);\n    set_color(1.0, 0.5, 0.25, 1.0);\n"
+        + "    set_emissive(0.1, 0.2, 0.3, 1.0);\n    set_light(1.0, 1.0, 1.0, 2.0, 8.0);\n"
+        + "    apply_impulse(0.0, 5.0, 0.0);\n    spawn_primitive(2, 1.0, 2.0, 3.0);\n"
+        + "    emit_particles(16, 0.0, 1.0, 0.0);\n    play_tone(440.0, 0.2, 0.5);\n"
+        + "    set_ui_text(\"fib8=\" + f8);\n    log(\"all14 ok\");\n}\n";
+    let mut eng = ScriptEngine::new();
+    check(eng.load_script(30u64, full_src.as_str()).is_ok(), "compile full_src");
+    let ctx = ScriptContext::default_ctx();
+    let r = eng.trigger_start(30u64, &ctx);
+    check(ScriptStatus::is_ok(&r.status), "full_src start ok");
+    check(r.commands.len() == 14, "emitted all 14 ScriptCommand variants");
+    match(&r.commands[0]) {
+        ScriptCommand::SetPosition(v) =>
+            check_near(v.y, 2.5f32, 0.001f32, "clamp(lerp(...)) == 2.5");
+            check_near(v.z, 8.0f32, 0.001f32, "abs(-4)+sqrt(9)+cos(0)+sin(0) == 8.0"),
+        _ => check(false, "cmd[0] is SetPosition")
+    };
+    match(&r.commands[12]) {
+        ScriptCommand::SetUiText(s) => check(s.as_str() == "fib8=21", "fib(8) == 21"),
+        _ => check(false, "cmd[12] is SetUiText")
+    };
+
+    // Determinism check: second independent engine produces exact same fuel & commands
+    let mut eng2 = ScriptEngine::new();
+    check(eng2.load_script(30u64, full_src.as_str()).is_ok(), "compile full_src #2");
+    let r2 = eng2.trigger_start(30u64, &ctx);
+    check(r.fuel_used == r2.fuel_used, "deterministic fuel count");
+    check(r.commands.len() == r2.commands.len(), "deterministic command count");
+}
+
+fn test_gpu_snippet_validator() / Console + Process {
+    let good_gpu = "@gpu\n@uniform time: f32 = 0.0;\n"
+        + "uniform tint: vec4 = vec4(1.0, 0.5, 0.2, 1.0);\nuniform pulse_speed: f32 = 2.0;\n"
+        + "fn shade(uv: vec2) -> vec4 {\n"
+        + "    let w = 0.5 + 0.5 * sin(time * pulse_speed + uv.x * 6.28);\n"
+        + "    return vec4(tint.x * w, tint.y, tint.z, 1.0);\n}\n";
+    match(validate_gpu_shader_snippet(good_gpu.as_str())) {
+        Ok(rep) =>
+            check(rep.has_gpu_attr, "@gpu attr detected");
+            check(rep.has_entry_fn, "entry fn shade detected");
+            check(rep.uniforms.len() == 3, "extracted 3 uniforms");
+            check(rep.uniforms[0].name.as_str() == "time", "uniform 0 is time");
+            check(rep.uniforms[1].ty.as_str() == "vec4", "uniform 1 is vec4"),
+        Err(_) => check(false, "good @gpu snippet must pass")
+    };
+
+    check(
+        validate_gpu_shader_snippet("@gpu fn shade() { unsafe { } }").is_err(),
+        "gpu validator rejects unsafe"
+    );
+    check(
+        validate_gpu_shader_snippet("@gpu fn shade() { while(true) {} }").is_err(),
+        "gpu validator rejects unbounded while"
+    );
+    check(
+        validate_gpu_shader_snippet("@gpu @uniform bad: String = \"x\";").is_err(),
+        "gpu validator rejects invalid uniform type"
+    );
+    check(
+        validate_gpu_shader_snippet("@gpu fn shade() { let x = (1 + 2; }").is_err(),
+        "gpu validator rejects unbalanced parens"
+    );
+    check(
+        validate_gpu_shader_snippet("@gpu fn shade(p: *const f32) {}").is_err(),
+        "gpu validator rejects raw pointers"
+    );
+}
+
+fn main() {
+    run_host({
+        test_builtin_examples();
+        test_fuel_and_bounds();
+        test_live_hot_reload();
+        test_sandbox_and_all_commands();
+        test_gpu_snippet_validator();
+        println("nexus_script tests: ALL PASSED");
+        ()
+    })
+}
