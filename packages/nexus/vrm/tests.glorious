@@ -1,0 +1,782 @@
+// End-to-end test suite for `nexus_vrm`:
+// 1. Real PNG (zlib stored/fixed/dynamic, all 5 filters, all color types) & Baseline JPEG
+//    (4:4:4 & 4:2:0) synthesis + pixel-exact decoding (`image_tests::run`).
+// 2. Binary GLB synthesis & parsing (accessors, u8 joints, normalized u8 weights, u16
+//    indices, morph targets, embedded PNG & JPEG textures, PBR materials, skins + IBMs).
+// 3. VRM 1.0 (`VRMC_vrm`, `VRMC_materials_mtoon`, `VRMC_springBone`) & VRM 0.x (`VRM`,
+//    `VRM/MToon`, `secondaryAnimation`) end-to-end loading, expressions + override rules,
+//    bone & expression look-at, MToon toon+rim shading, SpringBones Verlet + sphere &
+//    capsule collider repulsion, and procedural locomotion + 2-bone leg IK.
+
+use std::vec::{Vec};
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+use std::json::{Json};
+
+pub mod imgenc;
+pub mod image_tests;
+
+use covey_math::{Vec3, Quat, Mat4, Transform, approx_eq_f32, HALF_PI};
+use nexus_vrm::image::{RgbaImage};
+use imgenc::{encode_png, encode_jpeg};
+use nexus_vrm::gltf::{GLB_MAGIC, GLB_CHUNK_JSON, GLB_CHUNK_BIN, push_u16_le, push_u32_le,
+    push_f32_le, parse_glb, compute_world_transforms, compute_world_trs, compute_skin_matrices,
+    skin_vertex, morph_positions, is_orthonormal_3x3, base64_encode, base64_decode};
+use nexus_vrm::vrm::{HumanoidBone, ExpressionPreset, LookAtType, OutlineWidthMode, VrmModel,
+    load_vrm, HumanoidRig, VrmPose};
+use nexus_vrm::spring_ik::{SpringBoneSystem, closest_point_on_segment, solve_two_bone_ik,
+    Locomotion, pose_expression_weights};
+
+fn check(cond: Bool, label: &str) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label);
+        exit(1);
+    };
+}
+
+fn abs_f(x: f32) -> f32 { if(x < 0.0f32) { 0.0f32 - x } else { x } }
+
+fn abs_i(a: i64, b: i64) -> i64 { if(a >= b) { a - b } else { b - a } }
+
+// =========================================================================
+// Binary GLB builder + synthetic VRM 1.0 / VRM 0.x generators
+// =========================================================================
+
+fn pad4_zeros(buf: &mut Vec<u8>) {
+    while({ buf.len() % 4 != 0 }) { buf.push(0u8) };
+}
+
+fn append_bytes(dst: &mut Vec<u8>, src: &Vec<u8>) -> (usize, usize) {
+    pad4_zeros(dst);
+    let off = dst.len();
+    for(0..src.len()) { i => dst.push(src[i]) };
+    (off, src.len())
+}
+
+fn build_glb(json_str: &str, bin: &Vec<u8>) -> Vec<u8> {
+    let jb = json_str.as_bytes();
+    let jpad = ((jb.len() + 3) / 4) * 4;
+    let bpad = ((bin.len() + 3) / 4) * 4;
+    let total = 12 + 8 + jpad + 8 + bpad;
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    push_u32_le(&mut out, GLB_MAGIC);
+    push_u32_le(&mut out, 2u32);
+    push_u32_le(&mut out, total as u32);
+    // JSON chunk (space-padded per glTF 2.0 spec).
+    push_u32_le(&mut out, jpad as u32);
+    push_u32_le(&mut out, GLB_CHUNK_JSON);
+    for(0..jb.len()) { i => out.push(jb[i]) };
+    for(jb.len()..jpad) { _ => out.push(32u8) };
+    // BIN chunk (zero-padded per glTF 2.0 spec).
+    push_u32_le(&mut out, bpad as u32);
+    push_u32_le(&mut out, GLB_CHUNK_BIN);
+    for(0..bin.len()) { i => out.push(bin[i]) };
+    for(bin.len()..bpad) { _ => out.push(0u8) };
+    out
+}
+
+fn make_test_png() -> Vec<u8> {
+    let mut px: Vec<u8> = Vec::with_capacity(4 * 4 * 4);
+    for(0..4) {
+        y => for(0..4) {
+            x =>
+                px.push((20 + x * 60) as u8);
+                px.push((40 + y * 50) as u8);
+                px.push((180 - x * 20) as u8);
+                px.push(255u8);
+        };
+    };
+    let img = RgbaImage { width: 4u32, height: 4u32, pixels: px };
+    encode_png(&img, 6u8, 4u8, true)
+}
+
+fn make_test_jpeg() -> Vec<u8> {
+    let mut px: Vec<u8> = Vec::with_capacity(16 * 16 * 4);
+    for(0..16) {
+        _ => for(0..16) {
+            _ =>
+                px.push(64u8);
+                px.push(192u8);
+                px.push(128u8);
+                px.push(255u8);
+        };
+    };
+    let img = RgbaImage { width: 16u32, height: 16u32, pixels: px };
+    encode_jpeg(&img, 95u32, true)
+}
+
+fn push_vec3(buf: &mut Vec<u8>, v: Vec3) {
+    push_f32_le(buf, v.x);
+    push_f32_le(buf, v.y);
+    push_f32_le(buf, v.z);
+}
+
+fn push_mat4(buf: &mut Vec<u8>, m: Mat4) {
+    let a = m.to_cols_array();
+    for(0..16) { i => push_f32_le(buf, a[i]) };
+}
+
+fn bv_json(off: usize, len: usize) -> String {
+    String::from("{\"buffer\":0,\"byteOffset\":") + off.to_string().as_str() + ",\"byteLength\":"
+        + len.to_string().as_str() + "}"
+}
+
+fn vec3_json(v: Vec3) -> String {
+    String::from("[") + v.x.to_string().as_str() + "," + v.y.to_string().as_str() + ","
+        + v.z.to_string().as_str() + "]"
+}
+
+fn node_json(name: &str, t: Vec3, children: &str) -> String {
+    let mut s = String::from("{\"name\":\"") + name + "\",\"translation\":" + vec3_json(t).as_str();
+    if(children.len() > 0) {
+        s.push_str(",\"children\":[");
+        s.push_str(children);
+        s.push_str("]");
+    };
+    s.push_str("}");
+    s
+}
+
+// Build a complete, spec-valid binary VRM 1.0 (`is_v1 == true`) or VRM 0.x (`is_v1 == false`)
+// `.glb` containing a 24-bone humanoid+hair skeleton, a skinned & morphed mesh with exact
+// inverse bind matrices, real embedded PNG + JPEG textures, MToon, expressions, look-at,
+// and SpringBones with sphere/capsule colliders.
+fn synth_vrm_glb(is_v1: Bool) -> Vec<u8> {
+    let facing = if(is_v1) { 1.0f32 } else { -1.0f32 };
+    let mut bin: Vec<u8> = Vec::new();
+    // 0: POSITION (4 vertices on a quad anchored near hips/head).
+    let pos_off = bin.len();
+    push_vec3(&mut bin, Vec3::new(-0.2f32, 0.90f32, 0.0f32));
+    push_vec3(&mut bin, Vec3::new(0.2f32, 0.90f32, 0.0f32));
+    push_vec3(&mut bin, Vec3::new(0.2f32, 1.52f32, 0.0f32));
+    push_vec3(&mut bin, Vec3::new(-0.2f32, 1.52f32, 0.0f32));
+    let pos_len = bin.len() - pos_off;
+    // 1: NORMAL (4 vertices).
+    let nrm_off = bin.len();
+    for(0..4) { _ => push_vec3(&mut bin, Vec3::new(0.0f32, 0.0f32, facing)) };
+    let nrm_len = bin.len() - nrm_off;
+    // 2: TEXCOORD_0 (4 vertices).
+    let uv_off = bin.len();
+    push_f32_le(&mut bin, 0.0f32);
+    push_f32_le(&mut bin, 0.0f32);
+    push_f32_le(&mut bin, 1.0f32);
+    push_f32_le(&mut bin, 0.0f32);
+    push_f32_le(&mut bin, 1.0f32);
+    push_f32_le(&mut bin, 1.0f32);
+    push_f32_le(&mut bin, 0.0f32);
+    push_f32_le(&mut bin, 1.0f32);
+    let uv_len = bin.len() - uv_off;
+    // 3: JOINTS_0 (u8x4: bottom two verts bound to hips=0, top two to head=4).
+    let jnt_off = bin.len();
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(4u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(4u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    bin.push(0u8);
+    let jnt_len = bin.len() - jnt_off;
+    // 4: WEIGHTS_0 (normalized u8x4: 255 = 1.0).
+    let wgt_off = bin.len();
+    for(0..4) {
+        _ =>
+            bin.push(255u8);
+            bin.push(0u8);
+            bin.push(0u8);
+            bin.push(0u8);
+    };
+    let wgt_len = bin.len() - wgt_off;
+    // 5: INDICES (6 u16).
+    let idx_off = bin.len();
+    push_u16_le(&mut bin, 0u32);
+    push_u16_le(&mut bin, 1u32);
+    push_u16_le(&mut bin, 2u32);
+    push_u16_le(&mut bin, 0u32);
+    push_u16_le(&mut bin, 2u32);
+    push_u16_le(&mut bin, 3u32);
+    let idx_len = bin.len() - idx_off;
+    pad4_zeros(&mut bin);
+    // 6: Morph target 0 (Happy: +0.05 in Y on every vertex).
+    let m0_off = bin.len();
+    for(0..4) { _ => push_vec3(&mut bin, Vec3::new(0.0f32, 0.05f32, 0.0f32)) };
+    let m0_len = bin.len() - m0_off;
+    // 7: Morph target 1 (Blink: -0.02 in Y on every vertex).
+    let m1_off = bin.len();
+    for(0..4) { _ => push_vec3(&mut bin, Vec3::new(0.0f32, -0.02f32, 0.0f32)) };
+    let m1_len = bin.len() - m1_off;
+    // Skeleton local translations & parents (nodes 0..24).
+    let mut locals: Vec<Transform> = Vec::new();
+    let mut parents: Vec<i64> = Vec::new();
+    let t_list: [Vec3; 24] = [
+        Vec3::new(0.0f32, 0.90f32, 0.0f32), // 0 hips
+        Vec3::new(0.0f32, 0.15f32, 0.0f32), // 1 spine
+        Vec3::new(0.0f32, 0.20f32, 0.0f32), // 2 chest
+        Vec3::new(0.0f32, 0.15f32, 0.0f32), // 3 neck
+        Vec3::new(0.0f32, 0.12f32, 0.0f32), // 4 head
+        Vec3::new(0.035f32, 0.04f32, 0.08f32 * facing), // 5 leftEye
+        Vec3::new(-0.035f32, 0.04f32, 0.08f32 * facing), // 6 rightEye
+        Vec3::new(0.18f32, 0.12f32, 0.0f32), // 7 leftUpperArm
+        Vec3::new(0.26f32, 0.0f32, 0.0f32), // 8 leftLowerArm
+        Vec3::new(0.24f32, 0.0f32, 0.0f32), // 9 leftHand
+        Vec3::new(-0.18f32, 0.12f32, 0.0f32), // 10 rightUpperArm
+        Vec3::new(-0.26f32, 0.0f32, 0.0f32), // 11 rightLowerArm
+        Vec3::new(-0.24f32, 0.0f32, 0.0f32), // 12 rightHand
+        Vec3::new(0.10f32, -0.05f32, 0.0f32), // 13 leftUpperLeg
+        Vec3::new(0.0f32, -0.42f32, 0.0f32), // 14 leftLowerLeg
+        Vec3::new(0.0f32, -0.43f32, 0.0f32), // 15 leftFoot
+        Vec3::new(0.0f32, 0.0f32, 0.12f32 * facing), // 16 leftToes
+        Vec3::new(-0.10f32, -0.05f32, 0.0f32), // 17 rightUpperLeg
+        Vec3::new(0.0f32, -0.42f32, 0.0f32), // 18 rightLowerLeg
+        Vec3::new(0.0f32, -0.43f32, 0.0f32), // 19 rightFoot
+        Vec3::new(0.0f32, 0.0f32, 0.12f32 * facing), // 20 rightToes
+        Vec3::new(0.0f32, 0.08f32, -0.10f32), // 21 hairRoot (child of head)
+        Vec3::new(0.0f32, 0.0f32, -0.16f32), // 22 hairMid
+        Vec3::new(0.0f32, 0.0f32, -0.16f32) // 23 hairTip
+    ];
+    let p_list: [i64; 24] = [
+        -1,
+        0,
+        1,
+        2,
+        3,
+        4,
+        4,
+        2,
+        7,
+        8,
+        2,
+        10,
+        11,
+        0,
+        13,
+        14,
+        15,
+        0,
+        17,
+        18,
+        19,
+        4,
+        21,
+        22
+    ];
+    for(0..24) {
+        i =>
+            locals.push(Transform::from_translation(t_list[i]));
+            parents.push(p_list[i]);
+    };
+    let rest_world = compute_world_transforms(&parents, &locals);
+    // 8: inverseBindMatrices (24 MAT4s = rest_world[i].inverse()).
+    let ibm_off = bin.len();
+    for(0..24) {
+        i =>
+            let inv = rest_world[i].inverse() else { Mat4::IDENTITY };
+            push_mat4(&mut bin, inv);
+    };
+    let ibm_len = bin.len() - ibm_off;
+    // 9 & 10: Real embedded PNG + JPEG images.
+    let png_bytes = make_test_png();
+    let (png_off, png_len) = append_bytes(&mut bin, &png_bytes);
+    let jpg_bytes = make_test_jpeg();
+    let (jpg_off, jpg_len) = append_bytes(&mut bin, &jpg_bytes);
+    pad4_zeros(&mut bin);
+
+    // Assemble glTF JSON.
+    let mut j = String::from("{\"asset\":{\"version\":\"2.0\",\"generator\":\"nexus_vrm_test\"},");
+    j.push_str("\"scene\":0,\"scenes\":[{\"nodes\":[0,24]}],");
+    j.push_str("\"buffers\":[{\"byteLength\":");
+    j.push_str(bin.len().to_string().as_str());
+    j.push_str("}],\"bufferViews\":[");
+    j.push_str(bv_json(pos_off, pos_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(nrm_off, nrm_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(uv_off, uv_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(jnt_off, jnt_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(wgt_off, wgt_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(idx_off, idx_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(m0_off, m0_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(m1_off, m1_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(ibm_off, ibm_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(png_off, png_len).as_str());
+    j.push_str(",");
+    j.push_str(bv_json(jpg_off, jpg_len).as_str());
+    j.push_str("],\"accessors\":[");
+    j.push_str("{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},");
+    j.push_str("{\"bufferView\":1,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},");
+    j.push_str("{\"bufferView\":2,\"componentType\":5126,\"count\":4,\"type\":\"VEC2\"},");
+    j.push_str("{\"bufferView\":3,\"componentType\":5121,\"count\":4,\"type\":\"VEC4\"},");
+    j.push_str(
+        "{\"bufferView\":4,\"componentType\":5121,\"normalized\":true,\"count\":4,\"type\":\"VEC4\"},"
+    );
+    j.push_str("{\"bufferView\":5,\"componentType\":5123,\"count\":6,\"type\":\"SCALAR\"},");
+    j.push_str("{\"bufferView\":6,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},");
+    j.push_str("{\"bufferView\":7,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"},");
+    j.push_str("{\"bufferView\":8,\"componentType\":5126,\"count\":24,\"type\":\"MAT4\"}");
+    j.push_str("],\"images\":[");
+    j.push_str("{\"name\":\"albedo_png\",\"mimeType\":\"image/png\",\"bufferView\":9},");
+    j.push_str("{\"name\":\"shade_jpg\",\"mimeType\":\"image/jpeg\",\"bufferView\":10}");
+    j.push_str("],\"textures\":[{\"source\":0},{\"source\":1}],");
+    j.push_str("\"materials\":[{\"name\":\"ToonBody\",\"pbrMetallicRoughness\":{");
+    j.push_str("\"baseColorFactor\":[0.95,0.85,0.80,1.0],\"baseColorTexture\":{\"index\":0},");
+    j.push_str("\"metallicFactor\":0.0,\"roughnessFactor\":0.9}");
+    if(is_v1) {
+        j.push_str(",\"extensions\":{\"VRMC_materials_mtoon\":{\"specVersion\":\"1.0\",");
+        j.push_str("\"shadeColorFactor\":[0.50,0.40,0.45],\"shadeMultiplyTexture\":{\"index\":1},");
+        j.push_str("\"shadingShiftFactor\":0.0,\"shadingToonyFactor\":0.9,");
+        j.push_str("\"parametricRimColorFactor\":[0.3,0.5,0.9],");
+        j.push_str("\"parametricRimFresnelPowerFactor\":2.0,");
+        j.push_str("\"outlineWidthMode\":\"worldCoordinates\",\"outlineWidthFactor\":0.005}}");
+    };
+    j.push_str("}],\"meshes\":[{\"name\":\"AvatarMesh\",\"weights\":[0.0,0.0],");
+    j.push_str("\"extras\":{\"targetNames\":[\"happy\",\"blink\"]},\"primitives\":[{");
+    j.push_str(
+        "\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"JOINTS_0\":3,\"WEIGHTS_0\":4},"
+    );
+    j.push_str("\"indices\":5,\"material\":0,\"targets\":[{\"POSITION\":6},{\"POSITION\":7}]}]}],");
+    j.push_str("\"skins\":[{\"name\":\"AvatarSkin\",\"inverseBindMatrices\":8,\"joints\":[");
+    for(0..24) {
+        i =>
+            if(i > 0) { j.push_str(",") };
+            j.push_str(i.to_string().as_str());
+    };
+    j.push_str("]}],\"nodes\":[");
+    let names: [&str; 24] = [
+        "hips",
+        "spine",
+        "chest",
+        "neck",
+        "head",
+        "leftEye",
+        "rightEye",
+        "leftUpperArm",
+        "leftLowerArm",
+        "leftHand",
+        "rightUpperArm",
+        "rightLowerArm",
+        "rightHand",
+        "leftUpperLeg",
+        "leftLowerLeg",
+        "leftFoot",
+        "leftToes",
+        "rightUpperLeg",
+        "rightLowerLeg",
+        "rightFoot",
+        "rightToes",
+        "hairRoot",
+        "hairMid",
+        "hairTip"
+    ];
+    let kids: [&str; 24] = [
+        "1,13,17",
+        "2",
+        "3,7,10",
+        "4",
+        "5,6,21",
+        "",
+        "",
+        "8",
+        "9",
+        "",
+        "11",
+        "12",
+        "",
+        "14",
+        "15",
+        "16",
+        "",
+        "18",
+        "19",
+        "20",
+        "",
+        "22",
+        "23",
+        ""
+    ];
+    for(0..24) {
+        i =>
+            j.push_str(node_json(names[i], t_list[i], kids[i]).as_str());
+            j.push_str(",");
+    };
+    j.push_str("{\"name\":\"avatarMesh\",\"mesh\":0,\"skin\":0}],\"extensions\":{");
+    if(is_v1) {
+        j.push_str("\"VRMC_vrm\":{\"specVersion\":\"1.0\",");
+        j.push_str(
+            "\"meta\":{\"name\":\"NexusBot V1\",\"version\":\"1.0\",\"authors\":[\"Nexus\"]},"
+        );
+        j.push_str("\"humanoid\":{\"humanBones\":{");
+        for(0..21) {
+            i =>
+                if(i > 0) { j.push_str(",") };
+                j.push_str("\"");
+                j.push_str(names[i]);
+                j.push_str("\":{\"node\":");
+                j.push_str(i.to_string().as_str());
+                j.push_str("}");
+        };
+        j.push_str("}},\"expressions\":{\"preset\":{");
+        j.push_str(
+            "\"happy\":{\"morphTargetBinds\":[{\"node\":24,\"index\":0,\"weight\":1.0}],\"overrideBlink\":\"block\"},"
+        );
+        j.push_str("\"blink\":{\"morphTargetBinds\":[{\"node\":24,\"index\":1,\"weight\":1.0}]}");
+        j.push_str("}},\"lookAt\":{\"type\":\"bone\",\"offsetFromHeadBone\":[0,0.05,0],");
+        j.push_str("\"rangeMapHorizontalInner\":{\"inputMaxValue\":90,\"outputScale\":12},");
+        j.push_str("\"rangeMapHorizontalOuter\":{\"inputMaxValue\":90,\"outputScale\":12},");
+        j.push_str("\"rangeMapVerticalDown\":{\"inputMaxValue\":90,\"outputScale\":10},");
+        j.push_str("\"rangeMapVerticalUp\":{\"inputMaxValue\":90,\"outputScale\":10}}},");
+        j.push_str("\"VRMC_springBone\":{\"specVersion\":\"1.0\",\"colliders\":[");
+        j.push_str(
+            "{\"node\":4,\"shape\":{\"sphere\":{\"offset\":[0.0,-0.02,-0.24],\"radius\":0.10}}},"
+        );
+        j.push_str(
+            "{\"node\":4,\"shape\":{\"capsule\":{\"offset\":[-0.1,-0.04,-0.38],\"tail\":[0.1,-0.04,-0.38],\"radius\":0.08}}}"
+        );
+        j.push_str("],\"colliderGroups\":[{\"name\":\"headGuard\",\"colliders\":[0,1]}],");
+        j.push_str("\"springs\":[{\"name\":\"hair\",\"colliderGroups\":[0],\"joints\":[");
+        j.push_str(
+            "{\"node\":21,\"hitRadius\":0.03,\"stiffness\":0.5,\"gravityPower\":1.5,\"gravityDir\":[0,-1,0],\"dragForce\":0.3},"
+        );
+        j.push_str(
+            "{\"node\":22,\"hitRadius\":0.03,\"stiffness\":0.4,\"gravityPower\":1.5,\"gravityDir\":[0,-1,0],\"dragForce\":0.3},"
+        );
+        j.push_str("{\"node\":23}]}]}}");
+    } else {
+        j.push_str("\"VRM\":{\"exporterVersion\":\"nexus-test\",\"specVersion\":\"0.0\",");
+        j.push_str(
+            "\"meta\":{\"title\":\"NexusBot V0\",\"version\":\"0.9\",\"author\":\"Nexus\"},"
+        );
+        j.push_str("\"humanoid\":{\"humanBones\":[");
+        for(0..21) {
+            i =>
+                if(i > 0) { j.push_str(",") };
+                j.push_str("{\"bone\":\"");
+                j.push_str(names[i]);
+                j.push_str("\",\"node\":");
+                j.push_str(i.to_string().as_str());
+                j.push_str("}");
+        };
+        j.push_str("]},\"blendShapeMaster\":{\"blendShapeGroups\":[");
+        j.push_str(
+            "{\"name\":\"Joy\",\"presetName\":\"joy\",\"binds\":[{\"mesh\":0,\"index\":0,\"weight\":80}]},"
+        );
+        j.push_str(
+            "{\"name\":\"Blink\",\"presetName\":\"blink\",\"binds\":[{\"mesh\":0,\"index\":1,\"weight\":100}]}"
+        );
+        j.push_str("]},\"firstPerson\":{\"lookAtTypeName\":\"BlendShape\",");
+        j.push_str("\"lookAtHorizontalOuter\":{\"xRange\":90,\"yRange\":1.0},");
+        j.push_str("\"lookAtVerticalUp\":{\"xRange\":90,\"yRange\":1.0}},");
+        j.push_str("\"materialProperties\":[{\"name\":\"ToonBody\",\"shader\":\"VRM/MToon\",");
+        j.push_str("\"floatProperties\":{\"_ShadeShift\":0.0,\"_ShadeToony\":0.9,");
+        j.push_str("\"_RimFresnelPower\":2.0,\"_OutlineWidthMode\":1,\"_OutlineWidth\":0.5},");
+        j.push_str("\"vectorProperties\":{\"_Color\":[0.95,0.85,0.80,1.0],");
+        j.push_str("\"_ShadeColor\":[0.50,0.40,0.45,1.0],\"_RimColor\":[0.3,0.5,0.9,1.0]},");
+        j.push_str("\"textureProperties\":{\"_MainTex\":0,\"_ShadeTexture\":1}}],");
+        j.push_str("\"secondaryAnimation\":{\"colliderGroups\":[{\"node\":4,\"colliders\":[");
+        j.push_str("{\"offset\":{\"x\":0.0,\"y\":-0.02,\"z\":0.24},\"radius\":0.10}]}],");
+        j.push_str("\"boneGroups\":[{\"comment\":\"hair\",\"stiffiness\":0.5,");
+        j.push_str("\"gravityPower\":1.5,\"gravityDir\":{\"x\":0,\"y\":-1,\"z\":0},");
+        j.push_str(
+            "\"dragForce\":0.3,\"hitRadius\":0.03,\"bones\":[21],\"colliderGroups\":[0]}]}}}"
+        );
+    };
+    j.push_str("}");
+    build_glb(j.as_str(), &bin)
+}
+
+// =========================================================================
+// Tests
+// =========================================================================
+
+fn test_base64_and_errors() / Console + Process {
+    let raw: Vec<u8> = Vec::from_array([78u8, 101u8, 120u8, 117u8, 115u8, 0u8, 255u8]);
+    let enc = base64_encode(&raw);
+    let dec = base64_decode(enc.as_str()) else { _ => Vec::new() };
+    check(dec.len() == raw.len(), "base64 len");
+    for(0..raw.len()) { i => check(dec[i] == raw[i], "base64 byte") };
+    // Corrupt GLB must fail cleanly.
+    let bad: Vec<u8> = Vec::from_array([0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]);
+    check(match(parse_glb(&bad)) { Ok(_) => false, Err(_) => true }, "short glb rejected");
+    let mut bad_magic: Vec<u8> = Vec::filled(32, 0u8);
+    bad_magic[0] = 65u8;
+    check(match(load_vrm(&bad_magic)) { Ok(_) => false, Err(_) => true }, "bad magic rejected");
+}
+
+fn verify_embedded_textures(model: &VrmModel) / Console + Process {
+    // Texture 0: 4x4 PNG (exact pixels).
+    let png_ok = match(model.gltf.texture_image(0)) {
+        Some(im) =>
+            im.width == 4u32 and { im.height == 4u32 } and { im.pixels.len() == 64 }
+                and { im.pixels[0] == 20u8 } and { im.pixels[1] == 40u8 }
+                and { im.pixels[2] == 180u8 } and { im.pixels[3] == 255u8 }
+                and { im.pixels[(3 * 4 + 3) * 4] == 200u8 }
+                and { im.pixels[(3 * 4 + 3) * 4 + 1] == 190u8 },
+        None => false
+    };
+    check(png_ok, "embedded PNG exact decode");
+    // Texture 1: 16x16 JPEG flat (64, 192, 128) within +-3.
+    let jpg_ok = match(model.gltf.texture_image(1)) {
+        Some(im) =>
+            im.width == 16u32 and { im.height == 16u32 } and { im.pixels.len() == 1024 }
+                and { abs_i(im.pixels[0] as i64, 64) <= 3 }
+                and { abs_i(im.pixels[1] as i64, 192) <= 3 }
+                and { abs_i(im.pixels[2] as i64, 128) <= 3 } and { im.pixels[3] == 255u8 },
+        None => false
+    };
+    check(jpg_ok, "embedded JPEG decode");
+}
+
+fn test_vrm_v1_end_to_end() / Console + Process {
+    let glb = synth_vrm_glb(true);
+    let model = load_vrm(&glb) else { e => eprintln("VRM1 load failed: " + e.as_str()); exit(1) };
+    check(not(model.version.is_v0()), "vrm1 version");
+    check(model.meta.name.as_str() == "NexusBot V1", "vrm1 meta name");
+    check(model.gltf.nodes.len() == 25, "vrm1 node count");
+    check(model.gltf.skins.len() == 1, "vrm1 skin count");
+    check(model.gltf.meshes.len() == 1, "vrm1 mesh count");
+    check(model.gltf.meshes[0].primitives[0].vertices.len() == 4, "vrm1 vert count");
+    check(model.gltf.meshes[0].primitives[0].indices.len() == 6, "vrm1 index count");
+    check(model.bone_node(HumanoidBone::Hips) == Some(0usize), "vrm1 hips");
+    check(model.bone_node(HumanoidBone::Head) == Some(4usize), "vrm1 head");
+    check(model.bone_node(HumanoidBone::LeftFoot) == Some(15usize), "vrm1 leftFoot");
+    verify_embedded_textures(&model);
+
+    // Rest pose skin matrices must be identity & strictly orthonormal.
+    let parents = model.gltf.parents();
+    let rest_locals = model.gltf.rest_locals();
+    let rest_world = compute_world_transforms(&parents, &rest_locals);
+    let rest_skin = compute_skin_matrices(&model.gltf.skins[0], &rest_world);
+    check(rest_skin.len() == 24, "vrm1 skin matrix count");
+    for(0..rest_skin.len()) {
+        i =>
+            check(rest_skin[i].approx_eq(Mat4::IDENTITY, 0.001f32), "vrm1 rest skin identity");
+            check(is_orthonormal_3x3(rest_skin[i], 0.001f32), "vrm1 rest skin orthonormal");
+    };
+    // Rotate hips 90 deg around Y and verify skin_vertex rotates vertex 1 from (+0.2, 0.9, 0) to (0, 0.9, -0.2).
+    let mut posed = model.gltf.rest_locals();
+    posed[0].rotation = Quat::from_rotation_y(HALF_PI);
+    let posed_world = compute_world_transforms(&parents, &posed);
+    let posed_skin = compute_skin_matrices(&model.gltf.skins[0], &posed_world);
+    for(0..posed_skin.len()) {
+        i => check(is_orthonormal_3x3(posed_skin[i], 0.001f32), "vrm1 posed skin orthonormal");
+    };
+    let v1 = model.gltf.meshes[0].primitives[0].vertices[1];
+    let (sp, _) = skin_vertex(v1, &posed_skin);
+    check(sp.approx_eq(Vec3::new(0.0f32, 0.90f32, -0.2f32), 0.002f32), "vrm1 skin_vertex 90deg");
+
+    // Expressions + overrideBlink="block" + morph_positions.
+    let mut ew: Vec<f32> = Vec::filled(model.expressions.len(), 0.0f32);
+    let hi = model.find_expression(ExpressionPreset::Happy) else { 99usize };
+    let bi = model.find_expression(ExpressionPreset::Blink) else { 99usize };
+    check(hi < model.expressions.len() and { bi < model.expressions.len() }, "vrm1 expr lookup");
+    ew[hi] = 0.6f32;
+    ew[bi] = 1.0f32;
+    let morph_w = model.evaluate_expressions(&ew);
+    check(approx_eq_f32(morph_w[0][0], 0.6f32, 0.001f32), "vrm1 happy morph weight");
+    check(approx_eq_f32(morph_w[0][1], 0.0f32, 0.001f32), "vrm1 happy blocks blink");
+    let mp = morph_positions(&model.gltf.meshes[0].primitives[0], &morph_w[0]);
+    check(approx_eq_f32(mp[0].y, 0.90f32 + 0.03f32, 0.001f32), "vrm1 morph displacement");
+
+    // MToon shading: lit vs shade vs rim.
+    let mtoon = model.mtoon_for_material(0) else {
+        eprintln("FAIL: missing vrm1 mtoon");
+        exit(1)
+    };
+    check(approx_eq_f32(mtoon.outline_width, 0.005f32, 0.0001f32), "vrm1 mtoon outline");
+    check(
+        match(mtoon.outline_width_mode) { OutlineWidthMode::WorldCoordinates => true, _ => false },
+        "vrm1 mtoon outline mode"
+    );
+    let lit_c = mtoon.shade(Vec3::Z, Vec3::Z, Vec3::Z, Vec3::ONE);
+    let dark_c = mtoon.shade(Vec3::Z, Vec3::FORWARD, Vec3::Z, Vec3::ONE);
+    let rim_c = mtoon.shade(Vec3::Z, Vec3::FORWARD, Vec3::X, Vec3::ONE);
+    check(lit_c.x > dark_c.x + 0.3f32, "vrm1 mtoon lit brighter than shade");
+    check(rim_c.z > dark_c.z + 0.5f32, "vrm1 mtoon rim adds blue highlight");
+
+    // Bone look-at.
+    let la = model.look_at.evaluate(45.0f32, 0.0f32, model.facing);
+    check(
+        not(la.left_eye.approx_eq_rotation(Quat::IDENTITY, 0.01f32)),
+        "vrm1 bone look_at rotates"
+    );
+
+    // SpringBones Verlet + Sphere & Capsule collider repulsion.
+    let mut spring = SpringBoneSystem::from_model(&model) else {
+        e => eprintln("VRM1 spring parse failed: " + e.as_str()); exit(1)
+    };
+    check(spring.chains.len() == 1 and { spring.joints.len() == 2 }, "vrm1 spring joint count");
+    check(spring.colliders.len() == 2 and { spring.colliders[1].capsule }, "vrm1 sphere+capsule");
+    let mut sloc = model.gltf.rest_locals();
+    spring.reset(&parents, &sloc);
+    let init_len0 = spring.joints[0].length;
+    let init_len1 = spring.joints[1].length;
+    check(approx_eq_f32(init_len0, 0.16f32, 0.001f32), "vrm1 spring len0");
+    check(approx_eq_f32(init_len1, 0.16f32, 0.001f32), "vrm1 spring len1");
+    for(0..40) { _ => spring.step(&parents, &mut sloc, 1.0f32 / 60.0f32) };
+    let sw = compute_world_trs(&parents, &sloc);
+    let tails = spring.tails();
+    // Bone lengths strictly preserved.
+    let d0 = (tails[0] - sw[21].translation).length();
+    let d1 = (tails[1] - sw[22].translation).length();
+    check(approx_eq_f32(d0, init_len0, 0.002f32), "vrm1 spring length0 preserved");
+    check(approx_eq_f32(d1, init_len1, 0.002f32), "vrm1 spring length1 preserved");
+    // Repelled outside sphere collider 0 AND capsule collider 1!
+    let c0_center = sw[4].transform_point(spring.colliders[0].offset);
+    let c0_min_r = spring.colliders[0].radius + spring.joints[0].hit_radius - 0.002f32;
+    check((tails[0] - c0_center).length() >= c0_min_r, "vrm1 sphere collider repels joint0");
+    let cap_a = sw[4].transform_point(spring.colliders[1].offset);
+    let cap_b = sw[4].transform_point(spring.colliders[1].end);
+    let cap_closest = closest_point_on_segment(tails[1], cap_a, cap_b);
+    let c1_min_r = spring.colliders[1].radius + spring.joints[1].hit_radius - 0.002f32;
+    check((tails[1] - cap_closest).length() >= c1_min_r, "vrm1 capsule collider repels joint1");
+    // Gravity without colliders droops further down than with colliders.
+    let mut free_spring = SpringBoneSystem::from_model(&model) else {
+        _ => SpringBoneSystem::empty()
+    };
+    free_spring.chains[0].collider_groups = Vec::new();
+    let mut floc = model.gltf.rest_locals();
+    free_spring.reset(&parents, &floc);
+    let start_y = free_spring.joints[0].current_tail.y;
+    for(0..40) { _ => free_spring.step(&parents, &mut floc, 1.0f32 / 60.0f32) };
+    check(free_spring.joints[0].current_tail.y < start_y - 0.05f32, "vrm1 gravity droops tail");
+    check(
+        tails[0].y > free_spring.joints[0].current_tail.y + 0.02f32,
+        "vrm1 collider deflects tail relative to free fall"
+    );
+    // World/skin matrices after SpringBones remain strictly orthonormal.
+    let swm = compute_world_transforms(&parents, &sloc);
+    let sskin = compute_skin_matrices(&model.gltf.skins[0], &swm);
+    for(0..sskin.len()) {
+        i => check(is_orthonormal_3x3(sskin[i], 0.001f32), "vrm1 spring skin orthonormal");
+    };
+}
+
+fn test_vrm_v0_end_to_end() / Console + Process {
+    let glb = synth_vrm_glb(false);
+    let model = load_vrm(&glb) else { e => eprintln("VRM0 load failed: " + e.as_str()); exit(1) };
+    check(model.version.is_v0(), "vrm0 version");
+    check(model.meta.name.as_str() == "NexusBot V0", "vrm0 meta title");
+    check(model.facing < 0.0f32, "vrm0 facing -Z");
+    verify_embedded_textures(&model);
+    // VRM 0.x blendShape Joy (80%) -> Happy (0.8), plus emotion blend-override on blink.
+    let hi = model.find_expression(ExpressionPreset::Happy) else { 99usize };
+    let bi = model.find_expression(ExpressionPreset::Blink) else { 99usize };
+    check(hi < model.expressions.len() and { bi < model.expressions.len() }, "vrm0 presets");
+    let mut ew: Vec<f32> = Vec::filled(model.expressions.len(), 0.0f32);
+    ew[hi] = 1.0f32;
+    ew[bi] = 1.0f32;
+    let mw = model.evaluate_expressions(&ew);
+    check(approx_eq_f32(mw[0][0], 0.8f32, 0.001f32), "vrm0 0..100 weight scaling");
+    check(approx_eq_f32(mw[0][1], 0.0f32, 0.001f32), "vrm0 emotion suppresses blink");
+    // VRM 0.x expression look-at & MToon cm->m outline conversion.
+    check(match(model.look_at.kind) { LookAtType::Expression => true, _ => false }, "vrm0 lookat");
+    let la = model.look_at.evaluate(45.0f32, 45.0f32, model.facing);
+    check(approx_eq_f32(la.look_left, 0.5f32, 0.001f32), "vrm0 look_left weight");
+    check(approx_eq_f32(la.look_up, 0.5f32, 0.001f32), "vrm0 look_up weight");
+    let mt = model.mtoon_for_material(0) else {
+        eprintln("FAIL: missing vrm0 mtoon");
+        exit(1)
+    };
+    check(approx_eq_f32(mt.outline_width, 0.005f32, 0.0001f32), "vrm0 mtoon cm->m outline");
+    // VRM 0.x secondaryAnimation (Unity Z-flip + leaf virtual 7cm tail + sphere collider).
+    let mut spring = SpringBoneSystem::from_model(&model) else {
+        e => eprintln("VRM0 spring parse failed: " + e.as_str()); exit(1)
+    };
+    check(spring.chains.len() == 1 and { spring.joints.len() == 3 }, "vrm0 spring subtree joints");
+    let parents = model.gltf.parents();
+    let mut loc = model.gltf.rest_locals();
+    spring.reset(&parents, &loc);
+    for(0..30) { _ => spring.step(&parents, &mut loc, 1.0f32 / 60.0f32) };
+    let sw = compute_world_trs(&parents, &loc);
+    let c0 = sw[4].transform_point(spring.colliders[0].offset);
+    let r0 = spring.colliders[0].radius + spring.joints[0].hit_radius - 0.002f32;
+    check((spring.joints[0].current_tail - c0).length() >= r0, "vrm0 sphere collider repels");
+}
+
+fn test_two_bone_ik_and_locomotion() / Console + Process {
+    // Analytic 2-bone IK exact reach + bone length preservation.
+    let a = Vec3::new(0.0f32, 0.85f32, 0.0f32);
+    let b = Vec3::new(0.0f32, 0.43f32, 0.0f32);
+    let c = Vec3::new(0.0f32, 0.0f32, 0.0f32);
+    let target = Vec3::new(0.0f32, 0.20f32, 0.35f32);
+    let ik = solve_two_bone_ik(a, b, c, target, Vec3::Z);
+    check(ik.reached, "2-bone IK reached");
+    check(ik.end.approx_eq(target, 0.001f32), "2-bone IK hits target");
+    check(approx_eq_f32((ik.joint - a).length(), 0.42f32, 0.001f32), "2-bone IK upper len");
+    check(approx_eq_f32((ik.end - ik.joint).length(), 0.43f32, 0.001f32), "2-bone IK lower len");
+    check(ik.joint.z > 0.0f32, "2-bone IK knee bends toward pole");
+
+    // Procedural VRM locomotion (walk, run, jump, head look-at, blink) on VRM 1.0 model.
+    let glb = synth_vrm_glb(true);
+    let model = load_vrm(&glb) else {
+        e => eprintln("loco VRM load failed: " + e.as_str()); exit(1)
+    };
+    let rig = HumanoidRig::from_model(&model);
+    let parents = model.gltf.parents();
+    let mut loco = Locomotion::new();
+    let mut saw_blink = false;
+    let mut max_foot_z = 0.0f32;
+    let mut walk_pose = VrmPose::rest();
+    for(0..120) {
+        step =>
+            let t = (step as f32) * (1.0f32 / 60.0f32);
+            let look = Vec3::new(0.5f32, 0.15f32, 1.0f32);
+            walk_pose = loco.update(&rig, Vec3::new(0.0f32, 0.0f32, 1.6f32), true, look, t);
+            if(walk_pose.expressions[ExpressionPreset::Blink.index()] > 0.5f32) {
+                saw_blink = true
+            };
+            if(abs_f(walk_pose.left_foot_target.z) > max_foot_z) {
+                max_foot_z = abs_f(walk_pose.left_foot_target.z)
+            };
+    };
+    check(saw_blink, "locomotion triggers blink");
+    check(max_foot_z > 0.15f32, "locomotion strides feet forward/back");
+    let walk_locals = rig.apply_pose(&walk_pose);
+    let walk_world = compute_world_transforms(&parents, &walk_locals);
+    let walk_skin = compute_skin_matrices(&model.gltf.skins[0], &walk_world);
+    for(0..walk_skin.len()) {
+        i => check(is_orthonormal_3x3(walk_skin[i], 0.002f32), "locomotion skin orthonormal");
+    };
+    // Left foot actually reaches its IK target!
+    let lf_world = walk_world[15].c3.xyz();
+    check((lf_world - walk_pose.left_foot_target).length() < 0.03f32, "locomotion left foot IK");
+    // Head rotated toward +X look direction.
+    check(
+        not(walk_pose.get(HumanoidBone::Head).approx_eq_rotation(Quat::IDENTITY, 0.05f32)),
+        "locomotion head look-at"
+    );
+    // Jump pose tucks feet up and raises air expression.
+    let mut jump_pose = VrmPose::rest();
+    for(0..30) {
+        step =>
+            let t = 2.0f32 + (step as f32) * (1.0f32 / 60.0f32);
+            jump_pose = loco.update(&rig, Vec3::new(0.0f32, 2.0f32, 1.0f32), false, Vec3::Z, t);
+    };
+    check(jump_pose.left_foot_target.y > 0.20f32, "locomotion jump tucks feet");
+    let expr_w = pose_expression_weights(&model, &jump_pose);
+    check(expr_w.len() == model.expressions.len(), "pose_expression_weights len");
+}
+
+fn main() {
+    run_host() {
+        image_tests::run();
+        test_base64_and_errors();
+        test_vrm_v1_end_to_end();
+        test_vrm_v0_end_to_end();
+        test_two_bone_ik_and_locomotion();
+        println("nexus_vrm: ALL_TESTS_PASSED");
+    }
+}

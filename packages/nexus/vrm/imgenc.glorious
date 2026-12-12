@@ -1,0 +1,1088 @@
+// Pure-Glorious image encoders: zlib/DEFLATE (stored, fixed Huffman, and
+// dynamic Huffman with LZ77 matching), PNG (every color type, bit depths
+// 1/2/4/8/16, all five filters, PLTE/tRNS, CRC-32) and baseline JPEG
+// (Annex K tables, float FDCT, 4:4:4 / 4:2:0 / grayscale, restart markers).
+// They exist so the decoders can be tested against real, non-trivial bytes.
+
+use nexus_vrm::image::{RgbaImage, crc32_table, crc32_with, adler32, jpeg_zigzag, dct_table,
+    deflate_len_base, deflate_len_extra, deflate_dist_base, deflate_dist_extra, deflate_cl_order};
+
+// =========================================================================
+// DEFLATE / zlib
+// =========================================================================
+
+// LSB-first bit writer.
+struct BitOut { out: Vec<u8>, buf: u64, cnt: u32 }
+
+fn bo_put(b: &mut BitOut, v: u32, n: u32) {
+    b.buf = b.buf | ((v as u64) << (b.cnt as u64));
+    b.cnt = b.cnt + n;
+    while({ b.cnt >= 8u32 }) {
+        Vec::push(&mut b.out, (b.buf & 255u64) as u8);
+        b.buf = b.buf >> 8u64;
+        b.cnt = b.cnt - 8u32
+    };
+}
+
+fn bo_flush(b: &mut BitOut) {
+    if(b.cnt > 0u32) { Vec::push(&mut b.out, (b.buf & 255u64) as u8) };
+    b.buf = 0u64;
+    b.cnt = 0u32;
+}
+
+fn rev_bits(code: u32, len: u32) -> u32 {
+    let mut c = code;
+    let mut r = 0u32;
+    for(0u32..len) {
+        _ =>
+            r = (r << 1u32) | (c & 1u32);
+            c = c >> 1u32;
+    };
+    r
+}
+
+// Huffman code lengths for `freq`, none longer than `limit`. Symbols with
+// frequency 0 get length 0. (Frequencies are flattened until the tree fits.)
+pub fn huffman_lengths(freq: &Vec<u32>, limit: u32) -> Vec<u32> {
+    let n = freq.len();
+    let mut f: Vec<u32> = Vec::filled(n, 0u32);
+    for(0..n) { i => f[i] = freq[i] };
+    let mut lens: Vec<u32> = Vec::filled(n, 0u32);
+    let mut used = 0usize;
+    for(0..n) { i => if(f[i] > 0u32) { used = used + 1 }; };
+    if(used == 1) {
+        for(0..n) { i => if(f[i] > 0u32) { lens[i] = 1u32 }; };
+        return(lens, @huffman_lengths)
+    };
+    if(used == 0) { return(lens, @huffman_lengths) };
+    loop {
+        // Nodes 0..n are leaves; merged nodes follow. `parent` of the root is -1.
+        let mut weight: Vec<u64> = Vec::filled(2 * n, 0u64);
+        let mut parent: Vec<i64> = Vec::filled(2 * n, -1i64);
+        let mut alive: Vec<Bool> = Vec::filled(2 * n, false);
+        for(0..n) {
+            i =>
+                weight[i] = f[i] as u64;
+                alive[i] = f[i] > 0u32;
+        };
+        let mut next = n;
+        let mut remaining = used;
+        while({ remaining > 1 }) {
+            let mut a = 2 * n;
+            let mut b = 2 * n;
+            for(0..next) {
+                i =>
+                    if(alive[i]) {
+                        if(a == 2 * n or { weight[i] < weight[a] }) {
+                            b = a;
+                            a = i
+                        } else if(b == 2 * n or { weight[i] < weight[b] }) { b = i } else { () };
+                    };
+            };
+            alive[a] = false;
+            alive[b] = false;
+            weight[next] = weight[a] + weight[b];
+            parent[a] = next as i64;
+            parent[b] = next as i64;
+            alive[next] = true;
+            next = next + 1;
+            remaining = remaining - 1
+        };
+        let mut maxl = 0u32;
+        for(0..n) {
+            i =>
+                if(f[i] > 0u32) {
+                    let mut d = 0u32;
+                    let mut p = parent[i];
+                    while({ p >= 0i64 }) {
+                        d = d + 1u32;
+                        p = parent[p as usize]
+                    };
+                    lens[i] = d;
+                    if(d > maxl) { maxl = d };
+                };
+        };
+        if(maxl <= limit) { break(()) } else {
+            for(0..n) { i => if(f[i] > 0u32) { f[i] = (f[i] >> 1u32) | 1u32 }; };
+        };
+    };
+    lens
+}
+
+// Canonical codes for `lens`, bit-reversed ready for an LSB-first writer.
+fn canon_codes_rev(lens: &Vec<u32>) -> Vec<u32> {
+    let n = lens.len();
+    let mut count: Vec<u32> = Vec::filled(16, 0u32);
+    for(0..n) { i => count[lens[i] as usize] = count[lens[i] as usize] + 1u32 };
+    count[0] = 0u32;
+    let mut next: Vec<u32> = Vec::filled(16, 0u32);
+    let mut code = 0u32;
+    for(1usize..16usize) {
+        l =>
+            code = (code + count[l - 1]) << 1u32;
+            next[l] = code;
+    };
+    let mut codes: Vec<u32> = Vec::filled(n, 0u32);
+    for(0..n) {
+        i =>
+            let l = lens[i];
+            if(l > 0u32) {
+                codes[i] = rev_bits(next[l as usize], l);
+                next[l as usize] = next[l as usize] + 1u32
+            };
+    };
+    codes
+}
+
+fn lz_hash(d: &Vec<u8>, p: usize) -> usize {
+    ((((d[p] as u32) << 10u32) ^ ((d[p + 1] as u32) << 5u32) ^ (d[p + 2] as u32))
+        & 32767u32) as usize
+}
+
+// LZ77 over a 32K window with hash chains. Tokens: a literal byte (< 256), or
+// a match `len << 16 | dist` (len 3..258, dist 1..32768).
+pub fn lz77_tokens(data: &Vec<u8>) -> Vec<u32> {
+    let n = data.len();
+    let mut head: Vec<i64> = Vec::filled(32768, -1i64);
+    let mut prev: Vec<i64> = Vec::filled(n + 1, -1i64);
+    let mut toks: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while({ i < n }) {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if(i + 3 <= n) {
+            let maxl = if(n - i < 258) { n - i } else { 258 };
+            let mut cand = head[lz_hash(data, i)];
+            let mut chain = 0;
+            while({ cand >= 0i64 and { chain < 48 } and { i - (cand as usize) <= 32768 } }) {
+                let c = cand as usize;
+                let mut l = 0usize;
+                while({ l < maxl and { data[c + l] == data[i + l] } }) { l = l + 1 };
+                if(l > best_len) {
+                    best_len = l;
+                    best_dist = i - c
+                };
+                chain = if(l == maxl) { 48 } else { chain + 1 };
+                cand = prev[c]
+            };
+        };
+        let step = if(best_len >= 3) {
+            Vec::push(&mut toks, ((best_len as u32) << 16u32) | (best_dist as u32));
+            best_len
+        } else {
+            Vec::push(&mut toks, data[i] as u32);
+            1
+        };
+        for(i..(i + step)) {
+            p =>
+                if(p + 3 <= n) {
+                    let h = lz_hash(data, p);
+                    prev[p] = head[h];
+                    head[h] = p as i64
+                };
+        };
+        i = i + step
+    };
+    toks
+}
+
+fn len_index(len: u32) -> usize {
+    let mut i = 28usize;
+    while({ deflate_len_base(i) > len }) { i = i - 1 };
+    i
+}
+
+fn dist_index(d: u32) -> usize {
+    let mut i = 29usize;
+    while({ deflate_dist_base(i) > d }) { i = i - 1 };
+    i
+}
+
+fn emit_tokens(
+    b: &mut BitOut,
+    toks: &Vec<u32>,
+    lc: &Vec<u32>,
+    ll: &Vec<u32>,
+    dc: &Vec<u32>,
+    dl: &Vec<u32>
+) {
+    for(0..toks.len()) {
+        k =>
+            let t = toks[k];
+            if(t < 256u32) { bo_put(b, lc[t as usize], ll[t as usize]) } else {
+                let len = t >> 16u32;
+                let d = t & 65535u32;
+                let li = len_index(len);
+                bo_put(b, lc[257 + li], ll[257 + li]);
+                bo_put(b, len - deflate_len_base(li), deflate_len_extra(li));
+                let di = dist_index(d);
+                bo_put(b, dc[di], dl[di]);
+                bo_put(b, d - deflate_dist_base(di), deflate_dist_extra(di))
+            };
+    };
+    bo_put(b, lc[256], ll[256]);
+}
+
+fn deflate_fixed(b: &mut BitOut, toks: &Vec<u32>) {
+    let mut ll: Vec<u32> = Vec::filled(288, 8u32);
+    for(144usize..256usize) { i => ll[i] = 9u32 };
+    for(256usize..280usize) { i => ll[i] = 7u32 };
+    let dl: Vec<u32> = Vec::filled(30, 5u32);
+    let lc = canon_codes_rev(&ll);
+    let dc = canon_codes_rev(&dl);
+    bo_put(b, 1u32, 1u32);
+    bo_put(b, 1u32, 2u32);
+    emit_tokens(b, toks, &lc, &ll, &dc, &dl);
+}
+
+fn ensure_two(freq: &mut Vec<u32>) {
+    let mut used = 0usize;
+    for(0..freq.len()) { i => if(freq[i] > 0u32) { used = used + 1 }; };
+    if(used == 0) { freq[0] = 1u32; freq[1] = 1u32 }
+    else if(used == 1) { if(freq[0] == 0u32) { freq[0] = 1u32 } else { freq[1] = 1u32 } }
+    else { () };
+}
+
+fn rle_push(syms: &mut Vec<u32>, extra: &mut Vec<u32>, s: u32, e: u32) {
+    Vec::push(syms, s);
+    Vec::push(extra, e);
+}
+
+fn deflate_dynamic(b: &mut BitOut, toks: &Vec<u32>) {
+    let mut lf: Vec<u32> = Vec::filled(286, 0u32);
+    let mut df: Vec<u32> = Vec::filled(30, 0u32);
+    for(0..toks.len()) {
+        k =>
+            let t = toks[k];
+            if(t < 256u32) { lf[t as usize] = lf[t as usize] + 1u32 } else {
+                let li = 257 + len_index(t >> 16u32);
+                let di = dist_index(t & 65535u32);
+                lf[li] = lf[li] + 1u32;
+                df[di] = df[di] + 1u32
+            };
+    };
+    lf[256] = 1u32;
+    ensure_two(&mut lf);
+    ensure_two(&mut df);
+    let ll = huffman_lengths(&lf, 15u32);
+    let dl = huffman_lengths(&df, 15u32);
+    let mut hlit = 286usize;
+    while({ hlit > 257 and { ll[hlit - 1] == 0u32 } }) { hlit = hlit - 1 };
+    let mut hdist = 30usize;
+    while({ hdist > 1 and { dl[hdist - 1] == 0u32 } }) { hdist = hdist - 1 };
+    let mut all: Vec<u32> = Vec::new();
+    for(0..hlit) { i => Vec::push(&mut all, ll[i]) };
+    for(0..hdist) { i => Vec::push(&mut all, dl[i]) };
+    let total = all.len();
+    let mut syms: Vec<u32> = Vec::new();
+    let mut extra: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while({ i < total }) {
+        let v = all[i];
+        let mut run = 1usize;
+        while({ i + run < total and { all[i + run] == v } }) { run = run + 1 };
+        if(v == 0u32) {
+            let mut r = run;
+            while({ r >= 11 }) {
+                let k = if(r > 138) { 138 } else { r };
+                rle_push(&mut syms, &mut extra, 18u32, (k - 11) as u32);
+                r = r - k
+            };
+            if(r >= 3) {
+                rle_push(&mut syms, &mut extra, 17u32, (r - 3) as u32);
+                r = 0
+            };
+            while({ r > 0 }) {
+                rle_push(&mut syms, &mut extra, 0u32, 0u32);
+                r = r - 1
+            };
+        } else {
+            rle_push(&mut syms, &mut extra, v, 0u32);
+            let mut r = run - 1;
+            while({ r >= 3 }) {
+                let k = if(r > 6) { 6 } else { r };
+                rle_push(&mut syms, &mut extra, 16u32, (k - 3) as u32);
+                r = r - k
+            };
+            while({ r > 0 }) {
+                rle_push(&mut syms, &mut extra, v, 0u32);
+                r = r - 1
+            };
+        };
+        i = i + run
+    };
+    let mut cf: Vec<u32> = Vec::filled(19, 0u32);
+    for(0..syms.len()) { k => cf[syms[k] as usize] = cf[syms[k] as usize] + 1u32 };
+    ensure_two(&mut cf);
+    let cl = huffman_lengths(&cf, 7u32);
+    let cc = canon_codes_rev(&cl);
+    let mut hclen = 19usize;
+    while({ hclen > 4 and { cl[deflate_cl_order(hclen - 1)] == 0u32 } }) { hclen = hclen - 1 };
+    bo_put(b, 1u32, 1u32);
+    bo_put(b, 2u32, 2u32);
+    bo_put(b, (hlit - 257) as u32, 5u32);
+    bo_put(b, (hdist - 1) as u32, 5u32);
+    bo_put(b, (hclen - 4) as u32, 4u32);
+    for(0..hclen) { k => bo_put(b, cl[deflate_cl_order(k)], 3u32) };
+    for(0..syms.len()) {
+        k =>
+            let s = syms[k] as usize;
+            bo_put(b, cc[s], cl[s]);
+            if(s == 16) { bo_put(b, extra[k], 2u32) }
+            else if(s == 17) { bo_put(b, extra[k], 3u32) }
+            else if(s == 18) { bo_put(b, extra[k], 7u32) } else { () };
+    };
+    let lc = canon_codes_rev(&ll);
+    let dc = canon_codes_rev(&dl);
+    emit_tokens(b, toks, &lc, &ll, &dc, &dl);
+}
+
+// Raw DEFLATE: one final block, fixed or dynamic Huffman, with LZ77 matches.
+pub fn deflate_raw(data: &Vec<u8>, dynamic: Bool) -> Vec<u8> {
+    let toks = lz77_tokens(data);
+    let mut b = BitOut { out: Vec::new(), buf: 0u64, cnt: 0u32 };
+    if(dynamic) { deflate_dynamic(&mut b, &toks) } else { deflate_fixed(&mut b, &toks) };
+    bo_flush(&mut b);
+    b.out
+}
+
+fn push_be32(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, (v >> 24u32) as u8);
+    Vec::push(out, ((v >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 8u32) & 255u32) as u8);
+    Vec::push(out, (v & 255u32) as u8);
+}
+
+fn push_be16(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, ((v >> 8u32) & 255u32) as u8);
+    Vec::push(out, (v & 255u32) as u8);
+}
+
+// zlib stream (RFC 1950) of `data`: fixed (`dynamic == false`) or dynamic Huffman.
+pub fn zlib_compress(data: &Vec<u8>, dynamic: Bool) -> Vec<u8> {
+    let body = deflate_raw(data, dynamic);
+    let mut out: Vec<u8> = Vec::with_capacity(body.len() + 6);
+    Vec::push(&mut out, 0x78u8);
+    Vec::push(&mut out, 0x9Cu8);
+    for(0..body.len()) { i => Vec::push(&mut out, body[i]) };
+    push_be32(&mut out, adler32(data));
+    out
+}
+
+// zlib stream of stored (uncompressed) blocks of at most `block` bytes each.
+pub fn zlib_compress_stored(data: &Vec<u8>, block: usize) -> Vec<u8> {
+    let bs = if(block == 0 or { block > 65535 }) { 65535 } else { block };
+    let mut out: Vec<u8> = Vec::new();
+    Vec::push(&mut out, 0x78u8);
+    Vec::push(&mut out, 0x01u8);
+    let n = data.len();
+    let mut p = 0usize;
+    let mut first = true;
+    while({ first or { p < n } }) {
+        first = false;
+        let len = if(n - p > bs) { bs } else { n - p };
+        let last = p + len >= n;
+        Vec::push(&mut out, if(last) { 1u8 } else { 0u8 });
+        Vec::push(&mut out, (len & 255) as u8);
+        Vec::push(&mut out, (len >> 8) as u8);
+        Vec::push(&mut out, ((len ^ 65535) & 255) as u8);
+        Vec::push(&mut out, ((len ^ 65535) >> 8) as u8);
+        for(0..len) { k => Vec::push(&mut out, data[p + k]) };
+        p = p + len
+    };
+    push_be32(&mut out, adler32(data));
+    out
+}
+
+// =========================================================================
+// PNG
+// =========================================================================
+
+// Appends one chunk (length, tag, body, CRC-32 of tag + body).
+pub fn png_chunk(out: &mut Vec<u8>, table: &Vec<u32>, tag: &str, body: &Vec<u8>) {
+    push_be32(out, body.len() as u32);
+    let start = out.len();
+    let t = tag.as_bytes();
+    for(0usize..4usize) { i => Vec::push(out, t[i]) };
+    for(0..body.len()) { i => Vec::push(out, body[i]) };
+    let end = out.len();
+    let crc = crc32_with(table, out, start, end);
+    push_be32(out, crc);
+}
+
+// A PNG from already-filtered scanlines (`scan`: per row a filter byte then
+// the row). PLTE / tRNS are written when non-empty; IDAT is split into chunks
+// of at most `idat_chunk` bytes.
+pub fn png_assemble(
+    w: u32,
+    h: u32,
+    depth: u32,
+    ct: u32,
+    scan: &Vec<u8>,
+    plte: &Vec<u8>,
+    trns: &Vec<u8>,
+    dynamic: Bool,
+    idat_chunk: usize
+) -> Vec<u8> {
+    let table = crc32_table();
+    let mut out: Vec<u8> = Vec::from_array([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]);
+    let mut ihdr: Vec<u8> = Vec::new();
+    push_be32(&mut ihdr, w);
+    push_be32(&mut ihdr, h);
+    Vec::push(&mut ihdr, depth as u8);
+    Vec::push(&mut ihdr, ct as u8);
+    Vec::push(&mut ihdr, 0u8);
+    Vec::push(&mut ihdr, 0u8);
+    Vec::push(&mut ihdr, 0u8);
+    png_chunk(&mut out, &table, "IHDR", &ihdr);
+    if(plte.len() > 0) { png_chunk(&mut out, &table, "PLTE", plte) };
+    if(trns.len() > 0) { png_chunk(&mut out, &table, "tRNS", trns) };
+    let z = zlib_compress(scan, dynamic);
+    let cs = if(idat_chunk == 0) { 8192 } else { idat_chunk };
+    let mut p = 0usize;
+    while({ p < z.len() }) {
+        let len = if(z.len() - p > cs) { cs } else { z.len() - p };
+        let mut part: Vec<u8> = Vec::with_capacity(len);
+        for(0..len) { k => Vec::push(&mut part, z[p + k]) };
+        png_chunk(&mut out, &table, "IDAT", &part);
+        p = p + len
+    };
+    png_chunk(&mut out, &table, "IEND", &Vec::new());
+    out
+}
+
+fn paeth(a: u32, b: u32, c: u32) -> u32 {
+    let p = (a as i32) + (b as i32) - (c as i32);
+    let pa = if(p > (a as i32)) { p - (a as i32) } else { (a as i32) - p };
+    let pb = if(p > (b as i32)) { p - (b as i32) } else { (b as i32) - p };
+    let pc = if(p > (c as i32)) { p - (c as i32) } else { (c as i32) - p };
+    if(pa <= pb and { pa <= pc }) { a } else if(pb <= pc) { b } else { c }
+}
+
+// Filters `h` raw rows of `stride` bytes; `filter` 0-4 for every row, 5 to
+// cycle None/Sub/Up/Average/Paeth row by row.
+pub fn png_filter_rows(
+    rows: &Vec<u8>,
+    h: usize,
+    stride: usize,
+    bpp: usize,
+    filter: u32
+) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(h * (stride + 1));
+    for(0..h) {
+        y =>
+            let ft = if(filter >= 5u32) { (y % 5) as u32 } else { filter };
+            Vec::push(&mut out, ft as u8);
+            let row = y * stride;
+            for(0..stride) {
+                x =>
+                    let a = if(x >= bpp) { rows[row + x - bpp] as u32 } else { 0u32 };
+                    let up = if(y > 0) { rows[row - stride + x] as u32 } else { 0u32 };
+                    let c = if(x >= bpp and { y > 0 }) { rows[row - stride + x - bpp] as u32 }
+                    else { 0u32 };
+                    let p = if(ft == 0u32) { 0u32 }
+                    else if(ft == 1u32) { a }
+                    else if(ft == 2u32) { up }
+                    else if(ft == 3u32) { (a + up) / 2u32 } else { paeth(a, up, c) };
+                    Vec::push(&mut out, (((rows[row + x] as u32) + 256u32 - p) & 255u32) as u8);
+            };
+    };
+    out
+}
+
+// The distinct RGBA colors of `img` (packed 0xRRGGBBAA), in first-seen order, at most 256.
+pub fn png_palette(img: &RgbaImage) -> Vec<u32> {
+    let mut pal: Vec<u32> = Vec::new();
+    let n = (img.width as usize) * (img.height as usize);
+    for(0..n) {
+        i =>
+            let c = rgba_word(&img.pixels, i * 4);
+            if(pal.len() < 256 and { not(Vec::contains(&pal, &c)) }) { Vec::push(&mut pal, c) };
+    };
+    pal
+}
+
+fn rgba_word(px: &Vec<u8>, o: usize) -> u32 {
+    ((px[o] as u32) << 24u32) | ((px[o + 1] as u32) << 16u32) | ((px[o + 2] as u32) << 8u32)
+        | (px[o + 3] as u32)
+}
+
+fn scale_sample(v: u8, depth: u32) -> u32 {
+    if(depth == 16u32) { (v as u32) * 257u32 }
+    else if(depth == 8u32) { v as u32 } else { (v as u32) >> (8u32 - depth) }
+}
+
+// Packs samples MSB-first at `depth` bits each (16-bit samples big-endian).
+struct RowPack { out: Vec<u8>, acc: u32, nbits: u32 }
+
+fn rp_put(p: &mut RowPack, v: u32, depth: u32) {
+    if(depth == 16u32) {
+        Vec::push(&mut p.out, (v >> 8u32) as u8);
+        Vec::push(&mut p.out, (v & 255u32) as u8)
+    } else if(depth == 8u32) { Vec::push(&mut p.out, v as u8) }
+    else {
+        p.acc = (p.acc << depth) | v;
+        p.nbits = p.nbits + depth;
+        if(p.nbits == 8u32) {
+            Vec::push(&mut p.out, p.acc as u8);
+            p.acc = 0u32;
+            p.nbits = 0u32
+        };
+    };
+}
+
+fn rp_end_row(p: &mut RowPack) {
+    if(p.nbits > 0u32) {
+        Vec::push(&mut p.out, ((p.acc << (8u32 - p.nbits)) & 255u32) as u8);
+        p.acc = 0u32;
+        p.nbits = 0u32
+    };
+}
+
+// Encodes `img` as a PNG of `color_type` (0 gray = the R channel, 2 RGB,
+// 3 indexed, 4 gray + alpha, 6 RGBA) at `bit_depth`, using `filter` (0-4, or
+// 5 to cycle per row). Indexed images need at most 2^bit_depth colors.
+pub fn encode_png_ex(
+    img: &RgbaImage,
+    color_type: u8,
+    bit_depth: u32,
+    filter: u8,
+    dynamic: Bool
+) -> Vec<u8> {
+    let ct = color_type as u32;
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let px = &img.pixels;
+    let pal = if(ct == 3u32) { png_palette(img) } else { Vec::new() };
+    let mut plte: Vec<u8> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    if(ct == 3u32) {
+        let mut last_alpha = 0usize;
+        for(0..pal.len()) {
+            i =>
+                let c = pal[i];
+                Vec::push(&mut plte, (c >> 24u32) as u8);
+                Vec::push(&mut plte, ((c >> 16u32) & 255u32) as u8);
+                Vec::push(&mut plte, ((c >> 8u32) & 255u32) as u8);
+                if((c & 255u32) != 255u32) { last_alpha = i + 1 };
+        };
+        for(0..last_alpha) { i => Vec::push(&mut trns, (pal[i] & 255u32) as u8) };
+    };
+    let mut pack = RowPack { out: Vec::new(), acc: 0u32, nbits: 0u32 };
+    for(0..h) {
+        y =>
+            for(0..w) {
+                x =>
+                    let o = (y * w + x) * 4;
+                    if(ct == 0u32) { rp_put(&mut pack, scale_sample(px[o], bit_depth), bit_depth) }
+                    else if(ct == 2u32) {
+                        for(0usize..3usize) {
+                            k => rp_put(&mut pack, scale_sample(px[o + k], bit_depth), bit_depth)
+                        };
+                    } else if(ct == 3u32) {
+                        let c = rgba_word(px, o);
+                        let mut idx = 0usize;
+                        for(0..pal.len()) { k => if(pal[k] == c) { idx = k }; };
+                        rp_put(&mut pack, idx as u32, bit_depth)
+                    } else if(ct == 4u32) {
+                        rp_put(&mut pack, scale_sample(px[o], bit_depth), bit_depth);
+                        rp_put(&mut pack, scale_sample(px[o + 3], bit_depth), bit_depth)
+                    } else {
+                        for(0usize..4usize) {
+                            k => rp_put(&mut pack, scale_sample(px[o + k], bit_depth), bit_depth)
+                        };
+                    };
+            };
+            rp_end_row(&mut pack);
+    };
+    let channels = if(ct == 0u32 or { ct == 3u32 }) { 1u32 }
+    else if(ct == 2u32) { 3u32 }
+    else if(ct == 4u32) { 2u32 } else { 4u32 };
+    let bits_pp = (channels * bit_depth) as usize;
+    let stride = (w * bits_pp + 7) / 8;
+    let bpp = if(bits_pp < 8) { 1 } else { bits_pp / 8 };
+    let scan = png_filter_rows(&pack.out, h, stride, bpp, filter as u32);
+    png_assemble(img.width, img.height, bit_depth, ct, &scan, &plte, &trns, dynamic, 8192)
+}
+
+// Encodes `img` as an 8-bit PNG (see `encode_png_ex`).
+pub fn encode_png(img: &RgbaImage, color_type: u8, filter: u8, dynamic: Bool) -> Vec<u8> {
+    encode_png_ex(img, color_type, 8u32, filter, dynamic)
+}
+
+// =========================================================================
+// JPEG (baseline)
+// =========================================================================
+
+const Q_LUMA: [u32; 64] = [
+    16u32, 11u32, 10u32, 16u32, 24u32, 40u32, 51u32, 61u32, 12u32, 12u32, 14u32, 19u32, 26u32,
+    58u32, 60u32, 55u32, 14u32, 13u32, 16u32, 24u32, 40u32, 57u32, 69u32, 56u32, 14u32, 17u32,
+    22u32, 29u32, 51u32, 87u32, 80u32, 62u32, 18u32, 22u32, 37u32, 56u32, 68u32, 109u32, 103u32,
+    77u32, 24u32, 35u32, 55u32, 64u32, 81u32, 104u32, 113u32, 92u32, 49u32, 64u32, 78u32, 87u32,
+    103u32, 121u32, 120u32, 101u32, 72u32, 92u32, 95u32, 98u32, 112u32, 100u32, 103u32, 99u32
+];
+const Q_CHROMA: [u32; 64] = [
+    17u32, 18u32, 24u32, 47u32, 99u32, 99u32, 99u32, 99u32, 18u32, 21u32, 26u32, 66u32, 99u32,
+    99u32, 99u32, 99u32, 24u32, 26u32, 56u32, 99u32, 99u32, 99u32, 99u32, 99u32, 47u32, 66u32,
+    99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32,
+    99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32,
+    99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32, 99u32
+];
+
+const DC_LUMA_BITS: [u32; 16] = [
+    0u32,
+    1u32,
+    5u32,
+    1u32,
+    1u32,
+    1u32,
+    1u32,
+    1u32,
+    1u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32
+];
+const DC_CHROMA_BITS: [u32; 16] = [
+    0u32,
+    3u32,
+    1u32,
+    1u32,
+    1u32,
+    1u32,
+    1u32,
+    1u32,
+    1u32,
+    1u32,
+    1u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32,
+    0u32
+];
+const AC_LUMA_BITS: [u32; 16] = [
+    0u32,
+    2u32,
+    1u32,
+    3u32,
+    3u32,
+    2u32,
+    4u32,
+    3u32,
+    5u32,
+    5u32,
+    4u32,
+    4u32,
+    0u32,
+    0u32,
+    1u32,
+    125u32
+];
+const AC_CHROMA_BITS: [u32; 16] = [
+    0u32,
+    2u32,
+    1u32,
+    2u32,
+    4u32,
+    4u32,
+    3u32,
+    4u32,
+    7u32,
+    5u32,
+    4u32,
+    4u32,
+    0u32,
+    1u32,
+    2u32,
+    119u32
+];
+
+const AC_LUMA_VALS: [u8; 162] = [
+    0x01u8, 0x02u8, 0x03u8, 0x00u8, 0x04u8, 0x11u8, 0x05u8, 0x12u8, 0x21u8, 0x31u8, 0x41u8, 0x06u8,
+    0x13u8, 0x51u8, 0x61u8, 0x07u8, 0x22u8, 0x71u8, 0x14u8, 0x32u8, 0x81u8, 0x91u8, 0xA1u8, 0x08u8,
+    0x23u8, 0x42u8, 0xB1u8, 0xC1u8, 0x15u8, 0x52u8, 0xD1u8, 0xF0u8, 0x24u8, 0x33u8, 0x62u8, 0x72u8,
+    0x82u8, 0x09u8, 0x0Au8, 0x16u8, 0x17u8, 0x18u8, 0x19u8, 0x1Au8, 0x25u8, 0x26u8, 0x27u8, 0x28u8,
+    0x29u8, 0x2Au8, 0x34u8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x3Au8, 0x43u8, 0x44u8, 0x45u8,
+    0x46u8, 0x47u8, 0x48u8, 0x49u8, 0x4Au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8, 0x59u8,
+    0x5Au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8, 0x6Au8, 0x73u8, 0x74u8, 0x75u8,
+    0x76u8, 0x77u8, 0x78u8, 0x79u8, 0x7Au8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8, 0x88u8, 0x89u8,
+    0x8Au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8, 0x99u8, 0x9Au8, 0xA2u8, 0xA3u8,
+    0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8, 0xA8u8, 0xA9u8, 0xAAu8, 0xB2u8, 0xB3u8, 0xB4u8, 0xB5u8, 0xB6u8,
+    0xB7u8, 0xB8u8, 0xB9u8, 0xBAu8, 0xC2u8, 0xC3u8, 0xC4u8, 0xC5u8, 0xC6u8, 0xC7u8, 0xC8u8, 0xC9u8,
+    0xCAu8, 0xD2u8, 0xD3u8, 0xD4u8, 0xD5u8, 0xD6u8, 0xD7u8, 0xD8u8, 0xD9u8, 0xDAu8, 0xE1u8, 0xE2u8,
+    0xE3u8, 0xE4u8, 0xE5u8, 0xE6u8, 0xE7u8, 0xE8u8, 0xE9u8, 0xEAu8, 0xF1u8, 0xF2u8, 0xF3u8, 0xF4u8,
+    0xF5u8, 0xF6u8, 0xF7u8, 0xF8u8, 0xF9u8, 0xFAu8
+];
+const AC_CHROMA_VALS: [u8; 162] = [
+    0x00u8, 0x01u8, 0x02u8, 0x03u8, 0x11u8, 0x04u8, 0x05u8, 0x21u8, 0x31u8, 0x06u8, 0x12u8, 0x41u8,
+    0x51u8, 0x07u8, 0x61u8, 0x71u8, 0x13u8, 0x22u8, 0x32u8, 0x81u8, 0x08u8, 0x14u8, 0x42u8, 0x91u8,
+    0xA1u8, 0xB1u8, 0xC1u8, 0x09u8, 0x23u8, 0x33u8, 0x52u8, 0xF0u8, 0x15u8, 0x62u8, 0x72u8, 0xD1u8,
+    0x0Au8, 0x16u8, 0x24u8, 0x34u8, 0xE1u8, 0x25u8, 0xF1u8, 0x17u8, 0x18u8, 0x19u8, 0x1Au8, 0x26u8,
+    0x27u8, 0x28u8, 0x29u8, 0x2Au8, 0x35u8, 0x36u8, 0x37u8, 0x38u8, 0x39u8, 0x3Au8, 0x43u8, 0x44u8,
+    0x45u8, 0x46u8, 0x47u8, 0x48u8, 0x49u8, 0x4Au8, 0x53u8, 0x54u8, 0x55u8, 0x56u8, 0x57u8, 0x58u8,
+    0x59u8, 0x5Au8, 0x63u8, 0x64u8, 0x65u8, 0x66u8, 0x67u8, 0x68u8, 0x69u8, 0x6Au8, 0x73u8, 0x74u8,
+    0x75u8, 0x76u8, 0x77u8, 0x78u8, 0x79u8, 0x7Au8, 0x82u8, 0x83u8, 0x84u8, 0x85u8, 0x86u8, 0x87u8,
+    0x88u8, 0x89u8, 0x8Au8, 0x92u8, 0x93u8, 0x94u8, 0x95u8, 0x96u8, 0x97u8, 0x98u8, 0x99u8, 0x9Au8,
+    0xA2u8, 0xA3u8, 0xA4u8, 0xA5u8, 0xA6u8, 0xA7u8, 0xA8u8, 0xA9u8, 0xAAu8, 0xB2u8, 0xB3u8, 0xB4u8,
+    0xB5u8, 0xB6u8, 0xB7u8, 0xB8u8, 0xB9u8, 0xBAu8, 0xC2u8, 0xC3u8, 0xC4u8, 0xC5u8, 0xC6u8, 0xC7u8,
+    0xC8u8, 0xC9u8, 0xCAu8, 0xD2u8, 0xD3u8, 0xD4u8, 0xD5u8, 0xD6u8, 0xD7u8, 0xD8u8, 0xD9u8, 0xDAu8,
+    0xE2u8, 0xE3u8, 0xE4u8, 0xE5u8, 0xE6u8, 0xE7u8, 0xE8u8, 0xE9u8, 0xEAu8, 0xF2u8, 0xF3u8, 0xF4u8,
+    0xF5u8, 0xF6u8, 0xF7u8, 0xF8u8, 0xF9u8, 0xFAu8
+];
+
+// One of the four Annex K.3 Huffman tables as (BITS, HUFFVAL):
+// 0 DC luminance, 1 AC luminance, 2 DC chrominance, 3 AC chrominance.
+pub fn jpeg_std_table(which: usize) -> (Vec<u32>, Vec<u8>) {
+    let mut bits: Vec<u32> = Vec::new();
+    let mut vals: Vec<u8> = Vec::new();
+    for(0usize..16usize) {
+        i =>
+            Vec::push(&mut bits, if(which == 0) { DC_LUMA_BITS[i] }
+            else if(which == 1) { AC_LUMA_BITS[i] }
+            else if(which == 2) { DC_CHROMA_BITS[i] } else { AC_CHROMA_BITS[i] });
+    };
+    if(which == 0 or { which == 2 }) { for(0u8..12u8) { v => Vec::push(&mut vals, v) } }
+    else if(which == 1) { for(0usize..162usize) { i => Vec::push(&mut vals, AC_LUMA_VALS[i]) } }
+    else { for(0usize..162usize) { i => Vec::push(&mut vals, AC_CHROMA_VALS[i]) } };
+    (bits, vals)
+}
+
+// The IJG quality-scaled table (natural order) for `base` 0 = luminance, 1 = chrominance.
+pub fn jpeg_quant_table(base: usize, quality: u32) -> Vec<u32> {
+    let q = if(quality < 1u32) { 1u32 } else if(quality > 100u32) { 100u32 } else { quality };
+    let scale = if(q < 50u32) { 5000u32 / q } else { 200u32 - 2u32 * q };
+    let mut t: Vec<u32> = Vec::filled(64, 1u32);
+    for(0usize..64usize) {
+        i =>
+            let b = if(base == 0) { Q_LUMA[i] } else { Q_CHROMA[i] };
+            let v = (b * scale + 50u32) / 100u32;
+            t[i] = if(v < 1u32) { 1u32 } else if(v > 255u32) { 255u32 } else { v };
+    };
+    t
+}
+
+// MSB-first entropy writer with 0xFF byte stuffing.
+struct JOut { out: Vec<u8>, buf: u32, cnt: u32 }
+
+fn jo_put(b: &mut JOut, code: u32, size: u32) {
+    b.buf = (b.buf << size) | code;
+    b.cnt = b.cnt + size;
+    while({ b.cnt >= 8u32 }) {
+        let byte = (b.buf >> (b.cnt - 8u32)) & 255u32;
+        Vec::push(&mut b.out, byte as u8);
+        if(byte == 255u32) { Vec::push(&mut b.out, 0u8) };
+        b.cnt = b.cnt - 8u32;
+        b.buf = b.buf & ((1u32 << b.cnt) - 1u32)
+    };
+}
+
+fn jo_flush(b: &mut JOut) {
+    if(b.cnt > 0u32) {
+        let pad = 8u32 - b.cnt;
+        jo_put(b, (1u32 << pad) - 1u32, pad)
+    };
+}
+
+// Huffman codes and sizes indexed by symbol, from (BITS, HUFFVAL).
+struct JCodes { code: Vec<u32>, size: Vec<u32> }
+
+fn jcodes(t: &(Vec<u32>, Vec<u8>)) -> JCodes {
+    let mut code: Vec<u32> = Vec::filled(256, 0u32);
+    let mut size: Vec<u32> = Vec::filled(256, 0u32);
+    let mut c = 0u32;
+    let mut k = 0usize;
+    for(0usize..16usize) {
+        l =>
+            for(0u32..t.0 [l]) {
+                _ =>
+                    let s = t.1 [k] as usize;
+                    code[s] = c;
+                    size[s] = (l + 1) as u32;
+                    c = c + 1u32;
+                    k = k + 1;
+            };
+            c = c << 1u32;
+    };
+    JCodes { code: code, size: size }
+}
+
+fn bit_size(v: i32) -> u32 {
+    let mut a = if(v < 0i32) { 0i32 - v } else { v };
+    let mut s = 0u32;
+    while({ a > 0i32 }) {
+        a = a >> 1i32;
+        s = s + 1u32
+    };
+    s
+}
+
+fn jround(v: f32) -> i32 {
+    if(v >= 0.0f32) { f32::floor(v + 0.5f32) as i32 } else {
+        0i32 - (f32::floor(0.5f32 - v) as i32)
+    }
+}
+
+fn encode_block(
+    b: &mut JOut,
+    s: &Vec<f32>,
+    qt: &Vec<u32>,
+    t: &Vec<f32>,
+    zz: &Vec<usize>,
+    dc: &JCodes,
+    ac: &JCodes,
+    pred: i32
+) -> i32 {
+    let mut tmp: Vec<f32> = Vec::filled(64, 0.0f32);
+    for(0usize..8usize) {
+        y =>
+            for(0usize..8usize) {
+                u =>
+                    let mut acc = 0.0f32;
+                    for(0usize..8usize) { x => acc = acc + s[y * 8 + x] * t[x * 8 + u] };
+                    tmp[y * 8 + u] = acc;
+            };
+    };
+    let mut q: Vec<i32> = Vec::filled(64, 0i32);
+    for(0usize..64usize) {
+        k =>
+            let nat = zz[k];
+            let v = nat / 8;
+            let u = nat % 8;
+            let mut acc = 0.0f32;
+            for(0usize..8usize) { y => acc = acc + t[y * 8 + v] * tmp[y * 8 + u] };
+            let mut qv = jround(acc / (qt[nat] as f32));
+            if(k > 0) {
+                if(qv > 1023i32) { qv = 1023i32 }
+                else if(qv < -1023i32) { qv = -1023i32 } else { () };
+            };
+            q[k] = qv;
+    };
+    let diff = q[0] - pred;
+    let sz = bit_size(diff);
+    jo_put(b, dc.code[sz as usize], dc.size[sz as usize]);
+    if(sz > 0u32) {
+        let bits = if(diff > 0i32) { diff as u32 } else {
+            (diff + (1i32 << (sz as i32)) - 1i32) as u32
+        };
+        jo_put(b, bits, sz)
+    };
+    let mut run = 0u32;
+    for(1usize..64usize) {
+        k =>
+            let v = q[k];
+            if(v == 0i32) { run = run + 1u32 } else {
+                while({ run > 15u32 }) {
+                    jo_put(b, ac.code[0xF0], ac.size[0xF0]);
+                    run = run - 16u32
+                };
+                let vs = bit_size(v);
+                let sym = ((run << 4u32) | vs) as usize;
+                jo_put(b, ac.code[sym], ac.size[sym]);
+                let bits = if(v > 0i32) { v as u32 } else {
+                    (v + (1i32 << (vs as i32)) - 1i32) as u32
+                };
+                jo_put(b, bits, vs);
+                run = 0u32
+            };
+    };
+    if(run > 0u32) { jo_put(b, ac.code[0], ac.size[0]) };
+    q[0]
+}
+
+fn push_marker_segment(out: &mut Vec<u8>, marker: u8, body: &Vec<u8>) {
+    Vec::push(out, 255u8);
+    Vec::push(out, marker);
+    push_be16(out, (body.len() + 2) as u32);
+    for(0..body.len()) { i => Vec::push(out, body[i]) };
+}
+
+fn push_dht(body: &mut Vec<u8>, class_id: u8, t: &(Vec<u32>, Vec<u8>)) {
+    Vec::push(body, class_id);
+    for(0usize..16usize) { i => Vec::push(body, t.0 [i] as u8) };
+    for(0..t.1.len()) { i => Vec::push(body, t.1 [i]) };
+}
+
+// A plane sample with edge replication.
+fn plane_at(p: &Vec<f32>, w: usize, h: usize, x: usize, y: usize) -> f32 {
+    let cx = if(x >= w) { w - 1 } else { x };
+    let cy = if(y >= h) { h - 1 } else { y };
+    p[cy * w + cx]
+}
+
+// Baseline JPEG of `img` (alpha ignored) at IJG `quality` 1-100: YCbCr 4:2:0
+// (`subsample_420`) or 4:4:4, or one gray component (`gray`, from luma);
+// `restart_interval` > 0 inserts DRI + RSTn markers every that many MCUs.
+pub fn encode_jpeg_ex(
+    img: &RgbaImage,
+    quality: u32,
+    subsample_420: Bool,
+    gray: Bool,
+    restart_interval: u32
+) -> Vec<u8> {
+    let w = img.width as usize;
+    let h = img.height as usize;
+    let mut yp: Vec<f32> = Vec::filled(w * h, 0.0f32);
+    let mut cbp: Vec<f32> = Vec::filled(w * h, 0.0f32);
+    let mut crp: Vec<f32> = Vec::filled(w * h, 0.0f32);
+    for(0..(w * h)) {
+        i =>
+            let r = img.pixels[i * 4] as f32;
+            let g = img.pixels[i * 4 + 1] as f32;
+            let bl = img.pixels[i * 4 + 2] as f32;
+            yp[i] = 0.299f32 * r + 0.587f32 * g + 0.114f32 * bl - 128.0f32;
+            cbp[i] = -0.168736f32 * r - 0.331264f32 * g + 0.5f32 * bl;
+            crp[i] = 0.5f32 * r - 0.418688f32 * g - 0.081312f32 * bl;
+    };
+    let sub = subsample_420 and { not(gray) };
+    let qy = jpeg_quant_table(0, quality);
+    let qc = jpeg_quant_table(1, quality);
+    let zz = jpeg_zigzag();
+    let t = dct_table();
+    let tdl = jpeg_std_table(0);
+    let tal = jpeg_std_table(1);
+    let tdc = jpeg_std_table(2);
+    let tac = jpeg_std_table(3);
+    let cdl = jcodes(&tdl);
+    let cal = jcodes(&tal);
+    let cdc = jcodes(&tdc);
+    let cac = jcodes(&tac);
+    let mut out: Vec<u8> = Vec::from_array([255u8, 0xD8u8]);
+    push_marker_segment(
+        &mut out,
+        0xE0u8,
+        &Vec::from_array([
+            74u8, 70u8, 73u8, 70u8, 0u8, 1u8, 1u8, 0u8, 0u8, 1u8, 0u8, 1u8, 0u8, 0u8
+        ])
+    );
+    let mut dqt: Vec<u8> = Vec::new();
+    Vec::push(&mut dqt, 0u8);
+    for(0usize..64usize) { k => Vec::push(&mut dqt, qy[zz[k]] as u8) };
+    if(not(gray)) {
+        Vec::push(&mut dqt, 1u8);
+        for(0usize..64usize) { k => Vec::push(&mut dqt, qc[zz[k]] as u8) };
+    };
+    push_marker_segment(&mut out, 0xDBu8, &dqt);
+    let mut sof: Vec<u8> = Vec::new();
+    Vec::push(&mut sof, 8u8);
+    push_be16(&mut sof, h as u32);
+    push_be16(&mut sof, w as u32);
+    if(gray) {
+        Vec::push(&mut sof, 1u8);
+        Vec::push(&mut sof, 1u8);
+        Vec::push(&mut sof, 0x11u8);
+        Vec::push(&mut sof, 0u8)
+    } else {
+        Vec::push(&mut sof, 3u8);
+        Vec::push(&mut sof, 1u8);
+        Vec::push(&mut sof, if(sub) { 0x22u8 } else { 0x11u8 });
+        Vec::push(&mut sof, 0u8);
+        Vec::push(&mut sof, 2u8);
+        Vec::push(&mut sof, 0x11u8);
+        Vec::push(&mut sof, 1u8);
+        Vec::push(&mut sof, 3u8);
+        Vec::push(&mut sof, 0x11u8);
+        Vec::push(&mut sof, 1u8)
+    };
+    push_marker_segment(&mut out, 0xC0u8, &sof);
+    let mut dht: Vec<u8> = Vec::new();
+    push_dht(&mut dht, 0x00u8, &tdl);
+    push_dht(&mut dht, 0x10u8, &tal);
+    if(not(gray)) {
+        push_dht(&mut dht, 0x01u8, &tdc);
+        push_dht(&mut dht, 0x11u8, &tac)
+    };
+    push_marker_segment(&mut out, 0xC4u8, &dht);
+    let ri = restart_interval as usize;
+    if(ri > 0) {
+        let mut dri: Vec<u8> = Vec::new();
+        push_be16(&mut dri, restart_interval);
+        push_marker_segment(&mut out, 0xDDu8, &dri)
+    };
+    let mut sos: Vec<u8> = Vec::new();
+    if(gray) {
+        Vec::push(&mut sos, 1u8);
+        Vec::push(&mut sos, 1u8);
+        Vec::push(&mut sos, 0x00u8)
+    } else {
+        Vec::push(&mut sos, 3u8);
+        Vec::push(&mut sos, 1u8);
+        Vec::push(&mut sos, 0x00u8);
+        Vec::push(&mut sos, 2u8);
+        Vec::push(&mut sos, 0x11u8);
+        Vec::push(&mut sos, 3u8);
+        Vec::push(&mut sos, 0x11u8)
+    };
+    Vec::push(&mut sos, 0u8);
+    Vec::push(&mut sos, 63u8);
+    Vec::push(&mut sos, 0u8);
+    push_marker_segment(&mut out, 0xDAu8, &sos);
+    let ms = if(sub) { 16 } else { 8 };
+    let mcux = (w + ms - 1) / ms;
+    let mcuy = (h + ms - 1) / ms;
+    let mut jb = JOut { out: out, buf: 0u32, cnt: 0u32 };
+    let mut blk: Vec<f32> = Vec::filled(64, 0.0f32);
+    let mut py = 0i32;
+    let mut pcb = 0i32;
+    let mut pcr = 0i32;
+    for(0..(mcux * mcuy)) {
+        m =>
+            if(ri > 0 and { m > 0 } and { m % ri == 0 }) {
+                jo_flush(&mut jb);
+                Vec::push(&mut jb.out, 255u8);
+                Vec::push(&mut jb.out, (0xD0 + ((m / ri - 1) % 8)) as u8);
+                py = 0i32;
+                pcb = 0i32;
+                pcr = 0i32
+            };
+            let x0 = (m % mcux) * ms;
+            let y0 = (m / mcux) * ms;
+            let nb = if(sub) { 4 } else { 1 };
+            for(0..nb) {
+                k =>
+                    let bx = x0 + (k % 2) * 8;
+                    let by = y0 + (k / 2) * 8;
+                    for(0usize..64usize) {
+                        i => blk[i] = plane_at(&yp, w, h, bx + i % 8, by + i / 8)
+                    };
+                    py = encode_block(&mut jb, &blk, &qy, &t, &zz, &cdl, &cal, py);
+            };
+            if(not(gray)) {
+                for(0usize..64usize) {
+                    i =>
+                        blk[i] = if(sub) {
+                            let sx = x0 + 2 * (i % 8);
+                            let sy = y0 + 2 * (i / 8);
+                            (plane_at(&cbp, w, h, sx, sy) + plane_at(&cbp, w, h, sx + 1, sy)
+                                + plane_at(&cbp, w, h, sx, sy + 1)
+                                + plane_at(&cbp, w, h, sx + 1, sy + 1)) * 0.25f32
+                        } else { plane_at(&cbp, w, h, x0 + i % 8, y0 + i / 8) };
+                };
+                pcb = encode_block(&mut jb, &blk, &qc, &t, &zz, &cdc, &cac, pcb);
+                for(0usize..64usize) {
+                    i =>
+                        blk[i] = if(sub) {
+                            let sx = x0 + 2 * (i % 8);
+                            let sy = y0 + 2 * (i / 8);
+                            (plane_at(&crp, w, h, sx, sy) + plane_at(&crp, w, h, sx + 1, sy)
+                                + plane_at(&crp, w, h, sx, sy + 1)
+                                + plane_at(&crp, w, h, sx + 1, sy + 1)) * 0.25f32
+                        } else { plane_at(&crp, w, h, x0 + i % 8, y0 + i / 8) };
+                };
+                pcr = encode_block(&mut jb, &blk, &qc, &t, &zz, &cdc, &cac, pcr)
+            };
+    };
+    jo_flush(&mut jb);
+    Vec::push(&mut jb.out, 255u8);
+    Vec::push(&mut jb.out, 0xD9u8);
+    jb.out
+}
+
+// Baseline YCbCr JPEG of `img` at `quality`, 4:2:0 or 4:4:4.
+pub fn encode_jpeg(img: &RgbaImage, quality: u32, subsample_420: Bool) -> Vec<u8> {
+    encode_jpeg_ex(img, quality, subsample_420, false, 0u32)
+}

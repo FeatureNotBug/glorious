@@ -1,0 +1,547 @@
+// Unit tests for `image` (zlib/DEFLATE, PNG, JPEG decoders) and `imgenc`
+// (fixed/dynamic zlib, PNG, baseline JPEG encoders).
+
+use std::host::{eprintln, exit, Console, Process};
+use nexus_vrm::image::{RgbaImage, adler32, crc32, inflate_raw, zlib_decompress, decode_png,
+    decode_jpeg, decode_image};
+use super::imgenc::{zlib_compress, zlib_compress_stored, png_assemble, png_filter_rows, encode_png,
+    encode_png_ex, encode_jpeg, encode_jpeg_ex};
+
+fn check(cond: Bool, label: &str) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label);
+        exit(1);
+    };
+}
+
+fn is_err<T, E>(r: Result<T, E>) -> Bool { match(r) { Ok(_) => false, Err(_) => true } }
+
+fn abs_i32(v: i32) -> i32 { if(v < 0i32) { 0i32 - v } else { v } }
+
+fn max_channel_diff(a: &RgbaImage, b: &RgbaImage) -> i32 {
+    let mut m = 0i32;
+    for(0..a.pixels.len()) {
+        i =>
+            let d = abs_i32((a.pixels[i] as i32) - (b.pixels[i] as i32));
+            if(d > m) { m = d };
+    };
+    m
+}
+
+// =========================================================================
+// Zlib / DEFLATE tests
+// =========================================================================
+
+fn test_zlib() / Console + Process {
+    // Hand-built byte-by-byte RFC 1950 + RFC 1951 stored block for "Hello, VRM!".
+    // CMF=0x78, FLG=0x01; BFINAL=1 BTYPE=00 (0x01); LEN=11 (0x0B, 0x00);
+    // NLEN=~11 (0xF4, 0xFF); 11 ASCII bytes; big-endian Adler-32 (0x15FB0357).
+    let expected = Vec::from_array([
+        72u8, 101u8, 108u8, 108u8, 111u8, 44u8, 32u8, 86u8, 82u8, 77u8, 33u8
+    ]);
+    check(adler32(&expected) == 0x15FB0357u32, "adler32 Hello, VRM!");
+    let hand_zlib = Vec::from_array([
+        0x78u8, 0x01u8, 0x01u8, 0x0Bu8, 0x00u8, 0xF4u8, 0xFFu8, 72u8, 101u8, 108u8, 108u8, 111u8,
+        44u8, 32u8, 86u8, 82u8, 77u8, 33u8, 0x15u8, 0xFBu8, 0x03u8, 0x57u8
+    ]);
+    let hand_out = zlib_decompress(&hand_zlib) else {
+        _ =>
+            check(false, "hand-built zlib stored decode");
+            Vec::new()
+    };
+    check(hand_out == expected, "hand-built zlib stored exact bytes");
+
+    // Raw DEFLATE stored block (two blocks: 5 bytes non-final + 6 bytes final).
+    let raw_two = Vec::from_array([
+        0x00u8, 5u8, 0u8, 0xFAu8, 0xFFu8, 72u8, 101u8, 108u8, 108u8, 111u8, 0x01u8, 6u8, 0u8,
+        0xF9u8, 0xFFu8, 44u8, 32u8, 86u8, 82u8, 77u8, 33u8
+    ]);
+    let raw_out = inflate_raw(&raw_two) else {
+        _ =>
+            check(false, "hand-built raw multi-block stored");
+            Vec::new()
+    };
+    check(raw_out == expected, "hand-built raw multi-block exact bytes");
+
+    // Empty payload round-trips (stored, fixed, dynamic).
+    let empty: Vec<u8> = Vec::new();
+    for(0..3) {
+        mode =>
+            let z = if(mode == 0) { zlib_compress_stored(&empty, 16) }
+            else if(mode == 1) { zlib_compress(&empty, false) }
+            else { zlib_compress(&empty, true) };
+            let dec = zlib_decompress(&z) else {
+                _ =>
+                    check(false, "zlib empty decode");
+                    Vec::new()
+            };
+            check(dec.len() == 0, "zlib empty len");
+    };
+
+    // Repetitive payload: tests overlapping LZ77 runs (dist=1 and multi-byte matches).
+    let mut rep: Vec<u8> = Vec::new();
+    for(0usize..120usize) { _ => Vec::push(&mut rep, 65u8) };
+    for(0usize..80usize) {
+        i =>
+            Vec::push(&mut rep, (65 + (i % 7)) as u8);
+            Vec::push(&mut rep, (97 + (i % 5)) as u8);
+    };
+    for(0usize..120usize) { _ => Vec::push(&mut rep, 90u8) };
+    let z_fix = zlib_compress(&rep, false);
+    let z_dyn = zlib_compress(&rep, true);
+    let z_sto = zlib_compress_stored(&rep, 64);
+    check(z_fix.len() < rep.len(), "zlib fixed compresses repetitive");
+    check(z_dyn.len() < rep.len(), "zlib dynamic compresses repetitive");
+    let d_fix = zlib_decompress(&z_fix) else {
+        _ =>
+            check(false, "zlib fixed repetitive decode");
+            Vec::new()
+    };
+    let d_dyn = zlib_decompress(&z_dyn) else {
+        _ =>
+            check(false, "zlib dynamic repetitive decode");
+            Vec::new()
+    };
+    let d_sto = zlib_decompress(&z_sto) else {
+        _ =>
+            check(false, "zlib stored multi-block decode");
+            Vec::new()
+    };
+    check(d_fix == rep, "zlib fixed repetitive exact");
+    check(d_dyn == rep, "zlib dynamic repetitive exact");
+    check(d_sto == rep, "zlib stored multi-block exact");
+
+    // Mixed/pseudo-random 2KB payload with varied byte distribution.
+    let mut mixed: Vec<u8> = Vec::with_capacity(2048);
+    let mut state = 0x12345678u64;
+    for(0usize..2048usize) {
+        i =>
+            if(i % 17 < 4) { Vec::push(&mut mixed, (i % 13) as u8) } else {
+                state = (state * 1103515245u64 + 12345u64) & 0x7FFFFFFFu64;
+                Vec::push(&mut mixed, ((state >> 16u64) & 255u64) as u8)
+            };
+    };
+    let zm_fix = zlib_compress(&mixed, false);
+    let zm_dyn = zlib_compress(&mixed, true);
+    let dm_fix = zlib_decompress(&zm_fix) else {
+        _ =>
+            check(false, "zlib fixed mixed decode");
+            Vec::new()
+    };
+    let dm_dyn = zlib_decompress(&zm_dyn) else {
+        _ =>
+            check(false, "zlib dynamic mixed decode");
+            Vec::new()
+    };
+    check(dm_fix == mixed, "zlib fixed mixed exact");
+    check(dm_dyn == mixed, "zlib dynamic mixed exact");
+
+    // Corrupt zlib inputs must return Err.
+    check(is_err(zlib_decompress(&Vec::new())), "zlib err: empty");
+    check(is_err(zlib_decompress(&Vec::from_array([0x78u8, 0x9Cu8]))), "zlib err: too short");
+    let mut bad_hdr = hand_zlib;
+    bad_hdr[1] = 0x02u8;
+    check(is_err(zlib_decompress(&bad_hdr)), "zlib err: bad FCHECK");
+    let mut bad_cmf = Vec::from_array([
+        0x79u8,
+        0x00u8,
+        0x01u8,
+        0u8,
+        0u8,
+        255u8,
+        255u8,
+        0u8,
+        0u8,
+        0u8,
+        1u8
+    ]);
+    bad_cmf[1] = (31u32 - ((bad_cmf[0] as u32) * 256u32 % 31u32)) as u8;
+    check(is_err(zlib_decompress(&bad_cmf)), "zlib err: bad CM");
+    let mut bad_adler = z_dyn;
+    let last = bad_adler.len() - 1;
+    bad_adler[last] = bad_adler[last] ^ 1u8;
+    check(is_err(zlib_decompress(&bad_adler)), "zlib err: bad adler32");
+    let bad_btype = Vec::from_array([0x78u8, 0x01u8, 0x07u8, 0u8, 0u8, 0u8, 1u8]);
+    check(is_err(zlib_decompress(&bad_btype)), "zlib err: block type 3");
+    let bad_nlen = Vec::from_array([
+        0x78u8,
+        0x01u8,
+        0x01u8,
+        2u8,
+        0u8,
+        0u8,
+        0u8,
+        1u8,
+        2u8,
+        0u8,
+        0u8,
+        0u8,
+        1u8
+    ]);
+    check(is_err(zlib_decompress(&bad_nlen)), "zlib err: bad stored NLEN");
+}
+
+// =========================================================================
+// PNG tests
+// =========================================================================
+
+fn test_png_handwritten() / Console + Process {
+    // Independent 2x2 RGBA PNG (row 0 filter None, row 1 filter Sub):
+    // (0,0)=(255,0,0,255), (1,0)=(0,255,0,128), (0,1)=(0,0,255,255), (1,1)=(255,255,0,64).
+    let png_2x2 = Vec::from_array([
+        137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8, 0u8, 0u8, 0u8, 13u8, 73u8, 72u8, 68u8,
+        82u8, 0u8, 0u8, 0u8, 2u8, 0u8, 0u8, 0u8, 2u8, 8u8, 6u8, 0u8, 0u8, 0u8, 114u8, 182u8, 13u8,
+        36u8, 0u8, 0u8, 0u8, 22u8, 73u8, 68u8, 65u8, 84u8, 120u8, 156u8, 99u8, 248u8, 207u8,
+        192u8, 240u8, 31u8, 8u8, 27u8, 24u8, 129u8, 52u8, 16u8, 48u8, 58u8, 2u8, 0u8, 66u8, 33u8,
+        7u8, 189u8, 252u8, 102u8, 193u8, 192u8, 0u8, 0u8, 0u8, 0u8, 73u8, 69u8, 78u8, 68u8, 174u8,
+        66u8, 96u8, 130u8
+    ]);
+    let img = decode_image(&png_2x2) else {
+        _ =>
+            check(false, "handwritten 2x2 PNG decode");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(img.width == 2u32 and { img.height == 2u32 }, "handwritten 2x2 PNG size");
+    check(img.rgba_at(0u32, 0u32) == 0xFF0000FFu32, "handwritten 2x2 PNG (0,0)");
+    check(img.rgba_at(1u32, 0u32) == 0x00FF0080u32, "handwritten 2x2 PNG (1,0)");
+    check(img.rgba_at(0u32, 1u32) == 0x0000FFFFu32, "handwritten 2x2 PNG (0,1)");
+    check(img.rgba_at(1u32, 1u32) == 0xFFFF0040u32, "handwritten 2x2 PNG (1,1)");
+}
+
+fn make_png_fixture(ct: u8) -> RgbaImage {
+    let w = 13u32;
+    let h = 9u32;
+    let mut img = RgbaImage::new(w, h);
+    for(0u32..h) {
+        y =>
+            for(0u32..w) {
+                x =>
+                    let idx = (y * 5u32 + x * 3u32) % 6u32;
+                    if(ct == 0u8) {
+                        let g = ((x * 19u32 + y * 29u32) & 255u32) as u8;
+                        img.set_rgba(x, y, g, g, g, 255u8)
+                    } else if(ct == 2u8) {
+                        img.set_rgba(
+                            x,
+                            y,
+                            ((x * 21u32 + y * 7u32) & 255u32) as u8,
+                            ((x * 5u32 + y * 27u32) & 255u32) as u8,
+                            ((x * 13u32 + y * 17u32) & 255u32) as u8,
+                            255u8
+                        )
+                    } else if(ct == 3u8) {
+                        // 6 distinct palette entries including semi-transparent alpha (tRNS).
+                        if(idx == 0u32) { img.set_rgba(x, y, 220u8, 40u8, 60u8, 255u8) }
+                        else if(idx == 1u32) { img.set_rgba(x, y, 30u8, 200u8, 90u8, 128u8) }
+                        else if(idx == 2u32) { img.set_rgba(x, y, 40u8, 90u8, 240u8, 0u8) }
+                        else if(idx == 3u32) { img.set_rgba(x, y, 250u8, 220u8, 20u8, 200u8) }
+                        else if(idx == 4u32) { img.set_rgba(x, y, 15u8, 15u8, 25u8, 255u8) }
+                        else { img.set_rgba(x, y, 245u8, 245u8, 250u8, 255u8) }
+                    } else if(ct == 4u8) {
+                        let g = ((x * 17u32 + y * 23u32) & 255u32) as u8;
+                        let a = ((x * 11u32 + y * 31u32) & 255u32) as u8;
+                        img.set_rgba(x, y, g, g, g, a)
+                    } else {
+                        img.set_rgba(
+                            x,
+                            y,
+                            ((x * 19u32 + y * 11u32) & 255u32) as u8,
+                            ((x * 7u32 + y * 23u32) & 255u32) as u8,
+                            ((x * 29u32 + y * 5u32) & 255u32) as u8,
+                            ((x * 13u32 + y * 37u32) & 255u32) as u8
+                        )
+                    };
+            };
+    };
+    img
+}
+
+fn test_png_matrix() / Console + Process {
+    // Every color type (0, 2, 3, 4, 6) x every filter (0..5), alternating fixed/dynamic.
+    let cts: [u8; 5] = [0u8, 2u8, 3u8, 4u8, 6u8];
+    for(0usize..5usize) {
+        ci =>
+            let ct = cts[ci];
+            let src = make_png_fixture(ct);
+            let src_ref = &src;
+            for(0u8..6u8) {
+                flt =>
+                    let dyn_mode = ((ci + (flt as usize)) % 2) == 0;
+                    let bytes = encode_png(src_ref, ct, flt, dyn_mode);
+                    let dec = decode_png(&bytes) else {
+                        _ =>
+                            check(false, "PNG matrix decode");
+                            RgbaImage::new(1u32, 1u32)
+                    };
+                    check(
+                        dec.width == src_ref.width and { dec.height == src_ref.height },
+                        "PNG matrix dims"
+                    );
+                    check(dec.pixels == src_ref.pixels, "PNG matrix exact pixels");
+            };
+    };
+
+    // Sub-byte bit depths (1, 2, 4) for Gray and Indexed, plus 16-bit RGBA.
+    let mut g1 = RgbaImage::new(11u32, 5u32);
+    for(0u32..5u32) {
+        y =>
+            for(0u32..11u32) {
+                x =>
+                    let v = if((x + y) % 2u32 == 0u32) { 255u8 } else { 0u8 };
+                    g1.set_rgba(x, y, v, v, v, 255u8);
+            };
+    };
+    let d_g1 = decode_png(&encode_png_ex(&g1, 0u8, 1u32, 1u8, false)) else {
+        _ =>
+            check(false, "PNG gray 1-bit");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(d_g1.pixels == g1.pixels, "PNG gray 1-bit exact");
+
+    let mut idx2 = RgbaImage::new(9u32, 5u32);
+    for(0u32..5u32) {
+        y =>
+            for(0u32..9u32) {
+                x =>
+                    let k = (x + y * 2u32) % 4u32;
+                    if(k == 0u32) { idx2.set_rgba(x, y, 255u8, 0u8, 0u8, 255u8) }
+                    else if(k == 1u32) { idx2.set_rgba(x, y, 0u8, 255u8, 0u8, 128u8) }
+                    else if(k == 2u32) { idx2.set_rgba(x, y, 0u8, 0u8, 255u8, 255u8) }
+                    else { idx2.set_rgba(x, y, 255u8, 255u8, 0u8, 0u8) };
+            };
+    };
+    let d_idx2 = decode_png(&encode_png_ex(&idx2, 3u8, 2u32, 4u8, true)) else {
+        _ =>
+            check(false, "PNG indexed 2-bit");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(d_idx2.pixels == idx2.pixels, "PNG indexed 2-bit exact");
+
+    let idx4 = make_png_fixture(3u8);
+    let d_idx4 = decode_png(&encode_png_ex(&idx4, 3u8, 4u32, 5u8, true)) else {
+        _ =>
+            check(false, "PNG indexed 4-bit");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(d_idx4.pixels == idx4.pixels, "PNG indexed 4-bit exact");
+
+    let rgba16_src = make_png_fixture(6u8);
+    let d_rgba16 = decode_png(&encode_png_ex(&rgba16_src, 6u8, 16u32, 4u8, true)) else {
+        _ =>
+            check(false, "PNG 16-bit RGBA");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(d_rgba16.pixels == rgba16_src.pixels, "PNG 16-bit RGBA exact");
+
+    // Multi-IDAT chunks (11 bytes per IDAT) + RGB tRNS transparency key.
+    let rgb_src = make_png_fixture(2u8);
+    let mut rgb_raw: Vec<u8> = Vec::new();
+    for(0usize..((rgb_src.width as usize) * (rgb_src.height as usize))) {
+        i =>
+            Vec::push(&mut rgb_raw, rgb_src.pixels[i * 4]);
+            Vec::push(&mut rgb_raw, rgb_src.pixels[i * 4 + 1]);
+            Vec::push(&mut rgb_raw, rgb_src.pixels[i * 4 + 2]);
+    };
+    let kr = rgb_src.pixels[0];
+    let kg = rgb_src.pixels[1];
+    let kb = rgb_src.pixels[2];
+    let trns_rgb = Vec::from_array([0u8, kr, 0u8, kg, 0u8, kb]);
+    let scan = png_filter_rows(
+        &rgb_raw,
+        rgb_src.height as usize,
+        (rgb_src.width as usize) * 3,
+        3,
+        5u32
+    );
+    let multi_png = png_assemble(
+        rgb_src.width,
+        rgb_src.height,
+        8u32,
+        2u32,
+        &scan,
+        &Vec::new(),
+        &trns_rgb,
+        true,
+        11
+    );
+    let d_multi = decode_png(&multi_png) else {
+        _ =>
+            check(false, "PNG multi-IDAT + tRNS decode");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(
+        d_multi.rgba_at(0u32, 0u32)
+            == (((kr as u32) << 24u32) | ((kg as u32) << 16u32) | ((kb as u32) << 8u32)),
+        "PNG RGB tRNS key alpha=0"
+    );
+    check((d_multi.rgba_at(1u32, 0u32) & 255u32) == 255u32, "PNG RGB tRNS non-key alpha=255");
+
+    // Corrupt PNG inputs must return Err.
+    let valid_png = encode_png(&idx4, 6u8, 0u8, false);
+    check(is_err(decode_png(&Vec::from_array([0u8, 1u8, 2u8, 3u8]))), "PNG err: bad sig");
+    let mut bad_crc = valid_png;
+    let last_idat = bad_crc.len() - 16;
+    bad_crc[last_idat] = bad_crc[last_idat] ^ 0xFFu8;
+    check(is_err(decode_png(&bad_crc)), "PNG err: bad CRC");
+    // Adam7 interlaced (IHDR interlace byte = 1, recomputed CRC).
+    let mut adam7 = encode_png(&idx4, 6u8, 0u8, false);
+    adam7[28] = 1u8;
+    let mut ihdr_crc_buf: Vec<u8> = Vec::new();
+    for(12usize..29usize) { i => Vec::push(&mut ihdr_crc_buf, adam7[i]) };
+    let new_crc = crc32(&ihdr_crc_buf);
+    adam7[29] = (new_crc >> 24u32) as u8;
+    adam7[30] = ((new_crc >> 16u32) & 255u32) as u8;
+    adam7[31] = ((new_crc >> 8u32) & 255u32) as u8;
+    adam7[32] = (new_crc & 255u32) as u8;
+    check(is_err(decode_png(&adam7)), "PNG err: Adam7 rejected");
+    // Invalid scanline filter byte = 7.
+    let bad_scan = Vec::from_array([7u8, 0u8, 0u8, 0u8, 255u8]);
+    let bad_flt_png = png_assemble(
+        1u32,
+        1u32,
+        8u32,
+        6u32,
+        &bad_scan,
+        &Vec::new(),
+        &Vec::new(),
+        false,
+        64
+    );
+    check(is_err(decode_png(&bad_flt_png)), "PNG err: invalid filter byte");
+    // Indexed without PLTE.
+    let no_plte = png_assemble(
+        1u32,
+        1u32,
+        8u32,
+        3u32,
+        &Vec::from_array([0u8, 0u8]),
+        &Vec::new(),
+        &Vec::new(),
+        false,
+        64
+    );
+    check(is_err(decode_png(&no_plte)), "PNG err: missing PLTE");
+}
+
+// =========================================================================
+// JPEG tests
+// =========================================================================
+
+fn test_jpeg() / Console + Process {
+    // 1. Flat-color 8x8 and 16x16 blocks: exact for neutral gray, <= 1 for saturated colors.
+    let mut flat_gray = RgbaImage::new(8u32, 8u32);
+    for(0u32..8u32) {
+        y => for(0u32..8u32) { x => flat_gray.set_rgba(x, y, 128u8, 128u8, 128u8, 255u8) }
+    };
+    let jg = encode_jpeg(&flat_gray, 95u32, false);
+    let dg = decode_image(&jg) else {
+        _ =>
+            check(false, "JPEG flat gray decode");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(dg.pixels == flat_gray.pixels, "JPEG flat gray 8x8 exact");
+
+    let mut flat_col = RgbaImage::new(16u32, 16u32);
+    for(0u32..16u32) {
+        y => for(0u32..16u32) { x => flat_col.set_rgba(x, y, 40u8, 160u8, 220u8, 255u8) }
+    };
+    let flat_col_ref = &flat_col;
+    for(0..2) {
+        s =>
+            let j = encode_jpeg(flat_col_ref, 95u32, s == 1);
+            let d = decode_jpeg(&j) else {
+                _ =>
+                    check(false, "JPEG flat color 16x16 decode");
+                    RgbaImage::new(1u32, 1u32)
+            };
+            check(d.width == 16u32 and { d.height == 16u32 }, "JPEG flat color dims");
+            check(max_channel_diff(flat_col_ref, &d) <= 1i32, "JPEG flat color 16x16 exact/+-1");
+    };
+
+    // 2. Smooth 23x19 color gradient (non-MCU-aligned): 4:4:4 and 4:2:0 at quality 95.
+    let mut grad = RgbaImage::new(23u32, 19u32);
+    for(0u32..19u32) {
+        y =>
+            for(0u32..23u32) {
+                x =>
+                    let r = (30u32 + x * 9u32) as u8;
+                    let g = (20u32 + y * 11u32) as u8;
+                    let b = (220u32 - x * 4u32 - y * 4u32) as u8;
+                    grad.set_rgba(x, y, r, g, b, 255u8);
+            };
+    };
+    let j444 = encode_jpeg(&grad, 95u32, false);
+    let d444 = decode_jpeg(&j444) else {
+        _ =>
+            check(false, "JPEG 4:4:4 gradient decode");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(d444.width == 23u32 and { d444.height == 19u32 }, "JPEG 4:4:4 dims");
+    check(max_channel_diff(&grad, &d444) <= 6i32, "JPEG 4:4:4 tight tolerance");
+
+    let j420 = encode_jpeg(&grad, 95u32, true);
+    let d420 = decode_jpeg(&j420) else {
+        _ =>
+            check(false, "JPEG 4:2:0 gradient decode");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(d420.width == 23u32 and { d420.height == 19u32 }, "JPEG 4:2:0 dims");
+    check(max_channel_diff(&grad, &d420) <= 12i32, "JPEG 4:2:0 tight tolerance");
+
+    // 3. Grayscale JPEG + DRI/RST restart markers (every 2 MCUs) + high-contrast 0xFF stuffing.
+    let mut hi = RgbaImage::new(24u32, 16u32);
+    for(0u32..16u32) {
+        y =>
+            for(0u32..24u32) {
+                x =>
+                    let v = if(((x / 4u32) + (y / 4u32)) % 2u32 == 0u32) { 240u8 } else { 16u8 };
+                    hi.set_rgba(x, y, v, v, v, 255u8);
+            };
+    };
+    let j_gray_rst = encode_jpeg_ex(&hi, 95u32, false, true, 2u32);
+    let d_gray_rst = decode_jpeg(&j_gray_rst) else {
+        _ =>
+            check(false, "JPEG grayscale + DRI/RST decode");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(d_gray_rst.width == 24u32 and { d_gray_rst.height == 16u32 }, "JPEG gray RST dims");
+    check(max_channel_diff(&hi, &d_gray_rst) <= 8i32, "JPEG gray RST tolerance");
+
+    // 4:2:0 with DRI/RST markers as well.
+    let j_rst420 = encode_jpeg_ex(&grad, 95u32, true, false, 1u32);
+    let d_rst420 = decode_jpeg(&j_rst420) else {
+        _ =>
+            check(false, "JPEG 4:2:0 + DRI/RST decode");
+            RgbaImage::new(1u32, 1u32)
+    };
+    check(d_rst420.pixels == d420.pixels, "JPEG 4:2:0 DRI/RST matches non-DRI");
+
+    // 4. Corrupt JPEG inputs must return Err.
+    check(is_err(decode_jpeg(&Vec::from_array([0u8, 0u8, 0u8, 0u8]))), "JPEG err: missing SOI");
+    check(
+        is_err(decode_jpeg(&Vec::from_array([255u8, 0xD8u8, 255u8, 0xD9u8]))),
+        "JPEG err: no frame"
+    );
+    // Progressive SOF2 rejected.
+    let prog = Vec::from_array([
+        255u8, 0xD8u8, 255u8, 0xC2u8, 0u8, 11u8, 8u8, 0u8, 8u8, 0u8, 8u8, 1u8, 1u8, 0x11u8, 0u8,
+        255u8, 0xD9u8
+    ]);
+    check(is_err(decode_jpeg(&prog)), "JPEG err: progressive SOF2 rejected");
+    // Truncated entropy stream.
+    let mut trunc_j: Vec<u8> = Vec::new();
+    for(0..(j444.len() - 20)) { i => Vec::push(&mut trunc_j, j444[i]) };
+    check(is_err(decode_jpeg(&trunc_j)), "JPEG err: truncated scan");
+    // Unknown format sniff.
+    check(
+        is_err(decode_image(&Vec::from_array([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]))),
+        "decode_image err: unknown magic"
+    );
+}
+
+pub fn run() / Console + Process {
+    test_zlib();
+    test_png_handwritten();
+    test_png_matrix();
+    test_jpeg();
+}
