@@ -1,0 +1,540 @@
+// Capsule character controller: substepped collide-and-slide against the static BVH (boxes &
+// triangles) and rigid bodies (pushing dynamic props with momentum-conserving impulses),
+// grounding with a max walkable slope, steep-slope sliding, automatic stair step-up, ground
+// snapping, gravity, jumping with coyote time & jump buffering, and sprint / crouch. Zero `unsafe`.
+
+use std::vec::{Vec};
+use covey_math::{sqrt_f32, max_f32, clamp_f32, cos, to_radians, Vec3, Transform, AABB, Ray,
+    Capsule};
+use super::bvh::{Contact};
+use super::rigidbody::{PhysicsWorld, Shape, collide_shapes};
+
+// Per-frame player intent. `move_dir` is a world-space horizontal direction (length <= 1).
+pub struct CharacterInput {
+    pub move_dir: Vec3,
+    pub jump: Bool,
+    pub sprint: Bool,
+    pub crouch: Bool
+}
+impl Use<[0, *]> for CharacterInput {}
+
+impl CharacterInput {
+    pub fn idle() -> CharacterInput {
+        CharacterInput { move_dir: Vec3::ZERO, jump: false, sprint: false, crouch: false }
+    }
+
+    pub fn walk(dir: Vec3) -> CharacterInput {
+        CharacterInput { move_dir: dir, jump: false, sprint: false, crouch: false }
+    }
+
+    pub fn with_jump(self: Self, jump: Bool) -> CharacterInput {
+        let mut c = self;
+        c.jump = jump;
+        c
+    }
+
+    pub fn with_sprint(self: Self, sprint: Bool) -> CharacterInput {
+        let mut c = self;
+        c.sprint = sprint;
+        c
+    }
+
+    pub fn with_crouch(self: Self, crouch: Bool) -> CharacterInput {
+        let mut c = self;
+        c.crouch = crouch;
+        c
+    }
+}
+
+struct BodyTouch {
+    body: usize,
+    contact: Contact
+}
+impl Use<[0, *]> for BodyTouch {}
+
+pub struct CharacterController {
+    pub position: Vec3,
+    pub velocity: Vec3,
+    pub radius: f32,
+    pub height: f32,
+    pub stand_height: f32,
+    pub crouch_height: f32,
+    pub step_height: f32,
+    pub max_slope_cos: f32,
+    pub walk_speed: f32,
+    pub sprint_speed: f32,
+    pub crouch_speed: f32,
+    pub jump_speed: f32,
+    pub gravity: f32,
+    pub ground_accel: f32,
+    pub air_accel: f32,
+    pub max_fall_speed: f32,
+    pub skin: f32,
+    pub mass: f32,
+    pub push_strength: f32,
+    pub coyote_time: f32,
+    pub jump_buffer_time: f32,
+    pub max_iterations: usize,
+    pub grounded: Bool,
+    pub ground_normal: Vec3,
+    pub on_steep_slope: Bool,
+    pub crouching: Bool,
+    pub sprinting: Bool,
+    pub hit_wall: Bool,
+    pub hit_ceiling: Bool,
+    pub stepped_up: Bool,
+    pub jumped: Bool,
+    pub landed: Bool,
+    pub pushed_body: Bool,
+    coyote_timer: f32,
+    jump_buffer_timer: f32
+}
+
+impl CharacterController {
+    // A 1.8 m tall, 0.3 m radius humanoid standing with its feet at `feet`.
+    pub fn new(feet: Vec3) -> CharacterController {
+        CharacterController {
+            position: feet,
+            velocity: Vec3::ZERO,
+            radius: 0.3f32,
+            height: 1.8f32,
+            stand_height: 1.8f32,
+            crouch_height: 1.1f32,
+            step_height: 0.35f32,
+            max_slope_cos: cos(to_radians(46.0f32)),
+            walk_speed: 4.0f32,
+            sprint_speed: 7.0f32,
+            crouch_speed: 2.0f32,
+            jump_speed: 5.5f32,
+            gravity: 18.0f32,
+            ground_accel: 40.0f32,
+            air_accel: 8.0f32,
+            max_fall_speed: 50.0f32,
+            skin: 0.01f32,
+            mass: 80.0f32,
+            push_strength: 1.0f32,
+            coyote_time: 0.12f32,
+            jump_buffer_time: 0.15f32,
+            max_iterations: 4,
+            grounded: false,
+            ground_normal: Vec3::UP,
+            on_steep_slope: false,
+            crouching: false,
+            sprinting: false,
+            hit_wall: false,
+            hit_ceiling: false,
+            stepped_up: false,
+            jumped: false,
+            landed: false,
+            pushed_body: false,
+            coyote_timer: 0.0f32,
+            jump_buffer_timer: 0.0f32
+        }
+    }
+
+    pub fn with_max_slope_degrees(self: Self, deg: f32) -> CharacterController {
+        let mut c = self;
+        c.max_slope_cos = cos(to_radians(deg));
+        c
+    }
+
+    // Inner segment `(bottom, top)` of the capsule standing at `feet` with `height`.
+    pub fn segment_at(self: &Self, feet: Vec3, height: f32) -> (Vec3, Vec3) {
+        let r = self.radius;
+        let top = max_f32(height - r, r);
+        (feet + Vec3::UP.scale(r), feet + Vec3::UP.scale(top))
+    }
+
+    pub fn capsule(self: &Self) -> Capsule {
+        let (a, b) = self.segment_at(self.position, self.height);
+        Capsule::new(a, b, self.radius)
+    }
+
+    // Eye / camera pivot (slightly below the top of the capsule).
+    pub fn eye_position(self: &Self) -> Vec3 {
+        self.position + Vec3::UP.scale(self.height - 0.12f32)
+    }
+
+    pub fn horizontal_speed(self: &Self) -> f32 {
+        sqrt_f32(self.velocity.x * self.velocity.x + self.velocity.z * self.velocity.z)
+    }
+
+    fn gather(
+        self: &Self,
+        feet: Vec3,
+        height: f32,
+        phys: &PhysicsWorld,
+        statics: &mut Vec<Contact>,
+        bodies: &mut Vec<BodyTouch>
+    ) {
+        Vec::clear(statics);
+        Vec::clear(bodies);
+        let (p0, p1) = self.segment_at(feet, height);
+        phys.statics.collide_capsule(p0, p1, self.radius, statics);
+        let half = (p1.y - p0.y) * 0.5f32;
+        let xf = Transform::from_translation((p0 + p1).scale(0.5f32));
+        let shape = Shape::Capsule(self.radius, half);
+        let mut scratch: Vec<Contact> = Vec::new();
+        let me = AABB::new(p0 - Vec3::splat(self.radius), p1 + Vec3::splat(self.radius));
+        for(0..phys.bodies.len()) {
+            i =>
+                let b = phys.bodies[i];
+                if(me.intersects(b.world_aabb())) {
+                    Vec::clear(&mut scratch);
+                    collide_shapes(shape, xf, b.shape, b.transform, &mut scratch);
+                    for(0..scratch.len()) {
+                        k => Vec::push(bodies, BodyTouch { body: i, contact: scratch[k] })
+                    };
+                };
+        };
+    }
+
+    // True when the capsule at `feet`/`height` penetrates static geometry or non-dynamic bodies.
+    pub fn overlaps_at(self: &Self, feet: Vec3, height: f32, phys: &PhysicsWorld) -> Bool {
+        let mut st: Vec<Contact> = Vec::new();
+        let mut bt: Vec<BodyTouch> = Vec::new();
+        self.gather(feet, height, phys, &mut st, &mut bt);
+        let mut hit = false;
+        for(0..st.len()) { k => if(st[k].depth > self.skin) { hit = true; }; };
+        for(0..bt.len()) {
+            k =>
+                if(bt[k].contact.depth > self.skin
+                    and { not(phys.bodies[bt[k].body].is_dynamic()) }) { hit = true; };
+        };
+        hit
+    }
+
+    // Vertical lift needed to rest on walkable support at `feet` (`(found, lift, normal)`).
+    fn support_lift(self: &Self, feet: Vec3, phys: &PhysicsWorld) -> (Bool, f32, Vec3) {
+        let mut st: Vec<Contact> = Vec::new();
+        let mut bt: Vec<BodyTouch> = Vec::new();
+        self.gather(feet, self.height, phys, &mut st, &mut bt);
+        let mut found = false;
+        let mut lift = 0.0f32;
+        let mut normal = Vec3::UP;
+        for(0..st.len()) {
+            k =>
+                let c = st[k];
+                if(c.normal.y >= self.max_slope_cos) {
+                    let l = c.depth / c.normal.y;
+                    if(not(found) or { l > lift }) {
+                        lift = l;
+                        normal = c.normal;
+                    };
+                    found = true;
+                };
+        };
+        for(0..bt.len()) {
+            k =>
+                let c = bt[k].contact;
+                if(c.normal.y >= self.max_slope_cos) {
+                    let l = c.depth / c.normal.y;
+                    if(not(found) or { l > lift }) {
+                        lift = l;
+                        normal = c.normal;
+                    };
+                    found = true;
+                };
+        };
+        (found, lift, normal)
+    }
+
+    // Depenetrate `feet` by up to `max_iterations` passes, clipping `vel` against every surface.
+    // Walkable ground is resolved vertically (no sliding on ramps); walls/steep slopes along the
+    // contact normal (horizontalised while grounded so cliffs block instead of being climbed);
+    // dynamic bodies share the correction by mass and receive a push impulse.
+    fn resolve(
+        self: &mut Self,
+        feet: Vec3,
+        vel: Vec3,
+        phys: &mut PhysicsWorld,
+        dt: f32,
+        was_grounded: Bool
+    ) -> (Vec3, Vec3, Bool) {
+        let mut pos = feet;
+        let mut v = vel;
+        let mut blocked = false;
+        let mut st: Vec<Contact> = Vec::new();
+        let mut bt: Vec<BodyTouch> = Vec::new();
+        for(0..self.max_iterations) {
+            _it =>
+                self.gather(pos, self.height, phys, &mut st, &mut bt);
+                for(0..st.len()) {
+                    k =>
+                        let c = st[k];
+                        if(c.depth > 0.00001f32) {
+                            let (np, nv, wall) = self.apply_surface(
+                                pos,
+                                v,
+                                c.normal,
+                                c.depth,
+                                was_grounded
+                            );
+                            pos = np;
+                            v = nv;
+                            if(wall) { blocked = true; };
+                        };
+                };
+                for(0..bt.len()) {
+                    k =>
+                        let touch = bt[k];
+                        let c = touch.contact;
+                        let body = phys.bodies[touch.body];
+                        if(c.depth > 0.00001f32) {
+                            if(body.is_dynamic() and { c.normal.y < self.max_slope_cos }) {
+                                // Push the prop: momentum exchange along the contact normal + shared overlap.
+                                let into = -c.normal;
+                                let vb = body.velocity_at_point(c.point);
+                                let approach = (v - vb).dot(into);
+                                let mut b = body;
+                                if(approach > 0.0f32) {
+                                    let m_eff = 1.0f32 / (1.0f32 / self.mass + body.inv_mass);
+                                    let j = approach * m_eff * self.push_strength;
+                                    let horizontal = Vec3::new(
+                                        into.x,
+                                        into.y * 0.25f32,
+                                        into.z
+                                    ).normalize_or(into);
+                                    b.apply_impulse_at_point(horizontal.scale(j), c.point);
+                                    v = v - into.scale(j / self.mass);
+                                };
+                                let char_share = body.mass / (body.mass + self.mass);
+                                pos = pos + c.normal.scale(c.depth * char_share);
+                                let shove = into.scale(c.depth * (1.0f32 - char_share));
+                                b.transform.translation = b.transform.translation
+                                    + Vec3::new(shove.x, 0.0f32, shove.z);
+                                b.wake();
+                                phys.bodies[touch.body] = b;
+                                self.pushed_body = true;
+                            } else {
+                                let (np, nv, wall) = self.apply_surface(
+                                    pos,
+                                    v,
+                                    c.normal,
+                                    c.depth,
+                                    was_grounded
+                                );
+                                pos = np;
+                                v = nv;
+                                if(wall) { blocked = true; };
+                                if(body.is_dynamic()) {
+                                    // Standing on a prop presses it down with our weight.
+                                    let mut b = body;
+                                    b.apply_impulse_at_point(
+                                        Vec3::DOWN.scale(self.mass * self.gravity * dt * 0.5f32),
+                                        c.point
+                                    );
+                                    phys.bodies[touch.body] = b;
+                                };
+                            };
+                        };
+                };
+        };
+        (pos, v, blocked)
+    }
+
+    // Resolve one surface contact; returns `(feet, velocity, is_wall)`.
+    fn apply_surface(
+        self: &mut Self,
+        feet: Vec3,
+        vel: Vec3,
+        n: Vec3,
+        depth: f32,
+        was_grounded: Bool
+    ) -> (Vec3, Vec3, Bool) {
+        let mut pos = feet;
+        let mut v = vel;
+        let mut wall = false;
+        if(n.y >= self.max_slope_cos) {
+            pos.y = pos.y + depth / n.y;
+            let vn = v.dot(n);
+            if(vn < 0.0f32) { v.y = v.y - vn / n.y; };
+            if(not(self.grounded)) { self.ground_normal = n; };
+            self.grounded = true;
+        } else if(n.y <= -0.5f32) {
+            pos = pos + n.scale(depth);
+            let vn = v.dot(n);
+            if(vn < 0.0f32) { v = v - n.scale(vn); };
+            self.hit_ceiling = true;
+        } else {
+            wall = true;
+            self.hit_wall = true;
+            let horiz = Vec3::new(n.x, 0.0f32, n.z);
+            let hl = horiz.length();
+            if(was_grounded and { hl > 0.2f32 }) {
+                let nh = horiz.scale(1.0f32 / hl);
+                pos = pos + nh.scale(depth / hl);
+                let vn = v.dot(nh);
+                if(vn < 0.0f32) { v = v - nh.scale(vn); };
+            } else {
+                if(n.y > 0.05f32) { self.on_steep_slope = true; };
+                pos = pos + n.scale(depth);
+                let vn = v.dot(n);
+                if(vn < 0.0f32) { v = v - n.scale(vn); };
+            };
+        };
+        (pos, v, wall)
+    }
+
+    // True when a downward ray at `(x, z)` from `top_y` finds a walkable top within `step_height`.
+    fn has_walkable_tread(self: &Self, xz: Vec3, base_y: f32, phys: &PhysicsWorld) -> Bool {
+        let start_y = base_y + self.step_height + self.skin * 2.0f32;
+        let max_d = self.step_height + self.skin * 4.0f32;
+        let ray = Ray::new(Vec3::new(xz.x, start_y, xz.z), Vec3::DOWN);
+        if(phys.statics.raycast(ray, max_d)) {
+            h => if(h.normal.y >= self.max_slope_cos and { h.point.y > base_y + 0.005f32 }
+                and { h.point.y <= base_y + self.step_height + self.skin }) {
+                return(true, @has_walkable_tread)
+            }
+        };
+        match(phys.raycast_bodies(ray, max_d)) {
+            Some(h) =>
+                h.normal.y >= self.max_slope_cos and { h.point.y > base_y + 0.005f32 }
+                    and { h.point.y <= base_y + self.step_height + self.skin },
+            None => false
+        }
+    }
+
+    // Try climbing a step: lift by `step_height`, advance horizontally, verify a walkable tread
+    // exists ahead, and binary-search down to the exact resting height on the step.
+    fn try_step_up(self: &Self, from: Vec3, delta_h: Vec3, phys: &PhysicsWorld) -> Option<Vec3> {
+        let len = delta_h.length();
+        if(len < 0.00001f32 or { self.step_height <= 0.0f32 }) { return(None, @try_step_up) };
+        let dir = delta_h.scale(1.0f32 / len);
+        let lifted = from + Vec3::UP.scale(self.step_height);
+        if(self.overlaps_at(lifted, self.height, phys)) { return(None, @try_step_up) };
+        let moved = lifted + delta_h;
+        if(self.overlaps_at(moved, self.height, phys)) { return(None, @try_step_up) };
+        let tread_probe = from + dir.scale(self.radius + max_f32(len, 0.05f32));
+        if(not(self.has_walkable_tread(tread_probe, from.y, phys))) { return(None, @try_step_up) };
+        let mut lo = from.y;
+        let mut hi = lifted.y;
+        for(0..12) {
+            _k =>
+                let mid = (lo + hi) * 0.5f32;
+                let cand = Vec3::new(moved.x, mid, moved.z);
+                if(self.overlaps_at(cand, self.height, phys)) { lo = mid; } else { hi = mid; };
+        };
+        if(hi <= from.y + 0.002f32 or { hi > from.y + self.step_height + self.skin }) {
+            return(None, @try_step_up)
+        };
+        Some(Vec3::new(moved.x, hi, moved.z))
+    }
+
+    // Advance the character by `dt` seconds under `input`, colliding with `phys` (statics & bodies).
+    pub fn update(self: &mut Self, input: CharacterInput, dt: f32, phys: &mut PhysicsWorld) {
+        if(dt <= 0.0f32) { return((), @update) };
+        self.jumped = false;
+        self.landed = false;
+        self.stepped_up = false;
+        self.hit_wall = false;
+        self.hit_ceiling = false;
+        self.pushed_body = false;
+        self.on_steep_slope = false;
+
+        // Crouch / stand (standing up requires head room).
+        if(input.crouch) {
+            self.height = self.crouch_height;
+            self.crouching = true;
+        } else if(self.crouching) {
+            if(not(self.overlaps_at(self.position, self.stand_height, phys))) {
+                self.height = self.stand_height;
+                self.crouching = false;
+            };
+        } else {};
+        self.sprinting = input.sprint and { not(self.crouching) };
+
+        // Coyote time & jump buffering.
+        if(self.grounded) { self.coyote_timer = self.coyote_time; } else {
+            self.coyote_timer = self.coyote_timer - dt;
+        };
+        if(input.jump) { self.jump_buffer_timer = self.jump_buffer_time; } else {
+            self.jump_buffer_timer = self.jump_buffer_timer - dt;
+        };
+
+        // Horizontal acceleration toward the desired velocity.
+        let speed = if(self.crouching) { self.crouch_speed }
+        else if(self.sprinting) { self.sprint_speed } else {
+            self.walk_speed
+        };
+        let wish = Vec3::new(input.move_dir.x, 0.0f32, input.move_dir.z)
+            .clamp_length(1.0f32)
+            .scale(speed);
+        let accel = if(self.grounded) { self.ground_accel } else { self.air_accel };
+        let hv = Vec3::new(self.velocity.x, 0.0f32, self.velocity.z);
+        let diff = wish - hv;
+        let max_dv = accel * dt;
+        let new_hv = if(diff.length() <= max_dv) { wish } else {
+            hv + diff.normalize().scale(max_dv)
+        };
+        let mut v = Vec3::new(new_hv.x, self.velocity.y, new_hv.z);
+
+        // Jump.
+        if(self.jump_buffer_timer > 0.0f32 and { self.coyote_timer > 0.0f32 }) {
+            v.y = self.jump_speed;
+            self.jump_buffer_timer = 0.0f32;
+            self.coyote_timer = 0.0f32;
+            self.grounded = false;
+            self.jumped = true;
+        };
+
+        // Gravity, or follow the walkable ground plane.
+        let was_grounded = self.grounded;
+        if(self.grounded) {
+            let n = self.ground_normal;
+            v.y = (0.0f32 - (n.x * v.x + n.z * v.z)) / max_f32(n.y, 0.1f32);
+        } else {
+            v.y = max_f32(v.y - self.gravity * dt, 0.0f32 - self.max_fall_speed);
+        };
+
+        // Substepped collide-and-slide.
+        self.grounded = false;
+        self.ground_normal = Vec3::UP;
+        let disp = v.scale(dt);
+        let max_sub = self.radius * 0.5f32;
+        let nsub = clamp_f32(disp.length() / max_sub, 1.0f32, 16.0f32) as usize + 1;
+        let mut pos = self.position;
+        for(0..nsub) {
+            _s =>
+                let step_disp = v.scale(dt / (nsub as f32));
+                let before = pos;
+                let v_before = v;
+                let (np, nv, blocked) = self.resolve(pos + step_disp, v, phys, dt, was_grounded);
+                pos = np;
+                v = nv;
+                if(blocked and { was_grounded } and { not(self.jumped) }) {
+                    let want = Vec3::new(step_disp.x, 0.0f32, step_disp.z);
+                    let got = Vec3::new(pos.x - before.x, 0.0f32, pos.z - before.z);
+                    if(want.length() > 0.0001f32
+                        and { got.dot(want) < want.length_sq() * 0.5f32 }) {
+                        if(self.try_step_up(before, want, phys)) {
+                            p => {
+                                pos = p;
+                                v = Vec3::new(v_before.x, 0.0f32, v_before.z);
+                                self.stepped_up = true;
+                                self.grounded = true;
+                            }
+                        };
+                    };
+                };
+        };
+
+        // Ground probe & snap (keeps contact on ramps and when walking down stairs).
+        if(not(self.jumped) and { not(self.stepped_up) }
+            and { was_grounded or { v.y <= 0.001f32 } }) {
+            let snap = if(was_grounded) { self.step_height } else { self.skin * 2.0f32 };
+            let probe = pos - Vec3::UP.scale(snap);
+            let (found, lift, n) = self.support_lift(probe, phys);
+            if(found and { lift <= snap + self.skin * 2.0f32 }) {
+                pos = probe + Vec3::UP.scale(lift);
+                self.grounded = true;
+                self.ground_normal = n;
+                if(v.y < 0.0f32) { v.y = 0.0f32; };
+            };
+        };
+        if(self.hit_ceiling and { v.y > 0.0f32 }) { v.y = 0.0f32; };
+        if(self.grounded and { not(was_grounded) }) { self.landed = true; };
+        self.position = pos;
+        self.velocity = v;
+    }
+}

@@ -1,0 +1,862 @@
+// Static world collision acceleration structure (`WorldBvh`):
+// Binned SAH (with midpoint fallback) BVH over static `AABB` boxes and
+// `Triangle` meshes (floors, ramps, stairs, walls), with fast front-to-back
+// iterative `raycast` and `query_aabb` queries. Zero `unsafe`.
+
+use std::vec::{Vec};
+use covey_math::{abs_f32, sqrt_f32, min_f32, max_f32, clamp_f32, Vec3, AABB, Triangle, Ray, RayHit};
+
+const BVH_LEAF_MAX: usize = 4;
+const BVH_SAH_BINS: usize = 8;
+const BVH_BIG: f32 = 1000000000000000000.0f32;
+const BVH_NO_CHILD: usize = 0;
+
+pub enum StaticPrim {
+    Box(AABB),
+    Tri(Triangle)
+}
+impl Use<[0, *]> for StaticPrim {}
+
+pub struct StaticCollider {
+    pub prim: StaticPrim,
+    pub bounds: AABB,
+    pub centroid: Vec3,
+    pub tag: u32
+}
+impl Use<[0, *]> for StaticCollider {}
+
+// Penetration contact against an obstacle: `normal` points from the obstacle toward the query
+// shape (the direction that pushes the query shape out), `depth >= 0` is the overlap and
+// `point` lies on the obstacle surface (midway for shape-vs-shape pairs).
+pub struct Contact {
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub depth: f32
+}
+impl Use<[0, *]> for Contact {}
+
+pub struct WorldRayHit {
+    pub t: f32,
+    pub point: Vec3,
+    pub normal: Vec3,
+    pub prim_index: usize,
+    pub tag: u32
+}
+impl Use<[0, *]> for WorldRayHit {}
+
+struct BvhNode {
+    bounds: AABB,
+    // For internal nodes: `left` and `right` are child node indices (`count == 0`).
+    // For leaf nodes: `first` is offset into `indices` and `count > 0`.
+    left_or_first: usize,
+    right: usize,
+    count: usize
+}
+impl Use<[0, *]> for BvhNode {}
+
+struct SahBin {
+    bounds: AABB,
+    count: usize
+}
+impl Use<[0, *]> for SahBin {}
+
+pub struct WorldBvh {
+    pub prims: Vec<StaticCollider>,
+    indices: Vec<usize>,
+    nodes: Vec<BvhNode>,
+    built: Bool
+}
+
+#[inline(always)]
+fn vec3_axis(v: Vec3, axis: usize) -> f32 {
+    if(axis == 0) { v.x } else if(axis == 1) { v.y } else { v.z }
+}
+
+// Ray-AABB intersection returning exact entry `t`, hit `point`, and outward face `normal`.
+pub fn ray_intersect_aabb_hit(ray: Ray, box_: AABB, max_t: f32) -> Option<RayHit> {
+    let mut tmin = 0.0f32;
+    let mut tmax = max_t;
+    let mut hit_normal = Vec3::ZERO;
+
+    // X slab
+    if(abs_f32(ray.dir.x) < 0.0000001f32) {
+        if(ray.origin.x < box_.min.x or { ray.origin.x > box_.max.x }) {
+            return(None, @ray_intersect_aabb_hit)
+        };
+    } else {
+        let inv = 1.0f32 / ray.dir.x;
+        let mut t1 = (box_.min.x - ray.origin.x) * inv;
+        let mut t2 = (box_.max.x - ray.origin.x) * inv;
+        let mut n_enter = Vec3::new(-1.0f32, 0.0f32, 0.0f32);
+        if(t1 > t2) {
+            let tmp = t1;
+            t1 = t2;
+            t2 = tmp;
+            n_enter = Vec3::new(1.0f32, 0.0f32, 0.0f32);
+        };
+        if(t1 > tmin) {
+            tmin = t1;
+            hit_normal = n_enter;
+        };
+        tmax = min_f32(tmax, t2);
+        if(tmin > tmax) { return(None, @ray_intersect_aabb_hit) };
+    };
+
+    // Y slab
+    if(abs_f32(ray.dir.y) < 0.0000001f32) {
+        if(ray.origin.y < box_.min.y or { ray.origin.y > box_.max.y }) {
+            return(None, @ray_intersect_aabb_hit)
+        };
+    } else {
+        let inv = 1.0f32 / ray.dir.y;
+        let mut t1 = (box_.min.y - ray.origin.y) * inv;
+        let mut t2 = (box_.max.y - ray.origin.y) * inv;
+        let mut n_enter = Vec3::new(0.0f32, -1.0f32, 0.0f32);
+        if(t1 > t2) {
+            let tmp = t1;
+            t1 = t2;
+            t2 = tmp;
+            n_enter = Vec3::new(0.0f32, 1.0f32, 0.0f32);
+        };
+        if(t1 > tmin) {
+            tmin = t1;
+            hit_normal = n_enter;
+        };
+        tmax = min_f32(tmax, t2);
+        if(tmin > tmax) { return(None, @ray_intersect_aabb_hit) };
+    };
+
+    // Z slab
+    if(abs_f32(ray.dir.z) < 0.0000001f32) {
+        if(ray.origin.z < box_.min.z or { ray.origin.z > box_.max.z }) {
+            return(None, @ray_intersect_aabb_hit)
+        };
+    } else {
+        let inv = 1.0f32 / ray.dir.z;
+        let mut t1 = (box_.min.z - ray.origin.z) * inv;
+        let mut t2 = (box_.max.z - ray.origin.z) * inv;
+        let mut n_enter = Vec3::new(0.0f32, 0.0f32, -1.0f32);
+        if(t1 > t2) {
+            let tmp = t1;
+            t1 = t2;
+            t2 = tmp;
+            n_enter = Vec3::new(0.0f32, 0.0f32, 1.0f32);
+        };
+        if(t1 > tmin) {
+            tmin = t1;
+            hit_normal = n_enter;
+        };
+        tmax = min_f32(tmax, t2);
+        if(tmin > tmax) { return(None, @ray_intersect_aabb_hit) };
+    };
+
+    // If ray origin started inside the AABB, pick nearest face normal opposite ray dir.
+    if(hit_normal.length_sq() < 0.5f32) {
+        let c = box_.center();
+        let h = box_.half_extents();
+        let d = ray.origin - c;
+        let dx = abs_f32(h.x - abs_f32(d.x));
+        let dy = abs_f32(h.y - abs_f32(d.y));
+        let dz = abs_f32(h.z - abs_f32(d.z));
+        if(dx <= dy and { dx <= dz }) {
+            hit_normal = Vec3::new(if(d.x >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32);
+        } else if(dy <= dz) {
+            hit_normal = Vec3::new(0.0f32, if(d.y >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32);
+        } else {
+            hit_normal = Vec3::new(0.0f32, 0.0f32, if(d.z >= 0.0f32) { 1.0f32 } else { -1.0f32 });
+        };
+    };
+
+    Some(RayHit { t: tmin, point: ray.at(tmin), normal: hit_normal })
+}
+
+impl WorldBvh {
+    pub fn new() -> WorldBvh {
+        WorldBvh { prims: Vec::new(), indices: Vec::new(), nodes: Vec::new(), built: false }
+    }
+
+    pub fn clear(self: &mut Self) {
+        Vec::clear(&mut self.prims);
+        Vec::clear(&mut self.indices);
+        Vec::clear(&mut self.nodes);
+        self.built = false;
+    }
+
+    pub fn primitive_count(self: &Self) -> usize { self.prims.len() }
+
+    pub fn primitive(self: &Self, idx: usize) -> StaticCollider { self.prims[idx] }
+
+    pub fn world_bounds(self: &Self) -> AABB {
+        if(self.nodes.len() > 0) { self.nodes[0].bounds } else { AABB::EMPTY }
+    }
+
+    pub fn add_aabb(self: &mut Self, box_: AABB) -> usize { self.add_aabb_tagged(box_, 0u32) }
+
+    pub fn add_aabb_tagged(self: &mut Self, box_: AABB, tag: u32) -> usize {
+        let idx = self.prims.len();
+        let col = StaticCollider {
+            prim: StaticPrim::Box(box_),
+            bounds: box_,
+            centroid: box_.center(),
+            tag: tag
+        };
+        Vec::push(&mut self.prims, col);
+        self.built = false;
+        idx
+    }
+
+    pub fn add_triangle(self: &mut Self, tri: Triangle) -> usize {
+        self.add_triangle_tagged(tri, 0u32)
+    }
+
+    pub fn add_triangle_tagged(self: &mut Self, tri: Triangle, tag: u32) -> usize {
+        let idx = self.prims.len();
+        let bounds = tri.aabb();
+        let centroid = (tri.a + tri.b + tri.c).scale(1.0f32 / 3.0f32);
+        let col = StaticCollider {
+            prim: StaticPrim::Tri(tri),
+            bounds: bounds,
+            centroid: centroid,
+            tag: tag
+        };
+        Vec::push(&mut self.prims, col);
+        self.built = false;
+        idx
+    }
+
+    // Convenience helper adding a quad `(a, b, c, d)` as two counter-clockwise triangles.
+    pub fn add_quad_tagged(self: &mut Self, a: Vec3, b: Vec3, c: Vec3, d: Vec3, tag: u32) {
+        let _i0 = self.add_triangle_tagged(Triangle::new(a, b, c), tag);
+        let _i1 = self.add_triangle_tagged(Triangle::new(a, c, d), tag);
+    }
+
+    pub fn add_quad(self: &mut Self, a: Vec3, b: Vec3, c: Vec3, d: Vec3) {
+        self.add_quad_tagged(a, b, c, d, 0u32);
+    }
+
+    // Build the flat-array binned SAH BVH over all added static primitives.
+    pub fn build(self: &mut Self) {
+        Vec::clear(&mut self.indices);
+        Vec::clear(&mut self.nodes);
+        let n = self.prims.len();
+        if(n == 0) {
+            self.built = true;
+            return((), @build)
+        };
+        for(0..n) { i => Vec::push(&mut self.indices, i) };
+        let root = BvhNode { bounds: AABB::EMPTY, left_or_first: 0, right: BVH_NO_CHILD, count: n };
+        Vec::push(&mut self.nodes, root);
+        self.build_node(0, 0, n);
+        self.built = true;
+    }
+
+    fn build_node(self: &mut Self, node_idx: usize, start: usize, count: usize) {
+        // Compute tight primitive bounds and centroid bounds.
+        let mut bounds = AABB::EMPTY;
+        let mut cent_bounds = AABB::EMPTY;
+        for(0..count) {
+            k =>
+                let p = self.prims[self.indices[start + k]];
+                bounds = bounds.union(p.bounds);
+                cent_bounds = cent_bounds.expand_point(p.centroid);
+        };
+        self.nodes[node_idx].bounds = bounds;
+
+        if(count <= BVH_LEAF_MAX) {
+            self.nodes[node_idx].left_or_first = start;
+            self.nodes[node_idx].right = BVH_NO_CHILD;
+            self.nodes[node_idx].count = count;
+            return((), @build_node)
+        };
+
+        let parent_area = max_f32(bounds.surface_area(), 0.000001f32);
+        let leaf_cost = count as f32;
+
+        let mut best_cost = BVH_BIG;
+        let mut best_axis: usize = 0;
+        let mut best_split_pos = 0.0f32;
+        let mut found_sah = false;
+
+        // Evaluate binned SAH across X, Y, Z axes.
+        for(0..3) {
+            axis =>
+                let cmin = vec3_axis(cent_bounds.min, axis);
+                let cmax = vec3_axis(cent_bounds.max, axis);
+                let extent = cmax - cmin;
+                if(extent > 0.00001f32) {
+                    let mut bins = [
+                        SahBin { bounds: AABB::EMPTY, count: 0 },
+                        SahBin { bounds: AABB::EMPTY, count: 0 },
+                        SahBin { bounds: AABB::EMPTY, count: 0 },
+                        SahBin { bounds: AABB::EMPTY, count: 0 },
+                        SahBin { bounds: AABB::EMPTY, count: 0 },
+                        SahBin { bounds: AABB::EMPTY, count: 0 },
+                        SahBin { bounds: AABB::EMPTY, count: 0 },
+                        SahBin { bounds: AABB::EMPTY, count: 0 }
+                    ];
+                    let scale = (BVH_SAH_BINS as f32) / extent;
+                    for(0..count) {
+                        k =>
+                            let p = self.prims[self.indices[start + k]];
+                            let c = vec3_axis(p.centroid, axis);
+                            let mut b = ((c - cmin) * scale) as usize;
+                            if(b >= BVH_SAH_BINS) { b = BVH_SAH_BINS - 1; };
+                            bins[b].count = bins[b].count + 1;
+                            bins[b].bounds = bins[b].bounds.union(p.bounds);
+                    };
+
+                    // Sweep prefix & suffix bounds for the (BVH_SAH_BINS - 1) split planes.
+                    let mut left_area = [0.0f32; 7];
+                    let mut left_count = [0usize; 7];
+                    let mut lbox = AABB::EMPTY;
+                    let mut lsum: usize = 0;
+                    for(0..7) {
+                        i =>
+                            lsum = lsum + bins[i].count;
+                            if(bins[i].count > 0) { lbox = lbox.union(bins[i].bounds); };
+                            left_count[i] = lsum;
+                            left_area[i] = if(lsum > 0) { lbox.surface_area() } else { 0.0f32 };
+                    };
+
+                    let mut rbox = AABB::EMPTY;
+                    let mut rsum: usize = 0;
+                    let mut j: usize = 7;
+                    while({ j > 0 }) {
+                        let i = j - 1;
+                        rsum = rsum + bins[j].count;
+                        if(bins[j].count > 0) { rbox = rbox.union(bins[j].bounds); };
+                        let lc = left_count[i];
+                        if(lc > 0 and { rsum > 0 }) {
+                            let rarea = rbox.surface_area();
+                            let cost = 0.5f32
+                                + (left_area[i] * (lc as f32) + rarea * (rsum as f32))
+                                    / parent_area;
+                            if(cost < best_cost) {
+                                best_cost = cost;
+                                best_axis = axis;
+                                best_split_pos = cmin
+                                    + extent * ((i + 1) as f32) / (BVH_SAH_BINS as f32);
+                                found_sah = true;
+                            };
+                        };
+                        j = j - 1;
+                    };
+                };
+        };
+
+        // Partition primitives using SAH split or midpoint fallback.
+        let mut mid = start;
+        if(found_sah and { best_cost < leaf_cost }) {
+            mid = self.partition_axis(start, count, best_axis, best_split_pos);
+        };
+
+        // Fallback to midpoint split along longest centroid axis if SAH partition degenerated.
+        if(mid == start or { mid == start + count }) {
+            let ext = cent_bounds.extents();
+            let mut split_axis: usize = 0;
+            if(ext.y > ext.x and { ext.y >= ext.z }) { split_axis = 1; }
+            else if(
+                ext.z > ext.x and { ext.z > ext.y }
+            ) { split_axis = 2; } else {};
+            let split_val = vec3_axis(cent_bounds.center(), split_axis);
+            mid = self.partition_axis(start, count, split_axis, split_val);
+        };
+
+        // Final fallback: equal-count split if all centroids coincide.
+        if(mid == start or { mid == start + count }) { mid = start + count / 2; };
+
+        let left_count_final = mid - start;
+        let right_count_final = (start + count) - mid;
+        let left_idx = self.nodes.len();
+        Vec::push(
+            &mut self.nodes,
+            BvhNode { bounds: AABB::EMPTY, left_or_first: 0, right: BVH_NO_CHILD, count: 0 }
+        );
+        let right_idx = self.nodes.len();
+        Vec::push(
+            &mut self.nodes,
+            BvhNode { bounds: AABB::EMPTY, left_or_first: 0, right: BVH_NO_CHILD, count: 0 }
+        );
+
+        self.nodes[node_idx].left_or_first = left_idx;
+        self.nodes[node_idx].right = right_idx;
+        self.nodes[node_idx].count = 0;
+
+        self.build_node(left_idx, start, left_count_final);
+        self.build_node(right_idx, mid, right_count_final);
+    }
+
+    fn partition_axis(
+        self: &mut Self,
+        start: usize,
+        count: usize,
+        axis: usize,
+        split: f32
+    ) -> usize {
+        let mut i = start;
+        let mut j = start + count;
+        while({ i < j }) {
+            let c = vec3_axis(self.prims[self.indices[i]].centroid, axis);
+            if(c < split) { i = i + 1; } else {
+                j = j - 1;
+                let tmp = self.indices[i];
+                self.indices[i] = self.indices[j];
+                self.indices[j] = tmp;
+            };
+        };
+        i
+    }
+
+    // Fast front-to-back iterative raycast against all static AABBs and Triangles.
+    pub fn raycast(self: &Self, ray: Ray, max_t: f32) -> Option<WorldRayHit> {
+        if(self.prims.len() == 0 or { max_t < 0.0f32 }) { return(None, @raycast) };
+
+        // If `build()` was not called yet, fall back to linear scan so queries stay correct.
+        if(not(self.built) or { self.nodes.len() == 0 }) {
+            return(self.raycast_linear(ray, max_t), @raycast)
+        };
+
+        let root_hit = ray.intersect_aabb(self.nodes[0].bounds, max_t);
+        if(root_hit.is_none()) { return(None, @raycast) };
+
+        let mut best_t = max_t;
+        let mut best: Option<WorldRayHit> = None;
+
+        let mut stack = [0usize; 64];
+        let mut sp: usize = 1;
+        stack[0] = 0;
+
+        while({ sp > 0 }) {
+            sp = sp - 1;
+            let node = self.nodes[stack[sp]];
+            if(node.count > 0) {
+                for(0..node.count) {
+                    k =>
+                        let pidx = self.indices[node.left_or_first + k];
+                        let col = self.prims[pidx];
+                        let hit = match(col.prim) {
+                            StaticPrim::Box(b) => ray_intersect_aabb_hit(ray, b, best_t),
+                            StaticPrim::Tri(tri) => ray.intersect_triangle(tri, best_t)
+                        };
+                        if(hit) {
+                            h => if(h.t < best_t) {
+                                best_t = h.t;
+                                best = Some(WorldRayHit {
+                                    t: h.t,
+                                    point: h.point,
+                                    normal: h.normal,
+                                    prim_index: pidx,
+                                    tag: col.tag
+                                });
+                            }
+                        };
+                };
+            } else {
+                let l_idx = node.left_or_first;
+                let r_idx = node.right;
+                let lt = ray.intersect_aabb(self.nodes[l_idx].bounds, best_t);
+                let rt = ray.intersect_aabb(self.nodes[r_idx].bounds, best_t);
+                match(lt) {
+                    Some(dl) => match(rt) {
+                        Some(dr) => {
+                            // Push farther child first so nearer child is popped first!
+                            if(sp + 2 <= 64) {
+                                if(dl <= dr) {
+                                    stack[sp] = r_idx;
+                                    stack[sp + 1] = l_idx;
+                                } else {
+                                    stack[sp] = l_idx;
+                                    stack[sp + 1] = r_idx;
+                                };
+                                sp = sp + 2;
+                            };
+                        },
+                        None => {
+                            if(sp < 64) {
+                                stack[sp] = l_idx;
+                                sp = sp + 1;
+                            };
+                        }
+                    },
+                    None => {
+                        if(rt) {
+                            _ => if(sp < 64) {
+                                stack[sp] = r_idx;
+                                sp = sp + 1;
+                            }
+                        };
+                    }
+                };
+            };
+        };
+
+        best
+    }
+
+    fn raycast_linear(self: &Self, ray: Ray, max_t: f32) -> Option<WorldRayHit> {
+        let mut best_t = max_t;
+        let mut best: Option<WorldRayHit> = None;
+        for(0..self.prims.len()) {
+            pidx =>
+                let col = self.prims[pidx];
+                let hit = match(col.prim) {
+                    StaticPrim::Box(b) => ray_intersect_aabb_hit(ray, b, best_t),
+                    StaticPrim::Tri(tri) => ray.intersect_triangle(tri, best_t)
+                };
+                if(hit) {
+                    h => if(h.t < best_t) {
+                        best_t = h.t;
+                        best = Some(WorldRayHit {
+                            t: h.t,
+                            point: h.point,
+                            normal: h.normal,
+                            prim_index: pidx,
+                            tag: col.tag
+                        });
+                    }
+                };
+        };
+        best
+    }
+
+    // Collect indices of all static primitives whose AABB intersects `box_` into `out`.
+    pub fn query_aabb_into(self: &Self, box_: AABB, out: &mut Vec<usize>) {
+        Vec::clear(out);
+        if(self.prims.len() == 0) { return((), @query_aabb_into) };
+
+        if(not(self.built) or { self.nodes.len() == 0 }) {
+            for(0..self.prims.len()) {
+                i =>
+                    if(self.prims[i].bounds.intersects(box_)) { Vec::push(out, i); };
+            };
+            return((), @query_aabb_into)
+        };
+
+        if(not(self.nodes[0].bounds.intersects(box_))) { return((), @query_aabb_into) };
+
+        let mut stack = [0usize; 64];
+        let mut sp: usize = 1;
+        stack[0] = 0;
+
+        while({ sp > 0 }) {
+            sp = sp - 1;
+            let node = self.nodes[stack[sp]];
+            if(node.count > 0) {
+                for(0..node.count) {
+                    k =>
+                        let pidx = self.indices[node.left_or_first + k];
+                        if(self.prims[pidx].bounds.intersects(box_)) { Vec::push(out, pidx); };
+                };
+            } else {
+                let l_idx = node.left_or_first;
+                let r_idx = node.right;
+                if(self.nodes[l_idx].bounds.intersects(box_) and { sp < 64 }) {
+                    stack[sp] = l_idx;
+                    sp = sp + 1;
+                };
+                if(self.nodes[r_idx].bounds.intersects(box_) and { sp < 64 }) {
+                    stack[sp] = r_idx;
+                    sp = sp + 1;
+                };
+            };
+        };
+    }
+
+    // Query all static primitive indices intersecting `box_`.
+    pub fn query_aabb(self: &Self, box_: AABB) -> Vec<usize> {
+        let mut out: Vec<usize> = Vec::new();
+        self.query_aabb_into(box_, &mut out);
+        out
+    }
+    // Penetration contacts of a sphere against every static primitive (normals point toward the sphere).
+    pub fn collide_sphere(self: &Self, center: Vec3, radius: f32, out: &mut Vec<Contact>) {
+        let query = AABB::from_center_half_extents(center, Vec3::splat(radius));
+        let ids = self.query_aabb(query);
+        for(0..ids.len()) {
+            k =>
+                let hit = match(self.prims[ids[k]].prim) {
+                    StaticPrim::Box(b) => sphere_aabb_contact(center, radius, b),
+                    StaticPrim::Tri(tri) => sphere_triangle_contact(center, radius, tri)
+                };
+                if(hit) { c => Vec::push(out, c) };
+        };
+    }
+
+    // Penetration contacts of a capsule (segment `p0..p1`, `radius`) against static primitives.
+    pub fn collide_capsule(self: &Self, p0: Vec3, p1: Vec3, radius: f32, out: &mut Vec<Contact>) {
+        let query = AABB::from_point(p0).expand_point(p1).pad(radius);
+        let ids = self.query_aabb(query);
+        for(0..ids.len()) {
+            k =>
+                let hit = match(self.prims[ids[k]].prim) {
+                    StaticPrim::Box(b) => capsule_aabb_contact(p0, p1, radius, b),
+                    StaticPrim::Tri(tri) => capsule_triangle_contact(p0, p1, radius, tri)
+                };
+                if(hit) { c => Vec::push(out, c) };
+        };
+    }
+
+    // True when the capsule overlaps any static primitive deeper than `tolerance`.
+    pub fn overlaps_capsule(self: &Self, p0: Vec3, p1: Vec3, radius: f32, tolerance: f32) -> Bool {
+        let mut contacts: Vec<Contact> = Vec::new();
+        self.collide_capsule(p0, p1, radius, &mut contacts);
+        let mut hit = false;
+        for(0..contacts.len()) { k => if(contacts[k].depth > tolerance) { hit = true; }; };
+        hit
+    }
+}
+
+// =========================================================================
+// Closest-point & triangle-mesh collision helpers (shared by bodies & character)
+// =========================================================================
+
+// Closest point on triangle `tri` to `p` (Ericson, Real-Time Collision Detection 5.1.5).
+pub fn closest_point_on_triangle(p: Vec3, tri: Triangle) -> Vec3 {
+    let a = tri.a;
+    let b = tri.b;
+    let c = tri.c;
+    let ab = b - a;
+    let ac = c - a;
+    let ap = p - a;
+    let d1 = ab.dot(ap);
+    let d2 = ac.dot(ap);
+    if(d1 <= 0.0f32 and { d2 <= 0.0f32 }) { return(a, @closest_point_on_triangle) };
+    let bp = p - b;
+    let d3 = ab.dot(bp);
+    let d4 = ac.dot(bp);
+    if(d3 >= 0.0f32 and { d4 <= d3 }) { return(b, @closest_point_on_triangle) };
+    let vc = d1 * d4 - d3 * d2;
+    if(vc <= 0.0f32 and { d1 >= 0.0f32 } and { d3 <= 0.0f32 }) {
+        let v = d1 / (d1 - d3);
+        return(a + ab.scale(v), @closest_point_on_triangle)
+    };
+    let cp = p - c;
+    let d5 = ab.dot(cp);
+    let d6 = ac.dot(cp);
+    if(d6 >= 0.0f32 and { d5 <= d6 }) { return(c, @closest_point_on_triangle) };
+    let vb = d5 * d2 - d1 * d6;
+    if(vb <= 0.0f32 and { d2 >= 0.0f32 } and { d6 <= 0.0f32 }) {
+        let w = d2 / (d2 - d6);
+        return(a + ac.scale(w), @closest_point_on_triangle)
+    };
+    let va = d3 * d6 - d5 * d4;
+    if(va <= 0.0f32 and { d4 - d3 >= 0.0f32 } and { d5 - d6 >= 0.0f32 }) {
+        let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+        return(b + (c - b).scale(w), @closest_point_on_triangle)
+    };
+    let sum = va + vb + vc;
+    if(abs_f32(sum) < 0.0000000001f32) { return(a, @closest_point_on_triangle) };
+    let denom = 1.0f32 / sum;
+    a + ab.scale(vb * denom) + ac.scale(vc * denom)
+}
+
+// Closest points between segments `p1..q1` and `p2..q2` returning `(s, t, c1, c2)`
+// (Ericson 5.1.9), robust for degenerate (point) segments.
+pub fn closest_points_segments(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (f32, f32, Vec3, Vec3) {
+    let d1 = q1 - p1;
+    let d2 = q2 - p2;
+    let r = p1 - p2;
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let eps = 0.000000001f32;
+    let mut s = 0.0f32;
+    let mut t = 0.0f32;
+    if(a <= eps and { e <= eps }) {
+        s = 0.0f32;
+        t = 0.0f32;
+    } else if(a <= eps) {
+        s = 0.0f32;
+        t = clamp_f32(f / e, 0.0f32, 1.0f32);
+    } else {
+        let c = d1.dot(r);
+        if(e <= eps) {
+            t = 0.0f32;
+            s = clamp_f32((0.0f32 - c) / a, 0.0f32, 1.0f32);
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            s = if(denom > eps) { clamp_f32((b * f - c * e) / denom, 0.0f32, 1.0f32) }
+            else { 0.0f32 };
+            t = (b * s + f) / e;
+            if(t < 0.0f32) {
+                t = 0.0f32;
+                s = clamp_f32((0.0f32 - c) / a, 0.0f32, 1.0f32);
+            } else if(t > 1.0f32) {
+                t = 1.0f32;
+                s = clamp_f32((b - c) / a, 0.0f32, 1.0f32);
+            } else {};
+        };
+    };
+    (s, t, p1 + d1.scale(s), p2 + d2.scale(t))
+}
+
+// Closest point on segment `a..b` to `p`.
+pub fn closest_point_on_segment(p: Vec3, a: Vec3, b: Vec3) -> Vec3 {
+    let ab = b - a;
+    let len_sq = ab.length_sq();
+    if(len_sq < 0.0000000001f32) { a } else {
+        a + ab.scale(clamp_f32((p - a).dot(ab) / len_sq, 0.0f32, 1.0f32))
+    }
+}
+
+// Closest pair `(segment_point, triangle_point)` between segment `p0..p1` and `tri` (exact:
+// endpoints, the three edges, and a plane crossing inside the triangle).
+pub fn segment_triangle_closest(p0: Vec3, p1: Vec3, tri: Triangle) -> (Vec3, Vec3) {
+    let q0 = closest_point_on_triangle(p0, tri);
+    let mut best_s = p0;
+    let mut best_t = q0;
+    let mut best_d = p0.distance_sq(q0);
+    let q1 = closest_point_on_triangle(p1, tri);
+    let d1 = p1.distance_sq(q1);
+    if(d1 < best_d) {
+        best_d = d1;
+        best_s = p1;
+        best_t = q1;
+    };
+    let edges = [(tri.a, tri.b), (tri.b, tri.c), (tri.c, tri.a)];
+    for(0..3) {
+        k =>
+            let (e0, e1) = edges[k];
+            let (_s, _t, c1, c2) = closest_points_segments(p0, p1, e0, e1);
+            let d = c1.distance_sq(c2);
+            if(d < best_d) {
+                best_d = d;
+                best_s = c1;
+                best_t = c2;
+            };
+    };
+    // Segment piercing the triangle interior.
+    let n = (tri.b - tri.a).cross(tri.c - tri.a);
+    let s0 = n.dot(p0 - tri.a);
+    let s1 = n.dot(p1 - tri.a);
+    if(s0 * s1 < 0.0f32) {
+        let x = p0 + (p1 - p0).scale(s0 / (s0 - s1));
+        let on = closest_point_on_triangle(x, tri);
+        if(on.distance_sq(x) < 0.00000001f32) {
+            best_s = x;
+            best_t = x;
+        };
+    };
+    (best_s, best_t)
+}
+
+// Sphere vs axis-aligned box: normal points from the box toward the sphere center.
+pub fn sphere_aabb_contact(center: Vec3, radius: f32, box_: AABB) -> Option<Contact> {
+    let q = box_.closest_point(center);
+    let d = center - q;
+    let dist_sq = d.length_sq();
+    if(dist_sq > radius * radius) { return(None, @sphere_aabb_contact) };
+    if(dist_sq > 0.0000000001f32) {
+        let dist = sqrt_f32(dist_sq);
+        let n = d.scale(1.0f32 / dist);
+        return(Some(Contact { point: q, normal: n, depth: radius - dist }), @sphere_aabb_contact)
+    };
+    // Center inside the box: push out through the nearest face.
+    let dx0 = center.x - box_.min.x;
+    let dx1 = box_.max.x - center.x;
+    let dy0 = center.y - box_.min.y;
+    let dy1 = box_.max.y - center.y;
+    let dz0 = center.z - box_.min.z;
+    let dz1 = box_.max.z - center.z;
+    let mut best = dx0;
+    let mut n = Vec3::new(-1.0f32, 0.0f32, 0.0f32);
+    let mut p = Vec3::new(box_.min.x, center.y, center.z);
+    if(dx1 < best) {
+        best = dx1;
+        n = Vec3::X;
+        p = Vec3::new(box_.max.x, center.y, center.z);
+    };
+    if(dy0 < best) {
+        best = dy0;
+        n = Vec3::DOWN;
+        p = Vec3::new(center.x, box_.min.y, center.z);
+    };
+    if(dy1 < best) {
+        best = dy1;
+        n = Vec3::UP;
+        p = Vec3::new(center.x, box_.max.y, center.z);
+    };
+    if(dz0 < best) {
+        best = dz0;
+        n = Vec3::new(0.0f32, 0.0f32, -1.0f32);
+        p = Vec3::new(center.x, center.y, box_.min.z);
+    };
+    if(dz1 < best) {
+        best = dz1;
+        n = Vec3::Z;
+        p = Vec3::new(center.x, center.y, box_.max.z);
+    };
+    Some(Contact { point: p, normal: n, depth: radius + best })
+}
+
+// Sphere vs (double-sided) triangle: normal points from the triangle toward the sphere.
+pub fn sphere_triangle_contact(center: Vec3, radius: f32, tri: Triangle) -> Option<Contact> {
+    let q = closest_point_on_triangle(center, tri);
+    let d = center - q;
+    let dist_sq = d.length_sq();
+    if(dist_sq > radius * radius) { return(None, @sphere_triangle_contact) };
+    let dist = sqrt_f32(dist_sq);
+    let n = if(dist > 0.00001f32) { d.scale(1.0f32 / dist) } else { triangle_up_normal(tri) };
+    Some(Contact { point: q, normal: n, depth: radius - dist })
+}
+
+// Triangle face normal, flipped to point upward when ambiguous (floors & ramps).
+pub fn triangle_up_normal(tri: Triangle) -> Vec3 {
+    let n = tri.normal();
+    if(n.y < 0.0f32) { -n } else { n }
+}
+
+// Capsule vs (double-sided) triangle using the exact closest segment/triangle pair.
+pub fn capsule_triangle_contact(p0: Vec3, p1: Vec3, radius: f32, tri: Triangle) -> Option<Contact> {
+    let (sp, tp) = segment_triangle_closest(p0, p1, tri);
+    let d = sp - tp;
+    let dist_sq = d.length_sq();
+    if(dist_sq > radius * radius) { return(None, @capsule_triangle_contact) };
+    let dist = sqrt_f32(dist_sq);
+    let n = if(dist > 0.00001f32) { d.scale(1.0f32 / dist) } else {
+        let fn_ = tri.normal();
+        let mid = (p0 + p1).scale(0.5f32);
+        if(fn_.dot(mid - tri.a) >= 0.0f32) { fn_ } else { -fn_ }
+    };
+    Some(Contact { point: tp, normal: n, depth: radius - dist })
+}
+
+// Parameter `t` in `[0, 1]` of the point on segment `p0..p1` closest to `box_`
+// (golden-section search on the convex point-to-box distance).
+pub fn segment_aabb_closest_t(p0: Vec3, p1: Vec3, box_: AABB) -> f32 {
+    let mut lo = 0.0f32;
+    let mut hi = 1.0f32;
+    let seg = p1 - p0;
+    for(0..28) {
+        _k =>
+            let m1 = lo + (hi - lo) * 0.381966f32;
+            let m2 = lo + (hi - lo) * 0.618034f32;
+            let a = p0 + seg.scale(m1);
+            let b = p0 + seg.scale(m2);
+            let da = a.distance_sq(box_.closest_point(a)) + aabb_inside_bias(a, box_);
+            let db = b.distance_sq(box_.closest_point(b)) + aabb_inside_bias(b, box_);
+            if(da <= db) { hi = m2; } else { lo = m1; };
+    };
+    (lo + hi) * 0.5f32
+}
+
+// Negative signed depth of an interior point (makes the deepest interior point the minimum).
+fn aabb_inside_bias(p: Vec3, box_: AABB) -> f32 {
+    if(box_.contains_point(p)) {
+        let m = min_f32(
+            min_f32(
+                min_f32(p.x - box_.min.x, box_.max.x - p.x),
+                min_f32(p.y - box_.min.y, box_.max.y - p.y)
+            ),
+            min_f32(p.z - box_.min.z, box_.max.z - p.z)
+        );
+        0.0f32 - m
+    } else { 0.0f32 }
+}
+
+// Capsule vs axis-aligned box: normal points from the box toward the capsule.
+pub fn capsule_aabb_contact(p0: Vec3, p1: Vec3, radius: f32, box_: AABB) -> Option<Contact> {
+    let t = segment_aabb_closest_t(p0, p1, box_);
+    sphere_aabb_contact(p0 + (p1 - p0).scale(t), radius, box_)
+}

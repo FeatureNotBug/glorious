@@ -1,0 +1,1428 @@
+// 3D rigid-body dynamics: shapes (sphere, oriented box, capsule), mass & inertia tensors,
+// narrow-phase contact manifolds (sphere/box/capsule pairs with SAT + Sutherland-Hodgman face
+// clipping for box-box), dynamic-vs-static-world (BVH boxes & triangles) contacts, and a warm-
+// started Sequential Impulse solver with Baumgarte stabilization & Coulomb friction. Zero `unsafe`.
+//
+// Contact convention: every `Contact` normal points from body B toward body A (the direction
+// that pushes A out of B); for world contacts A is the dynamic body and B is the static world.
+
+use std::vec::{Vec};
+use covey_math::{abs_f32, sqrt_f32, min_f32, max_f32, clamp_f32, Vec3, Quat, Transform, AABB, Ray,
+    Triangle};
+use super::bvh::{WorldBvh, WorldRayHit, StaticPrim, Contact, ray_intersect_aabb_hit,
+    closest_point_on_triangle, closest_points_segments, closest_point_on_segment,
+    sphere_aabb_contact, sphere_triangle_contact, capsule_triangle_contact, segment_aabb_closest_t};
+
+// Sentinel body index used for contacts against the static world BVH.
+pub const WORLD_BODY: usize = 2147483647;
+const PHYS_BIG: f32 = 1000000000000000000.0f32;
+
+// =========================================================================
+// Mat3 (column-major 3x3, used for world-space inverse inertia tensors)
+// =========================================================================
+
+pub struct Mat3 { pub c0: Vec3, pub c1: Vec3, pub c2: Vec3 }
+impl Use<[0, *]> for Mat3 {}
+
+impl Mat3 {
+    pub const IDENTITY: Mat3 = Mat3 { c0: Vec3::X, c1: Vec3::Y, c2: Vec3::Z };
+    pub const ZERO: Mat3 = Mat3 { c0: Vec3::ZERO, c1: Vec3::ZERO, c2: Vec3::ZERO };
+
+    pub fn from_diagonal(d: Vec3) -> Mat3 {
+        Mat3 {
+            c0: Vec3::new(d.x, 0.0f32, 0.0f32),
+            c1: Vec3::new(0.0f32, d.y, 0.0f32),
+            c2: Vec3::new(0.0f32, 0.0f32, d.z)
+        }
+    }
+
+    // Rotation matrix whose columns are the rotated basis axes.
+    pub fn from_quat(q: Quat) -> Mat3 {
+        Mat3 { c0: q.mul_vec3(Vec3::X), c1: q.mul_vec3(Vec3::Y), c2: q.mul_vec3(Vec3::Z) }
+    }
+
+    #[inline(always)]
+    pub fn mul_vec3(self: Self, v: Vec3) -> Vec3 {
+        self.c0.scale(v.x) + self.c1.scale(v.y) + self.c2.scale(v.z)
+    }
+
+    pub fn transpose(self: Self) -> Mat3 {
+        Mat3 {
+            c0: Vec3::new(self.c0.x, self.c1.x, self.c2.x),
+            c1: Vec3::new(self.c0.y, self.c1.y, self.c2.y),
+            c2: Vec3::new(self.c0.z, self.c1.z, self.c2.z)
+        }
+    }
+
+    pub fn mul_mat(self: Self, o: Mat3) -> Mat3 {
+        Mat3 { c0: self.mul_vec3(o.c0), c1: self.mul_vec3(o.c1), c2: self.mul_vec3(o.c2) }
+    }
+
+    // `R * diag(d) * R^T`: a body-space diagonal tensor rotated into world space.
+    pub fn rotated_diagonal(q: Quat, d: Vec3) -> Mat3 {
+        let r = Mat3::from_quat(q);
+        let rd = Mat3 { c0: r.c0.scale(d.x), c1: r.c1.scale(d.y), c2: r.c2.scale(d.z) };
+        rd.mul_mat(r.transpose())
+    }
+}
+
+// =========================================================================
+// Shapes & bodies
+// =========================================================================
+
+// Collision shape in body space. `Capsule(radius, half_height)` is aligned with local +Y.
+pub enum Shape {
+    Sphere(f32),
+    Box(Vec3),
+    Capsule(f32, f32)
+}
+impl Use<[0, *]> for Shape {}
+
+impl Shape {
+    // Principal moments of inertia (body-space diagonal) for a solid shape of `mass`.
+    pub fn inertia_diagonal(self: Self, mass: f32) -> Vec3 {
+        match(self) {
+            Shape::Sphere(r) => Vec3::splat(0.4f32 * mass * r * r),
+            Shape::Box(h) => Vec3::new(
+                mass / 3.0f32 * (h.y * h.y + h.z * h.z),
+                mass / 3.0f32 * (h.x * h.x + h.z * h.z),
+                mass / 3.0f32 * (h.x * h.x + h.y * h.y)
+            ),
+            Shape::Capsule(r, hh) => {
+                let pi = 3.14159265f32;
+                let cyl_h = 2.0f32 * hh;
+                let vc = pi * r * r * cyl_h;
+                let vs = 4.0f32 / 3.0f32 * pi * r * r * r;
+                let mc = mass * vc / (vc + vs);
+                let ms = mass * vs / (vc + vs);
+                let iy = mc * r * r * 0.5f32 + ms * 0.4f32 * r * r;
+                let ix = mc * (cyl_h * cyl_h / 12.0f32 + r * r * 0.25f32)
+                    + ms * (0.4f32 * r * r + cyl_h * cyl_h * 0.25f32 + 0.375f32 * cyl_h * r);
+                Vec3::new(ix, iy, ix)
+            }
+        }
+    }
+
+    // World-space bounding box of the shape placed at `xf`.
+    pub fn world_aabb(self: Self, xf: Transform) -> AABB {
+        let p = xf.translation;
+        match(self) {
+            Shape::Sphere(r) => AABB::from_center_half_extents(p, Vec3::splat(r)),
+            Shape::Box(h) => {
+                let m = Mat3::from_quat(xf.rotation);
+                let e = Vec3::new(
+                    abs_f32(m.c0.x) * h.x + abs_f32(m.c1.x) * h.y + abs_f32(m.c2.x) * h.z,
+                    abs_f32(m.c0.y) * h.x + abs_f32(m.c1.y) * h.y + abs_f32(m.c2.y) * h.z,
+                    abs_f32(m.c0.z) * h.x + abs_f32(m.c1.z) * h.y + abs_f32(m.c2.z) * h.z
+                );
+                AABB::from_center_half_extents(p, e)
+            },
+            Shape::Capsule(r, hh) => {
+                let axis = xf.rotation.mul_vec3(Vec3::Y).scale(hh);
+                AABB::from_point(p + axis).expand_point(p - axis).pad(r)
+            }
+        }
+    }
+}
+
+pub enum BodyKind {
+    Dynamic,
+    Static,
+    Kinematic
+}
+impl Use<[0, *]> for BodyKind {}
+
+pub struct RigidBody {
+    pub transform: Transform,
+    pub linear_velocity: Vec3,
+    pub angular_velocity: Vec3,
+    pub shape: Shape,
+    pub kind: BodyKind,
+    pub mass: f32,
+    pub inv_mass: f32,
+    pub inertia_local: Vec3,
+    pub inv_inertia_local: Vec3,
+    pub inv_inertia_world: Mat3,
+    pub restitution: f32,
+    pub friction: f32,
+    pub linear_damping: f32,
+    pub angular_damping: f32,
+    pub gravity_scale: f32,
+    pub sleeping: Bool,
+    pub sleep_timer: f32,
+    pub entity_id: u64
+}
+impl Use<[0, *]> for RigidBody {}
+
+#[inline(always)]
+fn safe_inv(x: f32) -> f32 { if(x > 0.0000001f32) { 1.0f32 / x } else { 0.0f32 } }
+
+impl RigidBody {
+    fn base(shape: Shape, position: Vec3, kind: BodyKind, mass: f32) -> RigidBody {
+        let inertia = shape.inertia_diagonal(mass);
+        let dynamic = match(kind) {
+            BodyKind::Dynamic => true,
+            _ => false
+        };
+        let inv_mass = if(dynamic) { safe_inv(mass) } else { 0.0f32 };
+        let inv_i = if(dynamic) {
+            Vec3::new(safe_inv(inertia.x), safe_inv(inertia.y), safe_inv(inertia.z))
+        } else { Vec3::ZERO };
+        RigidBody {
+            transform: Transform::from_translation(position),
+            linear_velocity: Vec3::ZERO,
+            angular_velocity: Vec3::ZERO,
+            shape: shape,
+            kind: kind,
+            mass: mass,
+            inv_mass: inv_mass,
+            inertia_local: inertia,
+            inv_inertia_local: inv_i,
+            inv_inertia_world: Mat3::from_diagonal(inv_i),
+            restitution: 0.1f32,
+            friction: 0.6f32,
+            linear_damping: 0.01f32,
+            angular_damping: 0.05f32,
+            gravity_scale: 1.0f32,
+            sleeping: false,
+            sleep_timer: 0.0f32,
+            entity_id: 0u64
+        }
+    }
+
+    // A simulated body with finite `mass` (kg).
+    pub fn dynamic(shape: Shape, position: Vec3, mass: f32) -> RigidBody {
+        RigidBody::base(shape, position, BodyKind::Dynamic, mass)
+    }
+
+    // An immovable body (infinite mass).
+    pub fn fixed(shape: Shape, position: Vec3) -> RigidBody {
+        RigidBody::base(shape, position, BodyKind::Static, 0.0f32)
+    }
+
+    // A script-driven body: moves with its velocity, pushes dynamics, ignores impulses.
+    pub fn kinematic(shape: Shape, position: Vec3) -> RigidBody {
+        RigidBody::base(shape, position, BodyKind::Kinematic, 0.0f32)
+    }
+
+    pub fn with_rotation(self: Self, q: Quat) -> RigidBody {
+        let mut b = self;
+        b.transform.rotation = q.normalize();
+        b.update_world_inertia();
+        b
+    }
+
+    pub fn with_velocity(self: Self, v: Vec3) -> RigidBody {
+        let mut b = self;
+        b.linear_velocity = v;
+        b
+    }
+
+    pub fn with_angular_velocity(self: Self, w: Vec3) -> RigidBody {
+        let mut b = self;
+        b.angular_velocity = w;
+        b
+    }
+
+    pub fn with_restitution(self: Self, e: f32) -> RigidBody {
+        let mut b = self;
+        b.restitution = clamp_f32(e, 0.0f32, 1.0f32);
+        b
+    }
+
+    pub fn with_friction(self: Self, f: f32) -> RigidBody {
+        let mut b = self;
+        b.friction = max_f32(f, 0.0f32);
+        b
+    }
+
+    pub fn with_damping(self: Self, linear: f32, angular: f32) -> RigidBody {
+        let mut b = self;
+        b.linear_damping = max_f32(linear, 0.0f32);
+        b.angular_damping = max_f32(angular, 0.0f32);
+        b
+    }
+
+    pub fn with_entity(self: Self, id: u64) -> RigidBody {
+        let mut b = self;
+        b.entity_id = id;
+        b
+    }
+
+    #[inline(always)] pub fn position(self: &Self) -> Vec3 { self.transform.translation }
+    #[inline(always)] pub fn rotation(self: &Self) -> Quat { self.transform.rotation }
+
+    pub fn is_dynamic(self: &Self) -> Bool {
+        match(self.kind) {
+            BodyKind::Dynamic => true,
+            _ => false
+        }
+    }
+
+    pub fn is_kinematic(self: &Self) -> Bool {
+        match(self.kind) {
+            BodyKind::Kinematic => true,
+            _ => false
+        }
+    }
+
+    // Participates in the solver as a movable body this step.
+    pub fn is_awake_dynamic(self: &Self) -> Bool { self.is_dynamic() and { not(self.sleeping) } }
+
+    pub fn update_world_inertia(self: &mut Self) {
+        self.inv_inertia_world = Mat3::rotated_diagonal(
+            self.transform.rotation,
+            self.inv_inertia_local
+        );
+    }
+
+    pub fn world_aabb(self: &Self) -> AABB { self.shape.world_aabb(self.transform) }
+
+    // Velocity of the material point currently at world position `p`.
+    pub fn velocity_at_point(self: &Self, p: Vec3) -> Vec3 {
+        self.linear_velocity + self.angular_velocity.cross(p - self.transform.translation)
+    }
+
+    pub fn wake(self: &mut Self) {
+        self.sleeping = false;
+        self.sleep_timer = 0.0f32;
+    }
+
+    pub fn apply_impulse(self: &mut Self, impulse: Vec3) {
+        if(self.is_dynamic()) {
+            self.wake();
+            self.linear_velocity = self.linear_velocity + impulse.scale(self.inv_mass);
+        };
+    }
+
+    // Linear + angular response to an impulse applied at world point `p`.
+    pub fn apply_impulse_at_point(self: &mut Self, impulse: Vec3, p: Vec3) {
+        if(self.is_dynamic()) {
+            self.wake();
+            self.update_world_inertia();
+            let r = p - self.transform.translation;
+            self.linear_velocity = self.linear_velocity + impulse.scale(self.inv_mass);
+            self.angular_velocity = self.angular_velocity
+                + self.inv_inertia_world.mul_vec3(r.cross(impulse));
+        };
+    }
+
+    // Capsule inner segment endpoints in world space (degenerates to the center for other shapes).
+    pub fn capsule_segment(self: &Self) -> (Vec3, Vec3) {
+        let p = self.transform.translation;
+        match(self.shape) {
+            Shape::Capsule(_r, hh) => {
+                let axis = self.transform.rotation.mul_vec3(Vec3::Y).scale(hh);
+                (p - axis, p + axis)
+            },
+            _ => (p, p)
+        }
+    }
+
+    pub fn kinetic_energy(self: &Self) -> f32 {
+        if(not(self.is_dynamic())) { return(0.0f32, @kinetic_energy) };
+        let q = self.transform.rotation;
+        let w_local = q.conjugate().mul_vec3(self.angular_velocity);
+        let rot = 0.5f32
+            * (self.inertia_local.x * w_local.x * w_local.x
+                + self.inertia_local.y * w_local.y * w_local.y
+                + self.inertia_local.z * w_local.z * w_local.z);
+        0.5f32 * self.mass * self.linear_velocity.length_sq() + rot
+    }
+}
+
+// =========================================================================
+// Narrow phase (normals from B toward A)
+// =========================================================================
+
+fn push_unique(out: &mut Vec<Contact>, c: Contact, start: usize, min_dist: f32) {
+    let mut dup = false;
+    let n = out.len();
+    let mut k = start;
+    while({ k < n }) {
+        if(out[k].point.distance_sq(c.point) < min_dist * min_dist) {
+            dup = true;
+            if(c.depth > out[k].depth) { out[k] = c; };
+        };
+        k = k + 1;
+    };
+    if(not(dup)) { Vec::push(out, c); };
+}
+
+fn sphere_sphere(ca: Vec3, ra: f32, cb: Vec3, rb: f32) -> Option<Contact> {
+    let d = ca - cb;
+    let dist_sq = d.length_sq();
+    let rsum = ra + rb;
+    if(dist_sq > rsum * rsum) { return(None, @sphere_sphere) };
+    let dist = sqrt_f32(dist_sq);
+    let n = if(dist > 0.00001f32) { d.scale(1.0f32 / dist) } else { Vec3::UP };
+    let depth = rsum - dist;
+    Some(Contact { point: cb + n.scale(rb - depth * 0.5f32), normal: n, depth: depth })
+}
+
+// Sphere A (`ca`, `r`) against oriented box B.
+fn sphere_box(ca: Vec3, r: f32, pb: Vec3, qb: Quat, hb: Vec3) -> Option<Contact> {
+    let inv = qb.conjugate();
+    let local = inv.mul_vec3(ca - pb);
+    let hit = sphere_aabb_contact(local, r, AABB::new(-hb, hb));
+    match(hit) {
+        Some(c) => {
+            let n = qb.mul_vec3(c.normal);
+            let p = pb + qb.mul_vec3(c.point) - n.scale(c.depth * 0.5f32);
+            Some(Contact { point: p, normal: n, depth: c.depth })
+        },
+        None => None
+    }
+}
+
+// Capsule A (segment `a0..a1`, radius `r`) against oriented box B (up to 3 contacts).
+fn capsule_box(a0: Vec3, a1: Vec3, r: f32, pb: Vec3, qb: Quat, hb: Vec3, out: &mut Vec<Contact>) {
+    let inv = qb.conjugate();
+    let l0 = inv.mul_vec3(a0 - pb);
+    let l1 = inv.mul_vec3(a1 - pb);
+    let box_ = AABB::new(-hb, hb);
+    let start = out.len();
+    let tmid = segment_aabb_closest_t(l0, l1, box_);
+    let samples = [0.0f32, 1.0f32, tmid];
+    for(0..3) {
+        k =>
+            let s = samples[k];
+            let c = l0 + (l1 - l0).scale(s);
+            if(sphere_aabb_contact(c, r, box_)) {
+                h => {
+                    let n = qb.mul_vec3(h.normal);
+                    let p = pb + qb.mul_vec3(h.point) - n.scale(h.depth * 0.5f32);
+                    push_unique(
+                        out,
+                        Contact { point: p, normal: n, depth: h.depth },
+                        start,
+                        r * 0.25f32
+                    );
+                }
+            };
+    };
+}
+
+// Capsule A vs capsule B: closest segment pair plus endpoint pairs for parallel resting stability.
+fn capsule_capsule(
+    a0: Vec3,
+    a1: Vec3,
+    ra: f32,
+    b0: Vec3,
+    b1: Vec3,
+    rb: f32,
+    out: &mut Vec<Contact>
+) {
+    let start = out.len();
+    let (_s, _t, ca, cb) = closest_points_segments(a0, a1, b0, b1);
+    if(sphere_sphere(ca, ra, cb, rb)) { c => Vec::push(out, c) };
+    let tol = min_f32(ra, rb) * 0.25f32;
+    let pa = [a0, a1];
+    for(0..2) {
+        k =>
+            let q = closest_point_on_segment(pa[k], b0, b1);
+            if(sphere_sphere(pa[k], ra, q, rb)) { c => push_unique(out, c, start, tol) };
+    };
+    let pb = [b0, b1];
+    for(0..2) {
+        k =>
+            let q = closest_point_on_segment(pb[k], a0, a1);
+            if(sphere_sphere(q, ra, pb[k], rb)) { c => push_unique(out, c, start, tol) };
+    };
+}
+
+// Sutherland-Hodgman: keep the part of `poly` with `dot(n, p) <= d`.
+fn clip_polygon(poly: [Vec3; 16], count: usize, n: Vec3, d: f32) -> ([Vec3; 16], usize) {
+    let mut out = [Vec3::ZERO; 16];
+    let mut m: usize = 0;
+    if(count == 0) { return((out, 0), @clip_polygon) };
+    let mut prev = poly[count - 1];
+    let mut prev_d = n.dot(prev) - d;
+    for(0..count) {
+        i =>
+            let cur = poly[i];
+            let cur_d = n.dot(cur) - d;
+            let prev_in = prev_d <= 0.0f32;
+            let cur_in = cur_d <= 0.0f32;
+            if(prev_in != cur_in and { m < 16 }) {
+                let t = prev_d / (prev_d - cur_d);
+                out[m] = prev + (cur - prev).scale(t);
+                m = m + 1;
+            };
+            if(cur_in and { m < 16 }) {
+                out[m] = cur;
+                m = m + 1;
+            };
+            prev = cur;
+            prev_d = cur_d;
+    };
+    (out, m)
+}
+
+// Oriented box A vs oriented box B: 15-axis SAT, then reference/incident face clipping (face
+// contacts, up to 8 points) or closest points between the two support edges (edge contacts).
+pub fn box_box_contacts(
+    pa: Vec3,
+    qa: Quat,
+    ha: Vec3,
+    pb: Vec3,
+    qb: Quat,
+    hb: Vec3,
+    out: &mut Vec<Contact>
+) {
+    let a_ax = [qa.mul_vec3(Vec3::X), qa.mul_vec3(Vec3::Y), qa.mul_vec3(Vec3::Z)];
+    let b_ax = [qb.mul_vec3(Vec3::X), qb.mul_vec3(Vec3::Y), qb.mul_vec3(Vec3::Z)];
+    let ha_a = [ha.x, ha.y, ha.z];
+    let hb_a = [hb.x, hb.y, hb.z];
+    let d = pb - pa;
+    let mut separated = false;
+    let mut best_pen = PHYS_BIG;
+    let mut best_axis = Vec3::Y;
+    let mut best_kind: usize = 0;
+    let mut best_i: usize = 0;
+    let mut best_j: usize = 0;
+
+    for(0..3) {
+        i =>
+            let axis = a_ax[i];
+            let rb = hb.x * abs_f32(axis.dot(b_ax[0])) + hb.y * abs_f32(axis.dot(b_ax[1]))
+                + hb.z * abs_f32(axis.dot(b_ax[2]));
+            let pen = ha_a[i] + rb - abs_f32(d.dot(axis));
+            if(pen < 0.0f32) { separated = true; };
+            if(pen < best_pen) {
+                best_pen = pen;
+                best_axis = axis;
+                best_kind = 0;
+                best_i = i;
+            };
+    };
+    for(0..3) {
+        j =>
+            let axis = b_ax[j];
+            let ra = ha.x * abs_f32(axis.dot(a_ax[0])) + ha.y * abs_f32(axis.dot(a_ax[1]))
+                + ha.z * abs_f32(axis.dot(a_ax[2]));
+            let pen = ra + hb_a[j] - abs_f32(d.dot(axis));
+            if(pen < 0.0f32) { separated = true; };
+            if(pen < best_pen * 0.98f32 - 0.0005f32) {
+                best_pen = pen;
+                best_axis = axis;
+                best_kind = 1;
+                best_j = j;
+            };
+    };
+    for(0..3) {
+        i =>
+            for(0..3) {
+                j =>
+                    let raw = a_ax[i].cross(b_ax[j]);
+                    let len = raw.length();
+                    if(len > 0.001f32) {
+                        let axis = raw.scale(1.0f32 / len);
+                        let ra = ha.x * abs_f32(axis.dot(a_ax[0]))
+                            + ha.y * abs_f32(axis.dot(a_ax[1])) + ha.z * abs_f32(axis.dot(a_ax[2]));
+                        let rb = hb.x * abs_f32(axis.dot(b_ax[0]))
+                            + hb.y * abs_f32(axis.dot(b_ax[1])) + hb.z * abs_f32(axis.dot(b_ax[2]));
+                        let pen = ra + rb - abs_f32(d.dot(axis));
+                        if(pen < 0.0f32) { separated = true; };
+                        if(pen < best_pen * 0.95f32 - 0.01f32) {
+                            best_pen = pen;
+                            best_axis = axis;
+                            best_kind = 2;
+                            best_i = i;
+                            best_j = j;
+                        };
+                    };
+            };
+    };
+    if(separated) { return((), @box_box_contacts) };
+
+    // `n` points from A toward B.
+    let n = if(d.dot(best_axis) < 0.0f32) { -best_axis } else { best_axis };
+
+    if(best_kind == 2) {
+        let mut ea = pa;
+        let mut eb = pb;
+        for(0..3) {
+            k =>
+                if(k != best_i) {
+                    let s = if(a_ax[k].dot(n) > 0.0f32) { 1.0f32 } else { -1.0f32 };
+                    ea = ea + a_ax[k].scale(ha_a[k] * s);
+                };
+                if(k != best_j) {
+                    let s = if(b_ax[k].dot(n) > 0.0f32) { -1.0f32 } else { 1.0f32 };
+                    eb = eb + b_ax[k].scale(hb_a[k] * s);
+                };
+        };
+        let da = a_ax[best_i].scale(ha_a[best_i]);
+        let db = b_ax[best_j].scale(hb_a[best_j]);
+        let (_s, _t, c1, c2) = closest_points_segments(ea - da, ea + da, eb - db, eb + db);
+        Vec::push(out, Contact { point: (c1 + c2).scale(0.5f32), normal: -n, depth: best_pen });
+        return((), @box_box_contacts)
+    };
+
+    // Face contact: reference box R (face normal `nref` pointing toward incident box I).
+    let ref_is_a = best_kind == 0;
+    let pr = if(ref_is_a) { pa } else { pb };
+    let pi = if(ref_is_a) { pb } else { pa };
+    let r_ax = if(ref_is_a) { a_ax } else { b_ax };
+    let i_ax = if(ref_is_a) { b_ax } else { a_ax };
+    let hr = if(ref_is_a) { ha_a } else { hb_a };
+    let hi = if(ref_is_a) { hb_a } else { ha_a };
+    let fi = if(ref_is_a) { best_i } else { best_j };
+    let nref = if(ref_is_a) { n } else { -n };
+    let ref_center = pr + nref.scale(hr[fi]);
+    let ui = (fi + 1) % 3;
+    let vi = (fi + 2) % 3;
+    let u = r_ax[ui];
+    let v = r_ax[vi];
+
+    let mut k_best: usize = 0;
+    let mut k_dot = -1.0f32;
+    for(0..3) {
+        k =>
+            let dk = abs_f32(i_ax[k].dot(nref));
+            if(dk > k_dot) {
+                k_dot = dk;
+                k_best = k;
+            };
+    };
+    let sgn = if(i_ax[k_best].dot(nref) > 0.0f32) { -1.0f32 } else { 1.0f32 };
+    let fc = pi + i_ax[k_best].scale(hi[k_best] * sgn);
+    let e1 = i_ax[(k_best + 1) % 3].scale(hi[(k_best + 1) % 3]);
+    let e2 = i_ax[(k_best + 2) % 3].scale(hi[(k_best + 2) % 3]);
+    let mut poly = [Vec3::ZERO; 16];
+    poly[0] = fc + e1 + e2;
+    poly[1] = fc - e1 + e2;
+    poly[2] = fc - e1 - e2;
+    poly[3] = fc + e1 - e2;
+    let mut count: usize = 4;
+    let cu = ref_center.dot(u);
+    let cv = ref_center.dot(v);
+    let (p1, n1) = clip_polygon(poly, count, u, cu + hr[ui]);
+    let (p2, n2) = clip_polygon(p1, n1, -u, hr[ui] - cu);
+    let (p3, n3) = clip_polygon(p2, n2, v, cv + hr[vi]);
+    let (p4, n4) = clip_polygon(p3, n3, -v, hr[vi] - cv);
+    poly = p4;
+    count = n4;
+
+    // Output normal from B toward A.
+    let out_n = if(ref_is_a) { -nref } else { nref };
+    for(0..count) {
+        k =>
+            let p = poly[k];
+            let sep = nref.dot(p - ref_center);
+            if(sep <= 0.002f32) {
+                let depth = max_f32(0.0f32 - sep, 0.0f32);
+                Vec::push(
+                    out,
+                    Contact { point: p - nref.scale(sep * 0.5f32), normal: out_n, depth: depth }
+                );
+            };
+    };
+}
+
+// Oriented box A vs static triangle: box vertices under the face + triangle vertices inside the box.
+fn box_triangle(pa: Vec3, qa: Quat, ha: Vec3, tri: Triangle, out: &mut Vec<Contact>) {
+    let raw_n = tri.normal();
+    if(raw_n.length_sq() < 0.5f32) { return((), @box_triangle) };
+    let n = if(raw_n.dot(pa - tri.a) >= 0.0f32) { raw_n } else { -raw_n };
+    let ax = [qa.mul_vec3(Vec3::X), qa.mul_vec3(Vec3::Y), qa.mul_vec3(Vec3::Z)];
+    let reach = ha.x * abs_f32(n.dot(ax[0])) + ha.y * abs_f32(n.dot(ax[1]))
+        + ha.z * abs_f32(n.dot(ax[2]));
+    let center_d = n.dot(pa - tri.a);
+    if(center_d > reach) { return((), @box_triangle) };
+    let start = out.len();
+    let signs = [-1.0f32, 1.0f32];
+    for(0..2) {
+        i =>
+            for(0..2) {
+                j =>
+                    for(0..2) {
+                        k =>
+                            let v = pa + ax[0].scale(ha.x * signs[i]) + ax[1].scale(ha.y * signs[j])
+                                + ax[2].scale(ha.z * signs[k]);
+                            let sd = n.dot(v - tri.a);
+                            if(sd < 0.0f32 and { sd > 0.0f32 - 2.0f32 * reach }) {
+                                let proj = v - n.scale(sd);
+                                let on = closest_point_on_triangle(proj, tri);
+                                if(on.distance_sq(proj) < 0.000001f32) {
+                                    let c = Contact {
+                                        point: v - n.scale(sd * 0.5f32),
+                                        normal: n,
+                                        depth: 0.0f32 - sd
+                                    };
+                                    push_unique(out, c, start, 0.005f32);
+                                };
+                            };
+                    };
+            };
+    };
+    let inv = qa.conjugate();
+    let tv = [tri.a, tri.b, tri.c];
+    for(0..3) {
+        k =>
+            let l = inv.mul_vec3(tv[k] - pa);
+            let ox = ha.x - abs_f32(l.x);
+            let oy = ha.y - abs_f32(l.y);
+            let oz = ha.z - abs_f32(l.z);
+            if(ox > 0.0f32 and { oy > 0.0f32 } and { oz > 0.0f32 }) {
+                let depth = min_f32(ox, min_f32(oy, oz));
+                let face_local = if(ox <= oy and { ox <= oz }) {
+                    Vec3::new(if(l.x >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32, 0.0f32)
+                } else if(oy <= oz) {
+                    Vec3::new(0.0f32, if(l.y >= 0.0f32) { 1.0f32 } else { -1.0f32 }, 0.0f32)
+                } else {
+                    Vec3::new(0.0f32, 0.0f32, if(l.z >= 0.0f32) { 1.0f32 } else { -1.0f32 })
+                };
+                let nw = -qa.mul_vec3(face_local);
+                push_unique(
+                    out,
+                    Contact { point: tv[k], normal: nw, depth: depth },
+                    start,
+                    0.005f32
+                );
+            };
+    };
+}
+
+// Contacts of shape A at `xa` against shape B at `xb` (normals from B toward A).
+pub fn collide_shapes(sa: Shape, xa: Transform, sb: Shape, xb: Transform, out: &mut Vec<Contact>) {
+    let pa = xa.translation;
+    let pb = xb.translation;
+    let qa = xa.rotation;
+    let qb = xb.rotation;
+    let start = out.len();
+    let mut flip = false;
+    match(sa) {
+        Shape::Sphere(ra) => match(sb) {
+            Shape::Sphere(rb) => { if(sphere_sphere(pa, ra, pb, rb)) { c => Vec::push(out, c) }; },
+            Shape::Box(hb) => { if(sphere_box(pa, ra, pb, qb, hb)) { c => Vec::push(out, c) }; },
+            Shape::Capsule(rb, hhb) => {
+                let axis = qb.mul_vec3(Vec3::Y).scale(hhb);
+                let q = closest_point_on_segment(pa, pb - axis, pb + axis);
+                if(sphere_sphere(pa, ra, q, rb)) { c => Vec::push(out, c) };
+            }
+        },
+        Shape::Box(ha) => match(sb) {
+            Shape::Sphere(rb) => {
+                flip = true;
+                if(sphere_box(pb, rb, pa, qa, ha)) { c => Vec::push(out, c) };
+            },
+            Shape::Box(hb) => box_box_contacts(pa, qa, ha, pb, qb, hb, out),
+            Shape::Capsule(rb, hhb) => {
+                flip = true;
+                let axis = qb.mul_vec3(Vec3::Y).scale(hhb);
+                capsule_box(pb - axis, pb + axis, rb, pa, qa, ha, out);
+            }
+        },
+        Shape::Capsule(ra, hha) => {
+            let axis_a = qa.mul_vec3(Vec3::Y).scale(hha);
+            let a0 = pa - axis_a;
+            let a1 = pa + axis_a;
+            match(sb) {
+                Shape::Sphere(rb) => {
+                    let q = closest_point_on_segment(pb, a0, a1);
+                    if(sphere_sphere(q, ra, pb, rb)) { c => Vec::push(out, c) };
+                },
+                Shape::Box(hb) => capsule_box(a0, a1, ra, pb, qb, hb, out),
+                Shape::Capsule(rb, hhb) => {
+                    let axis_b = qb.mul_vec3(Vec3::Y).scale(hhb);
+                    capsule_capsule(a0, a1, ra, pb - axis_b, pb + axis_b, rb, out);
+                }
+            };
+        }
+    };
+    if(flip) {
+        let n = out.len();
+        let mut k = start;
+        while({ k < n }) {
+            let c = out[k];
+            out[k] = Contact { point: c.point, normal: -c.normal, depth: c.depth };
+            k = k + 1;
+        };
+    };
+}
+
+// Contacts of shape A at `xa` against every static primitive of `bvh` (normals toward A).
+pub fn collide_shape_world(sa: Shape, xa: Transform, bvh: &WorldBvh, out: &mut Vec<Contact>) {
+    let bounds = sa.world_aabb(xa).pad(0.01f32);
+    let ids = bvh.query_aabb(bounds);
+    let pa = xa.translation;
+    let qa = xa.rotation;
+    for(0..ids.len()) {
+        k =>
+            let col = bvh.primitive(ids[k]);
+            match(col.prim) {
+                StaticPrim::Box(b) => {
+                    let xb = Transform::from_translation(b.center());
+                    collide_shapes(sa, xa, Shape::Box(b.half_extents()), xb, out);
+                },
+                StaticPrim::Tri(tri) => match(sa) {
+                    Shape::Sphere(r) => {
+                        if(sphere_triangle_contact(pa, r, tri)) {
+                            c => Vec::push(out, Contact {
+                                point: c.point - c.normal.scale(c.depth * 0.5f32),
+                                normal: c.normal,
+                                depth: c.depth
+                            })
+                        };
+                    },
+                    Shape::Box(h) => box_triangle(pa, qa, h, tri, out),
+                    Shape::Capsule(r, hh) => {
+                        let axis = qa.mul_vec3(Vec3::Y).scale(hh);
+                        let a0 = pa - axis;
+                        let a1 = pa + axis;
+                        let start = out.len();
+                        if(capsule_triangle_contact(a0, a1, r, tri)) { c => Vec::push(out, c) };
+                        let ends = [a0, a1];
+                        for(0..2) {
+                            e =>
+                                if(sphere_triangle_contact(ends[e], r, tri)) {
+                                    c => push_unique(out, c, start, r * 0.25f32)
+                                };
+                        };
+                    }
+                }
+            };
+    };
+}
+
+// =========================================================================
+// Ray casts against bodies
+// =========================================================================
+
+pub struct BodyRayHit {
+    pub body: usize,
+    pub t: f32,
+    pub point: Vec3,
+    pub normal: Vec3
+}
+impl Use<[0, *]> for BodyRayHit {}
+
+// Ray (unit `dir`) against a single body shape; returns `(t, normal)`.
+pub fn ray_body(ray: Ray, body: &RigidBody, max_t: f32) -> Option<(f32, Vec3)> {
+    let p = body.transform.translation;
+    let q = body.transform.rotation;
+    match(body.shape) {
+        Shape::Sphere(r) => {
+            let oc = ray.origin - p;
+            let b = oc.dot(ray.dir);
+            let c = oc.dot(oc) - r * r;
+            let disc = b * b - c;
+            if(disc < 0.0f32) { return(None, @ray_body) };
+            let sq = sqrt_f32(disc);
+            let mut t = (0.0f32 - b) - sq;
+            if(t < 0.0f32) { t = 0.0f32; };
+            if(c > 0.0f32 and { (0.0f32 - b) - sq < 0.0f32 }) { return(None, @ray_body) };
+            if(t > max_t) { return(None, @ray_body) };
+            Some((t, (ray.at(t) - p).normalize_or(-ray.dir)))
+        },
+        Shape::Box(h) => {
+            let inv = q.conjugate();
+            let local = Ray { origin: inv.mul_vec3(ray.origin - p), dir: inv.mul_vec3(ray.dir) };
+            match(ray_intersect_aabb_hit(local, AABB::new(-h, h), max_t)) {
+                Some(hit) => Some((hit.t, q.mul_vec3(hit.normal))),
+                None => None
+            }
+        },
+        Shape::Capsule(r, hh) => {
+            // Sphere tracing on the exact capsule signed distance.
+            let axis = q.mul_vec3(Vec3::Y).scale(hh);
+            let a = p - axis;
+            let b = p + axis;
+            let mut t = 0.0f32;
+            let mut hit = false;
+            let mut done = false;
+            for(0..128) {
+                _k =>
+                    if(not(done)) {
+                        let x = ray.at(t);
+                        let dist = x.distance(closest_point_on_segment(x, a, b)) - r;
+                        if(dist < 0.0001f32) {
+                            hit = true;
+                            done = true;
+                        } else {
+                            t = t + dist;
+                            if(t > max_t) { done = true; };
+                        };
+                    };
+            };
+            if(not(hit)) { return(None, @ray_body) };
+            let x = ray.at(t);
+            Some((t, (x - closest_point_on_segment(x, a, b)).normalize_or(-ray.dir)))
+        }
+    }
+}
+
+// =========================================================================
+// Solver
+// =========================================================================
+
+struct SolverBody {
+    v: Vec3,
+    w: Vec3,
+    inv_mass: f32,
+    inv_i: Mat3
+}
+impl Use<[0, *]> for SolverBody {}
+
+struct SolverContact {
+    a: usize,
+    b: usize,
+    key_b: usize,
+    local_a: Vec3,
+    ra: Vec3,
+    rb: Vec3,
+    normal: Vec3,
+    t1: Vec3,
+    t2: Vec3,
+    depth: f32,
+    mass_n: f32,
+    mass_t1: f32,
+    mass_t2: f32,
+    target: f32,
+    friction: f32,
+    acc_n: f32,
+    acc_t1: f32,
+    acc_t2: f32
+}
+impl Use<[0, *]> for SolverContact {}
+
+struct CachedImpulse {
+    a: usize,
+    b: usize,
+    local_a: Vec3,
+    acc_n: f32,
+    acc_t: Vec3
+}
+impl Use<[0, *]> for CachedImpulse {}
+
+// Handle returned by `PhysicsWorld::begin_grab` for mouse-picking & throwing props.
+pub struct GrabHandle {
+    pub body: usize,
+    pub local_point: Vec3,
+    pub distance: f32
+}
+impl Use<[0, *]> for GrabHandle {}
+
+// Orthonormal tangent basis for contact normal `n`.
+pub fn tangent_basis(n: Vec3) -> (Vec3, Vec3) {
+    let t1 = if(abs_f32(n.x) >= 0.57735f32) {
+        Vec3::new(n.y, 0.0f32 - n.x, 0.0f32).normalize()
+    } else {
+        Vec3::new(0.0f32, n.z, 0.0f32 - n.y).normalize()
+    };
+    (t1, n.cross(t1))
+}
+
+fn integrate_rotation(q: Quat, w: Vec3, dt: f32) -> Quat {
+    let h = 0.5f32 * dt;
+    let dq = Quat::from_xyzw(w.x, w.y, w.z, 0.0f32) * q;
+    Quat::from_xyzw(q.x + dq.x * h, q.y + dq.y * h, q.z + dq.z * h, q.w + dq.w * h).normalize()
+}
+
+fn effective_mass(ba: SolverBody, bb: SolverBody, ra: Vec3, rb: Vec3, dir: Vec3) -> f32 {
+    let rna = ra.cross(dir);
+    let rnb = rb.cross(dir);
+    let k = ba.inv_mass + bb.inv_mass + ba.inv_i.mul_vec3(rna).dot(rna)
+        + bb.inv_i.mul_vec3(rnb).dot(rnb);
+    safe_inv(k)
+}
+
+pub struct PhysicsWorld {
+    pub bodies: Vec<RigidBody>,
+    pub statics: WorldBvh,
+    pub gravity: Vec3,
+    pub fixed_dt: f32,
+    pub accumulator: f32,
+    pub max_substeps: usize,
+    pub solver_iterations: usize,
+    pub baumgarte: f32,
+    pub slop: f32,
+    pub max_correction_velocity: f32,
+    pub restitution_threshold: f32,
+    pub static_friction: f32,
+    pub static_restitution: f32,
+    pub warm_starting: Bool,
+    pub allow_sleep: Bool,
+    pub sleep_linear_threshold: f32,
+    pub sleep_angular_threshold: f32,
+    pub sleep_time: f32,
+    pub step_count: u64,
+    contacts: Vec<SolverContact>,
+    cache: Vec<CachedImpulse>
+}
+
+impl PhysicsWorld {
+    pub fn new() -> PhysicsWorld {
+        PhysicsWorld {
+            bodies: Vec::new(),
+            statics: WorldBvh::new(),
+            gravity: Vec3::new(0.0f32, -9.81f32, 0.0f32),
+            fixed_dt: 1.0f32 / 60.0f32,
+            accumulator: 0.0f32,
+            max_substeps: 8,
+            solver_iterations: 10,
+            baumgarte: 0.2f32,
+            slop: 0.005f32,
+            max_correction_velocity: 3.0f32,
+            restitution_threshold: 1.0f32,
+            static_friction: 0.7f32,
+            static_restitution: 0.0f32,
+            warm_starting: true,
+            allow_sleep: true,
+            sleep_linear_threshold: 0.08f32,
+            sleep_angular_threshold: 0.1f32,
+            sleep_time: 0.5f32,
+            step_count: 0u64,
+            contacts: Vec::new(),
+            cache: Vec::new()
+        }
+    }
+
+    pub fn add_body(self: &mut Self, body: RigidBody) -> usize {
+        let mut b = body;
+        b.update_world_inertia();
+        let idx = self.bodies.len();
+        Vec::push(&mut self.bodies, b);
+        idx
+    }
+
+    pub fn body_count(self: &Self) -> usize { self.bodies.len() }
+    pub fn body(self: &Self, idx: usize) -> RigidBody { self.bodies[idx] }
+    pub fn set_body(self: &mut Self, idx: usize, body: RigidBody) { self.bodies[idx] = body; }
+    pub fn contact_count(self: &Self) -> usize { self.contacts.len() }
+
+    // Rebuild the static BVH after adding static colliders through `statics`.
+    pub fn build_statics(self: &mut Self) { self.statics.build(); }
+
+    pub fn apply_impulse(self: &mut Self, idx: usize, impulse: Vec3) {
+        let mut b = self.bodies[idx];
+        b.apply_impulse(impulse);
+        self.bodies[idx] = b;
+    }
+
+    pub fn apply_impulse_at_point(self: &mut Self, idx: usize, impulse: Vec3, point: Vec3) {
+        let mut b = self.bodies[idx];
+        b.apply_impulse_at_point(impulse, point);
+        self.bodies[idx] = b;
+    }
+
+    pub fn wake_body(self: &mut Self, idx: usize) {
+        self.bodies[idx].sleeping = false;
+        self.bodies[idx].sleep_timer = 0.0f32;
+    }
+
+    pub fn total_momentum(self: &Self) -> Vec3 {
+        let mut p = Vec3::ZERO;
+        for(0..self.bodies.len()) {
+            i =>
+                let b = self.bodies[i];
+                if(b.is_dynamic()) { p = p + b.linear_velocity.scale(b.mass); };
+        };
+        p
+    }
+
+    // Advance by real frame time using fixed `fixed_dt` steps; returns the number of steps run.
+    pub fn update(self: &mut Self, frame_dt: f32) -> usize {
+        self.accumulator = self.accumulator + max_f32(frame_dt, 0.0f32);
+        let mut steps: usize = 0;
+        while({ self.accumulator >= self.fixed_dt and { steps < self.max_substeps } }) {
+            let dt = self.fixed_dt;
+            self.step(dt);
+            self.accumulator = self.accumulator - dt;
+            steps = steps + 1;
+        };
+        if(steps >= self.max_substeps) { self.accumulator = 0.0f32; };
+        steps
+    }
+
+    // One fixed simulation step: forces, broad/narrow phase, warm-started sequential impulses,
+    // integration, and sleeping.
+    pub fn step(self: &mut Self, dt: f32) {
+        if(dt <= 0.0f32) { return((), @step) };
+        let n = self.bodies.len();
+        let g = self.gravity;
+
+        // 1. Broad phase (AABB overlap) with pre-gravity wake propagation from moving bodies.
+        let mut boxes: Vec<AABB> = Vec::new();
+        for(0..n) { i => Vec::push(&mut boxes, self.bodies[i].world_aabb().pad(0.02f32)) };
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let wake_sq = 4.0f32 * self.sleep_linear_threshold * self.sleep_linear_threshold;
+        for(0..n) {
+            i =>
+                let mut j = i + 1;
+                while({ j < n }) {
+                    let bi = self.bodies[i];
+                    let bj = self.bodies[j];
+                    let active = bi.is_awake_dynamic() or { bj.is_awake_dynamic() }
+                        or { bi.is_kinematic() } or { bj.is_kinematic() };
+                    let movable = bi.is_dynamic() or { bj.is_dynamic() };
+                    if(active and { movable } and { boxes[i].intersects(boxes[j]) }) {
+                        Vec::push(&mut pairs, (i, j));
+                        let si = bi.linear_velocity.length_sq() + bi.angular_velocity.length_sq();
+                        let sj = bj.linear_velocity.length_sq() + bj.angular_velocity.length_sq();
+                        if(bj.is_dynamic() and { bj.sleeping }
+                            and { si > wake_sq or { bi.is_kinematic() } }) {
+                            self.bodies[j].sleeping = false;
+                            self.bodies[j].sleep_timer = 0.0f32;
+                        };
+                        if(bi.is_dynamic() and { bi.sleeping }
+                            and { sj > wake_sq or { bj.is_kinematic() } }) {
+                            self.bodies[i].sleeping = false;
+                            self.bodies[i].sleep_timer = 0.0f32;
+                        };
+                    };
+                    j = j + 1;
+                };
+        };
+
+        // 2. External forces & damping on awake dynamic bodies.
+        for(0..n) {
+            i =>
+                let mut b = self.bodies[i];
+                if(b.is_awake_dynamic()) {
+                    b.linear_velocity = b.linear_velocity + g.scale(b.gravity_scale * dt);
+                    b.linear_velocity = b.linear_velocity.scale(1.0f32
+                        / (1.0f32 + dt * b.linear_damping));
+                    b.angular_velocity = b.angular_velocity.scale(1.0f32
+                        / (1.0f32 + dt * b.angular_damping));
+                    b.update_world_inertia();
+                    self.bodies[i] = b;
+                };
+        };
+
+        // 3. Solver bodies (index `n` is the static world).
+        let mut sb: Vec<SolverBody> = Vec::new();
+        for(0..n) {
+            i =>
+                let b = self.bodies[i];
+                if(b.is_awake_dynamic()) {
+                    Vec::push(&mut sb, SolverBody {
+                        v: b.linear_velocity,
+                        w: b.angular_velocity,
+                        inv_mass: b.inv_mass,
+                        inv_i: b.inv_inertia_world
+                    });
+                } else {
+                    let moving = b.is_kinematic();
+                    Vec::push(&mut sb, SolverBody {
+                        v: if(moving) { b.linear_velocity } else { Vec3::ZERO },
+                        w: if(moving) { b.angular_velocity } else { Vec3::ZERO },
+                        inv_mass: 0.0f32,
+                        inv_i: Mat3::ZERO
+                    });
+                };
+        };
+        Vec::push(
+            &mut sb,
+            SolverBody { v: Vec3::ZERO, w: Vec3::ZERO, inv_mass: 0.0f32, inv_i: Mat3::ZERO }
+        );
+
+        // 4. Narrow phase → solver contacts.
+        Vec::clear(&mut self.contacts);
+        let mut scratch: Vec<Contact> = Vec::new();
+        for(0..pairs.len()) {
+            k =>
+                let (i, j) = pairs[k];
+                // Keep the awake dynamic body as A so world-style warm-start keys stay stable.
+                let swap = not(self.bodies[i].is_awake_dynamic());
+                let a = if(swap) { j } else { i };
+                let b = if(swap) { i } else { j };
+                Vec::clear(&mut scratch);
+                let ba = self.bodies[a];
+                let bb = self.bodies[b];
+                collide_shapes(ba.shape, ba.transform, bb.shape, bb.transform, &mut scratch);
+                let fr = sqrt_f32(ba.friction * bb.friction);
+                let e = max_f32(ba.restitution, bb.restitution);
+                for(0..scratch.len()) {
+                    c => self.push_contact(&sb, a, b, b, scratch[c], fr, e, dt)
+                };
+        };
+        for(0..n) {
+            i =>
+                let b = self.bodies[i];
+                if(b.is_awake_dynamic()) {
+                    Vec::clear(&mut scratch);
+                    collide_shape_world(b.shape, b.transform, &self.statics, &mut scratch);
+                    let fr = sqrt_f32(b.friction * self.static_friction);
+                    let e = max_f32(b.restitution, self.static_restitution);
+                    for(0..scratch.len()) {
+                        c => self.push_contact(&sb, i, n, WORLD_BODY, scratch[c], fr, e, dt)
+                    };
+                };
+        };
+
+        // 5. Warm start from last step's cached impulses.
+        let nc = self.contacts.len();
+        if(self.warm_starting) {
+            for(0..nc) {
+                c =>
+                    let mut ct = self.contacts[c];
+                    let mut found = false;
+                    for(0..self.cache.len()) {
+                        k =>
+                            let ch = self.cache[k];
+                            if(not(found) and { ch.a == ct.a } and { ch.b == ct.key_b }
+                                and { ch.local_a.distance_sq(ct.local_a) < 0.0025f32 }) {
+                                found = true;
+                                ct.acc_n = ch.acc_n;
+                                ct.acc_t1 = ch.acc_t.dot(ct.t1);
+                                ct.acc_t2 = ch.acc_t.dot(ct.t2);
+                            };
+                    };
+                    if(found) {
+                        let p = ct.normal.scale(ct.acc_n) + ct.t1.scale(ct.acc_t1)
+                            + ct.t2.scale(ct.acc_t2);
+                        apply_pair_impulse(&mut sb, ct.a, ct.b, ct.ra, ct.rb, p);
+                        self.contacts[c] = ct;
+                    };
+            };
+        };
+
+        // 6. Sequential impulses.
+        for(0..self.solver_iterations) {
+            _it =>
+                for(0..nc) {
+                    c =>
+                        let mut ct = self.contacts[c];
+                        // Friction (Coulomb cone approximated by two clamped tangent directions).
+                        let max_f = ct.friction * ct.acc_n;
+                        let vrel = relative_velocity(&sb, ct.a, ct.b, ct.ra, ct.rb);
+                        let l1 = (0.0f32 - vrel.dot(ct.t1)) * ct.mass_t1;
+                        let new1 = clamp_f32(ct.acc_t1 + l1, 0.0f32 - max_f, max_f);
+                        let d1 = new1 - ct.acc_t1;
+                        ct.acc_t1 = new1;
+                        let l2 = (0.0f32 - vrel.dot(ct.t2)) * ct.mass_t2;
+                        let new2 = clamp_f32(ct.acc_t2 + l2, 0.0f32 - max_f, max_f);
+                        let d2 = new2 - ct.acc_t2;
+                        ct.acc_t2 = new2;
+                        apply_pair_impulse(
+                            &mut sb,
+                            ct.a,
+                            ct.b,
+                            ct.ra,
+                            ct.rb,
+                            ct.t1.scale(d1) + ct.t2.scale(d2)
+                        );
+                        // Normal (non-penetration with restitution / Baumgarte target velocity).
+                        let vn = relative_velocity(&sb, ct.a, ct.b, ct.ra, ct.rb).dot(ct.normal);
+                        let ln = (ct.target - vn) * ct.mass_n;
+                        let new_n = max_f32(ct.acc_n + ln, 0.0f32);
+                        let dn = new_n - ct.acc_n;
+                        ct.acc_n = new_n;
+                        apply_pair_impulse(&mut sb, ct.a, ct.b, ct.ra, ct.rb, ct.normal.scale(dn));
+                        self.contacts[c] = ct;
+                };
+        };
+
+        // 7. Store impulses for warm starting.
+        Vec::clear(&mut self.cache);
+        for(0..nc) {
+            c =>
+                let ct = self.contacts[c];
+                Vec::push(&mut self.cache, CachedImpulse {
+                    a: ct.a,
+                    b: ct.key_b,
+                    local_a: ct.local_a,
+                    acc_n: ct.acc_n,
+                    acc_t: ct.t1.scale(ct.acc_t1) + ct.t2.scale(ct.acc_t2)
+                });
+        };
+
+        // 8. Integrate & sleep.
+        let lin_sq = self.sleep_linear_threshold * self.sleep_linear_threshold;
+        let ang_sq = self.sleep_angular_threshold * self.sleep_angular_threshold;
+        for(0..n) {
+            i =>
+                let mut b = self.bodies[i];
+                if(b.is_awake_dynamic()) {
+                    b.linear_velocity = sb[i].v;
+                    b.angular_velocity = sb[i].w;
+                    b.transform.translation = b.transform.translation + b.linear_velocity.scale(dt);
+                    b.transform.rotation = integrate_rotation(
+                        b.transform.rotation,
+                        b.angular_velocity,
+                        dt
+                    );
+                    b.update_world_inertia();
+                    if(b.linear_velocity.length_sq() < lin_sq
+                        and { b.angular_velocity.length_sq() < ang_sq }) {
+                        b.sleep_timer = b.sleep_timer + dt;
+                    } else { b.sleep_timer = 0.0f32; };
+                    if(self.allow_sleep and { b.sleep_timer > self.sleep_time }) {
+                        b.sleeping = true;
+                        b.linear_velocity = Vec3::ZERO;
+                        b.angular_velocity = Vec3::ZERO;
+                    };
+                    self.bodies[i] = b;
+                } else if(b.is_kinematic()) {
+                    b.transform.translation = b.transform.translation + b.linear_velocity.scale(dt);
+                    b.transform.rotation = integrate_rotation(
+                        b.transform.rotation,
+                        b.angular_velocity,
+                        dt
+                    );
+                    self.bodies[i] = b;
+                } else {};
+        };
+        self.step_count = self.step_count + 1u64;
+    }
+
+    fn push_contact(
+        self: &mut Self,
+        sb: &Vec<SolverBody>,
+        a: usize,
+        b: usize,
+        key_b: usize,
+        c: Contact,
+        friction: f32,
+        restitution: f32,
+        dt: f32
+    ) {
+        let body_a = self.bodies[a];
+        let pa = body_a.transform.translation;
+        let pb = if(b < self.bodies.len()) { self.bodies[b].transform.translation }
+        else { c.point };
+        let ra = c.point - pa;
+        let rb = c.point - pb;
+        let n = c.normal;
+        let (t1, t2) = tangent_basis(n);
+        let ba = sb[a];
+        let bb = sb[b];
+        let vrel = (ba.v + ba.w.cross(ra)) - (bb.v + bb.w.cross(rb));
+        let vn = vrel.dot(n);
+        let bounce = if(vn < 0.0f32 - self.restitution_threshold) { (0.0f32 - restitution) * vn }
+        else { 0.0f32 };
+        let push = min_f32(
+            self.baumgarte / dt * max_f32(c.depth - self.slop, 0.0f32),
+            self.max_correction_velocity
+        );
+        Vec::push(&mut self.contacts, SolverContact {
+            a: a,
+            b: b,
+            key_b: key_b,
+            local_a: body_a.transform.rotation.conjugate().mul_vec3(ra),
+            ra: ra,
+            rb: rb,
+            normal: n,
+            t1: t1,
+            t2: t2,
+            depth: c.depth,
+            mass_n: effective_mass(ba, bb, ra, rb, n),
+            mass_t1: effective_mass(ba, bb, ra, rb, t1),
+            mass_t2: effective_mass(ba, bb, ra, rb, t2),
+            target: max_f32(bounce, push),
+            friction: friction,
+            acc_n: 0.0f32,
+            acc_t1: 0.0f32,
+            acc_t2: 0.0f32
+        });
+    }
+
+    // Closest body hit by `ray` within `max_t`.
+    pub fn raycast_bodies(self: &Self, ray: Ray, max_t: f32) -> Option<BodyRayHit> {
+        let mut best: Option<BodyRayHit> = None;
+        let mut best_t = max_t;
+        for(0..self.bodies.len()) {
+            i =>
+                let b = self.bodies[i];
+                if(ray_body(ray, &b, best_t)) {
+                    h => {
+                        let (t, nrm) = h;
+                        if(t <= best_t) {
+                            best_t = t;
+                            best = Some(BodyRayHit {
+                                body: i,
+                                t: t,
+                                point: ray.at(t),
+                                normal: nrm
+                            });
+                        };
+                    }
+                };
+        };
+        best
+    }
+
+    // Closest static-world hit (the static world occludes bodies behind it).
+    pub fn raycast_static(self: &Self, ray: Ray, max_t: f32) -> Option<WorldRayHit> {
+        self.statics.raycast(ray, max_t)
+    }
+
+    // Pick the first body along `ray` (not occluded by static geometry) and fling it with
+    // `impulse` applied at the hit point (spins props hit off-center). Returns the body index.
+    pub fn grab_and_throw(self: &mut Self, ray: Ray, max_t: f32, impulse: Vec3) -> Option<usize> {
+        let wall_t = match(self.statics.raycast(ray, max_t)) {
+            Some(h) => h.t,
+            None => max_t
+        };
+        match(self.raycast_bodies(ray, wall_t)) {
+            Some(h) => {
+                if(self.bodies[h.body].is_dynamic()) {
+                    self.apply_impulse_at_point(h.body, impulse, h.point);
+                    Some(h.body)
+                } else { None }
+            },
+            None => None
+        }
+    }
+
+    // Start dragging the dynamic body under `ray`.
+    pub fn begin_grab(self: &Self, ray: Ray, max_t: f32) -> Option<GrabHandle> {
+        match(self.raycast_bodies(ray, max_t)) {
+            Some(h) => {
+                let b = self.bodies[h.body];
+                if(b.is_dynamic()) {
+                    let local = b
+                        .transform
+                        .rotation
+                        .conjugate()
+                        .mul_vec3(h.point - b.transform.translation);
+                    Some(GrabHandle { body: h.body, local_point: local, distance: h.t })
+                } else { None }
+            },
+            None => None
+        }
+    }
+
+    // Spring the grabbed point toward `ray.at(grab.distance)` (critically damped velocity drive).
+    pub fn drive_grab(self: &mut Self, grab: GrabHandle, ray: Ray, stiffness: f32, dt: f32) {
+        let mut b = self.bodies[grab.body];
+        let grab_point = b.transform.translation + b.transform.rotation.mul_vec3(grab.local_point);
+        let target = ray.at(grab.distance);
+        let desired_v = (target - grab_point).scale(stiffness);
+        let dv = desired_v - b.velocity_at_point(grab_point);
+        let k = clamp_f32(dt * 20.0f32, 0.0f32, 1.0f32);
+        let j = dv.scale(b.mass * k);
+        b.apply_impulse_at_point(j, grab_point);
+        b.angular_velocity = b.angular_velocity.scale(0.9f32);
+        self.bodies[grab.body] = b;
+    }
+
+    // Release a grabbed body, throwing it along `dir` with `speed` (m/s) added at the grab point.
+    pub fn release_grab(self: &mut Self, grab: GrabHandle, dir: Vec3, speed: f32) {
+        let b = self.bodies[grab.body];
+        let grab_point = b.transform.translation + b.transform.rotation.mul_vec3(grab.local_point);
+        self.apply_impulse_at_point(grab.body, dir.normalize().scale(speed * b.mass), grab_point);
+    }
+}
+
+#[inline(always)]
+fn relative_velocity(sb: &Vec<SolverBody>, a: usize, b: usize, ra: Vec3, rb: Vec3) -> Vec3 {
+    let ba = sb[a];
+    let bb = sb[b];
+    (ba.v + ba.w.cross(ra)) - (bb.v + bb.w.cross(rb))
+}
+
+// Apply `p` to A and `-p` to B at their contact arms.
+fn apply_pair_impulse(sb: &mut Vec<SolverBody>, a: usize, b: usize, ra: Vec3, rb: Vec3, p: Vec3) {
+    let mut ba = sb[a];
+    let mut bb = sb[b];
+    ba.v = ba.v + p.scale(ba.inv_mass);
+    ba.w = ba.w + ba.inv_i.mul_vec3(ra.cross(p));
+    bb.v = bb.v - p.scale(bb.inv_mass);
+    bb.w = bb.w - bb.inv_i.mul_vec3(rb.cross(p));
+    sb[a] = ba;
+    sb[b] = bb;
+}
