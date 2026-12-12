@@ -228,8 +228,9 @@ class WebGpuRenderer {
     this.msaaTex = null;
     this.depthTex = null;
 
-    // Static GPU caches (updated ONLY when `assetEpoch` changes)
+    // Static GPU caches (updated ONLY when `assetEpoch` or `resetEpoch` changes)
     this.syncedEpoch = -1;
+    this.syncedResetEpoch = -1;
     this.meshes = [];
     this.textures = [];
     this.materialBuf = null;
@@ -477,7 +478,8 @@ class WebGpuRenderer {
   getMaterialBindGroup(texKey) {
     let bg = this.texBindGroups.get(texKey);
     if (bg) return bg;
-    const view = texKey >= 0 && texKey < this.textures.length ? this.textures[texKey].view : this.whiteView;
+    const texEntry = texKey >= 0 && texKey < this.textures.length ? this.textures[texKey] : null;
+    const view = texEntry ? texEntry.view : this.whiteView;
     bg = this.device.createBindGroup({
       layout: this.layouts.bgl1,
       entries: [
@@ -491,12 +493,14 @@ class WebGpuRenderer {
   }
 
   syncStaticAssets(wasm, epoch) {
-    if (epoch === this.syncedEpoch) return;
     const ex = wasm.ex;
+    const resetEpoch = typeof ex.nexus_reset_epoch === "function" ? ex.nexus_reset_epoch() : 0;
+    const didReset = this.syncedResetEpoch !== -1 && resetEpoch !== this.syncedResetEpoch;
+    if (epoch === this.syncedEpoch && !didReset) return;
 
-    // Handle world reset (mesh/texture count shrank)
+    // Handle world reset (indices may be reordered even when counts stay identical)
     const meshCount = ex.nexus_mesh_count();
-    if (meshCount < this.meshes.length) {
+    if (didReset || meshCount < this.meshes.length) {
       for (const m of this.meshes) {
         if (m) {
           m.vb.destroy();
@@ -530,7 +534,7 @@ class WebGpuRenderer {
     }
 
     const texCount = ex.nexus_texture_count();
-    if (texCount < this.textures.length) {
+    if (didReset || texCount < this.textures.length) {
       for (const t of this.textures) {
         if (t) t.tex.destroy();
       }
@@ -576,6 +580,7 @@ class WebGpuRenderer {
     }
 
     this.syncedEpoch = epoch;
+    this.syncedResetEpoch = resetEpoch;
   }
 
   render(wasm, epoch) {
@@ -1040,6 +1045,7 @@ class WebGl2Renderer {
     gl.bindVertexArray(null);
 
     this.syncedEpoch = -1;
+    this.syncedResetEpoch = -1;
     this.meshes = [];
     this.textures = [];
   }
@@ -1056,12 +1062,14 @@ class WebGl2Renderer {
   }
 
   syncStaticAssets(wasm, epoch) {
-    if (epoch === this.syncedEpoch) return;
     const gl = this.gl;
     const ex = wasm.ex;
+    const resetEpoch = typeof ex.nexus_reset_epoch === "function" ? ex.nexus_reset_epoch() : 0;
+    const didReset = this.syncedResetEpoch !== -1 && resetEpoch !== this.syncedResetEpoch;
+    if (epoch === this.syncedEpoch && !didReset) return;
 
     const meshCount = ex.nexus_mesh_count();
-    if (meshCount < this.meshes.length) {
+    if (didReset || meshCount < this.meshes.length) {
       for (const m of this.meshes) {
         if (m) {
           gl.deleteVertexArray(m.vao);
@@ -1107,7 +1115,7 @@ class WebGl2Renderer {
     }
 
     const texCount = ex.nexus_texture_count();
-    if (texCount < this.textures.length) {
+    if (didReset || texCount < this.textures.length) {
       for (const t of this.textures) {
         if (t) gl.deleteTexture(t);
       }
@@ -1141,6 +1149,7 @@ class WebGl2Renderer {
     }
 
     this.syncedEpoch = epoch;
+    this.syncedResetEpoch = resetEpoch;
   }
 
   render(wasm, epoch) {
@@ -1445,8 +1454,14 @@ async function bootBrowserApp() {
   async function applyPreset(key) {
     if (key === "builtin") {
       const ep = wasm.loadLocalVrm(null);
-      if (ep > 0) currentEpoch = ep;
-      showToast("Equipped Built-in Procedural VRM 1.0");
+      if (ep > 0) {
+        currentEpoch = ep;
+        statusDot.className = "menu-avatar-dot";
+        showToast("Equipped Built-in Procedural VRM 1.0");
+      } else {
+        statusDot.className = "menu-avatar-dot err";
+        showToast("Failed to equip Built-in VRM");
+      }
       return;
     }
     hudAvatarLabel.textContent = "Loading…";
