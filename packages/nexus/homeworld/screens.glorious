@@ -1,0 +1,838 @@
+// Diegetic 3D `covey/ui` World Screens (`screens.glorious`, zero `unsafe`):
+//   1. Welcome & Room Board (Spawn Plaza kiosk): world title "NEXUS HOME",
+//      `?room=` code, connected peer count, Time-of-Day selector buttons, and Mirror toggle.
+//   2. Floating In-World DevTip Inspector & Live Script Tablet (Resonite-style):
+//      selected Slot name, Position/Rotation/Scale fields, Components list, live
+//      Glorious script status, and clickable preset buttons (`Spinner`, `HoverBob`,
+//      `InteractiveLamp`, `BouncePad`) + quick tool switcher.
+//
+// Renders crisp RGBA8 `Texture2D` buffers via `covey_ui::raster::Canvas` onto oriented
+// 3D world quads, with exact normalized `(u, v)` UV hit-testing (`hit_test_screen`)
+// and 3D laser ray-quad intersection (`ray_intersect_screen`).
+
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Mat4, Ray, abs_f32};
+use covey_ui::layout::{Rect, Color, CornerRadius, BorderWidth};
+use covey_ui::raster::{Canvas, draw_builtin_text};
+use nexus_render::{RenderVertex, Texture2D, Material, MeshData};
+use super::architecture::{TimeOfDay, time_of_day_label};
+
+// =========================================================================
+// Screen State, Actions & Hit-Test Types
+// =========================================================================
+
+pub enum UiAction {
+    SetTimeOfDay(TimeOfDay),
+    ToggleMirror,
+    ApplyScriptPreset(String),
+    SelectTool(String),
+    ResetProps
+}
+
+pub fn ui_action_tag(action: &UiAction) -> String {
+    match(action) {
+        UiAction::SetTimeOfDay(tod) => String::from("SetTimeOfDay:") + time_of_day_label(*tod),
+        UiAction::ToggleMirror => String::from("ToggleMirror"),
+        UiAction::ApplyScriptPreset(name) => String::from("ApplyScriptPreset:") + name.as_str(),
+        UiAction::SelectTool(name) => String::from("SelectTool:") + name.as_str(),
+        UiAction::ResetProps => String::from("ResetProps")
+    }
+}
+
+pub struct ScreenButton {
+    pub id: String,
+    pub label: String,
+    // Normalized UV rectangle (`u in [0, 1]` left->right, `v in [0, 1]` top->bottom).
+    pub u0: f32,
+    pub v0: f32,
+    pub u1: f32,
+    pub v1: f32,
+    pub action: UiAction
+}
+
+pub struct WorldScreenSpec {
+    pub id: String,
+    pub name: String,
+    pub center: Vec3,
+    pub normal: Vec3,
+    pub up: Vec3,
+    pub width: f32,
+    pub height: f32,
+    pub tex_width: u32,
+    pub tex_height: u32,
+    pub mesh_id: usize,
+    pub texture_id: usize,
+    pub material_id: usize,
+    pub model: Mat4,
+    pub buttons: Vec<ScreenButton>
+}
+
+pub struct WelcomeBoardState {
+    pub world_title: String,
+    pub room_code: String,
+    pub peer_count: usize,
+    pub time_of_day: TimeOfDay,
+    pub mirror_enabled: Bool
+}
+
+impl WelcomeBoardState {
+    pub fn default_state(tod: TimeOfDay) -> WelcomeBoardState {
+        WelcomeBoardState {
+            world_title: String::from("NEXUS HOME"),
+            room_code: String::from("sanctuary-01"),
+            peer_count: 1usize,
+            time_of_day: tod,
+            mirror_enabled: true
+        }
+    }
+}
+
+pub struct DevTipInspectorState {
+    pub slot_name: String,
+    pub position: Vec3,
+    pub rotation_deg: Vec3,
+    pub scale: Vec3,
+    pub components: Vec<String>,
+    pub active_script: String,
+    pub script_running: Bool,
+    pub active_tool: String
+}
+
+impl DevTipInspectorState {
+    pub fn default_state() -> DevTipInspectorState {
+        let mut comps: Vec<String> = Vec::with_capacity(4);
+        Vec::push(&mut comps, String::from("MeshRenderer (CedarCrate)"));
+        Vec::push(&mut comps, String::from("RigidBody (Dynamic 4.5kg)"));
+        Vec::push(&mut comps, String::from("Grabbable + SnapGrid"));
+        Vec::push(&mut comps, String::from("GloriousScriptHost"));
+        DevTipInspectorState {
+            slot_name: String::from("maker_crate_0"),
+            position: Vec3::new(9.55f32, 0.28f32, 4.15f32),
+            rotation_deg: Vec3::new(0.0f32, 1.2f32, 0.0f32),
+            scale: Vec3::ONE,
+            components: comps,
+            active_script: String::from("Spinner"),
+            script_running: true,
+            active_tool: String::from("DevTipInspector")
+        }
+    }
+}
+
+// =========================================================================
+// `covey_ui::Canvas` Helpers & RGBA8 Conversion
+// =========================================================================
+
+fn draw_str(
+    c: &mut Canvas,
+    s: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: Color,
+    clip: Rect
+) {
+    let raw = s.as_bytes();
+    let mut buf: Vec<u8> = Vec::with_capacity(raw.len());
+    for(0..raw.len()) { i => Vec::push(&mut buf, raw[i]) };
+    draw_builtin_text(c, &buf, 0usize, Vec::len(&buf), x, y, size, color, clip)
+}
+
+fn fmt_tenths(v: f32) -> String {
+    let neg = v < 0.0f32;
+    let av = if(neg) { 0.0f32 - v } else { v };
+    let t = (av * 10.0f32 + 0.5f32) as i64;
+    let whole = t / 10i64;
+    let frac = t % 10i64;
+    let mut s = if(neg) { String::from("-") } else { String::new() };
+    s.push_str(whole.to_string().as_str());
+    s.push('.');
+    s.push_str(frac.to_string().as_str());
+    s
+}
+
+fn fmt_vec3(v: Vec3) -> String {
+    String::from("(") + fmt_tenths(v.x).as_str() + ", " + fmt_tenths(v.y).as_str() + ", "
+        + fmt_tenths(v.z).as_str() + ")"
+}
+
+fn canvas_to_texture2d(canvas: &Canvas) -> Texture2D {
+    let n = canvas.width * canvas.height;
+    let mut rgba: Vec<u8> = Vec::with_capacity(n * 4usize);
+    for(0..n) {
+        i =>
+            let px = canvas.pixels[i];
+            Vec::push(&mut rgba, ((px >> 16u32) & 255u32) as u8);
+            Vec::push(&mut rgba, ((px >> 8u32) & 255u32) as u8);
+            Vec::push(&mut rgba, (px & 255u32) as u8);
+            Vec::push(&mut rgba, ((px >> 24u32) & 255u32) as u8)
+    };
+    Texture2D::new(canvas.width as u32, canvas.height as u32, rgba)
+}
+
+fn draw_button_and_register(
+    canvas: &mut Canvas,
+    buttons: &mut Vec<ScreenButton>,
+    id: &str,
+    label: &str,
+    rect: Rect,
+    active: Bool,
+    accent: Color,
+    action: UiAction,
+    full: Rect
+) {
+    let bg = if(active) {
+        Color::rgba(accent.r, accent.g, accent.b, 235u8)
+    } else {
+        Color::rgba(36u8, 44u8, 58u8, 240u8)
+    };
+    let border = if(active) {
+        Color::rgba(255u8, 250u8, 238u8, 255u8)
+    } else {
+        Color::rgba(82u8, 102u8, 128u8, 220u8)
+    };
+    let text_col = if(active) {
+        Color::rgba(16u8, 20u8, 28u8, 255u8)
+    } else {
+        Color::rgba(232u8, 238u8, 246u8, 255u8)
+    };
+    Canvas::fill_rounded_rect(canvas, rect, bg, CornerRadius::all(6.0f32), full);
+    Canvas::stroke_rounded_rect(
+        canvas,
+        rect,
+        BorderWidth::all(1u16),
+        border,
+        CornerRadius::all(6.0f32),
+        full
+    );
+    let font_sz = 11.0f32;
+    let approx_w = (label.len() as f32) * (font_sz * 0.5f32);
+    let tx = rect.x + (rect.width - approx_w) * 0.5f32;
+    let ty = rect.y + (rect.height - font_sz * 1.2f32) * 0.5f32;
+    draw_str(canvas, label, tx, ty, font_sz, text_col, rect);
+
+    let inv_w = 1.0f32 / (canvas.width as f32);
+    let inv_h = 1.0f32 / (canvas.height as f32);
+    Vec::push(
+        buttons,
+        ScreenButton {
+            id: String::from(id),
+            label: String::from(label),
+            u0: rect.x * inv_w,
+            v0: rect.y * inv_h,
+            u1: (rect.x + rect.width) * inv_w,
+            v1: (rect.y + rect.height) * inv_h,
+            action: action
+        }
+    )
+}
+
+// =========================================================================
+// Screen 1: Welcome & Room Board (384 x 236 RGBA8 via `covey_ui`)
+// =========================================================================
+
+pub fn render_welcome_board_texture(state: &WelcomeBoardState) -> (Texture2D, Vec<ScreenButton>) {
+    let w = 384usize;
+    let h = 236usize;
+    let mut canvas = Canvas::new(w, h);
+    let full = Rect::new(0.0f32, 0.0f32, w as f32, h as f32);
+    let mut buttons: Vec<ScreenButton> = Vec::with_capacity(5);
+
+    // Warm dark-slate architectural glass backdrop
+    Canvas::clear_all(&mut canvas, Color::rgba(20u8, 25u8, 34u8, 255u8));
+    let outer = Rect::new(6.0f32, 6.0f32, (w as f32) - 12.0f32, (h as f32) - 12.0f32);
+    Canvas::fill_rounded_rect(
+        &mut canvas,
+        outer,
+        Color::rgba(28u8, 34u8, 46u8, 255u8),
+        CornerRadius::all(10.0f32),
+        full
+    );
+    Canvas::stroke_rounded_rect(
+        &mut canvas,
+        outer,
+        BorderWidth::all(2u16),
+        Color::rgba(56u8, 189u8, 248u8, 210u8),
+        CornerRadius::all(10.0f32),
+        full
+    );
+
+    // Header band with amber lantern dot + world title
+    let hdr = Rect::new(14.0f32, 14.0f32, (w as f32) - 28.0f32, 42.0f32);
+    Canvas::fill_rounded_rect(
+        &mut canvas,
+        hdr,
+        Color::rgba(38u8, 46u8, 62u8, 255u8),
+        CornerRadius::all(7.0f32),
+        full
+    );
+    Canvas::fill_rounded_rect(
+        &mut canvas,
+        Rect::new(24.0f32, 27.0f32, 14.0f32, 14.0f32),
+        Color::rgba(255u8, 179u8, 71u8, 255u8),
+        CornerRadius::all(7.0f32),
+        full
+    );
+    draw_str(
+        &mut canvas,
+        state.world_title.as_str(),
+        48.0f32,
+        24.0f32,
+        18.0f32,
+        Color::rgba(245u8, 238u8, 226u8, 255u8),
+        hdr
+    );
+    draw_str(
+        &mut canvas,
+        "SANCTUARY",
+        282.0f32,
+        28.0f32,
+        12.0f32,
+        Color::rgba(56u8, 189u8, 248u8, 255u8),
+        hdr
+    );
+
+    // Room & peer status card
+    let info = Rect::new(14.0f32, 64.0f32, (w as f32) - 28.0f32, 52.0f32);
+    Canvas::fill_rounded_rect(
+        &mut canvas,
+        info,
+        Color::rgba(22u8, 28u8, 38u8, 255u8),
+        CornerRadius::all(7.0f32),
+        full
+    );
+    let room_line = String::from("ROOM:  ?room=") + state.room_code.as_str();
+    let peer_line = String::from("PEERS: ") + (state.peer_count as i64).to_string().as_str()
+        + " ONLINE  -  SKY: " + time_of_day_label(state.time_of_day);
+    draw_str(
+        &mut canvas,
+        room_line.as_str(),
+        24.0f32,
+        72.0f32,
+        12.0f32,
+        Color::rgba(230u8, 221u8, 208u8, 255u8),
+        info
+    );
+    draw_str(
+        &mut canvas,
+        peer_line.as_str(),
+        24.0f32,
+        92.0f32,
+        11.0f32,
+        Color::rgba(148u8, 197u8, 255u8, 255u8),
+        info
+    );
+
+    // Time-of-Day selector row (3 buttons)
+    draw_str(
+        &mut canvas,
+        "TIME OF DAY",
+        18.0f32,
+        122.0f32,
+        10.0f32,
+        Color::rgba(176u8, 188u8, 206u8, 255u8),
+        full
+    );
+    let amber = Color::rgba(255u8, 179u8, 71u8, 255u8);
+    let cyan = Color::rgba(56u8, 189u8, 248u8, 255u8);
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_tod_golden",
+        "Golden Hour",
+        Rect::new(14.0f32, 138.0f32, 114.0f32, 34.0f32),
+        state.time_of_day == TimeOfDay::GoldenHour,
+        amber,
+        UiAction::SetTimeOfDay(TimeOfDay::GoldenHour),
+        full
+    );
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_tod_daylight",
+        "Daylight",
+        Rect::new(135.0f32, 138.0f32, 114.0f32, 34.0f32),
+        state.time_of_day == TimeOfDay::Daylight,
+        cyan,
+        UiAction::SetTimeOfDay(TimeOfDay::Daylight),
+        full
+    );
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_tod_twilight",
+        "Twilight",
+        Rect::new(256.0f32, 138.0f32, 114.0f32, 34.0f32),
+        state.time_of_day == TimeOfDay::Twilight,
+        Color::rgba(192u8, 132u8, 252u8, 255u8),
+        UiAction::SetTimeOfDay(TimeOfDay::Twilight),
+        full
+    );
+
+    // Mirror toggle & Reset Props row
+    let mirror_lbl = if(state.mirror_enabled) { "Mirror: ON" } else { "Mirror: OFF" };
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_toggle_mirror",
+        mirror_lbl,
+        Rect::new(14.0f32, 182.0f32, 174.0f32, 36.0f32),
+        state.mirror_enabled,
+        cyan,
+        UiAction::ToggleMirror,
+        full
+    );
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_reset_props",
+        "Reset Props",
+        Rect::new(196.0f32, 182.0f32, 174.0f32, 36.0f32),
+        false,
+        amber,
+        UiAction::ResetProps,
+        full
+    );
+
+    (canvas_to_texture2d(&canvas), buttons)
+}
+
+// =========================================================================
+// Screen 2: Floating DevTip Inspector & Live Script Tablet (360 x 272)
+// =========================================================================
+
+pub fn render_devtip_tablet_texture(
+    state: &DevTipInspectorState
+) -> (Texture2D, Vec<ScreenButton>) {
+    let w = 360usize;
+    let h = 272usize;
+    let mut canvas = Canvas::new(w, h);
+    let full = Rect::new(0.0f32, 0.0f32, w as f32, h as f32);
+    let mut buttons: Vec<ScreenButton> = Vec::with_capacity(8);
+
+    // Dark-glass Resonite inspector surface
+    Canvas::clear_all(&mut canvas, Color::rgba(14u8, 19u8, 28u8, 255u8));
+    let frame = Rect::new(5.0f32, 5.0f32, (w as f32) - 10.0f32, (h as f32) - 10.0f32);
+    Canvas::fill_rounded_rect(
+        &mut canvas,
+        frame,
+        Color::rgba(20u8, 26u8, 38u8, 255u8),
+        CornerRadius::all(9.0f32),
+        full
+    );
+    Canvas::stroke_rounded_rect(
+        &mut canvas,
+        frame,
+        BorderWidth::all(2u16),
+        Color::rgba(56u8, 189u8, 248u8, 225u8),
+        CornerRadius::all(9.0f32),
+        full
+    );
+
+    // Title bar
+    let top = Rect::new(12.0f32, 12.0f32, (w as f32) - 24.0f32, 28.0f32);
+    Canvas::fill_rounded_rect(
+        &mut canvas,
+        top,
+        Color::rgba(30u8, 41u8, 59u8, 255u8),
+        CornerRadius::all(5.0f32),
+        full
+    );
+    draw_str(
+        &mut canvas,
+        "DEVTIP INSPECTOR",
+        20.0f32,
+        18.0f32,
+        13.0f32,
+        Color::rgba(56u8, 189u8, 248u8, 255u8),
+        top
+    );
+    let badge_col = if(state.script_running) {
+        Color::rgba(74u8, 222u8, 128u8, 255u8)
+    } else {
+        Color::rgba(251u8, 191u8, 36u8, 255u8)
+    };
+    let badge_lbl = if(state.script_running) { "LIVE" } else { "PAUSED" };
+    draw_str(&mut canvas, badge_lbl, 294.0f32, 19.0f32, 11.0f32, badge_col, top);
+
+    // Selected Slot & Transform block
+    let tr = Rect::new(12.0f32, 46.0f32, (w as f32) - 24.0f32, 62.0f32);
+    Canvas::fill_rounded_rect(
+        &mut canvas,
+        tr,
+        Color::rgba(16u8, 22u8, 32u8, 255u8),
+        CornerRadius::all(5.0f32),
+        full
+    );
+    let slot_s = String::from("SLOT: ") + state.slot_name.as_str();
+    let pos_s = String::from("POS: ") + fmt_vec3(state.position).as_str();
+    let rot_s = String::from("ROT: ") + fmt_vec3(state.rotation_deg).as_str();
+    let scl_s = String::from("SCL: ") + fmt_vec3(state.scale).as_str();
+    draw_str(
+        &mut canvas,
+        slot_s.as_str(),
+        18.0f32,
+        50.0f32,
+        11.0f32,
+        Color::rgba(255u8, 200u8, 108u8, 255u8),
+        tr
+    );
+    draw_str(
+        &mut canvas,
+        pos_s.as_str(),
+        18.0f32,
+        66.0f32,
+        10.0f32,
+        Color::rgba(220u8, 232u8, 244u8, 255u8),
+        tr
+    );
+    draw_str(
+        &mut canvas,
+        rot_s.as_str(),
+        18.0f32,
+        80.0f32,
+        10.0f32,
+        Color::rgba(186u8, 208u8, 230u8, 255u8),
+        tr
+    );
+    draw_str(
+        &mut canvas,
+        scl_s.as_str(),
+        18.0f32,
+        94.0f32,
+        10.0f32,
+        Color::rgba(186u8, 208u8, 230u8, 255u8),
+        tr
+    );
+
+    // Components list card
+    let cl = Rect::new(12.0f32, 114.0f32, (w as f32) - 24.0f32, 54.0f32);
+    Canvas::fill_rounded_rect(
+        &mut canvas,
+        cl,
+        Color::rgba(16u8, 22u8, 32u8, 255u8),
+        CornerRadius::all(5.0f32),
+        full
+    );
+    draw_str(
+        &mut canvas,
+        "COMPONENTS",
+        18.0f32,
+        118.0f32,
+        9.0f32,
+        Color::rgba(148u8, 163u8, 184u8, 255u8),
+        cl
+    );
+    let max_c = if(state.components.len() > 3usize) { 3usize } else { state.components.len() };
+    for(0usize..max_c) {
+        i =>
+            let line = String::from("+ ") + state.components[i].as_str();
+            draw_str(
+                &mut canvas,
+                line.as_str(),
+                20.0f32,
+                130.0f32 + (i as f32) * 12.0f32,
+                9.5f32,
+                Color::rgba(216u8, 232u8, 248u8, 255u8),
+                cl
+            )
+    };
+
+    // Script preset quick-buttons (2x2 grid)
+    let scr_hdr = String::from("GLORIOUS SCRIPT: ") + state.active_script.as_str();
+    draw_str(
+        &mut canvas,
+        scr_hdr.as_str(),
+        14.0f32,
+        173.0f32,
+        10.0f32,
+        Color::rgba(255u8, 179u8, 71u8, 255u8),
+        full
+    );
+    let cyan = Color::rgba(56u8, 189u8, 248u8, 255u8);
+    let amber = Color::rgba(255u8, 179u8, 71u8, 255u8);
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_script_spinner",
+        "Spinner",
+        Rect::new(12.0f32, 188.0f32, 164.0f32, 24.0f32),
+        state.active_script.as_str() == "Spinner",
+        cyan,
+        UiAction::ApplyScriptPreset(String::from("Spinner")),
+        full
+    );
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_script_hoverbob",
+        "HoverBob",
+        Rect::new(184.0f32, 188.0f32, 164.0f32, 24.0f32),
+        state.active_script.as_str() == "HoverBob",
+        cyan,
+        UiAction::ApplyScriptPreset(String::from("HoverBob")),
+        full
+    );
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_script_lamp",
+        "InteractiveLamp",
+        Rect::new(12.0f32, 216.0f32, 164.0f32, 24.0f32),
+        state.active_script.as_str() == "InteractiveLamp",
+        amber,
+        UiAction::ApplyScriptPreset(String::from("InteractiveLamp")),
+        full
+    );
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_script_bounce",
+        "BouncePad",
+        Rect::new(184.0f32, 216.0f32, 164.0f32, 24.0f32),
+        state.active_script.as_str() == "BouncePad",
+        amber,
+        UiAction::ApplyScriptPreset(String::from("BouncePad")),
+        full
+    );
+
+    // Compact bottom tool mode switcher bar
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_tool_grab",
+        "Grab",
+        Rect::new(12.0f32, 244.0f32, 79.0f32, 19.0f32),
+        state.active_tool.as_str() == "Grab",
+        amber,
+        UiAction::SelectTool(String::from("Grab")),
+        full
+    );
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_tool_devtip",
+        "DevTip",
+        Rect::new(97.0f32, 244.0f32, 79.0f32, 19.0f32),
+        state.active_tool.as_str() == "DevTipInspector",
+        cyan,
+        UiAction::SelectTool(String::from("DevTipInspector")),
+        full
+    );
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_tool_build",
+        "Build",
+        Rect::new(182.0f32, 244.0f32, 79.0f32, 19.0f32),
+        state.active_tool.as_str() == "BuildToolgun",
+        Color::rgba(74u8, 222u8, 128u8, 255u8),
+        UiAction::SelectTool(String::from("BuildToolgun")),
+        full
+    );
+    draw_button_and_register(
+        &mut canvas,
+        &mut buttons,
+        "btn_tool_glue",
+        "Glue",
+        Rect::new(267.0f32, 244.0f32, 81.0f32, 19.0f32),
+        state.active_tool.as_str() == "GlueJoint",
+        Color::rgba(192u8, 132u8, 252u8, 255u8),
+        UiAction::SelectTool(String::from("GlueJoint")),
+        full
+    );
+
+    (canvas_to_texture2d(&canvas), buttons)
+}
+
+// =========================================================================
+// 3D World Screen Quad Mesh & UV Hit-Testing / Laser Ray Intersection
+// =========================================================================
+
+// Build a world-space 3D screen quad centered at `center` facing `normal` with `up` axis.
+// Left-to-right (`u: 0 -> 1`) runs along `right = up.cross(normal).normalize()`, and
+// top-to-bottom (`v: 0 -> 1`) runs along `-up`.
+pub fn make_world_screen_quad(
+    center: Vec3,
+    normal: Vec3,
+    up_hint: Vec3,
+    width: f32,
+    height: f32
+) -> MeshData {
+    let n = normal.normalize_or(Vec3::Z);
+    let right = up_hint.cross(n).normalize_or(Vec3::X);
+    let up = n.cross(right).normalize_or(Vec3::UP);
+    let hw = width * 0.5f32;
+    let hh = height * 0.5f32;
+
+    let bl = center - right.scale(hw) - up.scale(hh);
+    let br = center + right.scale(hw) - up.scale(hh);
+    let tr = center + right.scale(hw) + up.scale(hh);
+    let tl = center - right.scale(hw) + up.scale(hh);
+
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(4);
+    let mut indices: Vec<u32> = Vec::with_capacity(6);
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(bl, n, Vec2::new(0.0f32, 1.0f32), covey_math::Color::WHITE)
+    );
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(br, n, Vec2::new(1.0f32, 1.0f32), covey_math::Color::WHITE)
+    );
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(tr, n, Vec2::new(1.0f32, 0.0f32), covey_math::Color::WHITE)
+    );
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(tl, n, Vec2::new(0.0f32, 0.0f32), covey_math::Color::WHITE)
+    );
+    Vec::push(&mut indices, 0u32);
+    Vec::push(&mut indices, 1u32);
+    Vec::push(&mut indices, 2u32);
+    Vec::push(&mut indices, 0u32);
+    Vec::push(&mut indices, 2u32);
+    Vec::push(&mut indices, 3u32);
+    MeshData::new(verts, indices)
+}
+
+fn clone_action(a: &UiAction) -> UiAction {
+    match(a) {
+        UiAction::SetTimeOfDay(tod) => UiAction::SetTimeOfDay(*tod),
+        UiAction::ToggleMirror => UiAction::ToggleMirror,
+        UiAction::ApplyScriptPreset(s) => UiAction::ApplyScriptPreset(clone(s)),
+        UiAction::SelectTool(s) => UiAction::SelectTool(clone(s)),
+        UiAction::ResetProps => UiAction::ResetProps
+    }
+}
+
+// Normalized `(u, v)` click hit-testing against all buttons on a 3D world screen.
+pub fn hit_test_screen(screen: &WorldScreenSpec, u: f32, v: f32) -> Option<UiAction> {
+    if(u < 0.0f32 or { u > 1.0f32 } or { v < 0.0f32 } or { v > 1.0f32 }) {
+        return(None, @hit_test_screen)
+    };
+    for(0usize..screen.buttons.len()) {
+        i =>
+            let b = &screen.buttons[i];
+            if(u >= b.u0 and { u <= b.u1 } and { v >= b.v0 } and { v <= b.v1 }) {
+                return(Some(clone_action(&b.action)), @hit_test_screen)
+            };
+    };
+    None
+}
+
+// Intersect a 3D laser `ray` with the front face of `screen`, returning `Some((t, u, v))`.
+pub fn ray_intersect_screen(screen: &WorldScreenSpec, ray: Ray) -> Option<(f32, f32, f32)> {
+    let n = screen.normal.normalize_or(Vec3::Z);
+    let denom = ray.dir.dot(n);
+    // Only hit the front face of the screen (`ray.dir` traveling opposite `normal`).
+    if(denom >= -0.00001f32 or { abs_f32(denom) < 0.00001f32 }) {
+        return(None, @ray_intersect_screen)
+    };
+    let t = (screen.center - ray.origin).dot(n) / denom;
+    if(t < 0.0f32) { return(None, @ray_intersect_screen) };
+    let hit = ray.at(t);
+    let right = screen.up.cross(n).normalize_or(Vec3::X);
+    let up = n.cross(right).normalize_or(Vec3::UP);
+    let rel = hit - screen.center;
+    let u = rel.dot(right) / screen.width + 0.5f32;
+    let v = 0.5f32 - rel.dot(up) / screen.height;
+    if(u >= 0.0f32 and { u <= 1.0f32 } and { v >= 0.0f32 } and { v <= 1.0f32 }) {
+        Some((t, u, v))
+    } else {
+        None
+    }
+}
+
+// Construct both default diegetic 3D screens and register their meshes, textures, and materials.
+pub fn build_world_screens(
+    welcome: &WelcomeBoardState,
+    inspector: &DevTipInspectorState,
+    meshes: &mut Vec<MeshData>,
+    textures: &mut Vec<Texture2D>,
+    materials: &mut Vec<Material>
+) -> Vec<WorldScreenSpec> {
+    let mut screens: Vec<WorldScreenSpec> = Vec::with_capacity(2);
+
+    // 1. Welcome & Room Board mounted cleanly on the Spawn Plaza kiosk (`z = -5.35`, facing `+Z`)
+    let (w_tex, w_btns) = render_welcome_board_texture(welcome);
+    let w_tw = w_tex.width;
+    let w_th = w_tex.height;
+    let w_tex_id = Vec::len(textures);
+    Vec::push(textures, w_tex);
+    let w_mat_id = Vec::len(materials);
+    Vec::push(
+        materials,
+        Material::unlit_color(covey_math::Color::WHITE)
+            .with_texture(w_tex_id)
+            .with_double_sided(false)
+    );
+    let w_center = Vec3::new(0.0f32, 1.56f32, -5.34f32);
+    let w_normal = Vec3::Z;
+    let w_up = Vec3::UP;
+    let w_w = 2.38f32;
+    let w_h = 1.46f32;
+    let w_mesh_id = Vec::len(meshes);
+    Vec::push(meshes, make_world_screen_quad(w_center, w_normal, w_up, w_w, w_h));
+    Vec::push(
+        &mut screens,
+        WorldScreenSpec {
+            id: String::from("screen_welcome_board"),
+            name: String::from("Welcome & Room Board"),
+            center: w_center,
+            normal: w_normal,
+            up: w_up,
+            width: w_w,
+            height: w_h,
+            tex_width: w_tw,
+            tex_height: w_th,
+            mesh_id: w_mesh_id,
+            texture_id: w_tex_id,
+            material_id: w_mat_id,
+            model: Mat4::IDENTITY,
+            buttons: w_btns
+        }
+    );
+
+    // 2. Floating In-World DevTip Inspector & Live Script Tablet at Spawn/Maker Courtyard threshold
+    let (d_tex, d_btns) = render_devtip_tablet_texture(inspector);
+    let d_tw = d_tex.width;
+    let d_th = d_tex.height;
+    let d_tex_id = Vec::len(textures);
+    Vec::push(textures, d_tex);
+    let d_mat_id = Vec::len(materials);
+    Vec::push(
+        materials,
+        Material::unlit_color(covey_math::Color::WHITE)
+            .with_texture(d_tex_id)
+            .with_double_sided(true)
+    );
+    let d_center = Vec3::new(7.85f32, 1.52f32, -2.45f32);
+    let d_normal = Vec3::new(-0.55f32, 0.14f32, 0.82f32).normalize();
+    let d_up = Vec3::UP;
+    let d_w = 1.48f32;
+    let d_h = 1.12f32;
+    let d_mesh_id = Vec::len(meshes);
+    Vec::push(meshes, make_world_screen_quad(d_center, d_normal, d_up, d_w, d_h));
+    Vec::push(
+        &mut screens,
+        WorldScreenSpec {
+            id: String::from("screen_devtip_tablet"),
+            name: String::from("Floating DevTip Inspector Tablet"),
+            center: d_center,
+            normal: d_normal,
+            up: d_up,
+            width: d_w,
+            height: d_h,
+            tex_width: d_tw,
+            tex_height: d_th,
+            mesh_id: d_mesh_id,
+            texture_id: d_tex_id,
+            material_id: d_mat_id,
+            model: Mat4::IDENTITY,
+            buttons: d_btns
+        }
+    );
+
+    screens
+}
