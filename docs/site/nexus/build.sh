@@ -40,10 +40,11 @@ else
   cp "$RAW_WASM" "$OUT_WASM"
 fi
 
-# Link CC0 `.vrm` assets cleanly into `docs/site/nexus/assets/`
+# Copy CC0 `.vrm` assets cleanly into `docs/site/nexus/assets/` (real files for GitHub Pages artifact upload)
 mkdir -p "$SCRIPT_DIR/assets"
 for f in polydancer.vrm polybot.vrm astrodisco.vrm CC0-ASSETS.md; do
-  ln -sfn "../../../../packages/nexus/client/assets/$f" "$SCRIPT_DIR/assets/$f"
+  rm -f "$SCRIPT_DIR/assets/$f"
+  cp "$REPO_ROOT/packages/nexus/client/assets/$f" "$SCRIPT_DIR/assets/$f"
 done
 
 # Clean up any temporary Glorious.lock created by build
