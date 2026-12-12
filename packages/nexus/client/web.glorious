@@ -1,32 +1,32 @@
 // Nexus Web Client (`nexus-web`): Persistent WebAssembly C-ABI module driving
-// real browser WebGPU & WebGL2 rendering (plus lazy CPU software fallback).
+// full Resonite-style WebGPU & WebGL2 rendering (shadows, planar avatar mirror,
+// procedural sky/sun/clouds/fog, emissive/bloom/ACES, GPU particles, dirty dynamic
+// 3D UI textures, live Glorious scripting, tools, emotes, voice lip-sync, .glb drops,
+// and `?room=` Iroh Relay routing).
 //
-// Design:
+// Zero-leak 60 FPS architecture:
 //   - Instantiated ONCE by `docs/site/nexus/nexus.js`; `WebState` lives persistently
-//     on the WASM heap (pointer stored in dedicated scratch slot `STATE_SLOT = 128`,
-//     strictly below the WASI reserved area at byte 256).
-//   - Static GPU assets (packed 72B-stride vertex buffers, u32 index buffers, RGBA8
-//     textures, 256B-strided MToon/PBR MaterialUniforms) are packed ONCE on init and
-//     incrementally ONLY when a `.vrm` is loaded/swapped (`asset_epoch` bumps).
-//   - Each `nexus_step(...)` runs ONLY `nexus_physics` + `nexus_vrm` (IK + SpringBones
-//     + skinning palette) + `nexus_net` (QUIC/Iroh relay) + dynamic GPU uniform packing
-//     (camera, sky, point lights, bone matrices, draw uniforms, draw packets, debug lines)
-//     — ZERO software rasterization on the GPU path!
-//   - All minimal raw-pointer FFI helpers are strictly isolated here with `// SAFETY:`
-//     comments; `world.glorious`, `desktop.glorious`, and `nexus_*` libs remain 100% safe.
+//     on the WASM heap (pointer stored in dedicated scratch slot `STATE_SLOT = 128`).
+//   - Static GPU assets are packed ONCE on init & incrementally ONLY on `.vrm`/`.glb` loads.
+//   - Per-frame buffers (`camera_buf`, `sky_buf`, `shadow_buf`, `mirror_camera_buf`,
+//     `mirror_sky_buf`, `lights_buf`, `bones_buf`, `draws_buf`, `packets_buf`, `lines_buf`,
+//     `hud_json_bytes`, `mic_pcm_scratch`) are truncated & reused in-place — ZERO leaks!
+//   - Minimal raw-pointer FFI helpers are strictly isolated here with `// SAFETY:` comments.
 
 use std::vec::{Vec};
 use std::intrinsics::{ptr_read, ptr_write, mem_alloc, mem_free, mem_copy, ptr_mut_at, ptr_ref,
     ptr_mut_ref, ptr_mut_address};
 use covey_math::{Vec4, Mat4};
-use nexus_render::{GpuMeshBuffers, UNIFORM_STRIDE, BONE_MATRIX_SIZE, POINT_LIGHT_SIZE,
-    LINE_VERTEX_STRIDE, pack_camera_uniforms, pack_sky_uniforms, pack_material, pack_draw,
-    pack_mesh, scene_wgsl, skinning_compute_wgsl};
-use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_color, put_f32};
+use nexus_render::{GpuMeshBuffers, CameraUniforms, UNIFORM_STRIDE, BONE_MATRIX_SIZE,
+    POINT_LIGHT_SIZE, LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE,
+    SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, scene_wgsl, scene_lit_shadow_wgsl,
+    shadow_wgsl, bloom_wgsl, particle_wgsl, skinning_compute_wgsl};
+use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32};
+use nexus_homeworld::{TimeOfDay, ToolMode};
+use nexus_script::{ScriptDiagnostic};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
+use nexus_client::world::{tool_mode_from_u32, time_of_day_from_u32};
 
-// Fixed 4-byte scratch slot in WASM linear memory (below `ADDR_WASI_IOV = 256`)
-// holding the heap address of the single persistent `WebState` instance.
 const STATE_SLOT: usize = 128usize;
 
 // Input key bitmask (passed in `keys` arg of `nexus_step`)
@@ -38,12 +38,13 @@ const KEY_JUMP: u32 = 16u32;
 const KEY_SPRINT: u32 = 32u32;
 const KEY_CROUCH: u32 = 64u32;
 
-// One-shot action bitmask (passed in `actions` arg — also accepted in `keys` for convenience)
+// One-shot action bitmask (passed in `actions` arg)
 const ACT_THROW: u32 = 128u32;
 const ACT_SPAWN_PROP: u32 = 256u32;
 const ACT_CYCLE_DEBUG: u32 = 512u32;
 const ACT_TOGGLE_BOT: u32 = 1024u32;
 const ACT_RESET: u32 = 2048u32;
+const ACT_INTERACT: u32 = 4096u32;
 
 struct WebState {
     app: NexusApp,
@@ -53,28 +54,38 @@ struct WebState {
     packed_meshes: Vec<GpuMeshBuffers>,
     packed_materials: Vec<u8>,
     material_tex_ids: Vec<i32>,
+    materials_dirty_frame: Bool,
     // Cached WGSL shader strings (UTF-8 bytes, built once on init)
     scene_wgsl_bytes: Vec<u8>,
+    scene_shadow_wgsl_bytes: Vec<u8>,
+    shadow_wgsl_bytes: Vec<u8>,
+    bloom_wgsl_bytes: Vec<u8>,
+    particle_wgsl_bytes: Vec<u8>,
     skin_wgsl_bytes: Vec<u8>,
-    // Per-frame dynamic GPU buffers (reused via `truncate(0)` to avoid reallocs)
+    // Per-frame dynamic GPU buffers (reused in-place via `truncate(0)` — ZERO reallocs!)
     camera_buf: Vec<u8>,
     sky_buf: Vec<u8>,
+    shadow_buf: Vec<u8>,
+    mirror_camera_buf: Vec<u8>,
+    mirror_sky_buf: Vec<u8>,
     lights_buf: Vec<u8>,
     bones_buf: Vec<u8>,
     draws_buf: Vec<u8>,
-    // Flat `u32` draw packet array (10 u32s = 40 bytes per visible draw):
+    // Flat `u32` draw packet array (11 u32s = 44 bytes per visible draw):
     // [0] mesh_id, [1] material_id, [2] index_count, [3] draw_uniform_offset,
     // [4] material_uniform_offset, [5] skin_start, [6] skin_count,
-    // [7] has_texture, [8] texture_id, [9] double_sided
+    // [7] has_texture, [8] texture_id, [9] double_sided, [10] material_flags
     packets_buf: Vec<u32>,
     packet_count: u32,
     lines_buf: Vec<u8>,
     line_vertex_count: u32,
-    // Per-frame HUD JSON, outgoing Iroh relay TX bytes, and lazy SW fallback RGBA
+    // Per-frame HUD JSON, Inspector/Script JSON, tones JSON, relay TX, mic scratch, SW RGBA
     hud_json_bytes: Vec<u8>,
+    inspector_json_bytes: Vec<u8>,
+    script_result_bytes: Vec<u8>,
     relay_tx_bytes: Vec<u8>,
+    mic_pcm_scratch: Vec<f32>,
     sw_rgba_bytes: Vec<u8>,
-    // Saved VRM bytes so `nexus_reset` preserves the active CC0/custom avatars
     saved_local_vrm: Option<Vec<u8>>,
     saved_bot_vrm: Option<Vec<u8>>
 }
@@ -138,6 +149,11 @@ fn copy_from_wasm_ptr(ptr: i32, len: i32) -> Vec<u8> {
     }
 }
 
+fn copy_utf8_string(ptr: i32, len: i32) -> String {
+    let bytes = copy_from_wasm_ptr(ptr, len);
+    String::from_utf8(bytes) else { _ => String::new() }
+}
+
 fn string_to_utf8_vec(s: &str) -> Vec<u8> {
     let b = s.as_bytes();
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
@@ -145,14 +161,23 @@ fn string_to_utf8_vec(s: &str) -> Vec<u8> {
     out
 }
 
+fn write_str_into(dst: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    Vec::truncate(dst, 0usize);
+    for(0..b.len()) { i => Vec::push(dst, b[i]) }
+}
+
 fn json_escape(s: &str) -> String {
     let b = s.as_bytes();
-    let mut out = String::with_capacity(b.len() + 4);
+    let mut out = String::with_capacity(b.len() + 8);
     for(0..b.len()) {
         i =>
             let c = b[i];
             if(c == 34u8) { out.push_str("\\\"") }
             else if(c == 92u8) { out.push_str("\\\\") }
+            else if(c == 10u8) { out.push_str("\\n") }
+            else if(c == 13u8) { out.push_str("\\r") }
+            else if(c == 9u8) { out.push_str("\\t") }
             else if(c >= 32u8 and { c < 127u8 }) {
                 out.push(char(int(c)) else { ' ' })
             } else {}
@@ -174,9 +199,67 @@ fn fmt_f32_2(v: f32) -> String {
     s
 }
 
+// =========================================================================
+// Zero-allocation in-place GPU Uniform Packers
+// =========================================================================
+
+fn pack_cam_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &nexus_render::SceneDrawList) {
+    Vec::truncate(out, 0usize);
+    put_mat4(out, cam.view_proj);
+    put_mat4(out, cam.view);
+    put_vec3_w(out, cam.eye, 1.0f32);
+    put_vec3_w(out, scene.sun.to_light_dir(), scene.sun.intensity);
+    put_color(out, scene.sun.color);
+    let amb = scene.sky.ambient_color;
+    put_vec4(out, Vec4::new(amb.r, amb.g, amb.b, scene.sky.ambient_intensity));
+    put_color(out, scene.sky.ground_color);
+    put_uvec4(out, Vec::len(&scene.point_lights) as u32, Vec::len(&scene.draws) as u32, 0u32, 0u32);
+    put_vec4(out, cam.clip_plane);
+    let fc = scene.sky.fog_color;
+    put_vec4(out, Vec4::new(fc.r, fc.g, fc.b, scene.sky.fog_density));
+    put_vec4(out, Vec4::new(scene.sky.fog_start, scene.sky.time_of_day, 1.0f32, 1.0f32))
+}
+
+fn pack_sky_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &nexus_render::SceneDrawList) {
+    Vec::truncate(out, 0usize);
+    let inv = cam.view_proj.inverse() else { Mat4::IDENTITY };
+    put_mat4(out, inv);
+    put_color(out, scene.sky.zenith_color);
+    put_color(out, scene.sky.horizon_color);
+    put_color(out, scene.sky.ground_color);
+    put_vec3_w(out, scene.sun.to_light_dir(), scene.sky.sun_size);
+    put_vec4(
+        out,
+        Vec4::new(scene.sun.color.r, scene.sun.color.g, scene.sun.color.b, scene.sky.time_of_day)
+    );
+    put_vec4(
+        out,
+        Vec4::new(
+            scene.sky.cloud_coverage,
+            scene.sky.cloud_time,
+            scene.sky.fog_density,
+            scene.sky.fog_start
+        )
+    )
+}
+
+fn pack_shadow_into(out: &mut Vec<u8>, shadow: nexus_render::ShadowUniforms) {
+    Vec::truncate(out, 0usize);
+    put_mat4(out, shadow.light_view_proj);
+    put_vec4(
+        out,
+        Vec4::new(
+            shadow.bias,
+            shadow.texel_size,
+            shadow.strength,
+            if(shadow.enabled) { 1.0f32 } else { 0.0f32 }
+        )
+    )
+}
+
 fn write_hud_json(st: &mut WebState) {
     let h = &st.app.hud;
-    let mut j = String::with_capacity(320);
+    let mut j = String::with_capacity(640);
     j.push_str("{\"width\":");
     j.push_str((st.app.width as i64).to_string().as_str());
     j.push_str(",\"height\":");
@@ -201,6 +284,12 @@ fn write_hud_json(st: &mut WebState) {
     j.push_str(if(h.grounded) { "true" } else { "false" });
     j.push_str(",\"bodies\":");
     j.push_str((h.body_count as i64).to_string().as_str());
+    j.push_str(",\"joints\":");
+    j.push_str((h.joint_count as i64).to_string().as_str());
+    j.push_str(",\"scripts\":");
+    j.push_str((h.script_count as i64).to_string().as_str());
+    j.push_str(",\"particles\":");
+    j.push_str((h.particle_count as i64).to_string().as_str());
     j.push_str(",\"peers\":");
     j.push_str((h.peer_count as i64).to_string().as_str());
     j.push_str(",\"tier1Props\":");
@@ -215,20 +304,126 @@ fn write_hud_json(st: &mut WebState) {
     j.push_str((h.debug_mode as i64).to_string().as_str());
     j.push_str(",\"botEnabled\":");
     j.push_str(if(h.bot_enabled) { "true" } else { "false" });
-    j.push_str(",\"assetEpoch\":");
+    j.push_str(",\"grabbing\":");
+    j.push_str(if(h.grabbing) { "true" } else { "false" });
+    j.push_str(",\"toolId\":");
+    j.push_str((h.active_tool_id as i64).to_string().as_str());
+    j.push_str(",\"tool\":\"");
+    j.push_str(json_escape(h.active_tool.as_str()).as_str());
+    j.push_str("\",\"emoteId\":");
+    j.push_str((h.active_emote_id as i64).to_string().as_str());
+    j.push_str(",\"emote\":\"");
+    j.push_str(json_escape(h.active_emote.as_str()).as_str());
+    j.push_str("\",\"todId\":");
+    j.push_str((h.time_of_day_id as i64).to_string().as_str());
+    j.push_str(",\"tod\":\"");
+    j.push_str(json_escape(h.time_of_day.as_str()).as_str());
+    j.push_str("\",\"room\":\"");
+    j.push_str(json_escape(h.room_slug.as_str()).as_str());
+    j.push_str("\",\"mirror\":");
+    j.push_str(if(h.mirror_enabled) { "true" } else { "false" });
+    j.push_str(",\"speaking\":");
+    j.push_str(if(h.mic_speaking) { "true" } else { "false" });
+    j.push_str(",\"selectedSlot\":");
+    j.push_str((h.selected_slot_id as i64).to_string().as_str());
+    j.push_str(",\"selectedName\":\"");
+    j.push_str(json_escape(h.selected_slot_name.as_str()).as_str());
+    j.push_str("\",\"assetEpoch\":");
     j.push_str((st.asset_epoch as i64).to_string().as_str());
     j.push_str(",\"gpuDraws\":");
     j.push_str((st.packet_count as i64).to_string().as_str());
     j.push_str(",\"status\":\"");
     j.push_str(json_escape(h.status_msg.as_str()).as_str());
-    j.push_str("\"}");
+    j.push_str("\"");
 
-    let jb = j.as_bytes();
-    Vec::truncate(&mut st.hud_json_bytes, 0usize);
-    for(0..jb.len()) { i => Vec::push(&mut st.hud_json_bytes, jb[i]) }
+    // Pending CC0 avatar pedestal equip request (consumed once by JS)
+    let av_req = replace(&mut st.app.pending_avatar_request, None);
+    if(av_req) {
+        fname =>
+            j.push_str(",\"avatarRequest\":\"");
+            j.push_str(json_escape(fname.as_str()).as_str());
+            j.push_str("\"")
+    };
+
+    // Pending spatial audio tones emitted this frame (at most 6)
+    if(st.app.pending_tones.len() > 0usize) {
+        j.push_str(",\"tones\":[");
+        for(0..st.app.pending_tones.len()) {
+            ti =>
+                if(ti > 0usize) { j.push(',') };
+                let tn = st.app.pending_tones[ti];
+                j.push_str("{\"f\":");
+                j.push_str(fmt_f32_2(tn.freq).as_str());
+                j.push_str(",\"d\":");
+                j.push_str(fmt_f32_2(tn.duration).as_str());
+                j.push_str(",\"v\":");
+                j.push_str(fmt_f32_2(tn.volume).as_str());
+                j.push_str(",\"p\":[");
+                j.push_str(fmt_f32_2(tn.position.x).as_str());
+                j.push(',');
+                j.push_str(fmt_f32_2(tn.position.y).as_str());
+                j.push(',');
+                j.push_str(fmt_f32_2(tn.position.z).as_str());
+                j.push_str("]}")
+        };
+        j.push(']')
+    };
+
+    j.push('}');
+    write_str_into(&mut st.hud_json_bytes, j.as_str())
 }
 
-// Incrementally pack newly added static meshes & materials (called ONLY on init/VRM load/reset).
+fn write_inspector_json(st: &mut WebState) {
+    let mut j = String::with_capacity(1024);
+    let sid = st.app.selected_slot_id;
+    let sname = st.app.selected_slot_name();
+    let src = st.app.selected_script_source();
+    let err = st.app.selected_script_error();
+    let fuel = st.app.selected_script_fuel();
+
+    j.push_str("{\"selectedId\":");
+    j.push_str((sid as i64).to_string().as_str());
+    j.push_str(",\"name\":\"");
+    j.push_str(json_escape(sname.as_str()).as_str());
+    j.push_str("\",\"fuel\":");
+    j.push_str((fuel as i64).to_string().as_str());
+    j.push_str(",\"error\":\"");
+    j.push_str(json_escape(err.as_str()).as_str());
+    j.push_str("\",\"source\":\"");
+    j.push_str(json_escape(src.as_str()).as_str());
+    j.push_str("\",\"slots\":[");
+
+    let mut emitted = 0usize;
+    for(0..st.app.script_bindings.len()) {
+        i =>
+            let sb = &st.app.script_bindings[i];
+            if(emitted > 0usize) { j.push(',') };
+            j.push_str("{\"id\":");
+            j.push_str((sb.slot_id as i64).to_string().as_str());
+            j.push_str(",\"name\":\"");
+            j.push_str(json_escape(sb.name.as_str()).as_str());
+            j.push_str("\",\"script\":\"");
+            j.push_str(json_escape(sb.preset_name.as_str()).as_str());
+            j.push_str("\"}");
+            emitted = emitted + 1usize
+    };
+    let max_props = if(st.app.props.len() > 16usize) { 16usize } else { st.app.props.len() };
+    for(0..max_props) {
+        i =>
+            let pv = &st.app.props[i];
+            if(emitted > 0usize) { j.push(',') };
+            j.push_str("{\"id\":");
+            j.push_str((pv.slot_id.raw as i64).to_string().as_str());
+            j.push_str(",\"name\":\"");
+            j.push_str(json_escape(pv.name.as_str()).as_str());
+            j.push_str("\",\"script\":\"\"}");
+            emitted = emitted + 1usize
+    };
+    j.push_str("]}");
+    write_str_into(&mut st.inspector_json_bytes, j.as_str())
+}
+
+// Incrementally pack newly added static meshes & materials (ONLY on init/VRM/GLB load/reset).
 fn sync_static_assets(st: &mut WebState) {
     let mut changed = false;
     let scene = &st.app.scene;
@@ -260,14 +455,29 @@ fn sync_static_assets(st: &mut WebState) {
     };
 }
 
-// Pack ONLY per-frame dynamic GPU data (camera, sky, lights, bones, visible draw uniforms,
-// draw packets, debug lines). NEVER touches static meshes, textures, or materials!
+// Re-pack materials in-place when a live Glorious script mutates a slot's color/emissive.
+fn sync_dirty_materials(st: &mut WebState) {
+    st.materials_dirty_frame = st.app.materials_dirty;
+    if(st.app.materials_dirty) {
+        st.app.materials_dirty = false;
+        Vec::truncate(&mut st.packed_materials, 0usize);
+        let mc = st.app.scene.materials.len();
+        for(0..mc) { i => pack_material(&mut st.packed_materials, st.app.scene.materials[i]) };
+    };
+}
+
+// Pack ONLY per-frame dynamic GPU data (zero heap reallocation!).
 fn pack_dynamic_gpu(st: &mut WebState) {
+    sync_static_assets(st);
+    sync_dirty_materials(st);
     let scene = &st.app.scene;
 
-    // 1. Camera (224B) & Sky (112B) uniforms
-    st.camera_buf = pack_camera_uniforms(scene);
-    st.sky_buf = pack_sky_uniforms(scene);
+    // 1. Camera (272B), Sky (160B), Shadow (80B), Mirror Camera (272B) & Mirror Sky (160B)
+    pack_cam_into(&mut st.camera_buf, scene.camera, scene);
+    pack_sky_into(&mut st.sky_buf, scene.camera, scene);
+    pack_shadow_into(&mut st.shadow_buf, scene.shadow);
+    pack_cam_into(&mut st.mirror_camera_buf, st.app.mirror_camera, scene);
+    pack_sky_into(&mut st.mirror_sky_buf, st.app.mirror_camera, scene);
 
     // 2. Point lights storage buffer (32B each, minimum 32B)
     Vec::truncate(&mut st.lights_buf, 0usize);
@@ -291,13 +501,14 @@ fn pack_dynamic_gpu(st: &mut WebState) {
     for(0..bc) { i => put_mat4(&mut st.bones_buf, scene.skin_matrices[i]) };
     if(bc == 0usize) { put_mat4(&mut st.bones_buf, Mat4::IDENTITY) };
 
-    // 4. Visible draws (256B-strided DrawUniforms) + flat packet array (10 u32s/draw)
+    // 4. Visible draws (256B-strided DrawUniforms) + flat packet array (11 u32s/draw)
     Vec::truncate(&mut st.draws_buf, 0usize);
     Vec::truncate(&mut st.packets_buf, 0usize);
     let mesh_count = st.packed_meshes.len();
     let mat_count = scene.materials.len();
     let dc = scene.draws.len();
     let mut vis_count = 0u32;
+    let mirror_on = st.app.homeworld.mirror.enabled;
     for(0..dc) {
         d =>
             let cmd = scene.draws[d];
@@ -307,7 +518,10 @@ fn pack_dynamic_gpu(st: &mut WebState) {
                     None => (0u32, 0u32)
                 };
                 let world_bounds = scene.meshes[cmd.mesh_id].bounds.transformed(cmd.model);
-                let visible = sc > 0u32 or { scene.camera.frustum.intersects_aabb(world_bounds) };
+                let visible = sc > 0u32 or { scene.camera.frustum.intersects_aabb(world_bounds) }
+                    or {
+                        mirror_on and { st.app.mirror_camera.frustum.intersects_aabb(world_bounds) }
+                    };
                 if(visible) {
                     let mat = scene.materials[cmd.material_id];
                     let draw_off = st.draws_buf.len() as u32;
@@ -334,6 +548,7 @@ fn pack_dynamic_gpu(st: &mut WebState) {
                     Vec::push(&mut st.packets_buf, has_tex);
                     Vec::push(&mut st.packets_buf, tex_id);
                     Vec::push(&mut st.packets_buf, if(mat.double_sided) { 1u32 } else { 0u32 });
+                    Vec::push(&mut st.packets_buf, mat.material_flags);
                     vis_count = vis_count + 1u32
                 };
             };
@@ -343,7 +558,7 @@ fn pack_dynamic_gpu(st: &mut WebState) {
     };
     st.packet_count = vis_count;
 
-    // 5. Debug lines (28B per vertex, 2 vertices per line)
+    // 5. Debug & tool laser lines (28B per vertex, 2 vertices per line)
     Vec::truncate(&mut st.lines_buf, 0usize);
     let lc = scene.debug_lines.len();
     for(0..lc) {
@@ -364,10 +579,12 @@ fn pack_dynamic_gpu(st: &mut WebState) {
 fn rebuild_world_preserving_vrms(st: &mut WebState) {
     let w = st.app.width;
     let h = st.app.height;
+    let room_slug = clone(&st.app.room.slug);
     let local_opt = match(&st.saved_local_vrm) { Some(v) => Some(v), None => None };
     let bot_opt = match(&st.saved_bot_vrm) { Some(v) => Some(v), None => None };
     st.app = NexusApp::new_for_web(w, h, local_opt, bot_opt, 10usize);
     st.app.hud_enabled = false;
+    st.app.set_room_slug(room_slug.as_str());
     st.packed_meshes = Vec::new();
     Vec::truncate(&mut st.packed_materials, 0usize);
     Vec::truncate(&mut st.material_tex_ids, 0usize);
@@ -408,28 +625,43 @@ pub extern "C" fn nexus_init(width: i32, height: i32) -> i32 {
     let mut app = NexusApp::new_for_web(w, h, None, None, 10usize);
     app.hud_enabled = false;
     let swgsl = scene_wgsl();
+    let sswgsl = scene_lit_shadow_wgsl();
+    let shwgsl = shadow_wgsl();
+    let bwgsl = bloom_wgsl();
+    let pwgsl = particle_wgsl();
     let skwgsl = skinning_compute_wgsl();
 
     let mut st = WebState {
         app: app,
         asset_epoch: 0u32,
         reset_epoch: 0u32,
-        packed_meshes: Vec::with_capacity(64),
-        packed_materials: Vec::with_capacity(UNIFORM_STRIDE * 32),
-        material_tex_ids: Vec::with_capacity(32),
+        packed_meshes: Vec::with_capacity(128),
+        packed_materials: Vec::with_capacity(UNIFORM_STRIDE * 64),
+        material_tex_ids: Vec::with_capacity(64),
+        materials_dirty_frame: false,
         scene_wgsl_bytes: string_to_utf8_vec(swgsl.as_str()),
+        scene_shadow_wgsl_bytes: string_to_utf8_vec(sswgsl.as_str()),
+        shadow_wgsl_bytes: string_to_utf8_vec(shwgsl.as_str()),
+        bloom_wgsl_bytes: string_to_utf8_vec(bwgsl.as_str()),
+        particle_wgsl_bytes: string_to_utf8_vec(pwgsl.as_str()),
         skin_wgsl_bytes: string_to_utf8_vec(skwgsl.as_str()),
-        camera_buf: Vec::with_capacity(256),
-        sky_buf: Vec::with_capacity(128),
-        lights_buf: Vec::with_capacity(POINT_LIGHT_SIZE * 8),
+        camera_buf: Vec::with_capacity(CAMERA_UNIFORM_SIZE),
+        sky_buf: Vec::with_capacity(SKY_UNIFORM_SIZE),
+        shadow_buf: Vec::with_capacity(SHADOW_UNIFORM_SIZE),
+        mirror_camera_buf: Vec::with_capacity(CAMERA_UNIFORM_SIZE),
+        mirror_sky_buf: Vec::with_capacity(SKY_UNIFORM_SIZE),
+        lights_buf: Vec::with_capacity(POINT_LIGHT_SIZE * 16),
         bones_buf: Vec::with_capacity(BONE_MATRIX_SIZE * 160),
-        draws_buf: Vec::with_capacity(UNIFORM_STRIDE * 64),
-        packets_buf: Vec::with_capacity(640),
+        draws_buf: Vec::with_capacity(UNIFORM_STRIDE * 256),
+        packets_buf: Vec::with_capacity(2816),
         packet_count: 0u32,
         lines_buf: Vec::with_capacity(LINE_VERTEX_STRIDE * 256),
         line_vertex_count: 0u32,
-        hud_json_bytes: Vec::with_capacity(384),
+        hud_json_bytes: Vec::with_capacity(768),
+        inspector_json_bytes: Vec::with_capacity(2048),
+        script_result_bytes: Vec::with_capacity(512),
         relay_tx_bytes: Vec::with_capacity(512),
+        mic_pcm_scratch: Vec::with_capacity(2048),
         sw_rgba_bytes: Vec::new(),
         saved_local_vrm: None,
         saved_bot_vrm: None
@@ -439,6 +671,7 @@ pub extern "C" fn nexus_init(width: i32, height: i32) -> i32 {
     pack_dynamic_gpu(&mut st);
     st.relay_tx_bytes = st.app.drain_relay_tx_bytes();
     write_hud_json(&mut st);
+    write_inspector_json(&mut st);
     let epoch = st.asset_epoch as i32;
 
     // SAFETY: Allocates aligned permanent heap storage for the singleton `WebState`,
@@ -468,6 +701,7 @@ pub extern "C" fn nexus_reset() -> i32 {
             pack_dynamic_gpu(st);
             st.relay_tx_bytes = st.app.drain_relay_tx_bytes();
             write_hud_json(st);
+            write_inspector_json(st);
             st.asset_epoch as i32
     } else {
         -1i32
@@ -521,27 +755,210 @@ pub extern "C" fn nexus_load_bot_vrm(ptr: i32, len: i32) -> i32 {
             if(ptr <= 0i32 or { len <= 0i32 }) {
                 let fb = synthesize_default_vrm_glb("PlazaBot", 0.96f32, 0.48f32, 0.28f32);
                 match(st.app.load_bot_vrm_bytes(&fb)) {
-                    Ok(_) => {
-                        st.saved_bot_vrm = None;
-                        sync_static_assets(st);
-                        st.asset_epoch as i32
-                    },
+                    Ok(_) =>
+                        { st.saved_bot_vrm = None; sync_static_assets(st); st.asset_epoch as i32 },
                     Err(_) => -1i32
                 }
             } else {
                 let bytes = copy_from_wasm_ptr(ptr, len);
                 match(st.app.load_bot_vrm_bytes(&bytes)) {
-                    Ok(_) => {
-                        st.saved_bot_vrm = Some(bytes);
-                        sync_static_assets(st);
-                        st.asset_epoch as i32
-                    },
+                    Ok(_) =>
+                        {
+                            st.saved_bot_vrm = Some(bytes);
+                            sync_static_assets(st);
+                            st.asset_epoch as i32
+                        },
                     Err(_) => -1i32
                 }
             }
     } else {
         -1i32
     }
+}
+
+#[export_name = "nexus_load_glb_prop"]
+pub extern "C" fn nexus_load_glb_prop(ptr: i32, len: i32, name_ptr: i32, name_len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let bytes = copy_from_wasm_ptr(ptr, len);
+            let label = copy_utf8_string(name_ptr, name_len);
+            match(st.app.load_glb_prop_bytes(&bytes, label.as_str())) {
+                Ok(_) => {
+                    sync_static_assets(st);
+                    write_hud_json(st);
+                    st.asset_epoch as i32
+                },
+                Err(e) => {
+                    st.app.status_msg = String::from("GLB err: ") + e.as_str();
+                    write_hud_json(st);
+                    -1i32
+                }
+            }
+    } else {
+        -1i32
+    }
+}
+
+#[export_name = "nexus_set_tool"]
+pub extern "C" fn nexus_set_tool(tool_id: i32) {
+    if(state_mut()) {
+        st =>
+            st.app.set_tool(tool_mode_from_u32(if(tool_id < 0i32) { 0u32 }
+            else { tool_id as u32 }));
+            write_hud_json(st)
+    };
+}
+
+#[export_name = "nexus_set_toolgun_shape"]
+pub extern "C" fn nexus_set_toolgun_shape(shape_id: i32) {
+    if(state_mut()) {
+        st =>
+            st.app.set_toolgun_shape(if(shape_id < 0i32) { 0u32 } else { shape_id as u32 });
+            write_hud_json(st)
+    };
+}
+
+#[export_name = "nexus_set_emote"]
+pub extern "C" fn nexus_set_emote(emote_id: i32) {
+    if(state_mut()) {
+        st =>
+            st.app.set_emote(if(emote_id < 0i32) { 0u32 } else { emote_id as u32 });
+            write_hud_json(st)
+    };
+}
+
+#[export_name = "nexus_set_time_of_day"]
+pub extern "C" fn nexus_set_time_of_day(tod_id: i32) {
+    if(state_mut()) {
+        st =>
+            st.app.set_time_of_day(time_of_day_from_u32(if(tod_id < 0i32) { 0u32 }
+            else { tod_id as u32 }));
+            write_hud_json(st)
+    };
+}
+
+#[export_name = "nexus_toggle_mirror"]
+pub extern "C" fn nexus_toggle_mirror() {
+    if(state_mut()) {
+        st =>
+            st.app.toggle_mirror();
+            write_hud_json(st)
+    };
+}
+
+#[export_name = "nexus_set_room"]
+pub extern "C" fn nexus_set_room(ptr: i32, len: i32) {
+    if(state_mut()) {
+        st =>
+            let slug = copy_utf8_string(ptr, len);
+            st.app.set_room_slug(slug.as_str());
+            write_hud_json(st)
+    };
+}
+
+#[export_name = "nexus_select_slot"]
+pub extern "C" fn nexus_select_slot(slot_id: i32) -> i32 {
+    if(slot_id <= 0i32) { return(0i32, @nexus_select_slot) };
+    if(state_mut()) {
+        st =>
+            let ok = st.app.select_slot(slot_id as u64);
+            write_inspector_json(st);
+            write_hud_json(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else {
+        0i32
+    }
+}
+
+#[export_name = "nexus_push_mic_pcm"]
+pub extern "C" fn nexus_push_mic_pcm(ptr: i32, sample_count: i32, sample_rate: i32) {
+    if(ptr <= 0i32 or { sample_count <= 0i32 } or { sample_rate < 1000i32 }) {
+        return((), @nexus_push_mic_pcm)
+    };
+    if(state_mut()) {
+        st =>
+            let n = if(sample_count > 2048i32) { 2048usize } else { sample_count as usize };
+            Vec::truncate(&mut st.mic_pcm_scratch, 0usize);
+            for(0..n) {
+                i =>
+                    let addr = (ptr as usize) + i * 4usize;
+                    // SAFETY: Caller wrote `sample_count` little-endian `f32` samples at `ptr`
+                    // via `nexus_alloc(sample_count * 4)` before calling `nexus_push_mic_pcm`.
+                    let bits = unsafe { ptr_read<u32>(addr, -32) };
+                    Vec::push(&mut st.mic_pcm_scratch, f32::from_bits(bits))
+            };
+            st.app.push_mic_pcm(&st.mic_pcm_scratch, sample_rate as u32)
+    };
+}
+
+#[export_name = "nexus_reload_script"]
+pub extern "C" fn nexus_reload_script(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let src = copy_utf8_string(ptr, len);
+            match(st.app.reload_selected_script(src.as_str())) {
+                Ok(kept) => {
+                    sync_static_assets(st);
+                    write_inspector_json(st);
+                    write_hud_json(st);
+                    let msg = String::from("{\"ok\":true,\"preserved\":")
+                        + kept.to_string().as_str() + ",\"error\":\"\"}";
+                    write_str_into(&mut st.script_result_bytes, msg.as_str());
+                    1i32
+                },
+                Err(diag) => {
+                    let msg = String::from("{\"ok\":false,\"line\":")
+                        + (diag.line as i64).to_string().as_str() + ",\"col\":"
+                        + (diag.col as i64).to_string().as_str() + ",\"error\":\""
+                        + json_escape(ScriptDiagnostic::format(&diag).as_str()).as_str() + "\"}";
+                    write_str_into(&mut st.script_result_bytes, msg.as_str());
+                    write_hud_json(st);
+                    0i32
+                }
+            }
+    } else {
+        0i32
+    }
+}
+
+#[export_name = "nexus_apply_script_preset"]
+pub extern "C" fn nexus_apply_script_preset(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let name = copy_utf8_string(ptr, len);
+            let ok = st.app.apply_script_preset(name.as_str());
+            sync_static_assets(st);
+            write_inspector_json(st);
+            write_hud_json(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else {
+        0i32
+    }
+}
+
+#[export_name = "nexus_refresh_inspector"]
+pub extern "C" fn nexus_refresh_inspector() {
+    if(state_mut()) { st => write_inspector_json(st) };
+}
+
+#[export_name = "nexus_inspector_json_ptr"]
+pub extern "C" fn nexus_inspector_json_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.inspector_json_bytes) } else { 0i32 }
+}
+
+#[export_name = "nexus_inspector_json_len"]
+pub extern "C" fn nexus_inspector_json_len() -> i32 {
+    if(state_ref()) { st => st.inspector_json_bytes.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_script_result_ptr"]
+pub extern "C" fn nexus_script_result_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.script_result_bytes) } else { 0i32 }
+}
+
+#[export_name = "nexus_script_result_len"]
+pub extern "C" fn nexus_script_result_len() -> i32 {
+    if(state_ref()) { st => st.script_result_bytes.len() as i32 } else { 0i32 }
 }
 
 #[export_name = "nexus_push_relay_rx"]
@@ -572,9 +989,7 @@ pub extern "C" fn nexus_step(
     if(state_mut()) {
         st =>
             let k = (keys as u32) | (actions as u32);
-            if((k & ACT_RESET) != 0u32) {
-                rebuild_world_preserving_vrms(st)
-            };
+            if((k & ACT_RESET) != 0u32) { rebuild_world_preserving_vrms(st) };
             let inp = InputState {
                 forward: (k & KEY_W) != 0u32,
                 backward: (k & KEY_S) != 0u32,
@@ -589,7 +1004,10 @@ pub extern "C" fn nexus_step(
                 trigger_throw: (k & ACT_THROW) != 0u32,
                 trigger_spawn_prop: (k & ACT_SPAWN_PROP) != 0u32,
                 trigger_cycle_debug: (k & ACT_CYCLE_DEBUG) != 0u32,
-                trigger_toggle_bot: (k & ACT_TOGGLE_BOT) != 0u32
+                trigger_toggle_bot: (k & ACT_TOGGLE_BOT) != 0u32,
+                trigger_interact: (k & ACT_INTERACT) != 0u32,
+                tool_select: -1i32,
+                emote_select: -1i32
             };
             let step_dt = if(dt > 0.001f32 and { dt < 0.1f32 }) { dt } else { 1.0f32 / 60.0f32 };
             st.app.step_scene(&inp, step_dt);
@@ -602,7 +1020,6 @@ pub extern "C" fn nexus_step(
     }
 }
 
-// Software rasterizer fallback (ONLY called if neither WebGPU nor WebGL2 is available).
 #[export_name = "nexus_render_sw"]
 pub extern "C" fn nexus_render_sw() -> i32 {
     if(state_mut()) {
@@ -621,7 +1038,7 @@ pub extern "C" fn nexus_sw_rgba_len() -> i32 {
 }
 
 // =========================================================================
-// Static Asset Getters (called ONLY when `asset_epoch` changes)
+// Static Assets & WGSL Shader Getters
 // =========================================================================
 
 #[export_name = "nexus_asset_epoch"]
@@ -642,6 +1059,46 @@ pub extern "C" fn nexus_scene_wgsl_ptr() -> i32 {
 #[export_name = "nexus_scene_wgsl_len"]
 pub extern "C" fn nexus_scene_wgsl_len() -> i32 {
     if(state_ref()) { st => st.scene_wgsl_bytes.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_scene_shadow_wgsl_ptr"]
+pub extern "C" fn nexus_scene_shadow_wgsl_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.scene_shadow_wgsl_bytes) } else { 0i32 }
+}
+
+#[export_name = "nexus_scene_shadow_wgsl_len"]
+pub extern "C" fn nexus_scene_shadow_wgsl_len() -> i32 {
+    if(state_ref()) { st => st.scene_shadow_wgsl_bytes.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_shadow_wgsl_ptr"]
+pub extern "C" fn nexus_shadow_wgsl_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.shadow_wgsl_bytes) } else { 0i32 }
+}
+
+#[export_name = "nexus_shadow_wgsl_len"]
+pub extern "C" fn nexus_shadow_wgsl_len() -> i32 {
+    if(state_ref()) { st => st.shadow_wgsl_bytes.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_bloom_wgsl_ptr"]
+pub extern "C" fn nexus_bloom_wgsl_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.bloom_wgsl_bytes) } else { 0i32 }
+}
+
+#[export_name = "nexus_bloom_wgsl_len"]
+pub extern "C" fn nexus_bloom_wgsl_len() -> i32 {
+    if(state_ref()) { st => st.bloom_wgsl_bytes.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_particle_wgsl_ptr"]
+pub extern "C" fn nexus_particle_wgsl_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.particle_wgsl_bytes) } else { 0i32 }
+}
+
+#[export_name = "nexus_particle_wgsl_len"]
+pub extern "C" fn nexus_particle_wgsl_len() -> i32 {
+    if(state_ref()) { st => st.particle_wgsl_bytes.len() as i32 } else { 0i32 }
 }
 
 #[export_name = "nexus_skin_wgsl_ptr"]
@@ -667,9 +1124,7 @@ pub extern "C" fn nexus_mesh_vb_ptr(idx: i32) -> i32 {
             let i = idx as usize;
             if(i < st.packed_meshes.len()) { vec_u8_ptr(&st.packed_meshes[i].vertices) }
             else { 0i32 }
-    } else {
-        0i32
-    }
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_mesh_vb_len"]
@@ -680,9 +1135,7 @@ pub extern "C" fn nexus_mesh_vb_len(idx: i32) -> i32 {
             let i = idx as usize;
             if(i < st.packed_meshes.len()) { st.packed_meshes[i].vertices.len() as i32 }
             else { 0i32 }
-    } else {
-        0i32
-    }
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_mesh_ib_ptr"]
@@ -693,9 +1146,7 @@ pub extern "C" fn nexus_mesh_ib_ptr(idx: i32) -> i32 {
             let i = idx as usize;
             if(i < st.packed_meshes.len()) { vec_u8_ptr(&st.packed_meshes[i].indices) }
             else { 0i32 }
-    } else {
-        0i32
-    }
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_mesh_ib_len"]
@@ -706,9 +1157,7 @@ pub extern "C" fn nexus_mesh_ib_len(idx: i32) -> i32 {
             let i = idx as usize;
             if(i < st.packed_meshes.len()) { st.packed_meshes[i].indices.len() as i32 }
             else { 0i32 }
-    } else {
-        0i32
-    }
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_mesh_index_count"]
@@ -718,9 +1167,7 @@ pub extern "C" fn nexus_mesh_index_count(idx: i32) -> i32 {
         st =>
             let i = idx as usize;
             if(i < st.packed_meshes.len()) { st.packed_meshes[i].index_count as i32 } else { 0i32 }
-    } else {
-        0i32
-    }
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_texture_count"]
@@ -736,9 +1183,7 @@ pub extern "C" fn nexus_texture_width(idx: i32) -> i32 {
             let i = idx as usize;
             if(i < st.app.scene.textures.len()) { st.app.scene.textures[i].width as i32 }
             else { 0i32 }
-    } else {
-        0i32
-    }
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_texture_height"]
@@ -749,9 +1194,7 @@ pub extern "C" fn nexus_texture_height(idx: i32) -> i32 {
             let i = idx as usize;
             if(i < st.app.scene.textures.len()) { st.app.scene.textures[i].height as i32 }
             else { 0i32 }
-    } else {
-        0i32
-    }
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_texture_ptr"]
@@ -760,14 +1203,9 @@ pub extern "C" fn nexus_texture_ptr(idx: i32) -> i32 {
     if(state_ref()) {
         st =>
             let i = idx as usize;
-            if(i < st.app.scene.textures.len()) {
-                vec_u8_ptr(&st.app.scene.textures[i].pixels)
-            } else {
-                0i32
-            }
-    } else {
-        0i32
-    }
+            if(i < st.app.scene.textures.len()) { vec_u8_ptr(&st.app.scene.textures[i].pixels) }
+            else { 0i32 }
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_texture_len"]
@@ -776,14 +1214,29 @@ pub extern "C" fn nexus_texture_len(idx: i32) -> i32 {
     if(state_ref()) {
         st =>
             let i = idx as usize;
-            if(i < st.app.scene.textures.len()) {
-                st.app.scene.textures[i].pixels.len() as i32
-            } else {
-                0i32
-            }
-    } else {
-        0i32
-    }
+            if(i < st.app.scene.textures.len()) { st.app.scene.textures[i].pixels.len() as i32 }
+            else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_dirty_tex_count"]
+pub extern "C" fn nexus_dirty_tex_count() -> i32 {
+    if(state_ref()) { st => st.app.dirty_textures.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_dirty_tex_id"]
+pub extern "C" fn nexus_dirty_tex_id(idx: i32) -> i32 {
+    if(idx < 0i32) { return(-1i32, @nexus_dirty_tex_id) };
+    if(state_ref()) {
+        st =>
+            let i = idx as usize;
+            if(i < st.app.dirty_textures.len()) { st.app.dirty_textures[i] as i32 } else { -1i32 }
+    } else { -1i32 }
+}
+
+#[export_name = "nexus_clear_dirty_textures"]
+pub extern "C" fn nexus_clear_dirty_textures() {
+    if(state_mut()) { st => Vec::truncate(&mut st.app.dirty_textures, 0usize) };
 }
 
 #[export_name = "nexus_material_count"]
@@ -801,6 +1254,11 @@ pub extern "C" fn nexus_materials_len() -> i32 {
     if(state_ref()) { st => st.packed_materials.len() as i32 } else { 0i32 }
 }
 
+#[export_name = "nexus_materials_dirty"]
+pub extern "C" fn nexus_materials_dirty() -> i32 {
+    if(state_ref()) { st => if(st.materials_dirty_frame) { 1i32 } else { 0i32 } } else { 0i32 }
+}
+
 #[export_name = "nexus_material_tex_id"]
 pub extern "C" fn nexus_material_tex_id(idx: i32) -> i32 {
     if(idx < 0i32) { return(-1i32, @nexus_material_tex_id) };
@@ -808,13 +1266,11 @@ pub extern "C" fn nexus_material_tex_id(idx: i32) -> i32 {
         st =>
             let i = idx as usize;
             if(i < st.material_tex_ids.len()) { st.material_tex_ids[i] } else { -1i32 }
-    } else {
-        -1i32
-    }
+    } else { -1i32 }
 }
 
 // =========================================================================
-// Per-Frame Dynamic Buffer Getters (zero-copy linear-memory views)
+// Per-Frame Dynamic Buffers (Camera, Sky, Shadow, Mirror, Particles, Draws)
 // =========================================================================
 
 #[export_name = "nexus_camera_ptr"]
@@ -835,6 +1291,73 @@ pub extern "C" fn nexus_sky_ptr() -> i32 {
 #[export_name = "nexus_sky_len"]
 pub extern "C" fn nexus_sky_len() -> i32 {
     if(state_ref()) { st => st.sky_buf.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_shadow_uniforms_ptr"]
+pub extern "C" fn nexus_shadow_uniforms_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.shadow_buf) } else { 0i32 }
+}
+
+#[export_name = "nexus_shadow_uniforms_len"]
+pub extern "C" fn nexus_shadow_uniforms_len() -> i32 {
+    if(state_ref()) { st => st.shadow_buf.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_mirror_active"]
+pub extern "C" fn nexus_mirror_active() -> i32 {
+    if(state_ref()) {
+        st => if(st.app.homeworld.mirror.enabled) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_mirror_camera_ptr"]
+pub extern "C" fn nexus_mirror_camera_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.mirror_camera_buf) } else { 0i32 }
+}
+
+#[export_name = "nexus_mirror_camera_len"]
+pub extern "C" fn nexus_mirror_camera_len() -> i32 {
+    if(state_ref()) { st => st.mirror_camera_buf.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_mirror_sky_ptr"]
+pub extern "C" fn nexus_mirror_sky_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.mirror_sky_buf) } else { 0i32 }
+}
+
+#[export_name = "nexus_mirror_sky_len"]
+pub extern "C" fn nexus_mirror_sky_len() -> i32 {
+    if(state_ref()) { st => st.mirror_sky_buf.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_particle_verts_ptr"]
+pub extern "C" fn nexus_particle_verts_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.app.particle_verts) } else { 0i32 }
+}
+
+#[export_name = "nexus_particle_verts_len"]
+pub extern "C" fn nexus_particle_verts_len() -> i32 {
+    if(state_ref()) { st => st.app.particle_verts.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_particle_indices_ptr"]
+pub extern "C" fn nexus_particle_indices_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.app.particle_indices) } else { 0i32 }
+}
+
+#[export_name = "nexus_particle_indices_len"]
+pub extern "C" fn nexus_particle_indices_len() -> i32 {
+    if(state_ref()) { st => st.app.particle_indices.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_particle_index_count"]
+pub extern "C" fn nexus_particle_index_count() -> i32 {
+    if(state_ref()) { st => st.app.particle_idx_count as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_particle_tex_id"]
+pub extern "C" fn nexus_particle_tex_id() -> i32 {
+    if(state_ref()) { st => st.app.particle_tex_id as i32 } else { -1i32 }
 }
 
 #[export_name = "nexus_lights_ptr"]

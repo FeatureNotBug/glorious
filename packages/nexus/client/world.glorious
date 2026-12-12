@@ -1,26 +1,42 @@
 // Shared Nexus 3D World Core (`nexus_client::world`), 100% safe (zero `unsafe`),
-// powering both the native Wayland `nexus-desktop` client and the WebAssembly `nexus-web` client.
+// powering both the native Wayland/Vulkan `nexus-desktop` client and the WebAssembly
+// WebGPU/WebGL2 `nexus-web` client.
 //
-// Every frame executes the full genuine stack:
-//   nexus_physics (WorldBvh + PhysicsWorld + CharacterController + CameraRig)
-//     -> nexus_vrm (glTF/VRM 0.x & 1.0 + HumanoidRig + Locomotion/2-bone IK + SpringBones + Skinning)
-//     -> nexus_net (spatial cells + Ed25519 Tier 1 signed props + QUIC/Iroh Tier 2 avatar sync)
-//     -> nexus_render (SceneDrawList + depth-buffered SoftwareRenderer + WebGPU WGSL export)
-//     -> covey_ui (crisp ARGB8888 HUD telemetry overlay)
+// Full Resonite-style integrated runtime every frame:
+//   nexus_homeworld (4-zone sanctuary + mirror + 3 CC0 avatar pedestals + diegetic 3D UI screens + tools)
+//     + nexus_datamodel (live Slot + Component scene graph + LWW delta log + Inspector helpers)
+//     + nexus_script (fuel-metered live Glorious script engine + 5 starter scripts + hot-reload)
+//     + nexus_physics (WorldBvh + PhysicsWorld + Fixed/Hinge/Spring joints + raycast_world + Character + Camera)
+//     + nexus_vrm (glTF/VRM 0.x & 1.0 + IK + SpringBones + 6 Emotes + Goertzel 5-viseme Lip-Sync + RightHand socket)
+//     + nexus_net (?room= Iroh Relay routing + Ed25519 Tier 1 props + QUIC Tier 2 sync + BLAKE3 AssetStore)
+//     + nexus_render (SceneDrawList + ShadowUniforms + compute_mirror_camera + ParticlePool + Sky/Clouds/Fog)
+//     + covey_ui (diegetic 3D Welcome Board & DevTip Tablet textures + optional software HUD overlay)
 
 use std::vec::{Vec};
 use std::intrinsics::{int_wrapping_mul, int_wrapping_add};
-use covey_math::{PI, TAU, Vec2, Vec3, Vec4, Color, Quat, Mat4, Transform, AABB, Ray, Triangle, sin,
-    cos, atan2, abs_f32, min_f32, max_f32, clamp_f32, angle_diff, wrap_angle, to_radians};
+use covey_math::{PI, TAU, Vec2, Vec3, Vec4, Color, Quat, Mat4, Transform, AABB, Ray, sin, cos,
+    atan2, abs_f32, min_f32, max_f32, clamp_f32, angle_diff, wrap_angle, to_radians};
 use nexus_vrm::{VrmModel, VrmVersion, HumanoidRig, SpringBoneSystem, Locomotion, PrimitiveMode,
-    load_vrm, compute_world_transforms, compute_skin_matrices, copy_transforms};
+    load_vrm, parse_glb, compute_world_transforms, compute_world_trs, compute_skin_matrices,
+    copy_transforms, EmoteKind, EmoteState, get_hand_socket_from_world, AvatarPoseTarget,
+    apply_vr_pose_targets, VisemeWeights, analyze_pcm_visemes, LipSyncSmoother};
 use nexus_physics::{PhysicsWorld, RigidBody, Shape, CharacterController, CharacterInput, CameraRig,
-    CameraPose};
+    CameraPose, JointKind, WORLD_BODY, raycast_world, ray_intersect_aabb_hit};
 use nexus_render::{RenderVertex, Texture2D, Material, MeshData, DirectionalLight, PointLight,
-    SkyConfig, CameraUniforms, SceneDrawList, SoftwareRenderer, RenderTarget, make_box,
-    make_uv_sphere, make_plane};
+    SkyConfig, CameraUniforms, ShadowUniforms, compute_mirror_camera, SceneDrawList,
+    SoftwareRenderer, RenderTarget, make_box, make_uv_sphere, ParticlePool,
+    pack_particle_billboards_into, gen_soft_particle, MAT_UNLIT, MAT_MIRROR};
 use nexus_net::{CellCoord, CellOpKind, NodeKeypair, MockRelayNet, NexusNetSession, NetTransport,
-    world_to_cell};
+    world_to_cell, AssetStore, AssetHash, RoomConfig, DEFAULT_IROH_RELAY_URL, normalize_room_slug,
+    DataModelSync};
+use nexus_homeworld::{HomeWorldSpec, SceneUploadMap, TimeOfDay, time_of_day_label, ToolMode,
+    UiAction, build_home_world, populate_scene, populate_physics, refresh_welcome_board,
+    refresh_devtip_tablet, apply_time_of_day, apply_ui_action, ray_intersect_screen,
+    hit_test_screen, tool_accent_color, tool_mode_from_id};
+use nexus_datamodel::{SlotId, DataModelWorld, ComponentKind, COLLIDER_BOX, COLLIDER_SPHERE,
+    JOINT_FIXED, JOINT_HINGE, JOINT_SPRING, DataModelSyncLog, glue_slots};
+use nexus_script::{ScriptEngine, ScriptContext, ScriptCommand, ScriptStatus, ScriptDiagnostic,
+    example_by_name, DEFAULT_FUEL_LIMIT};
 use super::synth_vrm::{synthesize_default_vrm_glb};
 use super::hud::{HudTelemetry, draw_hud_overlay};
 
@@ -63,6 +79,86 @@ fn sanitize_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
     )
 }
 
+fn clone_texture_local(t: &Texture2D) -> Texture2D {
+    let n = Vec::len(&t.pixels);
+    let mut px: Vec<u8> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut px, t.pixels[i]) };
+    Texture2D::new(t.width, t.height, px)
+}
+
+pub fn tool_mode_id(mode: ToolMode) -> u32 {
+    match(mode) {
+        ToolMode::Grab => 0u32,
+        ToolMode::DevTipInspector => 1u32,
+        ToolMode::BuildToolgun => 2u32,
+        ToolMode::GlueJoint => 3u32
+    }
+}
+
+pub fn tool_mode_from_u32(id: u32) -> ToolMode {
+    if(id == 1u32) { ToolMode::DevTipInspector }
+    else if(id == 2u32) { ToolMode::BuildToolgun }
+    else if(id == 3u32) { ToolMode::GlueJoint }
+    else { ToolMode::Grab }
+}
+
+pub fn tool_mode_label(mode: ToolMode) -> &'static str {
+    match(mode) {
+        ToolMode::Grab => "Grab",
+        ToolMode::DevTipInspector => "Inspector",
+        ToolMode::BuildToolgun => "Toolgun",
+        ToolMode::GlueJoint => "Glue"
+    }
+}
+
+pub fn emote_kind_from_u32(id: u32) -> EmoteKind {
+    if(id == 1u32) { EmoteKind::Wave }
+    else if(id == 2u32) { EmoteKind::Dance }
+    else if(id == 3u32) { EmoteKind::Sit }
+    else if(id == 4u32) { EmoteKind::Point }
+    else if(id == 5u32) { EmoteKind::Cheer }
+    else if(id == 6u32) { EmoteKind::Shrug }
+    else { EmoteKind::None }
+}
+
+pub fn emote_kind_id(kind: EmoteKind) -> u32 {
+    match(kind) {
+        EmoteKind::None => 0u32,
+        EmoteKind::Wave => 1u32,
+        EmoteKind::Dance => 2u32,
+        EmoteKind::Sit => 3u32,
+        EmoteKind::Point => 4u32,
+        EmoteKind::Cheer => 5u32,
+        EmoteKind::Shrug => 6u32
+    }
+}
+
+pub fn emote_kind_label(kind: EmoteKind) -> &'static str {
+    match(kind) {
+        EmoteKind::None => "None",
+        EmoteKind::Wave => "Wave",
+        EmoteKind::Dance => "Dance",
+        EmoteKind::Sit => "Sit",
+        EmoteKind::Point => "Point",
+        EmoteKind::Cheer => "Cheer",
+        EmoteKind::Shrug => "Shrug"
+    }
+}
+
+pub fn time_of_day_id(tod: TimeOfDay) -> u32 {
+    match(tod) {
+        TimeOfDay::GoldenHour => 0u32,
+        TimeOfDay::Daylight => 1u32,
+        TimeOfDay::Twilight => 2u32
+    }
+}
+
+pub fn time_of_day_from_u32(id: u32) -> TimeOfDay {
+    if(id == 1u32) { TimeOfDay::Daylight }
+    else if(id == 2u32) { TimeOfDay::Twilight }
+    else { TimeOfDay::GoldenHour }
+}
+
 // =========================================================================
 // Per-frame input state (shared by Wayland desktop & WebAssembly browser)
 // =========================================================================
@@ -81,7 +177,10 @@ pub struct InputState {
     pub trigger_throw: Bool,
     pub trigger_spawn_prop: Bool,
     pub trigger_cycle_debug: Bool,
-    pub trigger_toggle_bot: Bool
+    pub trigger_toggle_bot: Bool,
+    pub trigger_interact: Bool,
+    pub tool_select: i32,
+    pub emote_select: i32
 }
 impl Use<[0, *]> for InputState {}
 
@@ -101,7 +200,10 @@ impl InputState {
             trigger_throw: false,
             trigger_spawn_prop: false,
             trigger_cycle_debug: false,
-            trigger_toggle_bot: false
+            trigger_toggle_bot: false,
+            trigger_interact: false,
+            tool_select: -1i32,
+            emote_select: -1i32
         }
     }
 
@@ -112,12 +214,15 @@ impl InputState {
         self.trigger_throw = false;
         self.trigger_spawn_prop = false;
         self.trigger_cycle_debug = false;
-        self.trigger_toggle_bot = false
+        self.trigger_toggle_bot = false;
+        self.trigger_interact = false;
+        self.tool_select = -1i32;
+        self.emote_select = -1i32
     }
 }
 
 // =========================================================================
-// VRM Avatar runtime (real VRM 0.x & 1.0 meshes, textures, IK, SpringBones)
+// VRM Avatar runtime (real VRM 0.x/1.0, Emotes, Lip-Sync, Hand Socket)
 // =========================================================================
 
 pub struct AvatarMeshBinding {
@@ -137,11 +242,16 @@ pub struct VrmAvatar {
     pub rig: HumanoidRig,
     pub springs: SpringBoneSystem,
     pub locomotion: Locomotion,
+    pub emote: EmoteState,
+    pub lip_sync: LipSyncSmoother,
+    pub vr_target: AvatarPoseTarget,
     pub bindings: Vec<AvatarMeshBinding>,
     pub triangle_count: usize,
     pub spring_joint_count: usize,
     pub feet_offset_y: f32,
-    pub last_locals: Vec<Transform>
+    pub last_locals: Vec<Transform>,
+    pub right_hand_world: Transform,
+    pub left_hand_world: Transform
 }
 
 fn clone_rgba_bytes(src: &Vec<u8>) -> Vec<u8> {
@@ -198,8 +308,6 @@ fn build_prim_indices(prim_indices: &Vec<u32>, vert_count: usize, mode: Primitiv
 }
 
 impl VrmAvatar {
-    // Parse ANY VRM 0.x or VRM 1.0 binary `.vrm`/`.glb` and upload its textures,
-    // MToon/PBR materials, and skinned meshes into `scene`.
     pub fn from_bytes(bytes: &Vec<u8>, scene: &mut SceneDrawList) -> Result<VrmAvatar, String> {
         let model = load_vrm(bytes) else { e => @from_bytes(Err(e)) };
         let rig = HumanoidRig::from_model(&model);
@@ -218,7 +326,6 @@ impl VrmAvatar {
             String::from("VRM-") + ver_tag.as_str()
         };
 
-        // Upload decoded glTF images (PNG / JPEG) as `Texture2D`.
         let mut img_tex_ids: Vec<Option<usize>> = Vec::with_capacity(model.gltf.images.len());
         for(0..model.gltf.images.len()) {
             i =>
@@ -247,7 +354,6 @@ impl VrmAvatar {
             }
         };
 
-        // Convert glTF + VRM MToon materials into `nexus_render::Material`.
         let mut mat_ids: Vec<usize> = Vec::with_capacity(model.gltf.materials.len() + 1);
         for(0..model.gltf.materials.len()) {
             mi =>
@@ -293,9 +399,11 @@ impl VrmAvatar {
                                 rc,
                                 clamp_f32(sanitize_f32(mt.rim_power, 3.5f32), 0.5f32, 16.0f32)
                             )
-                            .with_shading_shift(
-                                clamp_f32(sanitize_f32(mt.shading_shift, 0.0f32), -0.8f32, 0.8f32)
-                            )
+                            .with_shading_shift(clamp_f32(
+                                sanitize_f32(mt.shading_shift, 0.0f32),
+                                -0.8f32,
+                                0.8f32
+                            ))
                             .with_double_sided(gm.double_sided);
                         let tid = match(resolve_tex(mt.lit_texture)) {
                             Some(t) => Some(t),
@@ -315,7 +423,6 @@ impl VrmAvatar {
                         m
                     }
                 };
-                // Keep opaque toon look crisp even when base_color alpha is 0
                 if(rmat.base_color.a < 0.05f32) { rmat.base_color.a = 1.0f32 };
                 let id = SceneDrawList::add_material(scene, rmat);
                 Vec::push(&mut mat_ids, id)
@@ -328,7 +435,6 @@ impl VrmAvatar {
             )
         );
 
-        // Upload mesh primitives for every mesh-bearing glTF node.
         let mut bindings: Vec<AvatarMeshBinding> = Vec::new();
         let mut total_tris = 0usize;
         let mut min_y = 1000.0f32;
@@ -422,16 +528,21 @@ impl VrmAvatar {
             rig: rig,
             springs: springs,
             locomotion: Locomotion::new(),
+            emote: EmoteState::new(),
+            lip_sync: LipSyncSmoother::new(),
+            vr_target: AvatarPoseTarget::none(),
             bindings: bindings,
             triangle_count: total_tris,
             spring_joint_count: spring_cnt,
             feet_offset_y: feet_offset_y,
-            last_locals: last_locals
+            last_locals: last_locals,
+            right_hand_world: Transform::IDENTITY,
+            left_hand_world: Transform::IDENTITY
         })
     }
 
-    // Step procedural locomotion + 2-bone leg IK + look-at + SpringBones Verlet physics,
-    // compute skinning matrices, and submit all mesh draw commands to `scene`.
+    // Step procedural locomotion + 2-bone IK + emotes + voice lip-sync/blink + SpringBones,
+    // update hand sockets, compute skinning matrices, and submit draw commands to `scene`.
     pub fn step_and_draw(
         self: &mut Self,
         scene: &mut SceneDrawList,
@@ -442,9 +553,9 @@ impl VrmAvatar {
         grounded: Bool,
         sim_time: f32,
         dt: f32,
+        visemes: VisemeWeights,
         visible: Bool
     ) {
-        // Align VRM model forward (`+Z` for VRM 1.0, `-Z` for VRM 0.x) with world `-Z` at yaw=0.
         let model_yaw = if(self.rig.facing > 0.0f32) {
             wrap_angle(facing_yaw + PI)
         } else {
@@ -458,20 +569,48 @@ impl VrmAvatar {
             clamp_f32(head_pitch, -0.7f32, 0.7f32)
         );
         let look_dir = look_pitch_q.mul_vec3(self.rig.forward());
-
-        let pose = self.locomotion.update(&self.rig, local_vel, grounded, look_dir, sim_time);
-        let mut locals = self.rig.apply_pose(&pose);
         let step_dt = clamp_f32(dt, 0.001f32, 0.05f32);
+
+        // Cancel seated/wave emotes automatically if the player sprints away
+        if(self.emote.active == EmoteKind::Sit and { local_vel.length_sq() > 0.35f32 }) {
+            self.emote.set_emote(EmoteKind::None)
+        };
+        self.emote.step(step_dt);
+        let _ = self.lip_sync.update(visemes, step_dt);
+
+        let mut pose = self.locomotion.update(&self.rig, local_vel, grounded, look_dir, sim_time);
+        self.emote.apply_to_pose(&self.rig, &mut pose);
+        self.lip_sync.apply_to_pose(&mut pose);
+        apply_vr_pose_targets(&self.rig, &self.vr_target, &mut pose);
+
+        let mut locals = self.rig.apply_pose(&pose);
         self.springs.step(&self.rig.parents, &mut locals, step_dt);
+        let world_trs = compute_world_trs(&self.rig.parents, &locals);
         let worlds = compute_world_transforms(&self.rig.parents, &locals);
         self.last_locals = locals;
 
+        let root_pos = Vec3::new(world_pos.x, world_pos.y + self.feet_offset_y, world_pos.z);
+        let avatar_world = Transform {
+            translation: root_pos,
+            rotation: model_rot,
+            scale: Vec3::ONE
+        };
+        self.right_hand_world = get_hand_socket_from_world(
+            &self.rig,
+            &world_trs,
+            avatar_world,
+            true
+        );
+        self.left_hand_world = get_hand_socket_from_world(
+            &self.rig,
+            &world_trs,
+            avatar_world,
+            false
+        );
+
         if(not(visible)) { return((), @step_and_draw) };
 
-        let root_pos = Vec3::new(world_pos.x, world_pos.y + self.feet_offset_y, world_pos.z);
         let avatar_mat = Mat4::from_trs(root_pos, model_rot, Vec3::ONE);
-
-        // Pre-push each skin's joint matrix palette once per frame.
         let mut skin_offsets: Vec<Option<(
             usize,
             usize
@@ -514,7 +653,7 @@ impl VrmAvatar {
 }
 
 // =========================================================================
-// Static & Dynamic Plaza Visuals
+// Static, Dynamic Prop, Script Binding & Spatial Audio Event Types
 // =========================================================================
 
 pub struct StaticVisual {
@@ -525,73 +664,108 @@ pub struct StaticVisual {
 impl Use<[0, *]> for StaticVisual {}
 
 pub struct PropVisual {
+    pub slot_id: SlotId,
     pub body_idx: usize,
     pub mesh_id: usize,
     pub material_id: usize,
     pub prop_id: u64,
-    pub is_tier1: Bool
+    pub is_tier1: Bool,
+    pub grabbable: Bool,
+    pub has_light: Bool,
+    pub light_color: Color,
+    pub light_intensity: f32,
+    pub light_range: f32,
+    pub name: String,
+    pub extra_meshes: Vec<(usize, usize)>
 }
-impl Use<[0, *]> for PropVisual {}
 
-// Build a custom walkable ramp prism mesh (connecting y=y0 at x=x0 up to y=y1 at x=x1).
-fn make_ramp_mesh(x0: f32, x1: f32, y0: f32, y1: f32, z0: f32, z1: f32) -> MeshData {
-    let mut verts: Vec<RenderVertex> = Vec::new();
-    let mut indices: Vec<u32> = Vec::new();
-    let push_tri = fn(
-        vs: &mut Vec<RenderVertex>,
-        is: &mut Vec<u32>,
-        a: Vec3,
-        b: Vec3,
-        c: Vec3
-    ) {
-        let n = (b - a).cross(c - a).normalize_or(Vec3::UP);
-        let base = Vec::len(vs) as u32;
-        Vec::push(vs, RenderVertex::new(a, n, Vec2::new(0.0f32, 0.0f32), Color::WHITE));
-        Vec::push(vs, RenderVertex::new(b, n, Vec2::new(1.0f32, 0.0f32), Color::WHITE));
-        Vec::push(vs, RenderVertex::new(c, n, Vec2::new(1.0f32, 1.0f32), Color::WHITE));
-        Vec::push(is, base);
-        Vec::push(is, base + 1u32);
-        Vec::push(is, base + 2u32)
-    };
-    let a0 = Vec3::new(x0, y0, z0);
-    let a1 = Vec3::new(x0, y0, z1);
-    let b0 = Vec3::new(x1, y1, z0);
-    let b1 = Vec3::new(x1, y1, z1);
-    let c0 = Vec3::new(x1, y0, z0);
-    let c1 = Vec3::new(x1, y0, z1);
-    // Sloped top surface (facing +Y / -X)
-    push_tri(&mut verts, &mut indices, a1, b1, b0);
-    push_tri(&mut verts, &mut indices, a1, b0, a0);
-    // Vertical back wall at x1
-    push_tri(&mut verts, &mut indices, c0, c1, b1);
-    push_tri(&mut verts, &mut indices, c0, b1, b0);
-    // Side walls
-    push_tri(&mut verts, &mut indices, a0, b0, c0);
-    push_tri(&mut verts, &mut indices, a1, c1, b1);
-    MeshData::new(verts, indices)
+pub struct ScriptBinding {
+    pub slot_id: u64,
+    pub prop_idx: Option<usize>,
+    pub trigger_idx: Option<usize>,
+    pub material_id: usize,
+    pub name: String,
+    pub preset_name: String,
+    pub source: String,
+    pub last_error: String,
+    pub last_fuel: u32,
+    pub running: Bool,
+    pub ui_text: String,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+    pub has_light: Bool,
+    pub light_color: Color,
+    pub light_intensity: f32,
+    pub light_range: f32
 }
+
+pub struct PendingTone {
+    pub freq: f32,
+    pub duration: f32,
+    pub volume: f32,
+    pub position: Vec3
+}
+impl Use<[0, *]> for PendingTone {}
 
 // =========================================================================
-// NexusApp (100% shared Desktop + Web application state)
+// NexusApp (100% safe, zero-unsafe shared Desktop + Web runtime)
 // =========================================================================
 
 pub struct NexusApp {
     pub width: u32,
     pub height: u32,
+    pub homeworld: HomeWorldSpec,
+    pub home_map: SceneUploadMap,
+    pub datamodel: DataModelWorld,
+    pub dm_sync_log: DataModelSyncLog,
+    pub dm_sync: DataModelSync,
+    pub room: RoomConfig,
+    pub assets: AssetStore,
+    pub script_engine: ScriptEngine,
+    pub script_bindings: Vec<ScriptBinding>,
+    pub selected_slot_id: u64,
     pub phys: PhysicsWorld,
     pub character: CharacterController,
     pub avatar_yaw: f32,
     pub camera: CameraRig,
     pub camera_pose: CameraPose,
+    pub mirror_camera: CameraUniforms,
     pub local_avatar: VrmAvatar,
     pub bot_avatar: VrmAvatar,
     pub scene: SceneDrawList,
     pub renderer: SoftwareRenderer,
+    pub particles: ParticlePool,
+    pub particle_tex_id: usize,
+    pub particle_verts: Vec<u8>,
+    pub particle_indices: Vec<u8>,
+    pub particle_vert_count: u32,
+    pub particle_idx_count: u32,
+    pub particle_active_count: u32,
+    pub particle_accum: f32,
     pub statics: Vec<StaticVisual>,
     pub props: Vec<PropVisual>,
     pub crate_mesh_id: usize,
     pub sphere_mesh_id: usize,
+    pub light_orb_mesh_id: usize,
     pub tier1_mat_id: usize,
+    pub toolgun_cube_mat: usize,
+    pub toolgun_sphere_mat: usize,
+    pub toolgun_light_mat: usize,
+    pub tool_mesh_ids: [usize; 4],
+    pub tool_mat_id: usize,
+    pub active_tool: ToolMode,
+    pub toolgun_shape: u32,
+    pub grabbed_body: Option<usize>,
+    pub grab_distance: f32,
+    pub glue_first_body: Option<usize>,
+    pub glue_first_slot: Option<SlotId>,
+    pub latest_visemes: VisemeWeights,
+    pub mic_hold_timer: f32,
+    pub pending_avatar_request: Option<String>,
+    pub pending_tones: Vec<PendingTone>,
+    pub dirty_textures: Vec<u32>,
+    pub materials_dirty: Bool,
     pub relay: MockRelayNet,
     pub local_session: NexusNetSession,
     pub bot_session: NexusNetSession,
@@ -624,6 +798,15 @@ fn load_or_synth_avatar(
     let fb = synthesize_default_vrm_glb(nm, r, g, b);
     VrmAvatar::from_bytes(&fb, sc)
     else { e => abort((String::from("builtin VRM failed: ") + e.as_str()).as_str()) }
+}
+
+fn find_prop_body_by_id(spec: &HomeWorldSpec, id_str: &str) -> Option<usize> {
+    for(0..spec.dynamic_props.len()) {
+        i => if(spec.dynamic_props[i].id.as_str() == id_str) {
+            return(Some(i), @find_prop_body_by_id)
+        };
+    };
+    None
 }
 
 impl NexusApp {
@@ -662,18 +845,24 @@ impl NexusApp {
         let w = if(width < 64u32) { 64u32 } else { width };
         let h = if(height < 48u32) { 48u32 } else { height };
 
+        // 1. Build the 4-zone architectural Home World + diegetic 3D screens + tools
+        let homeworld = build_home_world(TimeOfDay::GoldenHour);
+
         let mut camera = CameraRig::new();
         camera.set_viewport(w as f32, h as f32);
-        camera.distance = 4.2f32;
-        camera.target_distance = 4.2f32;
-        camera.arm_length = 4.2f32;
-        camera.pitch = to_radians(-14.0f32);
-        camera.target_pitch = to_radians(-14.0f32);
-        camera.pivot_height = 1.45f32;
+        camera.distance = 4.0f32;
+        camera.target_distance = 4.0f32;
+        camera.arm_length = 4.0f32;
+        camera.pitch = to_radians(-12.0f32);
+        camera.target_pitch = to_radians(-12.0f32);
+        camera.pivot_height = 1.48f32;
 
+        let spawn_pos = (&homeworld).spawn_position;
+        let mir_origin = (&homeworld).mirror.origin;
+        let mir_normal = (&homeworld).mirror.normal;
         let init_cam = CameraUniforms::perspective(
-            Vec3::new(0.0f32, 2.5f32, 4.5f32),
-            Vec3::new(0.0f32, 1.0f32, 0.0f32),
+            spawn_pos + Vec3::new(0.0f32, 2.2f32, 4.0f32),
+            spawn_pos + Vec3::new(0.0f32, 1.2f32, -2.0f32),
             Vec3::UP,
             camera.fov_y,
             camera.aspect,
@@ -681,15 +870,81 @@ impl NexusApp {
             camera.z_far
         );
         let mut scene = SceneDrawList::new(init_cam);
-        scene.set_sky(SkyConfig::default_day());
-        scene.set_sun(DirectionalLight::new(
-            Vec3::new(-0.42f32, -0.84f32, -0.34f32),
-            Color::rgb(1.0f32, 0.96f32, 0.90f32),
-            1.15f32
-        ));
 
-        // Use caller-provided `.vrm` bytes directly when available; otherwise synthesize
-        // procedural fallback VRM 1.0 avatars so Nexus works immediately with zero files.
+        // Upload architectural Home World into `scene`
+        let home_map = populate_scene(&homeworld, &mut scene);
+
+        // Upload soft radial glow particle texture + equippable tool meshes + toolgun primitives
+        let particle_tex_id = SceneDrawList::add_texture(&mut scene, gen_soft_particle(32u32));
+        let tool_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_pbr(Color::WHITE).with_rim(
+                Color::rgba(0.75f32, 0.88f32, 1.0f32, 0.35f32),
+                2.5f32
+            )
+        );
+        let t0m = &homeworld.tools[0].mesh;
+        let tm0 = SceneDrawList::add_mesh(
+            &mut scene,
+            MeshData::new(copy_verts(&t0m.vertices), copy_u32s(&t0m.indices))
+        );
+        let t1m = &homeworld.tools[1].mesh;
+        let tm1 = SceneDrawList::add_mesh(
+            &mut scene,
+            MeshData::new(copy_verts(&t1m.vertices), copy_u32s(&t1m.indices))
+        );
+        let t2m = &homeworld.tools[2].mesh;
+        let tm2 = SceneDrawList::add_mesh(
+            &mut scene,
+            MeshData::new(copy_verts(&t2m.vertices), copy_u32s(&t2m.indices))
+        );
+        let t3m = &homeworld.tools[3].mesh;
+        let tm3 = SceneDrawList::add_mesh(
+            &mut scene,
+            MeshData::new(copy_verts(&t3m.vertices), copy_u32s(&t3m.indices))
+        );
+        let tool_mesh_ids = [tm0, tm1, tm2, tm3];
+
+        let crate_mesh_id = SceneDrawList::add_mesh(&mut scene, make_box(Vec3::splat(0.32f32)));
+        let sphere_mesh_id = SceneDrawList::add_mesh(
+            &mut scene,
+            make_uv_sphere(0.30f32, 10u32, 14u32)
+        );
+        let light_orb_mesh_id = SceneDrawList::add_mesh(
+            &mut scene,
+            make_uv_sphere(0.22f32, 8u32, 12u32)
+        );
+
+        let tier1_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.25f32, 0.90f32, 0.68f32),
+                Color::rgb(0.12f32, 0.50f32, 0.42f32)
+            ).with_rim(Color::rgb(0.65f32, 1.0f32, 0.90f32), 2.5f32)
+        );
+        let toolgun_cube_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_pbr(Color::rgb(0.84f32, 0.64f32, 0.36f32)).with_rim(
+                Color::rgba(1.0f32, 0.85f32, 0.55f32, 0.35f32),
+                2.8f32
+            )
+        );
+        let toolgun_sphere_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.32f32, 0.78f32, 0.98f32),
+                Color::rgb(0.16f32, 0.42f32, 0.64f32)
+            ).with_rim(Color::rgb(0.75f32, 0.95f32, 1.0f32), 2.6f32)
+        );
+        let toolgun_light_mat = SceneDrawList::add_material(
+            &mut scene,
+            Material::unlit_color(Color::rgb(1.0f32, 0.88f32, 0.52f32)).with_emissive(
+                Vec3::new(1.0f32, 0.82f32, 0.42f32),
+                1.8f32
+            )
+        );
+
+        // 2. Load local & remote VRM avatars
         let local_avatar = load_or_synth_avatar(
             &mut scene,
             local_vrm_opt,
@@ -707,331 +962,171 @@ impl NexusApp {
             0.28f32
         );
 
-        // ---- Build Starter Nexus Plaza (Physics BVH + Render Meshes) ----
+        // 3. Populate PhysicsWorld (static BVH + dynamic props + seesaw hinge & pendulum spring joints!)
         let mut phys = PhysicsWorld::new();
-        let mut statics: Vec<StaticVisual> = Vec::new();
-        let mut props: Vec<PropVisual> = Vec::new();
+        populate_physics(&homeworld, &mut phys);
 
-        // Materials & textures
-        let floor_tex = SceneDrawList::add_texture(
-            &mut scene,
-            Texture2D::checkerboard(
-                64u32,
-                8u32,
-                Color::rgb(0.76f32, 0.80f32, 0.86f32),
-                Color::rgb(0.56f32, 0.62f32, 0.72f32)
-            )
-        );
-        let floor_mat = SceneDrawList::add_material(
-            &mut scene,
-            Material::default_pbr(Color::WHITE).with_texture(floor_tex)
-        );
-        let stone_mat = SceneDrawList::add_material(
-            &mut scene,
-            Material::default_toon(
-                Color::rgb(0.68f32, 0.73f32, 0.80f32),
-                Color::rgb(0.38f32, 0.43f32, 0.52f32)
-            )
-        );
-        let stair_mat = SceneDrawList::add_material(
-            &mut scene,
-            Material::default_toon(
-                Color::rgb(0.78f32, 0.74f32, 0.66f32),
-                Color::rgb(0.46f32, 0.42f32, 0.38f32)
-            )
-        );
-        let ramp_mat = SceneDrawList::add_material(
-            &mut scene,
-            Material::default_toon(
-                Color::rgb(0.42f32, 0.72f32, 0.76f32),
-                Color::rgb(0.24f32, 0.44f32, 0.50f32)
-            )
-        );
-        let wall_mat = SceneDrawList::add_material(
-            &mut scene,
-            Material::default_toon(
-                Color::rgb(0.48f32, 0.54f32, 0.64f32),
-                Color::rgb(0.26f32, 0.30f32, 0.38f32)
-            )
-        );
-        let crate_mat = SceneDrawList::add_material(
-            &mut scene,
-            Material::default_toon(
-                Color::rgb(0.86f32, 0.60f32, 0.30f32),
-                Color::rgb(0.50f32, 0.32f32, 0.16f32)
-            )
-        );
-        let sphere_mat = SceneDrawList::add_material(
-            &mut scene,
-            Material::default_toon(
-                Color::rgb(0.95f32, 0.32f32, 0.45f32),
-                Color::rgb(0.55f32, 0.16f32, 0.28f32)
-            ).with_rim(Color::rgb(0.95f32, 0.75f32, 0.80f32), 2.8f32)
-        );
-        let tier1_mat_id = SceneDrawList::add_material(
-            &mut scene,
-            Material::default_toon(
-                Color::rgb(0.25f32, 0.90f32, 0.68f32),
-                Color::rgb(0.12f32, 0.50f32, 0.42f32)
-            ).with_rim(Color::rgb(0.65f32, 1.0f32, 0.90f32), 2.5f32)
-        );
-
-        // 1. Tiled Plaza Floor (32m x 32m at y=0)
-        let _ = phys.statics.add_aabb(AABB::new(
-            Vec3::new(-16.0f32, -1.0f32, -16.0f32),
-            Vec3::new(16.0f32, 0.0f32, 16.0f32)
-        ));
-        let floor_mesh = SceneDrawList::add_mesh(
-            &mut scene,
-            make_plane(32.0f32, 32.0f32, 8u32, 8u32)
-        );
-        Vec::push(&mut statics, StaticVisual {
-            mesh_id: floor_mesh,
-            material_id: floor_mat,
-            model: Mat4::IDENTITY
-        });
-
-        let add_static_box = fn(
-            ph: &mut PhysicsWorld,
-            sc: &mut SceneDrawList,
-            svs: &mut Vec<StaticVisual>,
-            mn: Vec3,
-            mx: Vec3,
-            mat_id: usize
-        ) {
-            let box_ = AABB::new(mn, mx);
-            let _ = ph.statics.add_aabb(box_);
-            let mid = SceneDrawList::add_mesh(sc, make_box(box_.half_extents()));
-            Vec::push(svs, StaticVisual {
-                mesh_id: mid,
-                material_id: mat_id,
-                model: Mat4::from_translation(box_.center())
-            })
+        for(0..homeworld.joints.len()) {
+            ji =>
+                let js = &homeworld.joints[ji];
+                if(find_prop_body_by_id(&homeworld, js.body_a.as_str())) {
+                    ba =>
+                        let bb = match(&js.body_b) {
+                            Some(bn) => find_prop_body_by_id(&homeworld, bn.as_str())
+                            else { WORLD_BODY },
+                            None => WORLD_BODY
+                        };
+                        let body_a_pos = phys.bodies[ba].position();
+                        let body_a_rot = phys.bodies[ba].transform.rotation;
+                        let local_a = body_a_rot.conjugate().mul_vec3(js.anchor_world - body_a_pos);
+                        let local_b = if(bb == WORLD_BODY) {
+                            js.anchor_world
+                        } else {
+                            phys
+                                .bodies[bb]
+                                .transform
+                                .rotation
+                                .conjugate()
+                                .mul_vec3(js.anchor_world - phys.bodies[bb].position())
+                        };
+                        let kind = match(js.kind) {
+                            nexus_homeworld::JointKind::Hinge =>
+                                JointKind::Hinge(
+                                    js.axis.normalize_or(Vec3::X),
+                                    js.axis.normalize_or(Vec3::X)
+                                ),
+                            nexus_homeworld::JointKind::Distance =>
+                                JointKind::Spring(js.rest_length, 420.0f32, 18.0f32),
+                            nexus_homeworld::JointKind::Fixed =>
+                                JointKind::Fixed(Quat::IDENTITY)
+                        };
+                        let _ = phys.add_joint(ba, bb, local_a, local_b, kind);
+                };
         };
 
-        // 2. Walkable 5-step Staircase on +X leading to a lookout terrace (step = 0.25m)
-        for(0..5) {
-            s =>
-                let sf = s as f32;
-                let x0 = 4.2f32 + sf * 0.65f32;
-                let x1 = x0 + 0.70f32;
-                let top_y = (sf + 1.0f32) * 0.25f32;
-                add_static_box(
-                    &mut phys,
-                    &mut scene,
-                    &mut statics,
-                    Vec3::new(x0, 0.0f32, -2.0f32),
-                    Vec3::new(x1, top_y, 2.0f32),
-                    stair_mat
-                )
-        };
-        add_static_box(
-            &mut phys,
-            &mut scene,
-            &mut statics,
-            Vec3::new(7.45f32, 0.0f32, -2.2f32),
-            Vec3::new(10.8f32, 1.25f32, 2.2f32),
-            stone_mat
-        );
+        // 4. Populate Resonite DataModelWorld (Root -> Zones -> Dynamic Props & Script Triggers)
+        let mut datamodel = DataModelWorld::new();
+        let root_slot = datamodel.create_slot("NexusHome", None, true, 1u64);
+        let props_slot = datamodel.create_slot("DynamicProps", Some(root_slot), true, 1u64);
+        let scripts_slot = datamodel.create_slot("ScriptedObjects", Some(root_slot), true, 1u64);
 
-        // 3. Walkable Smooth Ramp on -X leading to raised platform (slope ~17 deg)
-        let rx0 = -3.8f32;
-        let rx1 = -7.8f32;
-        let ry0 = 0.0f32;
-        let ry1 = 1.20f32;
-        let rz0 = -1.8f32;
-        let rz1 = 1.8f32;
-        let _ = phys.statics.add_triangle(Triangle::new(
-            Vec3::new(rx0, ry0, rz1),
-            Vec3::new(rx1, ry1, rz1),
-            Vec3::new(rx1, ry1, rz0)
-        ));
-        let _ = phys.statics.add_triangle(Triangle::new(
-            Vec3::new(rx0, ry0, rz1),
-            Vec3::new(rx1, ry1, rz0),
-            Vec3::new(rx0, ry0, rz0)
-        ));
-        let ramp_mesh = SceneDrawList::add_mesh(
-            &mut scene,
-            make_ramp_mesh(rx0, rx1, ry0, ry1, rz0, rz1)
-        );
-        Vec::push(&mut statics, StaticVisual {
-            mesh_id: ramp_mesh,
-            material_id: ramp_mat,
-            model: Mat4::IDENTITY
-        });
-        add_static_box(
-            &mut phys,
-            &mut scene,
-            &mut statics,
-            Vec3::new(-10.8f32, 0.0f32, -2.0f32),
-            Vec3::new(-7.8f32, 1.20f32, 2.0f32),
-            stone_mat
-        );
-
-        // 4. Perimeter Walls + Camera-obstruction Pillars
-        add_static_box(
-            &mut phys,
-            &mut scene,
-            &mut statics,
-            Vec3::new(-12.5f32, 0.0f32, -12.5f32),
-            Vec3::new(12.5f32, 2.8f32, -11.9f32),
-            wall_mat
-        );
-        add_static_box(
-            &mut phys,
-            &mut scene,
-            &mut statics,
-            Vec3::new(-12.5f32, 0.0f32, 11.9f32),
-            Vec3::new(12.5f32, 2.2f32, 12.5f32),
-            wall_mat
-        );
-        add_static_box(
-            &mut phys,
-            &mut scene,
-            &mut statics,
-            Vec3::new(-12.5f32, 0.0f32, -11.9f32),
-            Vec3::new(-11.9f32, 2.4f32, 11.9f32),
-            wall_mat
-        );
-        add_static_box(
-            &mut phys,
-            &mut scene,
-            &mut statics,
-            Vec3::new(11.9f32, 0.0f32, -11.9f32),
-            Vec3::new(12.5f32, 2.4f32, 11.9f32),
-            wall_mat
-        );
-        // Arch pillars near north plaza
-        add_static_box(
-            &mut phys,
-            &mut scene,
-            &mut statics,
-            Vec3::new(-3.2f32, 0.0f32, -7.8f32),
-            Vec3::new(-2.4f32, 3.6f32, -7.0f32),
-            stone_mat
-        );
-        add_static_box(
-            &mut phys,
-            &mut scene,
-            &mut statics,
-            Vec3::new(2.4f32, 0.0f32, -7.8f32),
-            Vec3::new(3.2f32, 3.6f32, -7.0f32),
-            stone_mat
-        );
-        add_static_box(
-            &mut phys,
-            &mut scene,
-            &mut statics,
-            Vec3::new(-3.4f32, 3.6f32, -7.9f32),
-            Vec3::new(3.4f32, 4.15f32, -6.9f32),
-            ramp_mat
-        );
-
-        phys.build_statics();
-
-        // 5. Stackable / throwable crates + bouncy spheres
-        let crate_half = Vec3::splat(0.35f32);
-        let crate_mesh_id = SceneDrawList::add_mesh(&mut scene, make_box(crate_half));
-        let sphere_mesh_id = SceneDrawList::add_mesh(
-            &mut scene,
-            make_uv_sphere(0.35f32, 8u32, 12u32)
-        );
-
-        let spawn_crate = fn(
-            ph: &mut PhysicsWorld,
-            pr: &mut Vec<PropVisual>,
-            pos: Vec3,
-            cm: usize,
-            mt: usize,
-            pid: u64
-        ) {
-            let body = RigidBody::dynamic(Shape::Box(crate_half), pos, 4.0f32)
-                .with_friction(0.65f32)
-                .with_restitution(0.15f32)
-                .with_entity(pid);
-            let bi = ph.add_body(body);
-            Vec::push(pr, PropVisual {
-                body_idx: bi,
-                mesh_id: cm,
-                material_id: mt,
-                prop_id: pid,
-                is_tier1: false
-            })
+        let mut props: Vec<PropVisual> = Vec::with_capacity(homeworld.dynamic_props.len() + 8);
+        for(0..homeworld.dynamic_props.len()) {
+            i =>
+                let dp = &homeworld.dynamic_props[i];
+                let sid = datamodel.create_slot(dp.name.as_str(), Some(props_slot), true, 1u64);
+                let _ = datamodel.set_transform(sid, dp.position, dp.rotation, Vec3::ONE);
+                let _ = datamodel.attach_component(
+                    sid,
+                    ComponentKind::RigidBody(
+                        dp.mass,
+                        false,
+                        true,
+                        0.05f32,
+                        0.08f32,
+                        (1000usize + i) as u64
+                    )
+                );
+                if(dp.grabbable) {
+                    let _ = datamodel.attach_component(
+                        sid,
+                        ComponentKind::Grabbable(0i32, true, 0u64)
+                    );
+                };
+                Vec::push(&mut props, PropVisual {
+                    slot_id: sid,
+                    body_idx: i,
+                    mesh_id: home_map.mesh_base + dp.mesh_id,
+                    material_id: home_map.material_base + dp.material_id,
+                    prop_id: (1000usize + i) as u64,
+                    is_tier1: false,
+                    grabbable: dp.grabbable,
+                    has_light: false,
+                    light_color: Color::WHITE,
+                    light_intensity: 0.0f32,
+                    light_range: 0.0f32,
+                    name: clone(&dp.name),
+                    extra_meshes: Vec::new()
+                })
         };
 
-        // 3-crate tower in front of spawn
-        spawn_crate(
-            &mut phys,
-            &mut props,
-            Vec3::new(0.0f32, 0.36f32, -4.4f32),
-            crate_mesh_id,
-            crate_mat,
-            101u64
-        );
-        spawn_crate(
-            &mut phys,
-            &mut props,
-            Vec3::new(0.0f32, 1.07f32, -4.4f32),
-            crate_mesh_id,
-            crate_mat,
-            102u64
-        );
-        spawn_crate(
-            &mut phys,
-            &mut props,
-            Vec3::new(0.0f32, 1.78f32, -4.4f32),
-            crate_mesh_id,
-            crate_mat,
-            103u64
-        );
-        // Side crates
-        spawn_crate(
-            &mut phys,
-            &mut props,
-            Vec3::new(-1.8f32, 0.36f32, -3.6f32),
-            crate_mesh_id,
-            crate_mat,
-            104u64
-        );
-        spawn_crate(
-            &mut phys,
-            &mut props,
-            Vec3::new(1.8f32, 0.36f32, -3.6f32),
-            crate_mesh_id,
-            crate_mat,
-            105u64
-        );
+        // 5. Wire Live Glorious ScriptEngine for Home World's 4 interactive script triggers!
+        let mut script_engine = ScriptEngine::new();
+        script_engine.set_fuel_limit(DEFAULT_FUEL_LIMIT);
+        let mut script_bindings: Vec<ScriptBinding> = Vec::with_capacity(8);
+        let mut first_script_slot = 0u64;
 
-        // Two bouncy spheres
-        let b1 = phys.add_body(
-            RigidBody::dynamic(Shape::Sphere(0.35f32), Vec3::new(-1.1f32, 1.8f32, -4.6f32), 2.0f32)
-                .with_restitution(0.78f32)
-                .with_friction(0.35f32)
-                .with_entity(201u64)
-        );
-        Vec::push(&mut props, PropVisual {
-            body_idx: b1,
-            mesh_id: sphere_mesh_id,
-            material_id: sphere_mat,
-            prop_id: 201u64,
-            is_tier1: false
-        });
-        let b2 = phys.add_body(
-            RigidBody::dynamic(Shape::Sphere(0.35f32), Vec3::new(1.2f32, 2.2f32, -4.9f32), 2.0f32)
-                .with_restitution(0.78f32)
-                .with_friction(0.35f32)
-                .with_entity(202u64)
-        );
-        Vec::push(&mut props, PropVisual {
-            body_idx: b2,
-            mesh_id: sphere_mesh_id,
-            material_id: sphere_mat,
-            prop_id: 202u64,
-            is_tier1: false
-        });
+        for(0..homeworld.script_triggers.len()) {
+            ti =>
+                let tr = &homeworld.script_triggers[ti];
+                if(example_by_name(tr.script_name.as_str())) {
+                    ex =>
+                        let sid = datamodel.create_slot(
+                            tr.name.as_str(),
+                            Some(scripts_slot),
+                            true,
+                            1u64
+                        );
+                        let _ = datamodel.set_transform(
+                            sid,
+                            tr.position,
+                            Quat::IDENTITY,
+                            Vec3::ONE
+                        );
+                        let _ = datamodel.attach_component(
+                            sid,
+                            ComponentKind::ScriptRunner(
+                                String::from(ex.name),
+                                String::from(ex.source),
+                                true
+                            )
+                        );
+                        // Give each scripted object a dedicated mutable material so live scripts can
+                        // animate its color & emissive glow at 60 FPS with zero allocation!
+                        let base_mat = Material::default_pbr(tr.accent_color).with_emissive(
+                            Vec3::new(tr.accent_color.r, tr.accent_color.g, tr.accent_color.b),
+                            0.85f32
+                        );
+                        let mat_id = SceneDrawList::add_material(&mut scene, base_mat);
+                        let _ = script_engine.load_script(sid.raw, ex.source);
+                        if(first_script_slot == 0u64) { first_script_slot = sid.raw };
+                        Vec::push(&mut script_bindings, ScriptBinding {
+                            slot_id: sid.raw,
+                            prop_idx: None,
+                            trigger_idx: Some(ti),
+                            material_id: mat_id,
+                            name: clone(&tr.name),
+                            preset_name: String::from(ex.name),
+                            source: String::from(ex.source),
+                            last_error: String::new(),
+                            last_fuel: 0u32,
+                            running: true,
+                            ui_text: clone(&tr.name),
+                            position: tr.position + Vec3::new(0.0f32, 0.55f32, 0.0f32),
+                            rotation: Quat::IDENTITY,
+                            scale: Vec3::ONE,
+                            has_light: false,
+                            light_color: tr.accent_color,
+                            light_intensity: 0.0f32,
+                            light_range: 8.0f32
+                        })
+                };
+        };
 
-        // ---- Networking: Local peer + Simulated P2P Bot over Iroh QUIC Relay ----
+        // 6. Initialize ParticlePool with cozy ambient fireflies & hearth embers
+        let mut particles = ParticlePool::new();
+        for(0..homeworld.particle_emitters.len()) {
+            ei =>
+                let em = &homeworld.particle_emitters[ei];
+                particles.emit_fireflies(em.origin, max_f32(em.extents.x, 1.5f32), 14usize)
+        };
+
+        // 7. Networking: `?room=` RoomConfig + BLAKE3 AssetStore + Iroh QUIC MockRelayNet
+        let room = RoomConfig::from_slug("sanctuary-01", DEFAULT_IROH_RELAY_URL);
+        let dm_sync = DataModelSync::new(clone_rgba_bytes(&room.topic_id));
+        let dm_sync_log = DataModelSyncLog::new(1u64);
+        let assets = AssetStore::new(32usize * 1024usize * 1024usize);
+
         let wid = default_world_id();
         let local_kp = NodeKeypair::from_label("nexus-local-pilot");
         let authority = local_kp.clone_public();
@@ -1049,7 +1144,6 @@ impl NexusApp {
         bot_session.vrm_hash = bot_avatar.vrm_hash;
         bot_session.add_bootstrap_peer(&authority);
 
-        // Claim public-build plaza parcel 1 in cell (0, 0) with a signed Tier 1 ACL op.
         let acl_kind = CellOpKind::SetParcelAcl {
             parcel_id: 1u32,
             owner_pubkey: authority,
@@ -1058,8 +1152,11 @@ impl NexusApp {
         };
         let _ = local_session.sign_and_push(CellCoord::new(0i32, 0i32), 1u32, acl_kind);
 
-        let character = CharacterController::new(Vec3::new(0.0f32, 0.02f32, 2.5f32));
+        // 8. Spawn character on Home World travertine plaza facing North across sunken hearth
+        let character = CharacterController::new(spawn_pos + Vec3::new(0.0f32, 0.02f32, 0.0f32));
         let camera_pose = camera.update(character.position, 0.0f32, &phys.statics);
+        let mirror_cam = compute_mirror_camera(init_cam, mir_origin, mir_normal);
+
         let sw_w = if(lazy_sw_target) { 64u32 } else { w };
         let sw_h = if(lazy_sw_target) { 48u32 } else { h };
         let renderer = SoftwareRenderer::new(sw_w, sw_h);
@@ -1070,24 +1167,61 @@ impl NexusApp {
         let mut app = NexusApp {
             width: w,
             height: h,
+            homeworld: homeworld,
+            home_map: home_map,
+            datamodel: datamodel,
+            dm_sync_log: dm_sync_log,
+            dm_sync: dm_sync,
+            room: room,
+            assets: assets,
+            script_engine: script_engine,
+            script_bindings: script_bindings,
+            selected_slot_id: first_script_slot,
             phys: phys,
             character: character,
             avatar_yaw: 0.0f32,
             camera: camera,
             camera_pose: camera_pose,
+            mirror_camera: mirror_cam,
             local_avatar: local_avatar,
             bot_avatar: bot_avatar,
             scene: scene,
             renderer: renderer,
-            statics: statics,
+            particles: particles,
+            particle_tex_id: particle_tex_id,
+            particle_verts: Vec::with_capacity(16384),
+            particle_indices: Vec::with_capacity(4096),
+            particle_vert_count: 0u32,
+            particle_idx_count: 0u32,
+            particle_active_count: 0u32,
+            particle_accum: 0.0f32,
+            statics: Vec::new(),
             props: props,
             crate_mesh_id: crate_mesh_id,
             sphere_mesh_id: sphere_mesh_id,
+            light_orb_mesh_id: light_orb_mesh_id,
             tier1_mat_id: tier1_mat_id,
+            toolgun_cube_mat: toolgun_cube_mat,
+            toolgun_sphere_mat: toolgun_sphere_mat,
+            toolgun_light_mat: toolgun_light_mat,
+            tool_mesh_ids: tool_mesh_ids,
+            tool_mat_id: tool_mat_id,
+            active_tool: ToolMode::Grab,
+            toolgun_shape: 0u32,
+            grabbed_body: None,
+            grab_distance: 2.2f32,
+            glue_first_body: None,
+            glue_first_slot: None,
+            latest_visemes: VisemeWeights::SILENT,
+            mic_hold_timer: 0.0f32,
+            pending_avatar_request: None,
+            pending_tones: Vec::with_capacity(8),
+            dirty_textures: Vec::with_capacity(8),
+            materials_dirty: false,
             relay: relay,
             local_session: local_session,
             bot_session: bot_session,
-            bot_pos: Vec3::new(2.2f32, 0.0f32, -1.8f32),
+            bot_pos: Vec3::new(-3.2f32, 0.0f32, 2.2f32),
             bot_vel: Vec3::ZERO,
             bot_yaw: 0.0f32,
             bot_enabled: true,
@@ -1095,8 +1229,8 @@ impl NexusApp {
             sim_time: 0.0f32,
             frame_count: 0u64,
             fps_smooth: 60.0f32,
-            next_prop_id: 1000u64,
-            status_msg: String::from("Ready"),
+            next_prop_id: 2000u64,
+            status_msg: String::from("Welcome to Nexus Home"),
             hud: HudTelemetry::empty(),
             hud_enabled: true,
             pending_relay_tx: Vec::new()
@@ -1105,7 +1239,6 @@ impl NexusApp {
         app.hud.vrm_tris = vrm_tris;
         app.hud.vrm_springs = vrm_springs;
 
-        // Complete initial QUIC/TLS 1.3 handshake between local peer & plaza bot.
         for(0..handshake_steps) { _ => app.pump_net(16i64) };
         app
     }
@@ -1121,7 +1254,6 @@ impl NexusApp {
         };
     }
 
-    // Update viewport & camera aspect without allocating a full-resolution software target.
     pub fn resize_viewport(self: &mut Self, width: u32, height: u32) {
         let w = if(width < 64u32) { 64u32 } else { width };
         let h = if(height < 48u32) { 48u32 } else { height };
@@ -1132,16 +1264,330 @@ impl NexusApp {
         };
     }
 
-    // Hot-swap the local avatar from ANY real `.vrm` 0.x or 1.0 byte buffer,
-    // preserving active locomotion phase/velocity continuity.
+    pub fn mark_texture_dirty(self: &mut Self, scene_tex_id: usize) {
+        let id = scene_tex_id as u32;
+        for(0..self.dirty_textures.len()) {
+            i => if(self.dirty_textures[i] == id) { return((), @mark_texture_dirty) };
+        };
+        Vec::push(&mut self.dirty_textures, id)
+    }
+
+    fn sync_screen_texture_to_scene(self: &mut Self, screen_idx: usize) {
+        if(screen_idx >= self.homeworld.screens.len()) {
+            return((), @sync_screen_texture_to_scene)
+        };
+        let local_tid = self.homeworld.screens[screen_idx].texture_id;
+        let scene_tid = self.home_map.texture_base + local_tid;
+        if(local_tid < self.homeworld.textures.len()
+            and { scene_tid < self.scene.textures.len() }) {
+            self.scene.textures[scene_tid] = clone_texture_local(
+                &self.homeworld.textures[local_tid]
+            );
+            self.mark_texture_dirty(scene_tid)
+        };
+    }
+
+    fn push_tone(self: &mut Self, freq: f32, dur: f32, vol: f32, pos: Vec3) {
+        if(self.pending_tones.len() < 6usize) {
+            Vec::push(&mut self.pending_tones, PendingTone {
+                freq: clamp_f32(freq, 80.0f32, 4000.0f32),
+                duration: clamp_f32(dur, 0.03f32, 1.5f32),
+                volume: clamp_f32(vol, 0.0f32, 1.0f32),
+                position: pos
+            })
+        };
+    }
+
+    // =========================================================================
+    // Public Controls: Room, Time of Day, Mirror, Tools, Emotes, Voice, Scripts
+    // =========================================================================
+
+    pub fn set_room_slug(self: &mut Self, slug: &str) {
+        let norm = normalize_room_slug(slug);
+        self.room = RoomConfig::from_slug(norm.as_str(), DEFAULT_IROH_RELAY_URL);
+        self.dm_sync = DataModelSync::new(clone_rgba_bytes(&self.room.topic_id));
+        self.homeworld.welcome_state.room_code = clone(&self.room.slug);
+        refresh_welcome_board(&mut self.homeworld);
+        self.sync_screen_texture_to_scene(0usize);
+        self.status_msg = String::from("Room: ?room=") + self.room.slug.as_str()
+    }
+
+    pub fn set_time_of_day(self: &mut Self, tod: TimeOfDay) {
+        apply_time_of_day(&mut self.homeworld, tod);
+        SceneDrawList::set_sky(&mut self.scene, self.homeworld.sky);
+        SceneDrawList::set_sun(&mut self.scene, self.homeworld.sun);
+        self.sync_screen_texture_to_scene(0usize);
+        self.status_msg = String::from("Sky: ") + time_of_day_label(tod)
+    }
+
+    pub fn toggle_mirror(self: &mut Self) {
+        apply_ui_action(&mut self.homeworld, &UiAction::ToggleMirror);
+        self.sync_screen_texture_to_scene(0usize);
+        self.status_msg = if(self.homeworld.mirror.enabled) {
+            String::from("Mirror: ON")
+        } else {
+            String::from("Mirror: OFF")
+        }
+    }
+
+    pub fn set_tool(self: &mut Self, mode: ToolMode) {
+        if(self.active_tool != mode) {
+            self.active_tool = mode;
+            if(mode != ToolMode::Grab) { self.grabbed_body = None };
+            if(mode != ToolMode::GlueJoint) {
+                self.glue_first_body = None;
+                self.glue_first_slot = None
+            };
+            self.homeworld.inspector_state.active_tool = String::from(tool_mode_label(mode));
+            refresh_devtip_tablet(&mut self.homeworld);
+            self.sync_screen_texture_to_scene(1usize);
+            self.status_msg = String::from("Tool: ") + tool_mode_label(mode)
+        };
+    }
+
+    pub fn set_toolgun_shape(self: &mut Self, shape_id: u32) {
+        self.toolgun_shape = shape_id % 4u32;
+        let lbl = if(self.toolgun_shape == 0u32) { "Cube" }
+        else if(self.toolgun_shape == 1u32) { "Sphere" }
+        else if(self.toolgun_shape == 2u32) { "Crate" }
+        else { "Light" };
+        self.status_msg = String::from("Build Shape: ") + lbl
+    }
+
+    pub fn set_emote(self: &mut Self, emote_id: u32) {
+        let kind = emote_kind_from_u32(emote_id);
+        self.local_avatar.emote.set_emote(kind);
+        self.status_msg = if(kind == EmoteKind::None) {
+            String::from("Emote stopped")
+        } else {
+            String::from("Emote: ") + emote_kind_label(kind)
+        }
+    }
+
+    pub fn push_mic_pcm(self: &mut Self, samples: &Vec<f32>, sample_rate: u32) {
+        let vw = analyze_pcm_visemes(samples, sample_rate);
+        self.latest_visemes = vw;
+        if(vw.speaking) { self.mic_hold_timer = 0.25f32 };
+    }
+
+    pub fn find_script_binding_idx(self: &Self, slot_id: u64) -> Option<usize> {
+        for(0..self.script_bindings.len()) {
+            i => if(self.script_bindings[i].slot_id == slot_id) {
+                return(Some(i), @find_script_binding_idx)
+            };
+        };
+        None
+    }
+
+    pub fn selected_script_source(self: &Self) -> String {
+        if(self.find_script_binding_idx(self.selected_slot_id)) {
+            idx => return(clone(&self.script_bindings[idx].source), @selected_script_source)
+        };
+        String::from(nexus_script::SCRIPT_SPINNER)
+    }
+
+    pub fn selected_script_error(self: &Self) -> String {
+        if(self.find_script_binding_idx(self.selected_slot_id)) {
+            idx => return(clone(&self.script_bindings[idx].last_error), @selected_script_error)
+        };
+        String::new()
+    }
+
+    pub fn selected_script_fuel(self: &Self) -> u32 {
+        if(self.find_script_binding_idx(self.selected_slot_id)) {
+            idx => return(self.script_bindings[idx].last_fuel, @selected_script_fuel)
+        };
+        0u32
+    }
+
+    pub fn selected_slot_name(self: &Self) -> String {
+        if(self.selected_slot_id == 0u64) { return(String::from("None"), @selected_slot_name) };
+        self.datamodel.slot_name(SlotId::new(self.selected_slot_id))
+        else { String::from("Slot#") + self.selected_slot_id.to_string().as_str() }
+    }
+
+    pub fn select_slot(self: &mut Self, slot_id: u64) -> Bool {
+        let sid = SlotId::new(slot_id);
+        match(self.datamodel.slot_index(sid)) {
+            None => false,
+            Some(idx) => {
+                self.selected_slot_id = slot_id;
+                let s = &self.datamodel.slots[idx];
+                self.homeworld.inspector_state.slot_name = clone(&s.name);
+                self.homeworld.inspector_state.position = s.local_pos;
+                self.homeworld.inspector_state.scale = s.local_scale;
+                let mut comps: Vec<String> = Vec::new();
+                for(0..self.datamodel.components.len()) {
+                    ci =>
+                        let c = &self.datamodel.components[ci];
+                        if(c.slot.raw == slot_id) {
+                            Vec::push(
+                                &mut comps,
+                                String::from(nexus_datamodel::component_kind_name(&c.kind))
+                            )
+                        };
+                };
+                if(comps.len() == 0usize) { Vec::push(&mut comps, String::from("Transform")) };
+                self.homeworld.inspector_state.components = comps;
+                if(self.find_script_binding_idx(slot_id)) {
+                    bi =>
+                        let sb_preset = clone(&self.script_bindings[bi].preset_name);
+                        let sb_run = self.script_bindings[bi].running;
+                        self.homeworld.inspector_state.active_script = sb_preset;
+                        self.homeworld.inspector_state.script_running = sb_run
+                } else {
+                    self.homeworld.inspector_state.active_script = String::from("(none)");
+                    self.homeworld.inspector_state.script_running = false
+                };
+                refresh_devtip_tablet(&mut self.homeworld);
+                self.sync_screen_texture_to_scene(1usize);
+                self.status_msg = String::from("Selected: ")
+                    + self.homeworld.inspector_state.slot_name.as_str();
+                true
+            }
+        }
+    }
+
+    // Hot-reload Glorious script source on the currently selected Slot (attaching one if needed!).
+    pub fn reload_selected_script(
+        self: &mut Self,
+        source: &str
+    ) -> Result<usize, ScriptDiagnostic> {
+        let sid = if(self.selected_slot_id != 0u64) {
+            self.selected_slot_id
+        } else if(self.script_bindings.len() > 0usize) {
+            self.script_bindings[0].slot_id
+        } else {
+            return(
+                Err(ScriptDiagnostic::new(1, 1, String::from("no slot selected"))),
+                @reload_selected_script
+            )
+        };
+        self.selected_slot_id = sid;
+
+        match(self.find_script_binding_idx(sid)) {
+            Some(bi) => {
+                match(self.script_engine.reload_script(sid, source)) {
+                    Ok(preserved) => {
+                        self.script_bindings[bi].source = String::from(source);
+                        self.script_bindings[bi].last_error = String::new();
+                        self.script_bindings[bi].running = true;
+                        self.homeworld.inspector_state.script_running = true;
+                        refresh_devtip_tablet(&mut self.homeworld);
+                        self.sync_screen_texture_to_scene(1usize);
+                        self.status_msg = String::from("Hot-reloaded script (")
+                            + preserved.to_string().as_str() + " vars kept)";
+                        Ok(preserved)
+                    },
+                    Err(diag) => {
+                        self.script_bindings[bi].last_error = ScriptDiagnostic::format(&diag);
+                        self.status_msg = String::from("Script err: ")
+                            + self.script_bindings[bi].last_error.as_str();
+                        Err(diag)
+                    }
+                }
+            },
+            None => {
+                // Attach a brand-new live script to the selected dynamic prop slot!
+                let load_res = self.script_engine.load_script(sid, source);
+                match(load_res) {
+                    Ok(_) => {
+                        let mut prop_match: Option<usize> = None;
+                        let mut pos = self.character.position + Vec3::new(0.0f32, 1.0f32, -2.0f32);
+                        let mat_id = SceneDrawList::add_material(
+                            &mut self.scene,
+                            Material::default_pbr(Color::rgb(0.42f32, 0.85f32, 0.98f32))
+                        );
+                        for(0..self.props.len()) {
+                            pi =>
+                                if(self.props[pi].slot_id.raw == sid) {
+                                    prop_match = Some(pi);
+                                    let b = self.phys.bodies[self.props[pi].body_idx];
+                                    pos = b.position();
+                                    self.props[pi].material_id = mat_id
+                                };
+                        };
+                        let sname = self.selected_slot_name();
+                        let _ = self.datamodel.attach_component(
+                            SlotId::new(sid),
+                            ComponentKind::ScriptRunner(
+                                String::from("Custom"),
+                                String::from(source),
+                                true
+                            )
+                        );
+                        Vec::push(&mut self.script_bindings, ScriptBinding {
+                            slot_id: sid,
+                            prop_idx: prop_match,
+                            trigger_idx: None,
+                            material_id: mat_id,
+                            name: clone(&sname),
+                            preset_name: String::from("Custom"),
+                            source: String::from(source),
+                            last_error: String::new(),
+                            last_fuel: 0u32,
+                            running: true,
+                            ui_text: sname,
+                            position: pos,
+                            rotation: Quat::IDENTITY,
+                            scale: Vec3::ONE,
+                            has_light: false,
+                            light_color: Color::WHITE,
+                            light_intensity: 0.0f32,
+                            light_range: 10.0f32
+                        });
+                        self.homeworld.inspector_state.active_script = String::from("Custom");
+                        self.homeworld.inspector_state.script_running = true;
+                        refresh_devtip_tablet(&mut self.homeworld);
+                        self.sync_screen_texture_to_scene(1usize);
+                        self.status_msg = String::from("Attached Glorious script!");
+                        Ok(0usize)
+                    },
+                    Err(diag) => {
+                        self.status_msg = String::from("Script err: ")
+                            + ScriptDiagnostic::format(&diag).as_str();
+                        Err(diag)
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn apply_script_preset(self: &mut Self, name: &str) -> Bool {
+        match(example_by_name(name)) {
+            None => false,
+            Some(ex) => {
+                match(self.reload_selected_script(ex.source)) {
+                    Ok(_) => {
+                        if(self.find_script_binding_idx(self.selected_slot_id)) {
+                            bi => self.script_bindings[bi].preset_name = String::from(ex.name)
+                        };
+                        self.homeworld.inspector_state.active_script = String::from(ex.name);
+                        refresh_devtip_tablet(&mut self.homeworld);
+                        self.sync_screen_texture_to_scene(1usize);
+                        self.status_msg = String::from("Applied preset: ") + ex.name;
+                        true
+                    },
+                    Err(_) => false
+                }
+            }
+        }
+    }
+
+    // =========================================================================
+    // Asset Loading: VRM Avatars + Drag-and-Drop `.glb` Props (BLAKE3 AssetStore)
+    // =========================================================================
+
     pub fn load_vrm_bytes(self: &mut Self, bytes: &Vec<u8>) -> Result<String, String> {
         let mut avatar = VrmAvatar::from_bytes(bytes, &mut self.scene)
         else { e => @load_vrm_bytes(Err(e)) };
+        let _ = self.assets.put(clone_rgba_bytes(bytes));
         avatar.locomotion.phase = self.local_avatar.locomotion.phase;
         avatar.locomotion.speed = self.local_avatar.locomotion.speed;
         avatar.locomotion.air = self.local_avatar.locomotion.air;
         avatar.locomotion.last_time = self.local_avatar.locomotion.last_time;
         avatar.locomotion.started = self.local_avatar.locomotion.started;
+        avatar.emote = self.local_avatar.emote;
         let label = clone(&avatar.name) + " (VRM " + avatar.version_tag.as_str() + ", "
             + avatar.triangle_count.to_string().as_str() + " tris)";
         self.local_session.vrm_hash = avatar.vrm_hash;
@@ -1150,7 +1596,6 @@ impl NexusApp {
         Ok(label)
     }
 
-    // Hot-swap the remote bot peer's avatar from real `.vrm` bytes.
     pub fn load_bot_vrm_bytes(self: &mut Self, bytes: &Vec<u8>) -> Result<String, String> {
         let mut avatar = VrmAvatar::from_bytes(bytes, &mut self.scene)
         else { e => @load_bot_vrm_bytes(Err(e)) };
@@ -1163,8 +1608,156 @@ impl NexusApp {
         Ok(label)
     }
 
-    // Advance simulated P2P Iroh QUIC network by `dt_ms` milliseconds and record outgoing
-    // local Iroh relay frames into `pending_relay_tx` for WebSocket relay forwarding.
+    // Hash `.glb` bytes with BLAKE3 into `AssetStore` and spawn as a live grabbable physics `Slot`!
+    pub fn load_glb_prop_bytes(
+        self: &mut Self,
+        bytes: &Vec<u8>,
+        label: &str
+    ) -> Result<String, String> {
+        let gltf = parse_glb(bytes) else { e => @load_glb_prop_bytes(Err(e)) };
+        let hash = AssetHash::from_data(bytes);
+        let _ = self.assets.put(clone_rgba_bytes(bytes));
+
+        let mut img_tex_ids: Vec<Option<usize>> = Vec::with_capacity(gltf.images.len());
+        for(0..gltf.images.len()) {
+            i =>
+                let im = &gltf.images[i].image;
+                if(im.width > 0u32 and { im.height > 0u32 } and { im.pixels.len() >= 4 }) {
+                    let tid = SceneDrawList::add_texture(
+                        &mut self.scene,
+                        Texture2D::new(im.width, im.height, clone_rgba_bytes(&im.pixels))
+                    );
+                    Vec::push(&mut img_tex_ids, Some(tid))
+                } else {
+                    Vec::push(&mut img_tex_ids, None)
+                }
+        };
+
+        let mut mat_ids: Vec<usize> = Vec::with_capacity(gltf.materials.len() + 1);
+        for(0..gltf.materials.len()) {
+            mi =>
+                let gm = &gltf.materials[mi];
+                let bc = Color::rgba(
+                    clamp_f32(sanitize_f32(gm.base_color_factor.x, 1.0f32), 0.0f32, 1.0f32),
+                    clamp_f32(sanitize_f32(gm.base_color_factor.y, 1.0f32), 0.0f32, 1.0f32),
+                    clamp_f32(sanitize_f32(gm.base_color_factor.z, 1.0f32), 0.0f32, 1.0f32),
+                    1.0f32
+                );
+                let mut m = Material::default_pbr(bc).with_double_sided(gm.double_sided);
+                let ti = gm.base_color_texture.index;
+                if(ti >= 0 and { (ti as usize) < gltf.textures.len() }) {
+                    let src = gltf.textures[ti as usize].source;
+                    if(src >= 0 and { (src as usize) < img_tex_ids.len() }) {
+                        if(img_tex_ids[src as usize]) { t => m = m.with_texture(t) };
+                    };
+                };
+                Vec::push(&mut mat_ids, SceneDrawList::add_material(&mut self.scene, m))
+        };
+        let fallback_mat = SceneDrawList::add_material(
+            &mut self.scene,
+            Material::default_pbr(Color::rgb(0.82f32, 0.78f32, 0.72f32))
+        );
+
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        let mut bounds = AABB::EMPTY;
+        for(0..gltf.meshes.len()) {
+            mi =>
+                let gm = &gltf.meshes[mi];
+                for(0..gm.primitives.len()) {
+                    pi =>
+                        let prim = &gm.primitives[pi];
+                        let nv = prim.vertices.len();
+                        if(nv >= 3) {
+                            let idx = build_prim_indices(&prim.indices, nv, prim.mode);
+                            if(idx.len() >= 3) {
+                                let mut rvs: Vec<RenderVertex> = Vec::with_capacity(nv);
+                                for(0..nv) {
+                                    vi =>
+                                        let gv = prim.vertices[vi];
+                                        let p = sanitize_vec3(gv.pos, Vec3::ZERO);
+                                        bounds = bounds.expand_point(p);
+                                        let n = sanitize_vec3(gv.normal, Vec3::UP).normalize_or(
+                                            Vec3::UP
+                                        );
+                                        let uv = Vec2::new(
+                                            sanitize_f32(gv.uv.x, 0.0f32),
+                                            sanitize_f32(gv.uv.y, 0.0f32)
+                                        );
+                                        Vec::push(
+                                            &mut rvs,
+                                            RenderVertex::new(p, n, uv, Color::WHITE)
+                                        )
+                                };
+                                let mid = SceneDrawList::add_mesh(
+                                    &mut self.scene,
+                                    MeshData::new(rvs, idx)
+                                );
+                                let mat = if(prim.material >= 0
+                                    and { (prim.material as usize) < mat_ids.len() }) {
+                                    mat_ids[prim.material as usize]
+                                } else {
+                                    fallback_mat
+                                };
+                                Vec::push(&mut parts, (mid, mat))
+                            };
+                        };
+                };
+        };
+        if(parts.len() == 0usize) {
+            return(Err(String::from("GLB has no triangle meshes")), @load_glb_prop_bytes)
+        };
+
+        let fwd = self.camera.flat_forward();
+        let pos = self.character.position + fwd.scale(2.1f32) + Vec3::new(0.0f32, 0.85f32, 0.0f32);
+        let he = bounds.half_extents();
+        let half = Vec3::new(
+            clamp_f32(he.x, 0.15f32, 1.2f32),
+            clamp_f32(he.y, 0.15f32, 1.2f32),
+            clamp_f32(he.z, 0.15f32, 1.2f32)
+        );
+        let prop_id = self.next_prop_id;
+        self.next_prop_id = self.next_prop_id + 1u64;
+        let body = RigidBody::dynamic(Shape::Box(half), pos, 4.0f32)
+            .with_friction(0.65f32)
+            .with_restitution(0.20f32)
+            .with_entity(prop_id);
+        let bi = self.phys.add_body(body);
+        let prop_name = if(label.len() > 0) { String::from(label) } else {
+            String::from("GLB_Prop")
+        };
+        let sid = self.datamodel.create_slot(prop_name.as_str(), None, true, 1u64);
+        let _ = self.datamodel.set_transform(sid, pos, Quat::IDENTITY, Vec3::ONE);
+        let _ = self.datamodel.attach_component(sid, ComponentKind::Grabbable(0i32, true, 0u64));
+
+        let primary = parts[0];
+        let mut extras: Vec<(usize, usize)> = Vec::new();
+        for(1..parts.len()) { k => Vec::push(&mut extras, parts[k]) };
+        Vec::push(&mut self.props, PropVisual {
+            slot_id: sid,
+            body_idx: bi,
+            mesh_id: primary.0,
+            material_id: primary.1,
+            prop_id: prop_id,
+            is_tier1: true,
+            grabbable: true,
+            has_light: false,
+            light_color: Color::WHITE,
+            light_intensity: 0.0f32,
+            light_range: 0.0f32,
+            name: clone(&prop_name),
+            extra_meshes: extras
+        });
+        self.particles.emit_spawn_burst(pos, Color::rgb(0.32f32, 0.90f32, 0.64f32), 20usize);
+        self.push_tone(587.0f32, 0.12f32, 0.35f32, pos);
+        let hex = hash.to_hex();
+        self.status_msg = String::from("Spawned GLB ") + prop_name.as_str();
+        Ok(prop_name + " (" + hex.as_str().slice(0, 8) + ")")
+    }
+
+    // =========================================================================
+    // Networking: Iroh QUIC Relay + Signed Tier 1 Props
+    // =========================================================================
+
     pub fn pump_net(self: &mut Self, dt_ms: i64) {
         let step_ms = if(dt_ms < 1i64) { 1i64 } else { dt_ms };
         self.relay.clock_ms = self.relay.clock_ms + step_ms;
@@ -1202,8 +1795,6 @@ impl NexusApp {
         }
     }
 
-    // Drain outgoing Iroh relay frames as length-prefixed (`u32 LE` + payload) wire bytes
-    // for external relay transports (e.g. WebSocket `/nexus/net_tx.bin` in `nexus-web`).
     pub fn drain_relay_tx_bytes(self: &mut Self) -> Vec<u8> {
         let frames = replace(&mut self.pending_relay_tx, Vec::new());
         let mut out: Vec<u8> = Vec::new();
@@ -1220,7 +1811,6 @@ impl NexusApp {
         out
     }
 
-    // Ensure public-build parcel 1 exists in the spatial cell under `pos`.
     pub fn ensure_parcel_for_pos(self: &mut Self, pos: Vec3) {
         let cell = world_to_cell(pos);
         let ci = self.local_session.store.cell_index(cell);
@@ -1235,40 +1825,532 @@ impl NexusApp {
         };
     }
 
-    // Spawn a persistent Ed25519-signed Tier 1 prop in front of the avatar and sync over QUIC.
     pub fn spawn_signed_prop(self: &mut Self) -> Bool {
         let fwd = self.camera.flat_forward();
         let pos = self.character.position + fwd.scale(2.2f32) + Vec3::new(0.0f32, 0.9f32, 0.0f32);
-        self.ensure_parcel_for_pos(pos);
+        self.spawn_prop_at(pos, 2u32, true)
+    }
+
+    pub fn spawn_prop_at(self: &mut Self, pos: Vec3, shape_id: u32, signed_t1: Bool) -> Bool {
+        if(signed_t1) { self.ensure_parcel_for_pos(pos) };
         let prop_id = self.next_prop_id;
         self.next_prop_id = self.next_prop_id + 1u64;
-        let asset_hash = hash_bytes_32(prop_id);
-        match(self.local_session.place_prop(1u32, prop_id, &asset_hash, pos, Quat::IDENTITY)) {
-            Ok(_) => {
-                let body = RigidBody::dynamic(Shape::Box(Vec3::splat(0.35f32)), pos, 3.5f32)
-                    .with_friction(0.65f32)
-                    .with_restitution(0.22f32)
-                    .with_entity(prop_id);
-                let bi = self.phys.add_body(body);
-                Vec::push(&mut self.props, PropVisual {
-                    body_idx: bi,
-                    mesh_id: self.crate_mesh_id,
-                    material_id: self.tier1_mat_id,
-                    prop_id: prop_id,
-                    is_tier1: true
-                });
-                self.status_msg = String::from("Signed Tier1 Prop #")
-                    + prop_id.to_string().as_str();
-                true
+        if(signed_t1) {
+            let asset_hash = hash_bytes_32(prop_id);
+            match(self.local_session.place_prop(1u32, prop_id, &asset_hash, pos, Quat::IDENTITY)) {
+                Ok(_) => (),
+                Err(rej) => {
+                    self.status_msg = String::from("Prop err: ") + rej.describe().as_str();
+                    return(false, @spawn_prop_at)
+                }
+            }
+        };
+
+        let (shape, mesh_id, mat_id, is_light, pname) = if(shape_id == 1u32) {
+            (
+                Shape::Sphere(0.30f32),
+                self.sphere_mesh_id,
+                self.toolgun_sphere_mat,
+                false,
+                String::from("Sphere")
+            )
+        } else if(shape_id == 3u32) {
+            (
+                Shape::Sphere(0.22f32),
+                self.light_orb_mesh_id,
+                self.toolgun_light_mat,
+                true,
+                String::from("LightOrb")
+            )
+        } else if(shape_id == 0u32) {
+            (
+                Shape::Box(Vec3::splat(0.32f32)),
+                self.crate_mesh_id,
+                self.toolgun_cube_mat,
+                false,
+                String::from("Cube")
+            )
+        } else {
+            (
+                Shape::Box(Vec3::splat(0.32f32)),
+                self.crate_mesh_id,
+                self.tier1_mat_id,
+                false,
+                String::from("SignedCrate")
+            )
+        };
+
+        let body = RigidBody::dynamic(shape, pos, 3.2f32)
+            .with_friction(0.62f32)
+            .with_restitution(if(shape_id == 1u32) { 0.65f32 } else { 0.22f32 })
+            .with_entity(prop_id);
+        let bi = self.phys.add_body(body);
+        let full_name = pname + "#" + prop_id.to_string().as_str();
+        let sid = self.datamodel.create_slot(full_name.as_str(), None, true, 1u64);
+        let _ = self.datamodel.set_transform(sid, pos, Quat::IDENTITY, Vec3::ONE);
+        let _ = self.datamodel.attach_component(
+            sid,
+            ComponentKind::RigidBody(3.2f32, false, true, 0.05f32, 0.08f32, prop_id)
+        );
+        let _ = self.datamodel.attach_component(sid, ComponentKind::Grabbable(0i32, true, 0u64));
+        if(is_light) {
+            let _ = self.datamodel.attach_component(
+                sid,
+                ComponentKind::PointLight(Color::rgb(1.0f32, 0.86f32, 0.56f32), 2.4f32, 10.0f32)
+            );
+        };
+
+        Vec::push(&mut self.props, PropVisual {
+            slot_id: sid,
+            body_idx: bi,
+            mesh_id: mesh_id,
+            material_id: mat_id,
+            prop_id: prop_id,
+            is_tier1: signed_t1,
+            grabbable: true,
+            has_light: is_light,
+            light_color: Color::rgb(1.0f32, 0.86f32, 0.56f32),
+            light_intensity: if(is_light) { 2.4f32 } else { 0.0f32 },
+            light_range: 10.0f32,
+            name: clone(&full_name),
+            extra_meshes: Vec::new()
+        });
+        self.particles.emit_spawn_burst(pos, Color::rgb(0.32f32, 0.90f32, 0.64f32), 18usize);
+        self.push_tone(523.0f32, 0.10f32, 0.30f32, pos);
+        self.status_msg = String::from("Spawned ") + full_name.as_str();
+        true
+    }
+
+    // =========================================================================
+    // In-World Raycast Interaction: Screens, Pedestals, Scripts, & 4 Tools!
+    // =========================================================================
+
+    fn find_prop_by_body(self: &Self, body_idx: usize) -> Option<usize> {
+        for(0..self.props.len()) {
+            i => if(self.props[i].body_idx == body_idx) { return(Some(i), @find_prop_by_body) };
+        };
+        None
+    }
+
+    pub fn interact_primary(self: &mut Self) -> Bool {
+        let ray = Ray::new(self.camera_pose.eye, self.camera_pose.forward);
+
+        // 1. Check diegetic 3D World Screens (Welcome Board & DevTip Tablet)
+        for(0..self.homeworld.screens.len()) {
+            si =>
+                if(ray_intersect_screen(&self.homeworld.screens[si], ray)) {
+                    (t, u, v) =>
+                        if(t < 14.0f32) {
+                            if(hit_test_screen(&self.homeworld.screens[si], u, v)) {
+                                act =>
+                                    self.handle_screen_action(&act);
+                                    let hit_pt = ray.at(t);
+                                    self.particles.emit_spawn_burst(
+                                        hit_pt,
+                                        Color::rgb(0.30f32, 0.82f32, 1.0f32),
+                                        10usize
+                                    );
+                                    self.push_tone(720.0f32, 0.07f32, 0.25f32, hit_pt);
+                                    return(true, @interact_primary)
+                            };
+                        };
+                };
+        };
+
+        // 2. Check 3 CC0 Avatar Pedestals (`Polydancer`, `Polybot`, `Astrodisco`)
+        let mut best_ped: Option<usize> = None;
+        let mut best_ped_t = 12.0f32;
+        for(0..self.homeworld.avatar_pedestals.len()) {
+            pi =>
+                let ped = &self.homeworld.avatar_pedestals[pi];
+                let ped_box = AABB::new(
+                    ped.position + Vec3::new(-0.65f32, 0.0f32, -0.65f32),
+                    ped.position + Vec3::new(0.65f32, 2.0f32, 0.65f32)
+                );
+                if(ray_intersect_aabb_hit(ray, ped_box, best_ped_t)) {
+                    h =>
+                        best_ped_t = h.t;
+                        best_ped = Some(pi)
+                };
+        };
+        if(best_ped) {
+            pi =>
+                let ped_asset = clone(&self.homeworld.avatar_pedestals[pi].vrm_asset);
+                let ped_pos = self.homeworld.avatar_pedestals[pi].position;
+                let ped_col = self.homeworld.avatar_pedestals[pi].accent_color;
+                let ped_name = clone(&self.homeworld.avatar_pedestals[pi].display_name);
+                self.pending_avatar_request = Some(ped_asset);
+                self.particles.emit_spawn_burst(
+                    ped_pos + Vec3::new(0.0f32, 1.0f32, 0.0f32),
+                    ped_col,
+                    24usize
+                );
+                self.push_tone(659.0f32, 0.14f32, 0.35f32, ped_pos);
+                self.status_msg = String::from("Equipping ") + ped_name.as_str() + "...";
+                return(true, @interact_primary)
+        };
+
+        // 3. Check Interactive Script Triggers (`BouncePad`, `InteractiveLamp`, `Spinner`, `RainbowBeacon`)
+        let mut best_trig: Option<usize> = None;
+        let mut best_trig_t = 14.0f32;
+        for(0..self.homeworld.script_triggers.len()) {
+            ti =>
+                let tr = &self.homeworld.script_triggers[ti];
+                if(ray_intersect_aabb_hit(ray, tr.bounds, best_trig_t)) {
+                    h =>
+                        best_trig_t = h.t;
+                        best_trig = Some(ti)
+                };
+        };
+        if(best_trig) {
+            ti =>
+                for(0..self.script_bindings.len()) {
+                    bi =>
+                        if(self.script_bindings[bi].trigger_idx == Some(ti)) {
+                            let sid = self.script_bindings[bi].slot_id;
+                            if(self.active_tool == ToolMode::DevTipInspector) {
+                                let _ = self.select_slot(sid);
+                                return(true, @interact_primary)
+                            } else {
+                                self.trigger_script_interact(bi);
+                                return(true, @interact_primary)
+                            }
+                        };
+                };
+        };
+
+        // 4. Execute Active Equippable Tool (`Grab`, `DevTipInspector`, `BuildToolgun`, `GlueJoint`)
+        match(self.active_tool) {
+            ToolMode::Grab => {
+                if(self.grabbed_body) {
+                    bi =>
+                        let imp = (self.camera_pose.forward + Vec3::UP.scale(0.28f32))
+                            .normalize_or(Vec3::FORWARD)
+                            .scale(30.0f32);
+                        self.phys.apply_impulse(bi, imp);
+                        self.grabbed_body = None;
+                        self.status_msg = String::from("Tossed prop #") + bi.to_string().as_str();
+                        let cpos = self.character.position;
+                        self.push_tone(340.0f32, 0.08f32, 0.25f32, cpos);
+                        true
+                } else {
+                    match(raycast_world(&self.phys, ray.origin, ray.dir, 14.0f32)) {
+                        Some(hit) => {
+                            if(not(hit.is_static)) {
+                                self.grabbed_body = Some(hit.body_id);
+                                self.grab_distance = clamp_f32(hit.t, 1.4f32, 3.6f32);
+                                self.status_msg = String::from("Grabbed prop #")
+                                    + hit.body_id.to_string().as_str();
+                                self.push_tone(480.0f32, 0.07f32, 0.25f32, hit.point);
+                                true
+                            } else {
+                                self.throw_nearest_prop().is_some()
+                            }
+                        },
+                        None => self.throw_nearest_prop().is_some()
+                    }
+                }
             },
-            Err(rej) => {
-                self.status_msg = String::from("Prop err: ") + rej.describe().as_str();
-                false
+            ToolMode::DevTipInspector => {
+                match(raycast_world(&self.phys, ray.origin, ray.dir, 18.0f32)) {
+                    Some(hit) => {
+                        if(not(hit.is_static)) {
+                            if(self.find_prop_by_body(hit.body_id)) {
+                                pi =>
+                                    let sid = self.props[pi].slot_id.raw;
+                                    let _ = self.select_slot(sid);
+                                    self.particles.emit_spawn_burst(
+                                        hit.point,
+                                        Color::rgb(0.22f32, 0.74f32, 0.97f32),
+                                        14usize
+                                    );
+                                    self.push_tone(784.0f32, 0.08f32, 0.22f32, hit.point);
+                                    return(true, @interact_primary)
+                            };
+                        };
+                        self.status_msg = String::from("Inspector: aim at a Slot or Script");
+                        false
+                    },
+                    None => false
+                }
+            },
+            ToolMode::BuildToolgun => {
+                let target_pos = match(raycast_world(&self.phys, ray.origin, ray.dir, 20.0f32)) {
+                    Some(hit) => {
+                        self.particles.emit_toolgun_sparks(hit.point, hit.normal, 22usize);
+                        hit.point + hit.normal.scale(0.36f32)
+                    },
+                    None =>
+                        self.character.position + self.camera.flat_forward().scale(2.5f32)
+                            + Vec3::new(0.0f32, 1.0f32, 0.0f32)
+                };
+                let shp = self.toolgun_shape;
+                self.spawn_prop_at(target_pos, shp, true)
+            },
+            ToolMode::GlueJoint => {
+                match(raycast_world(&self.phys, ray.origin, ray.dir, 14.0f32)) {
+                    Some(hit) => {
+                        match(self.glue_first_body) {
+                            None => {
+                                if(not(hit.is_static)) {
+                                    self.glue_first_body = Some(hit.body_id);
+                                    self.glue_first_slot = match(self.find_prop_by_body(
+                                        hit.body_id
+                                    )) {
+                                        Some(pi) => Some(self.props[pi].slot_id),
+                                        None => None
+                                    };
+                                    self.particles.emit_spawn_burst(
+                                        hit.point,
+                                        Color::rgb(0.76f32, 0.52f32, 0.98f32),
+                                        12usize
+                                    );
+                                    self.status_msg = String::from(
+                                        "Glue: select 2nd object or surface"
+                                    );
+                                    true
+                                } else {
+                                    self.status_msg = String::from(
+                                        "Glue: click a dynamic prop first"
+                                    );
+                                    false
+                                }
+                            },
+                            Some(ba) => {
+                                let bb = if(hit.is_static) { WORLD_BODY } else { hit.body_id };
+                                if(ba != bb) {
+                                    let pos_a = self.phys.bodies[ba].position();
+                                    let rot_a = self.phys.bodies[ba].transform.rotation;
+                                    let local_a = rot_a.conjugate().mul_vec3(hit.point - pos_a);
+                                    let (local_b, kind, jlabel) = if(bb == WORLD_BODY) {
+                                        let dist = max_f32((hit.point - pos_a).length(), 0.25f32);
+                                        (
+                                            hit.point,
+                                            JointKind::Spring(dist, 260.0f32, 14.0f32),
+                                            "Tethered"
+                                        )
+                                    } else {
+                                        let pos_b = self.phys.bodies[bb].position();
+                                        let rot_b = self.phys.bodies[bb].transform.rotation;
+                                        let lb = rot_b.conjugate().mul_vec3(hit.point - pos_b);
+                                        let dist = (pos_b - pos_a).length();
+                                        if(dist < 1.3f32) {
+                                            let rel_q = (rot_a.conjugate() * rot_b).normalize();
+                                            (lb, JointKind::Fixed(rel_q), "Welded")
+                                        } else {
+                                            (
+                                                lb,
+                                                JointKind::Spring(dist, 240.0f32, 12.0f32),
+                                                "Spring-linked"
+                                            )
+                                        }
+                                    };
+                                    let _ = self.phys.add_joint(ba, bb, local_a, local_b, kind);
+                                    if(self.glue_first_slot) {
+                                        sa =>
+                                            if(bb != WORLD_BODY) {
+                                                if(self.find_prop_by_body(bb)) {
+                                                    pb =>
+                                                        let _ = glue_slots(
+                                                            &mut self.datamodel,
+                                                            sa,
+                                                            self.props[pb].slot_id
+                                                        );
+                                                };
+                                            };
+                                    };
+                                    self.particles.emit_toolgun_sparks(
+                                        hit.point,
+                                        hit.normal,
+                                        24usize
+                                    );
+                                    self.push_tone(620.0f32, 0.11f32, 0.30f32, hit.point);
+                                    self.status_msg = String::from(jlabel) + " joint created!";
+                                };
+                                self.glue_first_body = None;
+                                self.glue_first_slot = None;
+                                true
+                            }
+                        }
+                    },
+                    None => false
+                }
             }
         }
     }
 
-    // Raycast from the camera (or pick nearest crate in front) and fling it with an impulse!
+    fn handle_screen_action(self: &mut Self, action: &UiAction) {
+        match(action) {
+            UiAction::SetTimeOfDay(tod) => self.set_time_of_day(*tod),
+            UiAction::ToggleMirror => self.toggle_mirror(),
+            UiAction::ApplyScriptPreset(name) =>
+                { let _ = self.apply_script_preset(name.as_str()); },
+            UiAction::SelectTool(name) => {
+                if(tool_mode_from_id(name.as_str())) { m => self.set_tool(m) };
+            },
+            UiAction::ResetProps => {
+                for(0..self.homeworld.dynamic_props.len()) {
+                    i =>
+                        if(i < self.phys.bodies.len()) {
+                            let dp = &self.homeworld.dynamic_props[i];
+                            let mut b = self.phys.bodies[i];
+                            b.transform.translation = dp.position;
+                            b.transform.rotation = dp.rotation;
+                            b.linear_velocity = Vec3::ZERO;
+                            b.angular_velocity = Vec3::ZERO;
+                            b.sleeping = false;
+                            b.update_world_inertia();
+                            self.phys.bodies[i] = b
+                        };
+                };
+                self.status_msg = String::from("Reset courtyard props")
+            }
+        }
+    }
+
+    fn trigger_script_interact(self: &mut Self, bi: usize) {
+        let sid = self.script_bindings[bi].slot_id;
+        let pos = self.script_bindings[bi].position;
+        let pdist = (self.character.position - pos).length();
+        let ctx = ScriptContext::new(self.sim_time, 1.0f32 / 60.0f32, pos, pdist, true, 1u64);
+        let res = self.script_engine.trigger_interact(sid, 1u64, &ctx);
+        self.apply_script_result(bi, &res)
+    }
+
+    fn apply_script_result(self: &mut Self, bi: usize, res: &nexus_script::TickResult) {
+        self.script_bindings[bi].last_fuel = res.fuel_used;
+        if(not(ScriptStatus::is_ok(&res.status))) {
+            self.script_bindings[bi].last_error = match(&res.status) {
+                ScriptStatus::FuelExhausted => String::from("Fuel budget exhausted"),
+                ScriptStatus::StackOverflow => String::from("VM stack overflow"),
+                ScriptStatus::CallDepthExceeded => String::from("Call depth exceeded"),
+                ScriptStatus::CommandLimitExceeded => String::from("Command limit exceeded"),
+                ScriptStatus::RuntimeError(m) => clone(m),
+                _ => String::from("Script error")
+            };
+        };
+
+        for(0..res.commands.len()) {
+            ci =>
+                let cmd = &res.commands[ci];
+                match(cmd) {
+                    ScriptCommand::SetPosition(p) => {
+                        self.script_bindings[bi].position = *p;
+                        if(self.script_bindings[bi].prop_idx) {
+                            pi =>
+                                let bidx = self.props[pi].body_idx;
+                                if(bidx < self.phys.bodies.len()) {
+                                    self.phys.bodies[bidx].transform.translation = *p;
+                                    self.phys.bodies[bidx].linear_velocity = Vec3::ZERO
+                                };
+                        };
+                    },
+                    ScriptCommand::MoveBy(d) => {
+                        self.script_bindings[bi].position = self.script_bindings[bi].position + *d
+                    },
+                    ScriptCommand::SetRotation(e) => {
+                        self.script_bindings[bi].rotation = Quat::from_euler_yxz(
+                            e.y,
+                            e.x,
+                            e.z
+                        ).normalize()
+                    },
+                    ScriptCommand::RotateBy(e) => {
+                        let dq = Quat::from_euler_yxz(e.y, e.x, e.z).normalize();
+                        self.script_bindings[bi].rotation = (self.script_bindings[bi].rotation
+                            * dq).normalize();
+                        if(self.script_bindings[bi].prop_idx) {
+                            pi =>
+                                let bidx = self.props[pi].body_idx;
+                                if(bidx < self.phys.bodies.len()) {
+                                    self.phys.bodies[bidx].transform.rotation = self.script_bindings[bi].rotation
+                                };
+                        };
+                    },
+                    ScriptCommand::SetScale(sc) => {
+                        self.script_bindings[bi].scale = Vec3::new(
+                            clamp_f32(sc.x, 0.1f32, 4.0f32),
+                            clamp_f32(sc.y, 0.1f32, 4.0f32),
+                            clamp_f32(sc.z, 0.1f32, 4.0f32)
+                        )
+                    },
+                    ScriptCommand::SetColor(r, g, b, a) => {
+                        let mid = self.script_bindings[bi].material_id;
+                        if(mid < self.scene.materials.len()) {
+                            self.scene.materials[mid].base_color = Color::rgba(
+                                clamp_f32(*r, 0.0f32, 1.0f32),
+                                clamp_f32(*g, 0.0f32, 1.0f32),
+                                clamp_f32(*b, 0.0f32, 1.0f32),
+                                clamp_f32(*a, 0.0f32, 1.0f32)
+                            );
+                            self.materials_dirty = true
+                        };
+                    },
+                    ScriptCommand::SetEmissive(r, g, b, strength) => {
+                        let mid = self.script_bindings[bi].material_id;
+                        if(mid < self.scene.materials.len()) {
+                            self.scene.materials[mid].emissive = Vec3::new(
+                                clamp_f32(*r, 0.0f32, 2.0f32),
+                                clamp_f32(*g, 0.0f32, 2.0f32),
+                                clamp_f32(*b, 0.0f32, 2.0f32)
+                            );
+                            self.scene.materials[mid].emissive_strength = clamp_f32(
+                                *strength,
+                                0.0f32,
+                                4.0f32
+                            );
+                            self.materials_dirty = true
+                        };
+                    },
+                    ScriptCommand::SetLight(r, g, b, inten, rng) => {
+                        self.script_bindings[bi].has_light = *inten > 0.01f32 and { *rng > 0.1f32 };
+                        self.script_bindings[bi].light_color = Color::rgb(
+                            clamp_f32(*r, 0.0f32, 1.0f32),
+                            clamp_f32(*g, 0.0f32, 1.0f32),
+                            clamp_f32(*b, 0.0f32, 1.0f32)
+                        );
+                        self.script_bindings[bi].light_intensity = clamp_f32(
+                            *inten,
+                            0.0f32,
+                            8.0f32
+                        );
+                        self.script_bindings[bi].light_range = clamp_f32(*rng, 0.5f32, 24.0f32)
+                    },
+                    ScriptCommand::ApplyImpulse(imp) => {
+                        let bpos = self.script_bindings[bi].position;
+                        if((self.character.position - bpos).length() < 2.2f32) {
+                            self.character.velocity = self.character.velocity + *imp;
+                            self.character.grounded = false
+                        } else if(self.script_bindings[bi].prop_idx) {
+                            pi => self.phys.apply_impulse(self.props[pi].body_idx, *imp)
+                        } else {}
+                    },
+                    ScriptCommand::EmitParticles(cnt, x, y, z) => {
+                        let n = if(*cnt > 32u32) { 32usize } else { *cnt as usize };
+                        self.particles.emit_spawn_burst(
+                            Vec3::new(*x, *y, *z),
+                            self.script_bindings[bi].light_color,
+                            n
+                        )
+                    },
+                    ScriptCommand::PlayTone(freq, dur, vol) => {
+                        let tpos = self.script_bindings[bi].position;
+                        self.push_tone(*freq, *dur, *vol, tpos)
+                    },
+                    ScriptCommand::SetUiText(txt) => {
+                        self.script_bindings[bi].ui_text = clone(txt)
+                    },
+                    ScriptCommand::Log(msg) => {
+                        self.status_msg = clone(msg)
+                    },
+                    ScriptCommand::SpawnPrimitive(kind, pos) => {
+                        let _ = self.spawn_prop_at(*pos, *kind, false);
+                    }
+                }
+        }
+    }
+
+    // Raycast from the camera (or pick nearest dynamic prop in front) and fling it with an impulse!
     pub fn throw_nearest_prop(self: &mut Self) -> Option<usize> {
         let ray = Ray::new(self.camera_pose.eye, self.camera_pose.forward);
         let impulse = (self.camera_pose.forward + Vec3::UP.scale(0.32f32))
@@ -1280,11 +2362,10 @@ impl NexusApp {
                 Some(bi)
             },
             None => {
-                // Fallback: pick closest dynamic prop within 6.5m in front of avatar.
                 let origin = self.character.eye_position();
                 let fwd = self.camera.flat_forward();
                 let mut best_i = 0usize;
-                let mut best_d = 6.5f32;
+                let mut best_d = 12.0f32;
                 let mut found = false;
                 for(0..self.phys.bodies.len()) {
                     i =>
@@ -1293,7 +2374,7 @@ impl NexusApp {
                             let to = b.position() - origin;
                             let d = to.length();
                             if(d < best_d and { d > 0.1f32 }
-                                and { to.scale(1.0f32 / d).dot(fwd) > 0.25f32 }) {
+                                and { to.scale(1.0f32 / d).dot(fwd) > -0.25f32 }) {
                                 best_d = d;
                                 best_i = i;
                                 found = true
@@ -1312,27 +2393,42 @@ impl NexusApp {
         }
     }
 
-    // Apply user controls, step physics + VRM + P2P net, build `SceneDrawList`, and update HUD
-    // WITHOUT running the CPU software rasterizer (used by the WebGPU/WebGL2 web host).
+    // =========================================================================
+    // Main Per-Frame Simulation & SceneDrawList Construction (ZERO-LEAK, <4ms)
+    // =========================================================================
+
     pub fn step_scene(self: &mut Self, input: &InputState, dt_raw: f32) {
         let dt = clamp_f32(dt_raw, 0.001f32, 0.05f32);
         self.sim_time = self.sim_time + dt;
         self.frame_count = self.frame_count + 1u64;
         let inst_fps = 1.0f32 / dt;
         self.fps_smooth = self.fps_smooth * 0.9f32 + inst_fps * 0.1f32;
+        Vec::truncate(&mut self.pending_tones, 0usize);
 
-        // 1. Camera look & zoom
+        // Decay mic visemes smoothly if no fresh PCM arrived recently
+        if(self.mic_hold_timer > 0.0f32) {
+            self.mic_hold_timer = self.mic_hold_timer - dt;
+            if(self.mic_hold_timer <= 0.0f32) { self.latest_visemes = VisemeWeights::SILENT };
+        };
+
+        // 1. Camera look, zoom, tool & emote switches
         if(input.mouse_dx != 0.0f32 or { input.mouse_dy != 0.0f32 }) {
             self.camera.apply_mouse(input.mouse_dx, input.mouse_dy)
         };
         if(input.scroll_delta != 0.0f32) {
             self.camera.apply_scroll(input.scroll_delta)
         };
+        if(input.tool_select >= 0i32 and { input.tool_select <= 3i32 }) {
+            self.set_tool(tool_mode_from_u32(input.tool_select as u32))
+        };
+        if(input.emote_select >= 0i32 and { input.emote_select <= 6i32 }) {
+            self.set_emote(input.emote_select as u32)
+        };
         if(input.trigger_cycle_debug) {
             self.debug_mode = (self.debug_mode + 1u32) % 3u32;
             if(self.debug_mode == 2u32) {
                 self.camera.target_distance = if(self.camera.target_distance <= 0.2f32) {
-                    4.2f32
+                    4.0f32
                 } else {
                     0.0f32
                 }
@@ -1366,7 +2462,6 @@ impl NexusApp {
             .with_crouch(input.crouch);
         self.character.update(c_in, dt, &mut self.phys);
 
-        // Smoothly orient avatar toward travel direction (or camera yaw in 1st-person).
         if(self.camera.is_first_person) {
             self.avatar_yaw = self.camera.yaw
         } else if(move_dir.length_sq() > 0.01f32) {
@@ -1376,20 +2471,79 @@ impl NexusApp {
                 + diff * clamp_f32(dt * 12.0f32, 0.0f32, 1.0f32))
         } else {};
 
-        // 3. Step 3D Rigid-Body Physics
+        // 3. Drive held Grab prop cleanly at VRM `RightHand` bone socket (or 1P hold point)
+        if(self.grabbed_body) {
+            bi =>
+                if(bi < self.phys.bodies.len()) {
+                    let target = if(self.camera_pose.is_first_person) {
+                        self.camera_pose.eye + self.camera_pose.forward.scale(self.grab_distance)
+                    } else {
+                        self.local_avatar.right_hand_world.translation
+                            + self.camera.flat_forward().scale(0.32f32)
+                    };
+                    let mut b = self.phys.bodies[bi];
+                    let err = target - b.transform.translation;
+                    b.linear_velocity = err.scale(14.0f32);
+                    b.angular_velocity = b.angular_velocity.scale(0.82f32);
+                    b.sleeping = false;
+                    self.phys.bodies[bi] = b
+                } else {
+                    self.grabbed_body = None
+                };
+        };
+
+        // 4. Step 3D Rigid-Body Physics + Joints
         self.phys.step(dt);
 
-        // 4. Update spring-arm camera rig against static WorldBvh
+        // 5. Update spring-arm camera rig against static WorldBvh
         self.camera_pose = self.camera.update(self.character.position, dt, &self.phys.statics);
 
-        // 5. Interactive actions (Throw / Tier 1 Prop Spawn)
-        if(input.trigger_throw) { let _ = self.throw_nearest_prop(); };
+        // 6. Interactive actions (Primary Tool/Screen/Pedestal click, Interact E, Tier 1 Prop P)
+        if(input.trigger_throw) { let _ = self.interact_primary(); };
+        if(input.trigger_interact) {
+            // Trigger nearest script object within 4m
+            let mut best_bi: Option<usize> = None;
+            let mut best_d = 4.5f32;
+            for(0..self.script_bindings.len()) {
+                bi =>
+                    let d = (self.character.position - self.script_bindings[bi].position).length();
+                    if(d < best_d) { best_d = d; best_bi = Some(bi) };
+            };
+            if(best_bi) { bi => self.trigger_script_interact(bi) };
+        };
         if(input.trigger_spawn_prop) { let _ = self.spawn_signed_prop(); };
 
-        // 6. Step Remote P2P Bot figure-8 walk & Iroh QUIC Network Sync
-        let t = self.sim_time * 0.55f32;
-        let next_bx = sin(t) * 3.2f32;
-        let next_bz = -1.8f32 + sin(t * 2.0f32) * 1.4f32;
+        // 7. Tick Live Glorious Scripts (`ScriptEngine`) and apply commands to world
+        let sb_count = self.script_bindings.len();
+        for(0..sb_count) {
+            bi =>
+                if(self.script_bindings[bi].running) {
+                    let sid = self.script_bindings[bi].slot_id;
+                    let pos = self.script_bindings[bi].position;
+                    let pdist = (self.character.position - pos).length();
+                    let ctx = ScriptContext::new(self.sim_time, dt, pos, pdist, false, 1u64);
+                    let res = self.script_engine.tick_slot(sid, &ctx);
+                    self.apply_script_result(bi, &res)
+                };
+        };
+
+        // 8. Step ambient fireflies/dust particles (bounded pool, zero heap growth!)
+        self.particle_accum = self.particle_accum + dt;
+        if(self.particle_accum >= 0.35f32) {
+            self.particle_accum = 0.0f32;
+            if(self.particles.active_count() < 96usize
+                and { self.homeworld.particle_emitters.len() > 0usize }) {
+                let ei = (self.frame_count as usize) % self.homeworld.particle_emitters.len();
+                let em = &self.homeworld.particle_emitters[ei];
+                self.particles.emit_fireflies(em.origin, max_f32(em.extents.x, 1.5f32), 2usize)
+            };
+        };
+        self.particles.step(dt);
+
+        // 9. Step Remote P2P Bot gentle sanctuary stroll & Iroh QUIC Network Sync
+        let t = self.sim_time * 0.45f32;
+        let next_bx = -3.4f32 + sin(t) * 2.1f32;
+        let next_bz = 1.8f32 + sin(t * 2.0f32) * 1.3f32;
         let next_bot_pos = Vec3::new(next_bx, 0.0f32, next_bz);
         self.bot_vel = (next_bot_pos - self.bot_pos).scale(1.0f32 / dt);
         self.bot_pos = next_bot_pos;
@@ -1402,51 +2556,107 @@ impl NexusApp {
             self.avatar_yaw,
             self.camera.pitch
         );
-        self.bot_session.set_local_pose(
-            self.bot_pos,
-            self.bot_vel,
-            self.bot_yaw,
-            0.0f32
-        );
+        self.bot_session.set_local_pose(self.bot_pos, self.bot_vel, self.bot_yaw, 0.0f32);
         self.pump_net((dt * 1000.0f32 + 0.5f32) as i64);
 
-        // 7. Build SceneDrawList for this frame
+        // 10. Build SceneDrawList for this frame (Sky + Shadows + Mirror Camera + Lights + Meshes + VRM + Particles)
         SceneDrawList::clear_frame(&mut self.scene);
-        SceneDrawList::set_camera(
-            &mut self.scene,
-            CameraUniforms::from_matrices(
-                self.camera_pose.eye,
-                self.camera_pose.view,
-                self.camera_pose.proj
-            )
+        self.scene.sky.cloud_time = self.sim_time;
+        let main_cam = CameraUniforms::from_matrices(
+            self.camera_pose.eye,
+            self.camera_pose.view,
+            self.camera_pose.proj
         );
-        SceneDrawList::add_point_light(
-            &mut self.scene,
-            PointLight::new(
-                Vec3::new(0.0f32, 4.2f32, -6.0f32),
-                Color::rgb(0.45f32, 0.78f32, 1.0f32),
-                1.6f32,
-                16.0f32
-            )
+        SceneDrawList::set_camera(&mut self.scene, main_cam);
+        self.scene.shadow = ShadowUniforms::from_sun(
+            self.scene.sun,
+            Vec3::new(0.0f32, 0.5f32, 0.0f32),
+            20.0f32,
+            1024u32
+        );
+        self.mirror_camera = compute_mirror_camera(
+            main_cam,
+            self.homeworld.mirror.origin,
+            self.homeworld.mirror.normal
         );
 
-        // Static Plaza geometry
-        for(0..self.statics.len()) {
+        // Home World warm point lights (hearth, lanterns, mirror alcove)
+        for(0..self.homeworld.point_lights.len()) {
+            li => SceneDrawList::add_point_light(&mut self.scene, self.homeworld.point_lights[li])
+        };
+        // Dynamic lights from scripted beacons/lamps & Toolgun light orbs
+        for(0..self.script_bindings.len()) {
+            bi =>
+                let sb = &self.script_bindings[bi];
+                if(sb.has_light) {
+                    SceneDrawList::add_point_light(&mut self.scene, PointLight::new(
+                        sb.position, sb.light_color, sb.light_intensity, sb.light_range
+                    ))
+                };
+        };
+
+        // Static Home World architecture (honoring mirror toggle!)
+        for(0..self.homeworld.static_instances.len()) {
             i =>
-                let sv = self.statics[i];
+                let inst = &self.homeworld.static_instances[i];
+                if(not(self.homeworld.mirror.enabled)
+                    and { inst.name.as_str() == "mirror_glass_panel" }) {
+                    ()
+                } else {
+                    SceneDrawList::draw_mesh(
+                        &mut self.scene,
+                        self.home_map.mesh_base + inst.mesh_id,
+                        self.home_map.material_base + inst.material_id,
+                        inst.model,
+                        None
+                    )
+                }
+        };
+
+        // Diegetic 3D `covey/ui` Screens (Welcome Board + DevTip Tablet)
+        for(0..self.homeworld.screens.len()) {
+            si =>
+                let sc = &self.homeworld.screens[si];
                 SceneDrawList::draw_mesh(
                     &mut self.scene,
-                    sv.mesh_id,
-                    sv.material_id,
-                    sv.model,
+                    self.home_map.mesh_base + sc.mesh_id,
+                    self.home_map.material_base + sc.material_id,
+                    sc.model,
                     None
                 )
         };
 
-        // Dynamic Physics Props + Tier 1 Signed Props
+        // Interactive Scripted Kinetic Orbs/Beacons (driven live by `ScriptEngine`)
+        for(0..self.script_bindings.len()) {
+            bi =>
+                let sb = &self.script_bindings[bi];
+                if(sb.prop_idx.is_none()) {
+                    let model = Mat4::from_trs(sb.position, sb.rotation, sb.scale.scale(0.65f32));
+                    SceneDrawList::draw_mesh(
+                        &mut self.scene,
+                        self.crate_mesh_id,
+                        sb.material_id,
+                        model,
+                        None
+                    );
+                    if(sb.slot_id == self.selected_slot_id) {
+                        let b = AABB::new(
+                            sb.position - Vec3::splat(0.35f32),
+                            sb.position + Vec3::splat(0.35f32)
+                        );
+                        SceneDrawList::draw_debug_aabb(
+                            &mut self.scene,
+                            b,
+                            Color::rgb(0.22f32, 0.84f32, 1.0f32)
+                        )
+                    };
+                };
+        };
+
+        // Dynamic Physics Props + Tier 1 Signed Props + Dropped GLB Props
         for(0..self.props.len()) {
             i =>
-                let pv = self.props[i];
+                let pv = &self.props[i];
                 if(pv.body_idx < self.phys.bodies.len()) {
                     let b = self.phys.bodies[pv.body_idx];
                     let model = Mat4::from_trs(
@@ -1461,18 +2671,65 @@ impl NexusApp {
                         model,
                         None
                     );
-                    if(self.debug_mode > 0u32) {
+                    for(0..pv.extra_meshes.len()) {
+                        ek =>
+                            let pair = pv.extra_meshes[ek];
+                            SceneDrawList::draw_mesh(&mut self.scene, pair.0, pair.1, model, None)
+                    };
+                    if(pv.has_light) {
+                        SceneDrawList::add_point_light(&mut self.scene, PointLight::new(
+                            b.transform.translation,
+                            pv.light_color,
+                            pv.light_intensity,
+                            pv.light_range
+                        ))
+                    };
+                    if(pv.slot_id.raw == self.selected_slot_id) {
+                        SceneDrawList::draw_debug_aabb(
+                            &mut self.scene,
+                            b.world_aabb(),
+                            Color::rgb(0.22f32, 0.84f32, 1.0f32)
+                        )
+                    } else if(self.debug_mode > 0u32) {
                         let c = if(pv.is_tier1) {
                             Color::rgb(0.25f32, 1.0f32, 0.70f32)
                         } else {
                             Color::rgb(1.0f32, 0.78f32, 0.25f32)
                         };
                         SceneDrawList::draw_debug_aabb(&mut self.scene, b.world_aabb(), c)
-                    };
+                    } else {};
                 };
         };
 
-        // Local VRM Avatar (hidden in 1st-person so camera never clips head)
+        // Draw active physics joints as crisp tether lines when Glue tool or Debug is active
+        if(self.active_tool == ToolMode::GlueJoint or { self.debug_mode > 0u32 }) {
+            for(0..self.phys.joints.len()) {
+                ji =>
+                    let j = self.phys.joints[ji];
+                    if(j.enabled and { j.body_a < self.phys.bodies.len() }) {
+                        let ba = self.phys.bodies[j.body_a];
+                        let pa = ba.transform.translation
+                            + ba.transform.rotation.mul_vec3(j.local_anchor_a);
+                        let pb = if(j.body_b == WORLD_BODY) {
+                            j.local_anchor_b
+                        } else if(j.body_b < self.phys.bodies.len()) {
+                            let bb = self.phys.bodies[j.body_b];
+                            bb.transform.translation
+                                + bb.transform.rotation.mul_vec3(j.local_anchor_b)
+                        } else {
+                            pa
+                        };
+                        SceneDrawList::draw_debug_line(
+                            &mut self.scene,
+                            pa,
+                            pb,
+                            Color::rgb(0.76f32, 0.52f32, 0.98f32)
+                        )
+                    };
+            };
+        };
+
+        // Local VRM Avatar (visible in 3P; in 1P hidden from main eye, still animated for hand socket)
         self.local_avatar.step_and_draw(
             &mut self.scene,
             self.character.position,
@@ -1482,10 +2739,41 @@ impl NexusApp {
             self.character.grounded,
             self.sim_time,
             dt,
+            self.latest_visemes,
             not(self.camera_pose.is_first_person)
         );
 
-        // Remote P2P Bot VRM Avatar driven by `RemoteAvatarInterp` from `NexusNetSession`!
+        // Attach equipped 3D hand tool to the local VRM `RightHand` bone socket (in 3P)
+        let tidx = tool_mode_id(self.active_tool) as usize;
+        if(not(self.camera_pose.is_first_person) and { tidx < 4usize }) {
+            let ts = &self.homeworld.tools[tidx];
+            let hand = self.local_avatar.right_hand_world;
+            let tool_world = hand * Transform {
+                translation: ts.grip_offset,
+                rotation: ts.grip_rotation,
+                scale: Vec3::ONE
+            };
+            SceneDrawList::draw_mesh(
+                &mut self.scene,
+                self.tool_mesh_ids[tidx],
+                self.tool_mat_id,
+                tool_world.to_mat4(),
+                None
+            );
+            // Draw subtle tool laser pointer when using Inspector, Build Toolgun, or Glue!
+            if(self.active_tool != ToolMode::Grab) {
+                let tip = tool_world.transform_point(ts.tip_offset);
+                let aim_end = self.camera_pose.eye + self.camera_pose.forward.scale(6.0f32);
+                SceneDrawList::draw_debug_line(
+                    &mut self.scene,
+                    tip,
+                    aim_end,
+                    tool_accent_color(self.active_tool)
+                )
+            };
+        };
+
+        // Remote P2P Bot VRM Avatar
         let bot_short = self.bot_session.short_id;
         if(self.bot_enabled) {
             let (rpos, rvel, ryaw, rpitch) = match(self.local_session.remote_render(bot_short)) {
@@ -1501,17 +2789,32 @@ impl NexusApp {
                 true,
                 self.sim_time,
                 dt,
+                VisemeWeights::SILENT,
                 true
             )
         };
+
+        // Pack camera-facing GPU particle billboards in place (ZERO per-frame allocs!)
+        let cam_right = self.camera_pose.forward.cross(Vec3::UP).normalize_or(Vec3::X);
+        let cam_up = cam_right.cross(self.camera_pose.forward).normalize_or(Vec3::UP);
+        let (pvc, pic, pcnt) = pack_particle_billboards_into(
+            &self.particles,
+            cam_right,
+            cam_up,
+            &mut self.particle_verts,
+            &mut self.particle_indices
+        );
+        self.particle_vert_count = pvc;
+        self.particle_idx_count = pic;
+        self.particle_active_count = pcnt;
 
         // Optional Debug AABB & Ground Grid Overlay (`V`)
         if(self.debug_mode > 0u32) {
             SceneDrawList::draw_ground_grid(
                 &mut self.scene,
-                10i32,
+                12i32,
                 1.0f32,
-                0.015f32,
+                0.02f32,
                 Color::rgb(0.28f32, 0.45f32, 0.65f32)
             );
             let char_aabb = AABB::new(
@@ -1522,20 +2825,10 @@ impl NexusApp {
                 &mut self.scene,
                 char_aabb,
                 Color::rgb(0.20f32, 0.90f32, 1.0f32)
-            );
-            if(self.debug_mode == 2u32) {
-                for(0..self.phys.statics.prims.len()) {
-                    si =>
-                        SceneDrawList::draw_debug_aabb(
-                            &mut self.scene,
-                            self.phys.statics.prims[si].bounds,
-                            Color::rgb(0.85f32, 0.35f32, 0.85f32)
-                        )
-                }
-            }
+            )
         };
 
-        // 8. Update HUD Telemetry
+        // 11. Update HUD Telemetry
         let cell = world_to_cell(self.character.position);
         let peer_cnt = if(self.bot_enabled) {
             let auth = self.local_session.authenticated_links();
@@ -1561,12 +2854,25 @@ impl NexusApp {
             vrm_springs: self.local_avatar.spring_joint_count,
             debug_mode: self.debug_mode,
             bot_enabled: self.bot_enabled,
-            grabbing: false,
+            grabbing: self.grabbed_body.is_some(),
+            active_tool: String::from(tool_mode_label(self.active_tool)),
+            active_tool_id: tool_mode_id(self.active_tool),
+            active_emote: String::from(emote_kind_label(self.local_avatar.emote.active)),
+            active_emote_id: emote_kind_id(self.local_avatar.emote.active),
+            time_of_day: String::from(time_of_day_label(self.homeworld.time_of_day)),
+            time_of_day_id: time_of_day_id(self.homeworld.time_of_day),
+            room_slug: clone(&self.room.slug),
+            mirror_enabled: self.homeworld.mirror.enabled,
+            selected_slot_id: self.selected_slot_id,
+            selected_slot_name: self.selected_slot_name(),
+            script_count: self.script_bindings.len(),
+            particle_count: self.particle_active_count as usize,
+            joint_count: self.phys.joints.len(),
+            mic_speaking: self.latest_visemes.speaking,
             status_msg: clone(&self.status_msg)
         };
     }
 
-    // Rasterize `self.scene` via CPU `SoftwareRenderer` + optional `covey_ui` HUD overlay.
     pub fn render_software(self: &mut Self) {
         if(self.renderer.target.width != self.width
             or { self.renderer.target.height != self.height }) {
@@ -1578,11 +2884,22 @@ impl NexusApp {
         };
     }
 
-    // Apply user controls, step physics + VRM + P2P net, and render frame + HUD (Desktop / SW).
     pub fn step_and_render(self: &mut Self, input: &InputState, dt_raw: f32) {
         self.step_scene(input, dt_raw);
         self.render_software()
     }
 
     pub fn render_target(self: &Self) -> &RenderTarget { &self.renderer.target }
+}
+
+fn copy_verts(src: &Vec<RenderVertex>) -> Vec<RenderVertex> {
+    let mut out: Vec<RenderVertex> = Vec::with_capacity(src.len());
+    for(0..src.len()) { i => Vec::push(&mut out, src[i]) };
+    out
+}
+
+fn copy_u32s(src: &Vec<u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(src.len());
+    for(0..src.len()) { i => Vec::push(&mut out, src[i]) };
+    out
 }
