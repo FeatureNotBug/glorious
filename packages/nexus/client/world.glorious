@@ -35,9 +35,10 @@ use nexus_net::{CellCoord, CellOpKind, NodeKeypair, MockRelayNet, NexusNetSessio
     world_to_cell, AssetStore, AssetHash, RoomConfig, DEFAULT_IROH_RELAY_URL, normalize_room_slug,
     DataModelSync, JoinParams, PeerInfo, GossipMsg, is_gossip_msg, decode_gossip_msg,
     RoomGossipState, parse_join_params, encode_join_url, parse_node_id_hex, room_pkarr_url,
-    encode_room_pkarr_payload, verify_room_pkarr_payload, RoomPkarrRecord};
-use iroh::relay::{PublicRelayClient, new_public_relay_client_str, DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
-    canonical_relay_url, relay_ws_url};
+    encode_room_pkarr_payload, encode_room_pkarr_payload_with_peers, verify_room_pkarr_payload,
+    RoomPkarrRecord};
+use iroh::relay::{PublicRelayClient, PublicRelayEvent, new_public_relay_client_str,
+    DEFAULT_PUBLIC_IROH_RELAY_NA_EAST, canonical_relay_url, relay_ws_url};
 use nexus_portals::{SpacePresence, CommonsDirectory, DockPlacement, PortalSpec, PRESENCE_WIRE_MAGIC,
     encode_presence, decode_presence, step_dock_placements, build_default_portal_arch_mesh,
     build_dock_portal_spec, check_portal_crossing, DEFAULT_COMMONS_RADIUS, DEFAULT_PORTAL_WIDTH,
@@ -193,9 +194,10 @@ const NX_OP_RIBBON_STROKE: u8 = 10u8;
 const NX_OP_RIBBON_CLEAR: u8 = 11u8;
 
 const PROP_REC_BYTES: usize = 72usize;
-const MAX_PROP_BATCH_COUNT: usize = 15usize;
+const MAX_PROP_BATCH_COUNT: usize = 14usize;
 const MAX_SYNC_PROPS: usize = 96usize;
 const MAX_SYNC_JOINTS: usize = 128usize;
+pub const LIVE_PEER_TIMEOUT_S: f32 = 30.0f32;
 
 fn peer_id_from_node(node_id: &Vec<u8>) -> u64 {
     let h = hash_bytes_u64(node_id);
@@ -1266,6 +1268,8 @@ pub struct NexusApp {
     pub public_relay_url: String,
     pub relay_connected: Bool,
     pub relay_host_node_id: Option<Vec<u8>>,
+    pub pending_dial_hosts: Vec<Vec<u8>>,
+    pub pending_gone_nodes: Vec<Vec<u8>>,
     pub relay_tx_queue: Vec<Vec<u8>>,
     pub gossip: RoomGossipState,
     pub live_peers: Vec<LiveRelayPeer>,
@@ -2155,6 +2159,8 @@ impl NexusApp {
             public_relay_url: public_relay_url,
             relay_connected: false,
             relay_host_node_id: None,
+            pending_dial_hosts: Vec::with_capacity(8),
+            pending_gone_nodes: Vec::with_capacity(16),
             relay_tx_queue: Vec::with_capacity(32),
             gossip: gossip,
             live_peers: Vec::with_capacity(16),
@@ -2396,7 +2402,29 @@ impl NexusApp {
         self.relay_connected = false;
         Vec::truncate(&mut self.relay_tx_queue, 0usize);
         self.gossip.self_info.node_id = clone_rgba_bytes(&self.public_relay.node_id);
-        self.gossip.self_info.display_name = clone(&self.local_avatar.name)
+        self.gossip.self_info.display_name = clone(&self.local_avatar.name);
+        // Apply a small deterministic spawn offset on the open plaza on initial boot so two
+        // tabs opening simultaneously never overlap inside each other and immediately see each other!
+        if(self.frame_count <= 2u64) {
+            let h = hash_bytes_u64(&self.public_relay.node_id);
+            let slot = ((h >> 16u64) % 16u64) as f32;
+            let ang = (slot / 16.0f32) * TAU + 0.31f32;
+            let sp = self.homeworld.spawn_position;
+            let sx = sp.x + cos(ang) * 1.65f32;
+            let sz = sp.z + sin(ang) * 0.55f32;
+            let p = Vec3::new(sx, sp.y + 0.02f32, sz);
+            self.character.position = p;
+            self.prev_char_pos = p;
+            self.hud.pos_x = p.x;
+            self.hud.pos_y = p.y;
+            self.hud.pos_z = p.z;
+            self.avatar_yaw = atan2(sx, sz - (sp.z - 3.5f32));
+            self.camera_pose = self.camera.update(
+                self.character.position,
+                0.0f32,
+                &self.phys.statics
+            )
+        };
     }
 
     pub fn set_avatar_preset_id(self: &mut Self, preset_id: u8) {
@@ -2636,7 +2664,8 @@ impl NexusApp {
 
     fn make_world_op_code_packet(self: &Self, op_kind: u8, slot_id: u64, source: &str) -> Vec<u8> {
         let src_b = source.as_bytes();
-        let slen = if(src_b.len() > 4096usize) { 4096usize } else { src_b.len() };
+        // Keep datagram + 34B relay framing strictly below 1200B safe MTU.
+        let slen = if(src_b.len() > 1080usize) { 1080usize } else { src_b.len() };
         let (tkind, tid) = match(self.find_prop_by_slot(slot_id)) {
             Some(pi) => (0u8, self.props[pi].prop_id),
             None => (1u8, slot_id)
@@ -3188,13 +3217,79 @@ impl NexusApp {
         self.drain_public_relay_tx()
     }
 
+    fn bytes_eq_local(a: &Vec<u8>, b: &Vec<u8>) -> Bool {
+        if(a.len() != b.len()) { return(false, @bytes_eq_local) };
+        for(0usize..a.len()) { i => if(a[i] != b[i]) { return(false, @bytes_eq_local) }; };
+        true
+    }
+
     pub fn relay_dial_host(self: &mut Self, host_node_id: &Vec<u8>) {
         if(host_node_id.len() != 32usize) { return((), @relay_dial_host) };
+        if(NexusApp::bytes_eq_local(host_node_id, &self.public_relay.node_id)) {
+            return((), @relay_dial_host)
+        };
         self.relay_host_node_id = Some(clone_rgba_bytes(host_node_id));
         if(self.public_relay.is_connected()) {
             let hello = self.gossip.make_hello();
+            let pose = self.make_live_pose_packet();
             let _ = self.public_relay.send_packet(host_node_id, &hello);
+            let _ = self.public_relay.send_packet(host_node_id, &pose);
             self.drain_public_relay_tx()
+        } else {
+            let mut dup = false;
+            for(0usize..self.pending_dial_hosts.len()) {
+                i => if(NexusApp::bytes_eq_local(&self.pending_dial_hosts[i], host_node_id)) {
+                    dup = true
+                };
+            };
+            if(not(dup) and { self.pending_dial_hosts.len() < 8usize }) {
+                Vec::push(&mut self.pending_dial_hosts, clone_rgba_bytes(host_node_id))
+            };
+        };
+    }
+
+    // Background-tab safe pose heartbeat: lets JS keep our avatar visible even when rAF is throttled.
+    pub fn relay_broadcast_pose_now(self: &mut Self) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @relay_broadcast_pose_now)
+        };
+        let pkt = self.make_live_pose_packet();
+        let gpeers = self.gossip.peers();
+        for(0usize..gpeers.len()) {
+            pi => let _ = self.public_relay.send_packet(&gpeers[pi].node_id, &pkt);
+        };
+        self.drain_public_relay_tx()
+    }
+
+    fn handle_endpoint_gone(self: &mut Self, gone_id: &Vec<u8>) {
+        let _ = self.gossip.remove_peer(gone_id);
+        if(self.find_live_peer_idx(gone_id)) {
+            idx => let _ = Vec::remove(&mut self.live_peers, idx);
+        };
+        // Release any physics prop currently held by the disconnected peer so it drops cleanly.
+        let gone_pid = peer_id_from_node(gone_id);
+        for(0usize..self.props.len()) {
+            pi =>
+                if(self.props[pi].held_by_peer == gone_pid) {
+                    self.props[pi].held_by_peer = 0u64;
+                    self.props[pi].remote_has_target = false;
+                    let bi = self.props[pi].body_idx;
+                    if(bi < self.phys.bodies.len()) {
+                        self.phys.bodies[bi].kind = BodyKind::Dynamic;
+                        self.phys.bodies[bi].sleeping = false;
+                        self.phys.bodies[bi].sleep_timer = 0.0f32
+                    };
+                };
+        };
+        let mut dup = false;
+        for(0usize..self.pending_gone_nodes.len()) {
+            i => if(NexusApp::bytes_eq_local(&self.pending_gone_nodes[i], gone_id)) { dup = true };
+        };
+        if(not(dup)) {
+            if(self.pending_gone_nodes.len() >= 16usize) {
+                let _ = Vec::remove(&mut self.pending_gone_nodes, 0usize);
+            };
+            Vec::push(&mut self.pending_gone_nodes, clone_rgba_bytes(gone_id))
         };
     }
 
@@ -3205,15 +3300,58 @@ impl NexusApp {
         self.relay_connected = now_conn;
         if(not(was_conn) and { now_conn }) {
             self.status_msg = String::from("Public Iroh Relay connected!");
+            let hello = self.gossip.make_hello();
+            let pose = self.make_live_pose_packet();
+            let mut dialed_any: Vec<Vec<u8>> = Vec::with_capacity(8);
             let hid_opt = match(&self.relay_host_node_id) {
                 Some(h) => Some(clone_rgba_bytes(h)),
                 None => None
             };
             if(hid_opt) {
                 hid =>
-                    let hello = self.gossip.make_hello();
-                    let _ = self.public_relay.send_packet(&hid, &hello);
+                    if(not(NexusApp::bytes_eq_local(&hid, &self.public_relay.node_id))) {
+                        let _ = self.public_relay.send_packet(&hid, &hello);
+                        let _ = self.public_relay.send_packet(&hid, &pose);
+                        Vec::push(&mut dialed_any, hid)
+                    };
             };
+            let mut queued: Vec<Vec<u8>> = Vec::with_capacity(self.pending_dial_hosts.len());
+            for(0usize..self.pending_dial_hosts.len()) {
+                i => Vec::push(&mut queued, clone_rgba_bytes(&self.pending_dial_hosts[i]))
+            };
+            Vec::clear(&mut self.pending_dial_hosts);
+            for(0usize..queued.len()) {
+                qi =>
+                    let mut already = false;
+                    for(0usize..dialed_any.len()) {
+                        di => if(NexusApp::bytes_eq_local(&dialed_any[di], &queued[qi])) {
+                            already = true
+                        };
+                    };
+                    if(not(already)
+                        and {
+                            not(NexusApp::bytes_eq_local(&queued[qi], &self.public_relay.node_id))
+                        }) {
+                        let _ = self.public_relay.send_packet(&queued[qi], &hello);
+                        let _ = self.public_relay.send_packet(&queued[qi], &pose);
+                        Vec::push(&mut dialed_any, clone_rgba_bytes(&queued[qi]))
+                    };
+            };
+        };
+        let mut ev_guard = 0usize;
+        while({ ev_guard < 32usize }) {
+            match(self.public_relay.poll_event()) {
+                Some(ev) => {
+                    match(ev) {
+                        PublicRelayEvent::EndpointGone(gone_id) => {
+                            self.handle_endpoint_gone(&gone_id)
+                        },
+                        _ => {}
+                    };
+                    ev_guard = ev_guard + 1usize
+                },
+                None => { ev_guard = 32usize }
+            }
         };
         let now_ms = (self.sim_time * 1000.0f32) as u64;
         let mut guard = 0usize;
@@ -3331,6 +3469,11 @@ impl NexusApp {
                     last_seen_s: self.sim_time
                 })
             };
+            // Self-heal bidirectional gossip if we received a pose before completing Hello/PeerList.
+            if(not(self.gossip.has_peer(src_id))) {
+                let hello = self.gossip.make_hello();
+                let _ = self.public_relay.send_packet(src_id, &hello);
+            };
         } else if(msg_type == NX_MSG_PROP_STATE) {
             let sender_id = peer_id_from_node(src_id);
             self.apply_remote_prop_record(sender_id, payload, 3usize)
@@ -3378,14 +3521,39 @@ impl NexusApp {
         )
     }
 
-    pub fn encode_pkarr_for_room(self: &Self, timestamp_us: u64, ttl: u32) -> Option<Vec<u8>> {
-        encode_room_pkarr_payload(
+    pub fn encode_pkarr_for_room_with_peers(
+        self: &Self,
+        extra_peers: &Vec<Vec<u8>>,
+        timestamp_us: u64,
+        ttl: u32
+    ) -> Option<Vec<u8>> {
+        let mut merged: Vec<Vec<u8>> = Vec::with_capacity(4);
+        let gpeers = self.gossip.peers();
+        for(0usize..gpeers.len()) {
+            i => if(merged.len() < 3usize) {
+                let nid = clone_rgba_bytes(&gpeers[i].node_id);
+                Vec::push(&mut merged, nid)
+            };
+        };
+        for(0usize..extra_peers.len()) {
+            i => if(merged.len() < 3usize and { extra_peers[i].len() == 32usize }) {
+                let eid = clone_rgba_bytes(&extra_peers[i]);
+                Vec::push(&mut merged, eid)
+            };
+        };
+        encode_room_pkarr_payload_with_peers(
             self.room.slug.as_str(),
             &self.public_relay.node_id,
+            &merged,
             self.public_relay_url.as_str(),
             timestamp_us,
             ttl
         )
+    }
+
+    pub fn encode_pkarr_for_room(self: &Self, timestamp_us: u64, ttl: u32) -> Option<Vec<u8>> {
+        let empty: Vec<Vec<u8>> = Vec::new();
+        self.encode_pkarr_for_room_with_peers(&empty, timestamp_us, ttl)
     }
 
     pub fn verify_pkarr_for_room(self: &Self, payload: &Vec<u8>) -> Option<RoomPkarrRecord> {
@@ -6267,7 +6435,7 @@ impl NexusApp {
         let lp_count = self.live_peers.len();
         for(0usize..lp_count) {
             lpi =>
-                if(self.sim_time - self.live_peers[lpi].last_seen_s < 12.0f32) {
+                if(self.sim_time - self.live_peers[lpi].last_seen_s < LIVE_PEER_TIMEOUT_S) {
                     let target_p = self.live_peers[lpi].pos;
                     let cur_p = self.live_peers[lpi].render_pos;
                     let next_p = cur_p + (target_p - cur_p).scale(interp_a);

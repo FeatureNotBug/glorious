@@ -35,6 +35,8 @@ pub const GOSSIP_TAG_HEARTBEAT: u8 = 3u8;
 
 pub const MAX_DISPLAY_NAME_BYTES: usize = 64usize;
 pub const MAX_GOSSIP_PEERS: usize = 64usize;
+pub const MAX_GOSSIP_PEER_LIST_WIRE: usize = 12usize;
+pub const MAX_PKARR_EXTRA_PEERS: usize = 3usize;
 
 // ---------------------------------------------------------------- URL Percent-Encoding & Tickets
 
@@ -410,11 +412,16 @@ impl RoomGossipState {
     }
 
     pub fn make_peer_list(self: &Self) -> Vec<u8> {
-        let mut list: Vec<PeerInfo> = Vec::with_capacity(self.peers.len() + 1usize);
+        let cap_wire = if(self.max_peers < MAX_GOSSIP_PEER_LIST_WIRE) {
+            self.max_peers
+        } else {
+            MAX_GOSSIP_PEER_LIST_WIRE
+        };
+        let mut list: Vec<PeerInfo> = Vec::with_capacity(cap_wire);
         Vec::push(&mut list, clone_peer_info(&self.self_info));
         for(0..self.peers.len()) {
             i => {
-                if(list.len() < self.max_peers) {
+                if(list.len() < cap_wire) {
                     Vec::push(&mut list, clone_peer_info(&self.peers[i]));
                 };
             }
@@ -425,6 +432,23 @@ impl RoomGossipState {
                 list
             )
         )
+    }
+
+    // Remove a peer immediately (e.g. on Iroh relay `EndpointGone`). Returns `true` if removed.
+    pub fn remove_peer(self: &mut Self, node_id: &Vec<u8>) -> Bool {
+        let mut kept: Vec<PeerInfo> = Vec::with_capacity(self.peers.len());
+        let mut removed = false;
+        for(0..self.peers.len()) {
+            i => {
+                if(ct_eq(&self.peers[i].node_id, node_id)) {
+                    removed = true;
+                } else {
+                    Vec::push(&mut kept, clone_peer_info(&self.peers[i]));
+                };
+            }
+        };
+        if(removed) { self.peers = kept };
+        removed
     }
 
     pub fn make_heartbeat(self: &mut Self) -> Vec<u8> {
@@ -655,16 +679,49 @@ pub fn room_pkarr_url(slug: &str) -> String {
 
 pub struct RoomPkarrRecord {
     pub host_node_id: Vec<u8>,
+    pub peers: Vec<Vec<u8>>,
     pub relay_url: String,
     pub timestamp_us: u64
 }
 
-// Format Nexus room TXT record value: `v=nexus1;host=<hex64>;relay=<url>`
-pub fn format_room_txt(host_node_id: &Vec<u8>, relay_url: &str) -> String {
+// Format Nexus room TXT record value with up to 3 backup peers:
+//   `v=nexus1;host=<hex64>[;peers=<hex64>,<hex64>,<hex64>];relay=<url>`
+pub fn format_room_txt_with_peers(
+    host_node_id: &Vec<u8>,
+    extra_peers: &Vec<Vec<u8>>,
+    relay_url: &str
+) -> String {
     let mut out = String::from(PKARR_TXT_VERSION_PREFIX);
     String::push_str(&mut out, "host=");
     let hex = to_hex(host_node_id);
     String::push_string(&mut out, &hex);
+
+    let mut added: Vec<Vec<u8>> = Vec::with_capacity(MAX_PKARR_EXTRA_PEERS);
+    for(0..extra_peers.len()) {
+        i => {
+            if(added.len() < MAX_PKARR_EXTRA_PEERS and { extra_peers[i].len() == 32usize }
+                and { not(ct_eq(&extra_peers[i], host_node_id)) }) {
+                let mut dup = false;
+                for(0..added.len()) {
+                    k => if(ct_eq(&added[k], &extra_peers[i])) { dup = true };
+                };
+                if(not(dup)) {
+                    Vec::push(&mut added, slice_bytes(&extra_peers[i], 0usize, 32usize));
+                };
+            };
+        }
+    };
+    if(added.len() > 0usize) {
+        String::push_str(&mut out, ";peers=");
+        for(0..added.len()) {
+            i => {
+                if(i > 0usize) { String::push_str(&mut out, ",") };
+                let phex = to_hex(&added[i]);
+                String::push_string(&mut out, &phex);
+            }
+        };
+    };
+
     String::push_str(&mut out, ";relay=");
     let rurl = if(relay_url.len() > 0usize) { relay_url }
     else { DEFAULT_PUBLIC_IROH_RELAY_NA_EAST };
@@ -672,13 +729,23 @@ pub fn format_room_txt(host_node_id: &Vec<u8>, relay_url: &str) -> String {
     out
 }
 
-// Parse `v=nexus1;host=<hex64>;relay=<url>` into `(host_node_id32, relay_url)`.
-pub fn parse_room_txt(txt: &str) -> Option<(Vec<u8>, String)> {
-    if(not(txt.starts_with(PKARR_TXT_VERSION_PREFIX))) { return(None, @parse_room_txt) };
+// Format Nexus room TXT record value: `v=nexus1;host=<hex64>;relay=<url>`
+pub fn format_room_txt(host_node_id: &Vec<u8>, relay_url: &str) -> String {
+    let empty: Vec<Vec<u8>> = Vec::new();
+    format_room_txt_with_peers(host_node_id, &empty, relay_url)
+}
+
+// Parse `v=nexus1;host=<hex64>[;peers=<hex64>,...];relay=<url>` into
+// `(host_node_id32, extra_peers, relay_url)`.
+pub fn parse_room_txt_with_peers(txt: &str) -> Option<(Vec<u8>, Vec<Vec<u8>>, String)> {
+    if(not(txt.starts_with(PKARR_TXT_VERSION_PREFIX))) {
+        return(None, @parse_room_txt_with_peers)
+    };
     let bs = txt.as_bytes();
     let n = bs.len();
     let mut host_opt: Option<Vec<u8>> = None;
     let mut relay_opt: Option<String> = None;
+    let mut peers_out: Vec<Vec<u8>> = Vec::new();
 
     let mut pos: usize = 0usize;
     while({ pos < n }) {
@@ -698,6 +765,26 @@ pub fn parse_room_txt(txt: &str) -> Option<(Vec<u8>, String)> {
             for(5usize..pbs.len()) { k => Vec::push(&mut val, pbs[k]) };
             let vstr = String::from_utf8(val) else { String::new() };
             host_opt = parse_node_id_hex(String::as_str(&vstr));
+        } else if(pstr.starts_with("peers=")) {
+            let pbs = String::as_bytes(&part);
+            let mut ppos: usize = 6usize;
+            while({ ppos < pbs.len() and { peers_out.len() < MAX_PKARR_EXTRA_PEERS } }) {
+                let mut comma = pbs.len();
+                for(ppos..pbs.len()) {
+                    ci => {
+                        if(comma == pbs.len() and { pbs[ci] == 44u8 }) { comma = ci }; // ','
+                    }
+                };
+                if(comma > ppos) {
+                    let mut pval: Vec<u8> = Vec::with_capacity(comma - ppos);
+                    for(ppos..comma) { k => Vec::push(&mut pval, pbs[k]) };
+                    let pvstr = String::from_utf8(pval) else { String::new() };
+                    if(parse_node_id_hex(String::as_str(&pvstr))) {
+                        pid => Vec::push(&mut peers_out, pid)
+                    };
+                };
+                ppos = if(comma < pbs.len()) { comma + 1usize } else { pbs.len() };
+            };
         } else if(pstr.starts_with("relay=")) {
             let pbs = String::as_bytes(&part);
             let mut val: Vec<u8> = Vec::with_capacity(pbs.len() - 6usize);
@@ -709,8 +796,16 @@ pub fn parse_room_txt(txt: &str) -> Option<(Vec<u8>, String)> {
     };
 
     match((host_opt, relay_opt)) {
-        (Some(host), Some(relay)) => Some((host, relay)),
+        (Some(host), Some(relay)) => Some((host, peers_out, relay)),
         _ => None
+    }
+}
+
+// Parse `v=nexus1;host=<hex64>[;peers=...];relay=<url>` into `(host_node_id32, relay_url)`.
+pub fn parse_room_txt(txt: &str) -> Option<(Vec<u8>, String)> {
+    match(parse_room_txt_with_peers(txt)) {
+        Some((host, _, relay)) => Some((host, relay)),
+        None => None
     }
 }
 
@@ -905,15 +1000,16 @@ pub fn decode_dns_txt_records(dns_pkt: &Vec<u8>) -> Vec<String> {
 }
 
 // Encode a signed pkarr relay HTTP PUT payload (`<64B sig><8B BE timestamp_us><DNS packet>`)
-// ready to `PUT https://dns.iroh.link/pkarr/<room_pkarr_z32(slug)>`.
-pub fn encode_room_pkarr_payload(
+// carrying `host` + up to 3 backup active peers (`peers=...`), ready to `PUT` to `dns.iroh.link`.
+pub fn encode_room_pkarr_payload_with_peers(
     slug: &str,
     host_node_id: &Vec<u8>,
+    extra_peers: &Vec<Vec<u8>>,
     relay_url: &str,
     timestamp_us: u64,
     ttl: u32
 ) -> Option<Vec<u8>> {
-    if(host_node_id.len() != 32usize) { return(None, @encode_room_pkarr_payload) };
+    if(host_node_id.len() != 32usize) { return(None, @encode_room_pkarr_payload_with_peers) };
     let seed = room_pkarr_seed(slug);
     let pk = ed25519_public(&seed);
     let z32 = z32_encode(&pk);
@@ -922,9 +1018,9 @@ pub fn encode_room_pkarr_payload(
     String::push_str(&mut owner, ".");
     String::push_string(&mut owner, &z32);
 
-    let txt = format_room_txt(host_node_id, relay_url);
+    let txt = format_room_txt_with_peers(host_node_id, extra_peers, relay_url);
     let dns_pkt = encode_dns_txt_packet(String::as_str(&owner), String::as_str(&txt), ttl) else {
-        return(None, @encode_room_pkarr_payload)
+        return(None, @encode_room_pkarr_payload_with_peers)
     };
     let signable = pkarr_bep44_signable(timestamp_us, &dns_pkt);
     let sig64 = ed25519_sign(&seed, &signable);
@@ -936,9 +1032,22 @@ pub fn encode_room_pkarr_payload(
     Some(payload)
 }
 
+// Encode a signed pkarr relay HTTP PUT payload (`<64B sig><8B BE timestamp_us><DNS packet>`)
+// ready to `PUT https://dns.iroh.link/pkarr/<room_pkarr_z32(slug)>`.
+pub fn encode_room_pkarr_payload(
+    slug: &str,
+    host_node_id: &Vec<u8>,
+    relay_url: &str,
+    timestamp_us: u64,
+    ttl: u32
+) -> Option<Vec<u8>> {
+    let empty: Vec<Vec<u8>> = Vec::new();
+    encode_room_pkarr_payload_with_peers(slug, host_node_id, &empty, relay_url, timestamp_us, ttl)
+}
+
 // Verify a pkarr relay HTTP GET payload (`<64B sig><8B BE timestamp_us><DNS packet>`) for `slug`.
 // Verifies Ed25519 signature over exact BEP 44 signable bytes, parses RFC 1035 DNS TXT records,
-// and returns the authenticated `RoomPkarrRecord` (`host_node_id`, `relay_url`, `timestamp_us`).
+// and returns the authenticated `RoomPkarrRecord` (`host_node_id`, `peers`, `relay_url`, `timestamp_us`).
 pub fn verify_room_pkarr_payload(slug: &str, payload: &Vec<u8>) -> Option<RoomPkarrRecord> {
     if(payload.len() < PKARR_RELAY_HEADER_BYTES + 12usize) {
         return(None, @verify_room_pkarr_payload)
@@ -963,11 +1072,12 @@ pub fn verify_room_pkarr_payload(slug: &str, payload: &Vec<u8>) -> Option<RoomPk
     let txts = decode_dns_txt_records(&dns_pkt);
     for(0..txts.len()) {
         i => {
-            if(parse_room_txt(String::as_str(&txts[i]))) {
-                (host, relay) => {
+            if(parse_room_txt_with_peers(String::as_str(&txts[i]))) {
+                (host, peers, relay) => {
                     return(
                         Some(RoomPkarrRecord {
                             host_node_id: host,
+                            peers: peers,
                             relay_url: relay,
                             timestamp_us: timestamp_us
                         }),

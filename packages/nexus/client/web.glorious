@@ -29,7 +29,7 @@ use nexus_tools::{GizmoMode};
 use nexus_creative::{shader_preset_by_name, XrHandState, XrFrameInput};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
 use nexus_client::world::{tool_mode_from_u32, time_of_day_from_u32, bytes_to_hex,
-    ground_material_id};
+    ground_material_id, LIVE_PEER_TIMEOUT_S};
 
 const STATE_SLOT: usize = 128usize;
 
@@ -297,8 +297,10 @@ fn write_hud_json(st: &mut WebState) {
     j.push_str((h.script_count as i64).to_string().as_str());
     j.push_str(",\"particles\":");
     j.push_str((h.particle_count as i64).to_string().as_str());
+    let live_peer_total = (if(st.app.bot_enabled) { 1usize } else { 0usize })
+        + st.app.gossip.peer_count();
     j.push_str(",\"peers\":");
-    j.push_str((h.peer_count as i64).to_string().as_str());
+    j.push_str((live_peer_total as i64).to_string().as_str());
     j.push_str(",\"tier1Props\":");
     j.push_str((h.tier1_props as i64).to_string().as_str());
     j.push_str(",\"vrmName\":\"");
@@ -378,10 +380,21 @@ fn write_hud_json(st: &mut WebState) {
     j.push_str(bytes_to_hex(&st.app.public_relay.node_id).as_str());
     j.push_str("\",\"gossipPeers\":");
     j.push_str((st.app.gossip.peer_count() as i64).to_string().as_str());
+    j.push_str(",\"gossipPeerIds\":[");
+    let gpeers = st.app.gossip.peers();
+    let gmax = if(gpeers.len() > 16usize) { 16usize } else { gpeers.len() };
+    for(0usize..gmax) {
+        gi =>
+            if(gi > 0usize) { j.push(',') };
+            j.push('"');
+            j.push_str(bytes_to_hex(&gpeers[gi].node_id).as_str());
+            j.push('"')
+    };
+    j.push(']');
     let mut active_lp = 0usize;
     for(0usize..st.app.live_peers.len()) {
         lpi =>
-            if(st.app.sim_time - st.app.live_peers[lpi].last_seen_s < 12.0f32) {
+            if(st.app.sim_time - st.app.live_peers[lpi].last_seen_s < LIVE_PEER_TIMEOUT_S) {
                 active_lp = active_lp + 1usize
             };
     };
@@ -392,7 +405,7 @@ fn write_hud_json(st: &mut WebState) {
         let mut emitted_lp = 0usize;
         for(0usize..st.app.live_peers.len()) {
             lpi =>
-                if(st.app.sim_time - st.app.live_peers[lpi].last_seen_s < 12.0f32) {
+                if(st.app.sim_time - st.app.live_peers[lpi].last_seen_s < LIVE_PEER_TIMEOUT_S) {
                     if(emitted_lp > 0usize) { j.push(',') };
                     let lp = &st.app.live_peers[lpi];
                     j.push('[');
@@ -1725,6 +1738,27 @@ pub extern "C" fn nexus_relay_keepalive() {
     if(state_mut()) { st => st.app.relay_keepalive() };
 }
 
+#[export_name = "nexus_relay_send_pose"]
+pub extern "C" fn nexus_relay_send_pose() {
+    if(state_mut()) { st => st.app.relay_broadcast_pose_now() };
+}
+
+#[export_name = "nexus_relay_poll_gone"]
+pub extern "C" fn nexus_relay_poll_gone() -> i32 {
+    if(state_mut()) {
+        st =>
+            if(st.app.pending_gone_nodes.len() == 0usize) {
+                return(0i32, @nexus_relay_poll_gone)
+            };
+            let gid = Vec::remove(&mut st.app.pending_gone_nodes, 0usize) else {
+                return(0i32, @nexus_relay_poll_gone)
+            };
+            let hx = bytes_to_hex(&gid);
+            write_str_into(&mut st.out_buf, hx.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
 #[export_name = "nexus_relay_dial_host"]
 pub extern "C" fn nexus_relay_dial_host(ptr: i32, len: i32) -> i32 {
     if(ptr <= 0i32 or { len <= 0i32 }) { return(0i32, @nexus_relay_dial_host) };
@@ -1797,6 +1831,58 @@ pub extern "C" fn nexus_encode_pkarr_payload(ts_lo: i32, ts_hi: i32, ttl: i32) -
     } else { 0i32 }
 }
 
+#[export_name = "nexus_encode_pkarr_payload_with_peers"]
+pub extern "C" fn nexus_encode_pkarr_payload_with_peers(
+    ts_lo: i32,
+    ts_hi: i32,
+    ttl: i32,
+    peers_ptr: i32,
+    peers_len: i32
+) -> i32 {
+    if(state_mut()) {
+        st =>
+            let lo_u64 = if(ts_lo < 0i32) {
+                ((ts_lo as i64) + 4294967296i64) as u64
+            } else {
+                ts_lo as u64
+            };
+            let hi_u64 = if(ts_hi < 0i32) {
+                ((ts_hi as i64) + 4294967296i64) as u64
+            } else {
+                ts_hi as u64
+            };
+            let ts_us = lo_u64 | (hi_u64 << 32u64);
+            let ttl_u = if(ttl <= 0i32) { 60u32 } else { ttl as u32 };
+            let mut extra: Vec<Vec<u8>> = Vec::with_capacity(3);
+            if(peers_ptr > 0i32 and { peers_len > 0i32 }) {
+                let csv = copy_utf8_string(peers_ptr, peers_len);
+                let bs = csv.as_bytes();
+                let mut pos: usize = 0usize;
+                while({ pos < bs.len() and { extra.len() < 3usize } }) {
+                    let mut comma = bs.len();
+                    for(pos..bs.len()) {
+                        ci => if(comma == bs.len() and { bs[ci] == 44u8 }) { comma = ci };
+                    };
+                    if(comma > pos) {
+                        let mut part: Vec<u8> = Vec::with_capacity(comma - pos);
+                        for(pos..comma) { k => Vec::push(&mut part, bs[k]) };
+                        let pstr = String::from_utf8(part) else { _ => String::new() };
+                        if(parse_node_id_hex(pstr.as_str())) { pid => Vec::push(&mut extra, pid) };
+                    };
+                    pos = if(comma < bs.len()) { comma + 1usize } else { bs.len() }
+                };
+            };
+            Vec::truncate(&mut st.out_buf, 0usize);
+            match(st.app.encode_pkarr_for_room_with_peers(&extra, ts_us, ttl_u)) {
+                Some(bytes) => {
+                    for(0usize..bytes.len()) { i => Vec::push(&mut st.out_buf, bytes[i]) };
+                    st.out_buf.len() as i32
+                },
+                None => 0i32
+            }
+    } else { 0i32 }
+}
+
 #[export_name = "nexus_verify_pkarr_payload"]
 pub extern "C" fn nexus_verify_pkarr_payload(ptr: i32, len: i32) -> i32 {
     if(state_mut()) {
@@ -1804,10 +1890,18 @@ pub extern "C" fn nexus_verify_pkarr_payload(ptr: i32, len: i32) -> i32 {
             let bytes = copy_from_wasm_ptr(ptr, len);
             match(st.app.verify_pkarr_for_room(&bytes)) {
                 Some(rec) => {
-                    let mut j = String::with_capacity(256);
+                    let mut j = String::with_capacity(512);
                     j.push_str("{\"ok\":true,\"hostNodeId\":\"");
                     j.push_str(bytes_to_hex(&rec.host_node_id).as_str());
-                    j.push_str("\",\"relayUrl\":\"");
+                    j.push_str("\",\"peers\":[");
+                    for(0usize..rec.peers.len()) {
+                        pi =>
+                            if(pi > 0usize) { j.push(',') };
+                            j.push('"');
+                            j.push_str(bytes_to_hex(&rec.peers[pi]).as_str());
+                            j.push('"')
+                    };
+                    j.push_str("],\"relayUrl\":\"");
                     j.push_str(json_escape(rec.relay_url.as_str()).as_str());
                     j.push_str("\",\"timestampUs\":");
                     j.push_str((rec.timestamp_us as i64).to_string().as_str());

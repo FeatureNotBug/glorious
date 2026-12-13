@@ -332,6 +332,22 @@ export class NexusWasmHost {
     if (typeof this.ex.nexus_relay_keepalive === "function") this.ex.nexus_relay_keepalive();
   }
 
+  relaySendPose() {
+    if (typeof this.ex.nexus_relay_send_pose === "function") this.ex.nexus_relay_send_pose();
+  }
+
+  relayPollGone() {
+    const out = [];
+    if (typeof this.ex.nexus_relay_poll_gone !== "function") return out;
+    for (let guard = 0; guard < 16; guard++) {
+      const len = this.ex.nexus_relay_poll_gone();
+      if (len <= 0) break;
+      const hex = this.readOutText();
+      if (hex) out.push(hex);
+    }
+    return out;
+  }
+
   relayDialHost(hex) {
     if (typeof this.ex.nexus_relay_dial_host !== "function" || !hex) return false;
     return this.withUtf8(hex, (p, n) => this.ex.nexus_relay_dial_host(p, n)) !== 0;
@@ -349,11 +365,22 @@ export class NexusWasmHost {
     return this.readOutText();
   }
 
-  encodePkarrPayload(tsUs, ttlSec = 60) {
-    if (typeof this.ex.nexus_encode_pkarr_payload !== "function") return new Uint8Array(0);
+  encodePkarrPayload(tsUs, ttlSec = 60, extraPeers = []) {
     const big = BigInt(Math.max(0, Math.floor(tsUs)));
     const lo = Number(big & 0xffffffffn) | 0;
     const hi = Number((big >> 32n) & 0xffffffffn) | 0;
+    if (
+      Array.isArray(extraPeers) &&
+      extraPeers.length > 0 &&
+      typeof this.ex.nexus_encode_pkarr_payload_with_peers === "function"
+    ) {
+      const csv = extraPeers.slice(0, 3).join(",");
+      const n = this.withUtf8(csv, (p, len) =>
+        this.ex.nexus_encode_pkarr_payload_with_peers(lo, hi, ttlSec | 0, p, len)
+      );
+      return n > 0 ? this.readOutBytes() : new Uint8Array(0);
+    }
+    if (typeof this.ex.nexus_encode_pkarr_payload !== "function") return new Uint8Array(0);
     const n = this.ex.nexus_encode_pkarr_payload(lo, hi, ttlSec | 0);
     return n > 0 ? this.readOutBytes() : new Uint8Array(0);
   }
@@ -3529,8 +3556,18 @@ async function bootBrowserApp() {
   let publicDockOn = false;
   let relayWs = null;
   let relayKeepaliveTimer = null;
-  let pkarrRepublishTimer = null;
-  let hostTakeoverTimer = null;
+  let bgPoseTimer = null;
+  let pkarrPollTimer = null;
+  let lastPkarrPublishMs = 0;
+  let lastSeenPkarrTsUs = 0;
+  let lastFrameMs = performance.now();
+  let discoveryInFlight = false;
+  let discoveryGen = 0;
+  let activeExplicitHostHex = "";
+  let roomBroadcastChannel = null;
+  let roomBroadcastSlug = "";
+  const deadPeerUntil = new Map();
+  const dialedSince = new Map();
   let isRoomHost = false;
   let relayFallbackIdx = 0;
   let activeRoomSlug = initialRoom;
@@ -3821,7 +3858,7 @@ async function bootBrowserApp() {
   btnCopyRoom.addEventListener("click", copyRoomLink);
   btnShareRoom.addEventListener("click", copyRoomLink);
 
-  // Public n0 Iroh Relay (iroh-relay-v3/v2/v1) + Zero-Server `dns.iroh.link/pkarr` Discovery
+  // Public n0 Iroh Relay (iroh-relay-v3/v2/v1) + Race-Free `dns.iroh.link/pkarr` Discovery
   function flushRelayTxQueue() {
     if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return;
     const frames = wasm.drainRelayWsTx();
@@ -3832,78 +3869,281 @@ async function bootBrowserApp() {
     }
   }
 
-  async function publishRoomPkarr(slug) {
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    const pkarrUrl = wasm.roomPkarrUrl(slug);
-    if (!pkarrUrl) return;
-    const payload = wasm.encodePkarrPayload(Date.now() * 1000, 60);
-    if (payload.byteLength === 0) return;
+  function markPeerDead(hex, durationMs = 20000) {
+    if (!hex) return;
+    const now = Date.now();
+    if (deadPeerUntil.size >= 64) {
+      for (const [k, exp] of deadPeerUntil.entries()) {
+        if (exp <= now) deadPeerUntil.delete(k);
+      }
+      if (deadPeerUntil.size >= 64) {
+        const firstKey = deadPeerUntil.keys().next().value;
+        if (firstKey) deadPeerUntil.delete(firstKey);
+      }
+    }
+    deadPeerUntil.set(hex, now + durationMs);
+    dialedSince.delete(hex);
+  }
+
+  function isPeerDead(hex) {
+    if (!hex) return true;
+    const exp = deadPeerUntil.get(hex);
+    if (!exp) return false;
+    if (exp <= Date.now()) {
+      deadPeerUntil.delete(hex);
+      return false;
+    }
+    return true;
+  }
+
+  function clearDiscoveryTimers() {
+    if (pkarrPollTimer) { clearTimeout(pkarrPollTimer); pkarrPollTimer = null; }
+  }
+
+  function closeRoomBroadcastChannel() {
+    if (roomBroadcastChannel) {
+      try { roomBroadcastChannel.close(); } catch (_err) {}
+      roomBroadcastChannel = null;
+      roomBroadcastSlug = "";
+    }
+  }
+
+  function sendRoomHint(type) {
+    if (!roomBroadcastChannel || !relayWs || relayWs.readyState !== WebSocket.OPEN) return;
+    const hud = wasm.hudJson();
+    const myNodeHex = hud && hud.myNodeId ? hud.myNodeId : "";
+    if (!myNodeHex) return;
     try {
-      await fetch(pkarrUrl, { method: "PUT", body: payload });
+      roomBroadcastChannel.postMessage({ type, nodeId: myNodeHex, relayUrl: activeRelayUrl });
+    } catch (_err) {}
+  }
+
+  // Optional same-origin hint channel: exchanges ONLY NodeId+relayUrl hints so same-browser
+  // tabs discover each other faster while 100% of game/avatar/physics traffic STILL flows
+  // over the real public n0 Iroh relay WebSocket. Pure internet discovery works without it.
+  function setupRoomBroadcastChannel(slug) {
+    if (typeof BroadcastChannel === "undefined") return;
+    const norm = slug || "lobby";
+    if (roomBroadcastChannel && roomBroadcastSlug === norm) return;
+    closeRoomBroadcastChannel();
+    try {
+      const ch = new BroadcastChannel(`nexus-room-${norm}`);
+      roomBroadcastChannel = ch;
+      roomBroadcastSlug = norm;
+      ch.onmessage = (ev) => {
+        const msg = ev && ev.data;
+        if (!msg || typeof msg.nodeId !== "string" || msg.nodeId.length !== 64) return;
+        if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return;
+        const hud = wasm.hudJson();
+        const myNodeHex = hud && hud.myNodeId ? hud.myNodeId : "";
+        if (!myNodeHex || msg.nodeId === myNodeHex || isPeerDead(msg.nodeId)) return;
+        if (msg.type === "hello-hint") {
+          sendRoomHint("peer-hint");
+        }
+        if (!msg.relayUrl || msg.relayUrl === activeRelayUrl) {
+          if (!dialedSince.has(msg.nodeId)) dialedSince.set(msg.nodeId, Date.now());
+          wasm.relayDialHost(msg.nodeId);
+          flushRelayTxQueue();
+        }
+      };
+    } catch (_err) {
+      roomBroadcastChannel = null;
+      roomBroadcastSlug = "";
+    }
+  }
+
+  async function publishRoomPkarr(slug, extraPeers = []) {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+    const pkarrUrl = wasm.roomPkarrUrl(slug);
+    if (!pkarrUrl) return false;
+    // Strictly monotonic microsecond timestamp (BEP 44 / dns.iroh.link rejects ts <= prev)
+    const tsUs = Math.max(Date.now() * 1000, lastSeenPkarrTsUs + 1000);
+    lastSeenPkarrTsUs = tsUs;
+    const payload = wasm.encodePkarrPayload(tsUs, 60, extraPeers);
+    if (payload.byteLength === 0) return false;
+    try {
+      const resp = await fetch(pkarrUrl, { method: "PUT", body: payload, cache: "no-store" });
+      if (resp.ok) {
+        lastPkarrPublishMs = Date.now();
+        return true;
+      }
     } catch (_err) {
       // Offline / sandboxed browser — gracefully ignore
     }
+    return false;
   }
 
-  async function becomeRoomHost(slug) {
-    isRoomHost = true;
-    await publishRoomPkarr(slug);
-    if (pkarrRepublishTimer) clearInterval(pkarrRepublishTimer);
-    pkarrRepublishTimer = setInterval(() => {
-      if (isRoomHost && relayWs && relayWs.readyState === WebSocket.OPEN) {
-        publishRoomPkarr(activeRoomSlug);
+  function scheduleDiscoveryStep(gen, slug, explicitHostHex, delayMs) {
+    if (gen !== discoveryGen) return;
+    clearDiscoveryTimers();
+    pkarrPollTimer = setTimeout(() => {
+      pkarrPollTimer = null;
+      runDiscoveryStep(gen, slug, explicitHostHex);
+    }, delayMs);
+  }
+
+  function drainEndpointGoneEvents() {
+    const gones = wasm.relayPollGone();
+    if (gones.length === 0) return;
+    for (const hex of gones) {
+      markPeerDead(hex, 25000);
+    }
+    // Immediately re-check discovery/host-election when a dialed peer or host goes offline!
+    if (relayWs && relayWs.readyState === WebSocket.OPEN) {
+      lastPkarrPublishMs = 0;
+      scheduleDiscoveryStep(discoveryGen, activeRoomSlug, activeExplicitHostHex, 200);
+    }
+  }
+
+  async function runDiscoveryStep(gen, slug, explicitHostHex) {
+    if (gen !== discoveryGen) return;
+    if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return;
+    if (discoveryInFlight) {
+      scheduleDiscoveryStep(gen, slug, explicitHostHex, 1200);
+      return;
+    }
+    discoveryInFlight = true;
+    let nextDelayMs = 2500 + Math.floor(Math.random() * 900);
+    try {
+      const hud = wasm.hudJson();
+      const myNodeHex = hud && hud.myNodeId ? hud.myNodeId : "";
+      const gossipPeers = (hud && hud.gossipPeers) | 0;
+      const gossipPeerIds = hud && Array.isArray(hud.gossipPeerIds) ? hud.gossipPeerIds : [];
+
+      for (const pid of gossipPeerIds) {
+        deadPeerUntil.delete(pid);
+        dialedSince.delete(pid);
       }
-    }, 30000);
+
+      if (explicitHostHex) {
+        if (gossipPeers === 0) {
+          wasm.relayDialHost(explicitHostHex);
+          flushRelayTxQueue();
+          nextDelayMs = 3000;
+        } else {
+          nextDelayMs = 25000;
+        }
+        return;
+      }
+
+      // Connected to >= 1 live peer: deterministic lowest-NodeId host republishes pkarr every ~25s
+      if (gossipPeers > 0) {
+        const allIds = [myNodeHex, ...gossipPeerIds].filter(Boolean).sort();
+        const shouldHost = allIds.length > 0 && allIds[0] === myNodeHex;
+        isRoomHost = shouldHost;
+        if (shouldHost && Date.now() - lastPkarrPublishMs >= 25000) {
+          await publishRoomPkarr(slug, gossipPeerIds.slice(0, 3));
+        }
+        nextDelayMs = 25000;
+        return;
+      }
+
+      // Still at 0 live peers: send same-origin hint + query dns.iroh.link with `cache: "no-store"`
+      sendRoomHint("hello-hint");
+      if (typeof navigator !== "undefined" && navigator.onLine === false) {
+        nextDelayMs = 5000;
+        return;
+      }
+      const pkarrUrl = wasm.roomPkarrUrl(slug);
+      if (!pkarrUrl) return;
+
+      let rec = null;
+      try {
+        const resp = await fetch(pkarrUrl, { cache: "no-store" });
+        if (gen !== discoveryGen) return;
+        if (resp.ok) {
+          const ab = await resp.arrayBuffer();
+          if (gen !== discoveryGen) return;
+          const parsed = wasm.verifyPkarrPayload(new Uint8Array(ab));
+          if (parsed && parsed.ok) {
+            rec = parsed;
+            if (rec.timestampUs && rec.timestampUs > lastSeenPkarrTsUs) {
+              lastSeenPkarrTsUs = rec.timestampUs;
+            }
+          }
+        }
+      } catch (_err) {
+        nextDelayMs = 4000;
+        return;
+      }
+
+      const now = Date.now();
+      const ageMs = rec && rec.timestampUs ? Math.abs(now - rec.timestampUs / 1000) : 999999;
+      const rawCandidates = [];
+      if (rec && ageMs < 120000) {
+        if (rec.hostNodeId) rawCandidates.push(rec.hostNodeId);
+        if (Array.isArray(rec.peers)) {
+          for (const p of rec.peers) {
+            if (p && !rawCandidates.includes(p)) rawCandidates.push(p);
+          }
+        }
+      }
+
+      // Expire candidates we dialed >2.2s ago that never answered (stale/offline tab)
+      const liveCandidates = [];
+      for (const cid of rawCandidates) {
+        if (!cid || cid === myNodeHex || isPeerDead(cid)) continue;
+        const firstDial = dialedSince.get(cid);
+        if (firstDial && now - firstDial >= 2200) {
+          markPeerDead(cid, 15000);
+          continue;
+        }
+        liveCandidates.push(cid);
+      }
+
+      if (liveCandidates.length > 0) {
+        if (rec.relayUrl && rec.relayUrl !== activeRelayUrl) {
+          connectPublicRelay(rec.relayUrl, liveCandidates[0], slug);
+          return;
+        }
+        for (const cid of liveCandidates) {
+          if (!dialedSince.has(cid)) {
+            if (dialedSince.size >= 64) dialedSince.clear();
+            dialedSince.set(cid, now);
+          }
+          wasm.relayDialHost(cid);
+        }
+        flushRelayTxQueue();
+        // Fast re-check in 2.4-3.1s: if dialed host is alive we'll already have gossipPeers >= 1;
+        // if dead/stale, we'll immediately take over and publish ourselves!
+        nextDelayMs = 2400 + Math.floor(Math.random() * 700);
+        return;
+      }
+
+      // No live responsive peer in PKARR -> publish ourselves as room host, and KEEP polling
+      // every 2.5-3.4s while gossipPeers === 0 so simultaneous opens/reloads ALWAYS converge!
+      isRoomHost = true;
+      await publishRoomPkarr(slug, []);
+    } finally {
+      discoveryInFlight = false;
+      if (gen === discoveryGen && relayWs && relayWs.readyState === WebSocket.OPEN) {
+        scheduleDiscoveryStep(gen, slug, explicitHostHex, nextDelayMs);
+      }
+    }
   }
 
-  async function discoverOrHostRoom(slug, explicitHostHex) {
-    if (pkarrRepublishTimer) { clearInterval(pkarrRepublishTimer); pkarrRepublishTimer = null; }
-    if (hostTakeoverTimer) { clearTimeout(hostTakeoverTimer); hostTakeoverTimer = null; }
+  function discoverOrHostRoom(slug, explicitHostHex) {
+    discoveryGen++;
+    const gen = discoveryGen;
+    clearDiscoveryTimers();
+    deadPeerUntil.clear();
+    dialedSince.clear();
+    lastPkarrPublishMs = 0;
     isRoomHost = false;
+    activeExplicitHostHex = explicitHostHex || "";
+    setupRoomBroadcastChannel(slug || activeRoomSlug);
     if (explicitHostHex) {
       wasm.relayDialHost(explicitHostHex);
       flushRelayTxQueue();
-      return;
     }
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
-    const pkarrUrl = wasm.roomPkarrUrl(slug);
-    if (!pkarrUrl) return;
-    const myHud = wasm.hudJson();
-    const myNodeHex = myHud && myHud.myNodeId ? myHud.myNodeId : "";
-    try {
-      const resp = await fetch(pkarrUrl);
-      if (resp.ok) {
-        const ab = await resp.arrayBuffer();
-        const rec = wasm.verifyPkarrPayload(new Uint8Array(ab));
-        const ageMs = rec && rec.timestampUs ? Math.abs(Date.now() - rec.timestampUs / 1000) : 999999;
-        if (rec && rec.ok && rec.hostNodeId && rec.hostNodeId !== myNodeHex && ageMs < 120000) {
-          if (rec.relayUrl && rec.relayUrl !== activeRelayUrl) {
-            connectPublicRelay(rec.relayUrl, rec.hostNodeId, slug);
-          } else {
-            wasm.relayDialHost(rec.hostNodeId);
-            flushRelayTxQueue();
-          }
-          // If the previous host is stale/offline and never answers within 3s, promote ourselves!
-          hostTakeoverTimer = setTimeout(() => {
-            hostTakeoverTimer = null;
-            if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return;
-            const h = wasm.hudJson();
-            if (!h || (h.gossipPeers | 0) === 0) {
-              becomeRoomHost(activeRoomSlug);
-            }
-          }, 3000);
-          return;
-        }
-      }
-    } catch (_err) {
-      return;
-    }
-    // No active host found (404 / stale / self) -> publish ourselves as room host & republish every 30s
-    await becomeRoomHost(slug);
+    runDiscoveryStep(gen, slug || activeRoomSlug, activeExplicitHostHex);
   }
 
   function closePublicRelay() {
+    discoveryGen++;
+    clearDiscoveryTimers();
     if (relayKeepaliveTimer) { clearInterval(relayKeepaliveTimer); relayKeepaliveTimer = null; }
+    if (bgPoseTimer) { clearInterval(bgPoseTimer); bgPoseTimer = null; }
     if (relayWs) {
       const prev = relayWs;
       relayWs = null;
@@ -3942,6 +4182,15 @@ async function bootBrowserApp() {
             flushRelayTxQueue();
           }
         }, 15000);
+        // Background-tab safe 1 Hz pose heartbeat so a backgrounded tab's avatar NEVER times out!
+        bgPoseTimer = setInterval(() => {
+          if (relayWs === ws && ws.readyState === WebSocket.OPEN) {
+            if ((typeof document !== "undefined" && document.hidden) || performance.now() - lastFrameMs > 400) {
+              wasm.relaySendPose();
+              flushRelayTxQueue();
+            }
+          }
+        }, 1000);
         discoverOrHostRoom(roomSlug || activeRoomSlug, hostNodeIdHex || "");
       };
       ws.onmessage = (ev) => {
@@ -3949,6 +4198,7 @@ async function bootBrowserApp() {
         if (ev.data instanceof ArrayBuffer) {
           wasm.relayOnWsFrame(new Uint8Array(ev.data));
           flushRelayTxQueue();
+          drainEndpointGoneEvents();
         }
       };
       ws.onerror = () => {
@@ -4363,6 +4613,7 @@ async function bootBrowserApp() {
   let lastStatusSeen = "";
 
   function frame(now) {
+    lastFrameMs = now;
     const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
     lastTs = now;
 
