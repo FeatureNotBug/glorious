@@ -1,0 +1,2395 @@
+// `nexus_script::gbc_compiler` — Direct Glorious-to-GBC1 (ABI-3 Register SSA)
+// Compiler & Unified `GbcVm`-Backed `ScriptEngine`.
+//
+// Replaces the legacy stack VM completely: every in-world Glorious script compiles
+// straight to native `GbcModule` (`GBC1` ABI-3 register bytecode) and executes on
+// the exact same zero-`unsafe`, fuel-metered `GbcVm` as `glorious2 bytecode --sandbox`
+// `.gbc` binaries — with direct zero-marshaling `&mut NexusDb` interop!
+
+use std::vec::{Vec};
+use covey_math::{Vec3};
+use nexus_db::{NexusDb, register_builtin_schemas};
+use super::api::{DEFAULT_FUEL_LIMIT, MAX_LOCALS, LOG_INFO, LOG_ERROR, ScriptDiagnostic, ScriptVal,
+    ScriptContext, ScriptCommand, ScriptStatus, TickResult, ScriptConsole, ScriptWorld, SlotCommand,
+    WorldSlotInfo, status_text};
+use super::gbc_vm::{GBC_NONE_U32, TY_VOID, TY_I1, TY_I64, TY_F32, TY_PTR, GbcInst, GbcTerm,
+    GbcBlock, GbcFn, GbcModule, GbcVm, GbcStatus, GbcRunResult, u64_of_i64, i64_of_u64,
+    f32_from_u64, u64_from_f32};
+
+// =========================================================================
+// Lexer
+// =========================================================================
+
+enum TokKind {
+    Ident,
+    IntLit,
+    FloatLit,
+    StrLit,
+    KwFn,
+    KwLet,
+    KwMut,
+    KwIf,
+    KwElse,
+    KwWhile,
+    KwReturn,
+    KwBreak,
+    KwTrue,
+    KwFalse,
+    KwAnd,
+    KwOr,
+    KwNot,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Comma,
+    Semi,
+    Colon,
+    ColonColon,
+    Arrow,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Eq,
+    PlusEq,
+    MinusEq,
+    StarEq,
+    SlashEq,
+    EqEq,
+    BangEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    AmpAmp,
+    PipePipe,
+    Bang,
+    Eof
+}
+
+impl Use<[0, *]> for TokKind {}
+
+fn tok_kind_id(k: TokKind) -> i64 {
+    match(k) {
+        TokKind::Ident => 0, TokKind::IntLit => 1, TokKind::FloatLit => 2, TokKind::StrLit => 3,
+        TokKind::KwFn => 4, TokKind::KwLet => 5, TokKind::KwMut => 6, TokKind::KwIf => 7,
+        TokKind::KwElse => 8, TokKind::KwWhile => 9, TokKind::KwReturn => 10,
+        TokKind::KwBreak => 11, TokKind::KwTrue => 12, TokKind::KwFalse => 13,
+        TokKind::KwAnd => 14, TokKind::KwOr => 15, TokKind::KwNot => 16,
+        TokKind::LParen => 17, TokKind::RParen => 18, TokKind::LBrace => 19,
+        TokKind::RBrace => 20, TokKind::Comma => 21, TokKind::Semi => 22,
+        TokKind::Colon => 23, TokKind::ColonColon => 24, TokKind::Arrow => 25,
+        TokKind::Plus => 26, TokKind::Minus => 27, TokKind::Star => 28,
+        TokKind::Slash => 29, TokKind::Percent => 30, TokKind::Eq => 31,
+        TokKind::PlusEq => 32, TokKind::MinusEq => 33, TokKind::StarEq => 34,
+        TokKind::SlashEq => 35, TokKind::EqEq => 36, TokKind::BangEq => 37,
+        TokKind::Lt => 38, TokKind::Le => 39, TokKind::Gt => 40, TokKind::Ge => 41,
+        TokKind::AmpAmp => 42, TokKind::PipePipe => 43, TokKind::Bang => 44, TokKind::Eof => 45
+    }
+}
+
+impl Eq for TokKind {
+    fn ==(a: TokKind, b: TokKind) -> Bool { tok_kind_id(a) == tok_kind_id(b) }
+}
+
+struct Tok {
+    kind: TokKind,
+    text: String,
+    int_val: i64,
+    float_val: f32,
+    line: usize,
+    col: usize
+}
+
+fn is_alpha(b: u8) -> Bool {
+    (b >= 65u8 and { b <= 90u8 }) or { b >= 97u8 and { b <= 122u8 } } or { b == 95u8 }
+}
+
+fn is_digit(b: u8) -> Bool { b >= 48u8 and { b <= 57u8 } }
+
+fn is_alnum(b: u8) -> Bool { is_alpha(b) or { is_digit(b) } }
+
+fn parse_i64_digits(s: &str) -> i64 {
+    let bs = s.as_bytes();
+    let mut acc = 0i64;
+    for(0..bs.len()) {
+        i =>
+            let b = bs[i];
+            if(is_digit(b)) { acc = acc * 10i64 + (b - 48u8) as i64 };
+    };
+    acc
+}
+
+fn parse_f32_lit(s: &str) -> f32 {
+    let bs = s.as_bytes();
+    let mut whole = 0.0f32;
+    let mut frac = 0.0f32;
+    let mut scale = 0.1f32;
+    let mut in_frac = false;
+    for(0..bs.len()) {
+        i =>
+            let b = bs[i];
+            if(b == 46u8) { in_frac = true }
+            else if(is_digit(b)) {
+                let d = (b - 48u8) as f32;
+                if(not(in_frac)) { whole = whole * 10.0f32 + d }
+                else { frac = frac + d * scale; scale = scale * 0.1f32 }
+            } else { () };
+    };
+    whole + frac
+}
+
+fn push_tok(out: &mut Vec<Tok>, kind: TokKind, text: String, line: usize, col: usize) {
+    Vec::push(
+        out,
+        Tok { kind: kind, text: text, int_val: 0i64, float_val: 0.0f32, line: line, col: col }
+    )
+}
+
+fn lex_script(src: &str) -> Result<Vec<Tok>, ScriptDiagnostic> {
+    let bs = src.as_bytes();
+    let mut out: Vec<Tok> = Vec::new();
+    let mut i = 0usize;
+    let mut line = 1usize;
+    let mut col = 1usize;
+
+    while({ i < bs.len() }) {
+        let b = bs[i];
+        if(b == 32u8 or { b == 9u8 } or { b == 13u8 }) {
+            i = i + 1;
+            col = col + 1
+        } else if(b == 10u8) {
+            i = i + 1;
+            line = line + 1;
+            col = 1
+        } else if(b == 47u8 and { i + 1 < bs.len() } and { bs[i + 1] == 47u8 }) {
+            while({ i < bs.len() and { bs[i] != 10u8 } }) { i = i + 1; col = col + 1 }
+        } else if(b == 47u8 and { i + 1 < bs.len() } and { bs[i + 1] == 42u8 }) {
+            i = i + 2;
+            col = col + 2;
+            let mut closed = false;
+            while({ i + 1 < bs.len() }) {
+                if(bs[i] == 42u8 and { bs[i + 1] == 47u8 }) {
+                    i = i + 2;
+                    col = col + 2;
+                    closed = true;
+                    break(())
+                } else if(bs[i] == 10u8) {
+                    i = i + 1;
+                    line = line + 1;
+                    col = 1
+                } else {
+                    i = i + 1;
+                    col = col + 1
+                }
+            };
+            if(not(closed)) {
+                return(
+                    Err(ScriptDiagnostic::new(
+                        line,
+                        col,
+                        String::from("unterminated block comment")
+                    )),
+                    @lex_script
+                )
+            };
+        } else if(b == 34u8) {
+            let start_line = line;
+            let start_col = col;
+            i = i + 1;
+            col = col + 1;
+            let mut s = String::new();
+            let mut closed = false;
+            while({ i < bs.len() }) {
+                let c = bs[i];
+                if(c == 34u8) {
+                    i = i + 1;
+                    col = col + 1;
+                    closed = true;
+                    break(())
+                } else if(c == 92u8 and { i + 1 < bs.len() }) {
+                    let nxt = bs[i + 1];
+                    if(nxt == 110u8) { s.push('\n') }
+                    else if(nxt == 116u8) { s.push('\t') }
+                    else if(nxt == 114u8) { s.push('\r') }
+                    else if(nxt == 34u8) { s.push('"') }
+                    else if(nxt == 92u8) { s.push('\\') }
+                    else { s.push(char(nxt as i64) else { '?' }) };
+                    i = i + 2;
+                    col = col + 2
+                } else if(c == 10u8) {
+                    return(
+                        Err(ScriptDiagnostic::new(
+                            start_line,
+                            start_col,
+                            String::from("unterminated string literal")
+                        )),
+                        @lex_script
+                    )
+                } else {
+                    s.push(char(c as i64) else { '?' });
+                    i = i + 1;
+                    col = col + 1
+                }
+            };
+            if(not(closed)) {
+                return(
+                    Err(ScriptDiagnostic::new(
+                        start_line,
+                        start_col,
+                        String::from("unterminated string literal")
+                    )),
+                    @lex_script
+                )
+            };
+            push_tok(&mut out, TokKind::StrLit, s, start_line, start_col)
+        } else if(is_digit(b)) {
+            let start = i;
+            let start_col = col;
+            let mut is_float = false;
+            while({ i < bs.len() and { is_digit(bs[i]) or { bs[i] == 95u8 } } }) {
+                i = i + 1;
+                col = col + 1
+            };
+            if(i + 1 < bs.len() and { bs[i] == 46u8 } and { is_digit(bs[i + 1]) }) {
+                is_float = true;
+                i = i + 1;
+                col = col + 1;
+                while({ i < bs.len() and { is_digit(bs[i]) or { bs[i] == 95u8 } } }) {
+                    i = i + 1;
+                    col = col + 1
+                }
+            };
+            let num_end = i;
+            // Optional type suffix like `f32`, `i64`, `u64`, `u32`
+            let suf_start = i;
+            if(i < bs.len() and { is_alpha(bs[i]) }) {
+                while({ i < bs.len() and { is_alnum(bs[i]) } }) { i = i + 1; col = col + 1 };
+                let suf = src.slice(suf_start, i);
+                if(suf == "f32" or { suf == "f64" }) { is_float = true };
+            };
+            let num_str = src.slice(start, num_end);
+            if(is_float) {
+                Vec::push(
+                    &mut out,
+                    Tok {
+                        kind: TokKind::FloatLit,
+                        text: String::from(num_str),
+                        int_val: 0i64,
+                        float_val: parse_f32_lit(num_str),
+                        line: line,
+                        col: start_col
+                    }
+                )
+            } else {
+                Vec::push(
+                    &mut out,
+                    Tok {
+                        kind: TokKind::IntLit,
+                        text: String::from(num_str),
+                        int_val: parse_i64_digits(num_str),
+                        float_val: 0.0f32,
+                        line: line,
+                        col: start_col
+                    }
+                )
+            }
+        } else if(is_alpha(b)) {
+            let start = i;
+            let start_col = col;
+            while({ i < bs.len() and { is_alnum(bs[i]) } }) { i = i + 1; col = col + 1 };
+            let word = src.slice(start, i);
+            if(word == "unsafe") {
+                return(
+                    Err(ScriptDiagnostic::new(
+                        line,
+                        start_col,
+                        String::from("`unsafe` is forbidden in sandboxed in-world scripts")
+                    )),
+                    @lex_script
+                )
+            } else if(word == "extern") {
+                return(
+                    Err(ScriptDiagnostic::new(
+                        line,
+                        start_col,
+                        String::from("`extern` FFI is forbidden in sandboxed in-world scripts")
+                    )),
+                    @lex_script
+                )
+            } else {
+                let kind = if(word == "fn") { TokKind::KwFn }
+                else if(word == "let") { TokKind::KwLet }
+                else if(word == "mut") { TokKind::KwMut }
+                else if(word == "if") { TokKind::KwIf }
+                else if(word == "else") { TokKind::KwElse }
+                else if(word == "while") { TokKind::KwWhile }
+                else if(word == "return") { TokKind::KwReturn }
+                else if(word == "break") { TokKind::KwBreak }
+                else if(word == "true") { TokKind::KwTrue }
+                else if(word == "false") { TokKind::KwFalse }
+                else if(word == "and") { TokKind::KwAnd }
+                else if(word == "or") { TokKind::KwOr }
+                else if(word == "not") { TokKind::KwNot }
+                else { TokKind::Ident };
+                push_tok(&mut out, kind, String::from(word), line, start_col)
+            }
+        } else {
+            let start_col = col;
+            let next_b = if(i + 1 < bs.len()) { bs[i + 1] } else { 0u8 };
+            if(b == 58u8 and { next_b == 58u8 }) {
+                push_tok(&mut out, TokKind::ColonColon, String::from("::"), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 45u8 and { next_b == 62u8 }) {
+                push_tok(&mut out, TokKind::Arrow, String::from("->"), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 61u8 and { next_b == 61u8 }) {
+                push_tok(&mut out, TokKind::EqEq, String::from("=="), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 33u8 and { next_b == 61u8 }) {
+                push_tok(&mut out, TokKind::BangEq, String::from("!="), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 60u8 and { next_b == 61u8 }) {
+                push_tok(&mut out, TokKind::Le, String::from("<="), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 62u8 and { next_b == 61u8 }) {
+                push_tok(&mut out, TokKind::Ge, String::from(">="), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 38u8 and { next_b == 38u8 }) {
+                push_tok(&mut out, TokKind::AmpAmp, String::from("&&"), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 124u8 and { next_b == 124u8 }) {
+                push_tok(&mut out, TokKind::PipePipe, String::from("||"), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 43u8 and { next_b == 61u8 }) {
+                push_tok(&mut out, TokKind::PlusEq, String::from("+="), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 45u8 and { next_b == 61u8 }) {
+                push_tok(&mut out, TokKind::MinusEq, String::from("-="), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 42u8 and { next_b == 61u8 }) {
+                push_tok(&mut out, TokKind::StarEq, String::from("*="), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 47u8 and { next_b == 61u8 }) {
+                push_tok(&mut out, TokKind::SlashEq, String::from("/="), line, start_col);
+                i = i + 2; col = col + 2
+            } else if(b == 40u8) {
+                push_tok(&mut out, TokKind::LParen, String::from("("), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 41u8) {
+                push_tok(&mut out, TokKind::RParen, String::from(")"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 123u8) {
+                push_tok(&mut out, TokKind::LBrace, String::from("{"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 125u8) {
+                push_tok(&mut out, TokKind::RBrace, String::from("}"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 44u8) {
+                push_tok(&mut out, TokKind::Comma, String::from(","), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 59u8) {
+                push_tok(&mut out, TokKind::Semi, String::from(";"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 58u8) {
+                push_tok(&mut out, TokKind::Colon, String::from(":"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 43u8) {
+                push_tok(&mut out, TokKind::Plus, String::from("+"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 45u8) {
+                push_tok(&mut out, TokKind::Minus, String::from("-"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 42u8) {
+                push_tok(&mut out, TokKind::Star, String::from("*"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 47u8) {
+                push_tok(&mut out, TokKind::Slash, String::from("/"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 37u8) {
+                push_tok(&mut out, TokKind::Percent, String::from("%"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 61u8) {
+                push_tok(&mut out, TokKind::Eq, String::from("="), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 60u8) {
+                push_tok(&mut out, TokKind::Lt, String::from("<"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 62u8) {
+                push_tok(&mut out, TokKind::Gt, String::from(">"), line, start_col);
+                i = i + 1; col = col + 1
+            } else if(b == 33u8) {
+                push_tok(&mut out, TokKind::Bang, String::from("!"), line, start_col);
+                i = i + 1; col = col + 1
+            } else {
+                return(
+                    Err(ScriptDiagnostic::new(
+                        line,
+                        start_col,
+                        "unexpected character `" + src.slice(i, i + 1) + "`"
+                    )),
+                    @lex_script
+                )
+            }
+        }
+    };
+    push_tok(&mut out, TokKind::Eof, String::new(), line, col);
+    Ok(out)
+}
+
+// =========================================================================
+// Direct Glorious -> `GbcModule` (`GBC1` ABI-3 Register SSA) Compiler
+// =========================================================================
+
+// Compile-time value kind for unboxed `GBC1` register lowering
+const VK_UNIT: u8 = 0u8;
+const VK_I64: u8 = 1u8;
+const VK_F32: u8 = 2u8;
+const VK_BOOL: u8 = 3u8;
+const VK_STR: u8 = 4u8;
+
+fn vk_to_gbc_ty(vk: u8) -> u8 {
+    if(vk == VK_I64) { TY_I64 }
+    else if(vk == VK_F32) { TY_F32 }
+    else if(vk == VK_BOOL) { TY_I1 }
+    else if(vk == VK_STR) { TY_PTR }
+    else { TY_VOID }
+}
+
+pub const HOOK_START: u32 = 0u32;
+pub const HOOK_UPDATE: u32 = 1u32;
+pub const HOOK_INTERACT: u32 = 2u32;
+pub const HOOK_GRAB: u32 = 3u32;
+pub const HOOK_RELEASE: u32 = 4u32;
+pub const HOOK_COLLISION: u32 = 5u32;
+pub const HOOK_PROXIMITY: u32 = 6u32;
+pub const HOOK_SIGNAL: u32 = 7u32;
+
+fn hook_name(hook: u32) -> &str {
+    if(hook == HOOK_START) { "on_start" }
+    else if(hook == HOOK_UPDATE) { "on_update" }
+    else if(hook == HOOK_INTERACT) { "on_interact" }
+    else if(hook == HOOK_GRAB) { "on_grab" }
+    else if(hook == HOOK_RELEASE) { "on_release" }
+    else if(hook == HOOK_COLLISION) { "on_collision" }
+    else if(hook == HOOK_PROXIMITY) { "on_proximity" }
+    else if(hook == HOOK_SIGNAL) { "on_signal" }
+    else { "" }
+}
+
+pub struct FnMeta {
+    pub name: String,
+    pub arity: usize,
+    pub fn_id: usize,
+    pub ret_vk: u8
+}
+
+pub struct GlobalMeta {
+    pub name: String,
+    pub mutable: Bool,
+    pub vk: u8
+}
+
+pub struct CompiledScript {
+    pub source: String,
+    pub module: GbcModule,
+    pub fns: Vec<FnMeta>,
+    pub globals: Vec<GlobalMeta>,
+    pub init_fn: Option<usize>
+}
+
+struct LocalVar {
+    name: String,
+    slot_idx: usize,
+    mutable: Bool,
+    vk: u8
+}
+
+struct LoopCtx {
+    break_blk: usize
+}
+
+struct ValReg {
+    reg: u32,
+    vk: u8
+}
+impl Use<[0, *]> for ValReg {}
+
+struct FnBuilder {
+    name: String,
+    ret_vk: u8,
+    params: Vec<u32>,
+    val_tys: Vec<u8>,
+    slot_tys: Vec<u8>,
+    slot_init_zero: Vec<Bool>,
+    args: Vec<u32>,
+    insts: Vec<GbcInst>,
+    blocks: Vec<GbcBlock>,
+    cur_blk: usize,
+    terminated: Bool
+}
+
+fn fb_new(name: String, ret_vk: u8) -> FnBuilder {
+    let mut blocks: Vec<GbcBlock> = Vec::new();
+    Vec::push(&mut blocks, GbcBlock {
+        params: Vec::new(),
+        insts: Vec::new(),
+        term: GbcTerm { tag: 0u8, a: 0u32, b: 0u32, c: 0u32, d: 0u32, e: 0u32, f: 0u32, g: 0u32 }
+    });
+    FnBuilder {
+        name: name,
+        ret_vk: ret_vk,
+        params: Vec::new(),
+        val_tys: Vec::new(),
+        slot_tys: Vec::new(),
+        slot_init_zero: Vec::new(),
+        args: Vec::new(),
+        insts: Vec::new(),
+        blocks: blocks,
+        cur_blk: 0usize,
+        terminated: false
+    }
+}
+
+fn fb_new_blk(fb: &mut FnBuilder) -> usize {
+    let id = fb.blocks.len();
+    Vec::push(&mut fb.blocks, GbcBlock {
+        params: Vec::new(),
+        insts: Vec::new(),
+        term: GbcTerm { tag: 0u8, a: 0u32, b: 0u32, c: 0u32, d: 0u32, e: 0u32, f: 0u32, g: 0u32 }
+    });
+    id
+}
+
+fn fb_switch_blk(fb: &mut FnBuilder, blk: usize) {
+    fb.cur_blk = blk;
+    fb.terminated = fb.blocks[blk].term.tag != 0u8;
+}
+
+fn fb_alloc_reg(fb: &mut FnBuilder, ty: u8) -> u32 {
+    let r = fb.val_tys.len() as u32;
+    Vec::push(&mut fb.val_tys, ty);
+    r
+}
+
+fn fb_alloc_slot(fb: &mut FnBuilder, ty: u8) -> usize {
+    let s = fb.slot_tys.len();
+    Vec::push(&mut fb.slot_tys, ty);
+    Vec::push(&mut fb.slot_init_zero, true);
+    s
+}
+
+fn fb_push_inst(fb: &mut FnBuilder, inst: GbcInst) {
+    if(fb.terminated) { return((), @fb_push_inst) };
+    let iid = fb.insts.len() as u32;
+    Vec::push(&mut fb.insts, inst);
+    Vec::push(&mut fb.blocks[fb.cur_blk].insts, iid);
+}
+
+fn fb_emit_const_i64(fb: &mut FnBuilder, v: i64) -> ValReg {
+    let r = fb_alloc_reg(fb, TY_I64);
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: TY_I64, dead: false, op: 2u8, sub: 0u32,
+        a: 0u32, b: 0u32, c: 0u32, imm: u64_of_i64(v)
+    });
+    ValReg { reg: r, vk: VK_I64 }
+}
+
+fn fb_emit_const_f32(fb: &mut FnBuilder, v: f32) -> ValReg {
+    let r = fb_alloc_reg(fb, TY_F32);
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: TY_F32, dead: false, op: 3u8, sub: 0u32,
+        a: 0u32, b: 0u32, c: 0u32, imm: u64_from_f32(v)
+    });
+    ValReg { reg: r, vk: VK_F32 }
+}
+
+fn fb_emit_const_bool(fb: &mut FnBuilder, b: Bool) -> ValReg {
+    let r = fb_alloc_reg(fb, TY_I1);
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: TY_I1, dead: false, op: 2u8, sub: 0u32,
+        a: 0u32, b: 0u32, c: 0u32, imm: if(b) { 1u64 } else { 0u64 }
+    });
+    ValReg { reg: r, vk: VK_BOOL }
+}
+
+fn fb_emit_bin(fb: &mut FnBuilder, sub: u32, ty: u8, vk: u8, a: u32, b: u32) -> ValReg {
+    let r = fb_alloc_reg(fb, ty);
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: ty, dead: false, op: 5u8, sub: sub, a: a, b: b, c: 0u32, imm: 0u64
+    });
+    ValReg { reg: r, vk: vk }
+}
+
+fn fb_emit_cmp(fb: &mut FnBuilder, sub: u32, a: u32, b: u32) -> ValReg {
+    let r = fb_alloc_reg(fb, TY_I1);
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: TY_I1, dead: false, op: 7u8, sub: sub, a: a, b: b, c: 0u32, imm: 0u64
+    });
+    ValReg { reg: r, vk: VK_BOOL }
+}
+
+fn fb_emit_cast(fb: &mut FnBuilder, sub: u32, dst_ty: u8, dst_vk: u8, a: u32) -> ValReg {
+    let r = fb_alloc_reg(fb, dst_ty);
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: dst_ty, dead: false, op: 8u8, sub: sub, a: a, b: 0u32, c: 0u32, imm: 0u64
+    });
+    ValReg { reg: r, vk: dst_vk }
+}
+
+fn fb_emit_slot_get(fb: &mut FnBuilder, slot_idx: usize, vk: u8) -> ValReg {
+    let ty = vk_to_gbc_ty(vk);
+    let r = fb_alloc_reg(fb, ty);
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: ty, dead: false, op: 11u8, sub: 0u32,
+        a: slot_idx as u32, b: 0u32, c: 0u32, imm: 0u64
+    });
+    ValReg { reg: r, vk: vk }
+}
+
+fn fb_emit_slot_set(fb: &mut FnBuilder, slot_idx: usize, val_reg: u32) {
+    fb_push_inst(fb, GbcInst {
+        res: GBC_NONE_U32, ty: TY_VOID, dead: false, op: 12u8, sub: 0u32,
+        a: slot_idx as u32, b: val_reg, c: 0u32, imm: 0u64
+    });
+}
+
+fn fb_emit_global_load(fb: &mut FnBuilder, gidx: usize, vk: u8) -> ValReg {
+    let pr = fb_alloc_reg(fb, TY_PTR);
+    fb_push_inst(fb, GbcInst {
+        res: pr, ty: TY_PTR, dead: false, op: 26u8, sub: 0u32,
+        a: gidx as u32, b: 0u32, c: 0u32, imm: 0u64
+    });
+    let r = fb_alloc_reg(fb, TY_I64);
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: TY_I64, dead: false, op: 15u8, sub: 0u32,
+        a: pr, b: 0u32, c: 0u32, imm: 0u64
+    });
+    if(vk == VK_F32) {
+        return(fb_emit_cast(fb, 3u32, TY_F32, VK_F32, r), @fb_emit_global_load)
+    };
+    if(vk == VK_BOOL) {
+        return(fb_emit_cast(fb, 2u32, TY_I1, VK_BOOL, r), @fb_emit_global_load)
+    };
+    if(vk == VK_STR) {
+        return(fb_emit_cast(fb, 3u32, TY_PTR, VK_STR, r), @fb_emit_global_load)
+    };
+    ValReg { reg: r, vk: vk }
+}
+
+fn fb_emit_global_store(fb: &mut FnBuilder, gidx: usize, v: ValReg) {
+    let pr = fb_alloc_reg(fb, TY_PTR);
+    fb_push_inst(fb, GbcInst {
+        res: pr, ty: TY_PTR, dead: false, op: 26u8, sub: 0u32,
+        a: gidx as u32, b: 0u32, c: 0u32, imm: 0u64
+    });
+    let wide = if(v.vk == VK_I64) {
+        v.reg
+    } else {
+        fb_emit_cast(fb, 0u32, TY_I64, VK_I64, v.reg).reg
+    };
+    fb_push_inst(fb, GbcInst {
+        res: GBC_NONE_U32, ty: TY_VOID, dead: false, op: 16u8, sub: 0u32,
+        a: pr, b: wide, c: 0u32, imm: 0u64
+    });
+}
+
+fn fb_emit_call(fb: &mut FnBuilder, fid: usize, args: &Vec<u32>, ret_vk: u8) -> ValReg {
+    let start = fb.args.len() as u32;
+    for(0usize..args.len()) { i => Vec::push(&mut fb.args, args[i]); };
+    let rty = vk_to_gbc_ty(ret_vk);
+    let r = if(ret_vk == VK_UNIT) { GBC_NONE_U32 } else { fb_alloc_reg(fb, rty) };
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: rty, dead: false, op: 33u8, sub: 0u32,
+        a: fid as u32, b: start, c: args.len() as u32, imm: 0u64
+    });
+    ValReg { reg: r, vk: ret_vk }
+}
+
+fn fb_emit_call_ext(fb: &mut FnBuilder, ext_id: usize, args: &Vec<u32>, ret_vk: u8) -> ValReg {
+    let start = fb.args.len() as u32;
+    for(0usize..args.len()) { i => Vec::push(&mut fb.args, args[i]); };
+    let rty = vk_to_gbc_ty(ret_vk);
+    let r = if(ret_vk == VK_UNIT) { GBC_NONE_U32 } else { fb_alloc_reg(fb, rty) };
+    fb_push_inst(fb, GbcInst {
+        res: r, ty: rty, dead: false, op: 34u8, sub: 0u32,
+        a: ext_id as u32, b: start, c: args.len() as u32, imm: 0u64
+    });
+    ValReg { reg: r, vk: ret_vk }
+}
+
+fn fb_term_jump(fb: &mut FnBuilder, dst: usize) {
+    if(fb.terminated) { return((), @fb_term_jump) };
+    fb.blocks[fb.cur_blk].term = GbcTerm {
+        tag: 2u8, a: dst as u32, b: 0u32, c: 0u32, d: 0u32, e: 0u32, f: 0u32, g: 0u32
+    };
+    fb.terminated = true;
+}
+
+fn fb_term_branch(fb: &mut FnBuilder, cond_reg: u32, t_blk: usize, e_blk: usize) {
+    if(fb.terminated) { return((), @fb_term_branch) };
+    fb.blocks[fb.cur_blk].term = GbcTerm {
+        tag: 3u8, a: cond_reg, b: t_blk as u32, c: 0u32, d: 0u32, e: e_blk as u32, f: 0u32, g: 0u32
+    };
+    fb.terminated = true;
+}
+
+fn fb_term_ret(fb: &mut FnBuilder, val_reg: u32) {
+    if(fb.terminated) { return((), @fb_term_ret) };
+    fb.blocks[fb.cur_blk].term = GbcTerm {
+        tag: 1u8, a: val_reg, b: 0u32, c: 0u32, d: 0u32, e: 0u32, f: 0u32, g: 0u32
+    };
+    fb.terminated = true;
+}
+
+fn fb_finish(fb: FnBuilder) -> GbcFn {
+    GbcFn {
+        name: String::from(fb.name.as_str()),
+        export_sym: fb.name,
+        ret_ty: vk_to_gbc_ty(fb.ret_vk),
+        params: fb.params,
+        val_tys: fb.val_tys,
+        slot_tys: fb.slot_tys,
+        slot_init_zero: fb.slot_init_zero,
+        frame_sizes: Vec::new(),
+        args: fb.args,
+        sw_vals: Vec::new(),
+        sw_blks: Vec::new(),
+        insts: fb.insts,
+        blocks: fb.blocks
+    }
+}
+
+struct GbcCompiler {
+    toks: Vec<Tok>,
+    pos: usize,
+    statics: Vec<Vec<u8>>,
+    ext_names: Vec<String>,
+    globals: Vec<GlobalMeta>,
+    fns: Vec<FnMeta>,
+    fn_param_vks: Vec<Vec<u8>>,
+    locals: Vec<LocalVar>,
+    loops: Vec<LoopCtx>
+}
+
+fn gc_cur_kind(c: &GbcCompiler) -> TokKind { c.toks[c.pos].kind }
+fn gc_cur_line(c: &GbcCompiler) -> usize { c.toks[c.pos].line }
+fn gc_cur_col(c: &GbcCompiler) -> usize { c.toks[c.pos].col }
+fn gc_err(c: &GbcCompiler, msg: String) -> ScriptDiagnostic {
+    ScriptDiagnostic::new(gc_cur_line(c), gc_cur_col(c), msg)
+}
+fn gc_advance(c: &mut GbcCompiler) {
+    if(c.pos + 1usize < c.toks.len()) { c.pos = c.pos + 1usize; };
+}
+fn gc_match(c: &mut GbcCompiler, k: TokKind) -> Bool {
+    if(gc_cur_kind(c) == k) { gc_advance(c); true } else { false }
+}
+fn gc_expect(c: &mut GbcCompiler, k: TokKind, what: &str) -> Result<(), ScriptDiagnostic> {
+    if(gc_cur_kind(c) == k) { gc_advance(c); Ok(()) }
+    else { Err(gc_err(c, String::from("expected ") + what)) }
+}
+
+fn gc_intern_ext(c: &mut GbcCompiler, name: &str) -> usize {
+    for(0usize..c.ext_names.len()) {
+        i => if(String::as_str(&c.ext_names[i]) == name) { return(i, @gc_intern_ext) };
+    };
+    let id = c.ext_names.len();
+    Vec::push(&mut c.ext_names, String::from(name));
+    id
+}
+
+fn gc_intern_static_str(c: &mut GbcCompiler, s: &str) -> usize {
+    let b = s.as_bytes();
+    for(0usize..c.statics.len()) {
+        i => {
+            if(c.statics[i].len() == b.len()) {
+                let mut same = true;
+                for(0usize..b.len()) { k => if(c.statics[i][k] != b[k]) { same = false; }; };
+                if(same) { return(i, @gc_intern_static_str) };
+            };
+        }
+    };
+    let id = c.statics.len();
+    let mut bs: Vec<u8> = Vec::with_capacity(b.len());
+    for(0usize..b.len()) { k => Vec::push(&mut bs, b[k]); };
+    Vec::push(&mut c.statics, bs);
+    id
+}
+
+fn gc_find_local(c: &GbcCompiler, name: &str) -> Option<(usize, Bool, u8)> {
+    let mut i = c.locals.len();
+    while({ i > 0usize }) {
+        i = i - 1usize;
+        if(String::as_str(&c.locals[i].name) == name) {
+            return(
+                Some((c.locals[i].slot_idx, c.locals[i].mutable, c.locals[i].vk)),
+                @gc_find_local
+            )
+        };
+    };
+    None
+}
+
+fn gc_find_global(c: &GbcCompiler, name: &str) -> Option<(usize, Bool, u8)> {
+    for(0usize..c.globals.len()) {
+        i => if(String::as_str(&c.globals[i].name) == name) {
+            return(Some((i, c.globals[i].mutable, c.globals[i].vk)), @gc_find_global)
+        };
+    };
+    None
+}
+
+fn gc_find_fn(c: &GbcCompiler, name: &str) -> Option<usize> {
+    for(0usize..c.fns.len()) {
+        i => if(String::as_str(&c.fns[i].name) == name) { return(Some(i), @gc_find_fn) };
+    };
+    None
+}
+
+fn is_forbidden_prefix(p: &str) -> Bool {
+    p == "std" or { p == "ptr" } or { p == "core" } or { p == "fs" } or { p == "os" }
+        or { p == "process" } or { p == "net" } or { p == "io" } or { p == "ffi" }
+}
+
+fn parse_type_vk(c: &mut GbcCompiler) -> Result<u8, ScriptDiagnostic> {
+    if(gc_cur_kind(c) == TokKind::Star) {
+        return(
+            Err(gc_err(c, String::from("raw pointers are disallowed in sandboxed scripts"))),
+            @parse_type_vk
+        )
+    };
+    if(gc_cur_kind(c) != TokKind::Ident) {
+        return(Err(gc_err(c, String::from("expected type name"))), @parse_type_vk)
+    };
+    let nm = String::from(c.toks[c.pos].text.as_str());
+    gc_advance(c);
+    while({ gc_match(c, TokKind::ColonColon) }) {
+        if(gc_cur_kind(c) == TokKind::Ident) { gc_advance(c); };
+    };
+    let s = nm.as_str();
+    if(s == "f32" or { s == "f64" }) { Ok(VK_F32) }
+    else if(s == "Bool" or { s == "bool" }) { Ok(VK_BOOL) }
+    else if(s == "String" or { s == "str" }) { Ok(VK_STR) }
+    else { Ok(VK_I64) }
+}
+
+fn coerce_val(c: &mut GbcCompiler, fb: &mut FnBuilder, v: ValReg, want_vk: u8) -> ValReg {
+    if(v.vk == want_vk or { want_vk == VK_UNIT }) { return(v, @coerce_val) };
+    if(want_vk == VK_F32) {
+        if(v.vk == VK_I64) { return(fb_emit_cast(fb, 4u32, TY_F32, VK_F32, v.reg), @coerce_val) };
+        if(v.vk == VK_BOOL) {
+            let iw = fb_emit_cast(fb, 0u32, TY_I64, VK_I64, v.reg);
+            return(fb_emit_cast(fb, 4u32, TY_F32, VK_F32, iw.reg), @coerce_val)
+        };
+        return(fb_emit_const_f32(fb, 0.0f32), @coerce_val)
+    };
+    if(want_vk == VK_I64) {
+        if(v.vk == VK_F32) { return(fb_emit_cast(fb, 6u32, TY_I64, VK_I64, v.reg), @coerce_val) };
+        if(v.vk == VK_BOOL) { return(fb_emit_cast(fb, 0u32, TY_I64, VK_I64, v.reg), @coerce_val) };
+        return(fb_emit_const_i64(fb, 0i64), @coerce_val)
+    };
+    if(want_vk == VK_BOOL) {
+        if(v.vk == VK_I64) {
+            let z = fb_emit_const_i64(fb, 0i64);
+            return(fb_emit_cmp(fb, 1u32, v.reg, z.reg), @coerce_val)
+        };
+        if(v.vk == VK_F32) {
+            let z = fb_emit_const_f32(fb, 0.0f32);
+            return(fb_emit_cmp(fb, 11u32, v.reg, z.reg), @coerce_val)
+        };
+        return(fb_emit_const_bool(fb, false), @coerce_val)
+    };
+    if(want_vk == VK_STR) {
+        let mut a: Vec<u32> = Vec::with_capacity(1);
+        Vec::push(&mut a, v.reg);
+        if(v.vk == VK_I64) {
+            let e = gc_intern_ext(c, "sc_i64_to_str");
+            return(fb_emit_call_ext(fb, e, &a, VK_STR), @coerce_val)
+        };
+        if(v.vk == VK_F32) {
+            let e = gc_intern_ext(c, "sc_f32_to_str");
+            return(fb_emit_call_ext(fb, e, &a, VK_STR), @coerce_val)
+        };
+        if(v.vk == VK_BOOL) {
+            let e = gc_intern_ext(c, "sc_bool_to_str");
+            return(fb_emit_call_ext(fb, e, &a, VK_STR), @coerce_val)
+        };
+        let sid = gc_intern_static_str(c, "");
+        let sr = fb_emit_const_i64(fb, sid as i64);
+        let mut sa: Vec<u32> = Vec::with_capacity(1);
+        Vec::push(&mut sa, sr.reg);
+        let e = gc_intern_ext(c, "sc_static_str");
+        return(fb_emit_call_ext(fb, e, &sa, VK_STR), @coerce_val)
+    };
+    v
+}
+
+// Lookup builtin -> (ext_name, arity, ret_vk, arg_mode: 0=all_f32, 1=str0, 2=slot_f32s, 3=special)
+fn lookup_gbc_builtin(name: &str) -> Option<(&str, usize, u8, u8)> {
+    if(name == "sin") { Some(("sinf", 1usize, VK_F32, 0u8)) }
+    else if(name == "cos") { Some(("cosf", 1usize, VK_F32, 0u8)) }
+    else if(name == "tan") { Some(("tanf", 1usize, VK_F32, 0u8)) }
+    else if(name == "sqrt") { Some(("sqrtf", 1usize, VK_F32, 0u8)) }
+    else if(name == "abs") { Some(("fabsf", 1usize, VK_F32, 0u8)) }
+    else if(name == "floor") { Some(("sc_floor", 1usize, VK_F32, 0u8)) }
+    else if(name == "ceil") { Some(("sc_ceil", 1usize, VK_F32, 0u8)) }
+    else if(name == "min") { Some(("fminf", 2usize, VK_F32, 0u8)) }
+    else if(name == "max") { Some(("fmaxf", 2usize, VK_F32, 0u8)) }
+    else if(name == "clamp") { Some(("sc_clamp", 3usize, VK_F32, 0u8)) }
+    else if(name == "lerp") { Some(("sc_lerp", 3usize, VK_F32, 0u8)) }
+    else if(name == "time") { Some(("sc_time", 0usize, VK_F32, 0u8)) }
+    else if(name == "dt") { Some(("sc_dt", 0usize, VK_F32, 0u8)) }
+    else if(name == "pos_x") { Some(("sc_pos_x", 0usize, VK_F32, 0u8)) }
+    else if(name == "pos_y") { Some(("sc_pos_y", 0usize, VK_F32, 0u8)) }
+    else if(name == "pos_z") { Some(("sc_pos_z", 0usize, VK_F32, 0u8)) }
+    else if(name == "player_dist") { Some(("sc_player_dist", 0usize, VK_F32, 0u8)) }
+    else if(name == "interacted") { Some(("sc_interacted", 0usize, VK_BOOL, 0u8)) }
+    else if(name == "user_id") { Some(("sc_user_id", 0usize, VK_I64, 0u8)) }
+    else if(name == "self_slot") { Some(("sc_self_slot", 0usize, VK_I64, 0u8)) }
+    else if(name == "set_position") { Some(("sc_set_position", 3usize, VK_UNIT, 0u8)) }
+    else if(name == "set_rotation") { Some(("sc_set_rotation", 3usize, VK_UNIT, 0u8)) }
+    else if(name == "set_scale") { Some(("sc_set_scale", 3usize, VK_UNIT, 0u8)) }
+    else if(name == "move_by") { Some(("sc_move_by", 3usize, VK_UNIT, 0u8)) }
+    else if(name == "rotate_by") { Some(("sc_rotate_by", 3usize, VK_UNIT, 0u8)) }
+    else if(name == "set_color") { Some(("sc_set_color", 4usize, VK_UNIT, 0u8)) }
+    else if(name == "set_emissive") { Some(("sc_set_emissive", 4usize, VK_UNIT, 0u8)) }
+    else if(name == "set_light") { Some(("sc_set_light", 5usize, VK_UNIT, 0u8)) }
+    else if(name == "apply_impulse") { Some(("sc_apply_impulse", 3usize, VK_UNIT, 0u8)) }
+    else if(name == "play_tone") { Some(("sc_play_tone", 3usize, VK_UNIT, 0u8)) }
+    else if(name == "spawn_primitive") { Some(("sc_spawn_primitive", 4usize, VK_UNIT, 2u8)) }
+    else if(name == "emit_particles") { Some(("sc_emit_particles", 4usize, VK_UNIT, 2u8)) }
+    else if(name == "set_ui_text") { Some(("sc_set_ui_text", 1usize, VK_UNIT, 1u8)) }
+    else if(name == "log") { Some(("sc_log", 1usize, VK_UNIT, 1u8)) }
+    else if(name == "find_slot") { Some(("sc_find_slot", 1usize, VK_I64, 1u8)) }
+    else if(name == "get_slot_pos_x") { Some(("sc_get_slot_pos_x", 1usize, VK_F32, 2u8)) }
+    else if(name == "get_slot_pos_y") { Some(("sc_get_slot_pos_y", 1usize, VK_F32, 2u8)) }
+    else if(name == "get_slot_pos_z") { Some(("sc_get_slot_pos_z", 1usize, VK_F32, 2u8)) }
+    else if(name == "slot_exists") { Some(("sc_slot_exists", 1usize, VK_BOOL, 2u8)) }
+    else if(name == "set_slot_pos") { Some(("sc_set_slot_pos", 4usize, VK_UNIT, 2u8)) }
+    else if(name == "set_slot_color") { Some(("sc_set_slot_color", 4usize, VK_UNIT, 2u8)) }
+    else if(name == "send_signal") { Some(("sc_send_signal", 2usize, VK_UNIT, 2u8)) }
+    else if(name == "set_slot_active") { Some(("sc_set_slot_active", 2usize, VK_UNIT, 3u8)) }
+    else if(name == "db_row_count") { Some(("db_row_count", 1usize, VK_I64, 1u8)) }
+    else if(name == "db_spawn_row") { Some(("db_spawn_row", 1usize, VK_I64, 1u8)) }
+    else if(name == "db_get_f32") { Some(("db_get_f32", 3usize, VK_F32, 4u8)) }
+    else if(name == "db_set_f32") { Some(("db_set_f32", 4usize, VK_I64, 5u8)) }
+    else if(name == "db_reparent") { Some(("db_reparent", 2usize, VK_I64, 6u8)) }
+    else { None }
+}
+
+fn compile_primary(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    let k = gc_cur_kind(c);
+    if(k == TokKind::IntLit) {
+        let v = c.toks[c.pos].int_val;
+        gc_advance(c);
+        return(Ok(fb_emit_const_i64(fb, v)), @compile_primary)
+    };
+    if(k == TokKind::FloatLit) {
+        let v = c.toks[c.pos].float_val;
+        gc_advance(c);
+        return(Ok(fb_emit_const_f32(fb, v)), @compile_primary)
+    };
+    if(k == TokKind::StrLit) {
+        let txt = String::from(c.toks[c.pos].text.as_str());
+        gc_advance(c);
+        let sid = gc_intern_static_str(c, txt.as_str());
+        let sr = fb_emit_const_i64(fb, sid as i64);
+        let mut a: Vec<u32> = Vec::with_capacity(1);
+        Vec::push(&mut a, sr.reg);
+        let e = gc_intern_ext(c, "sc_static_str");
+        return(Ok(fb_emit_call_ext(fb, e, &a, VK_STR)), @compile_primary)
+    };
+    if(k == TokKind::KwTrue) {
+        gc_advance(c);
+        return(Ok(fb_emit_const_bool(fb, true)), @compile_primary)
+    };
+    if(k == TokKind::KwFalse) {
+        gc_advance(c);
+        return(Ok(fb_emit_const_bool(fb, false)), @compile_primary)
+    };
+    if(k == TokKind::LParen) {
+        gc_advance(c);
+        let v = compile_expr(c, fb) else { e => return(Err(e), @compile_primary) };
+        gc_expect(c, TokKind::RParen, "`)`") else { e => return(Err(e), @compile_primary) };
+        return(Ok(v), @compile_primary)
+    };
+    if(k == TokKind::KwNot) {
+        gc_advance(c);
+        gc_expect(c, TokKind::LParen, "`(` after `not`") else {
+            e => return(Err(e), @compile_primary)
+        };
+        let v = compile_expr(c, fb) else { e => return(Err(e), @compile_primary) };
+        gc_expect(c, TokKind::RParen, "`)`") else { e => return(Err(e), @compile_primary) };
+        let bv = coerce_val(c, fb, v, VK_BOOL);
+        let one = fb_emit_const_bool(fb, true);
+        return(Ok(fb_emit_bin(fb, 9u32, TY_I1, VK_BOOL, bv.reg, one.reg)), @compile_primary)
+    };
+    if(k == TokKind::Ident) {
+        let name = String::from(c.toks[c.pos].text.as_str());
+        let ln = gc_cur_line(c);
+        let cl = gc_cur_col(c);
+        gc_advance(c);
+        if(gc_cur_kind(c) == TokKind::ColonColon) {
+            if(is_forbidden_prefix(name.as_str())) {
+                return(
+                    Err(ScriptDiagnostic::new(
+                        ln,
+                        cl,
+                        String::from("forbidden namespace in sandboxed script: ") + name.as_str()
+                    )),
+                    @compile_primary
+                )
+            };
+            return(
+                Err(ScriptDiagnostic::new(
+                    ln,
+                    cl,
+                    String::from("qualified paths are not supported")
+                )),
+                @compile_primary
+            )
+        };
+        if(gc_match(c, TokKind::LParen)) {
+            let mut raw_args: Vec<ValReg> = Vec::new();
+            if(gc_cur_kind(c) != TokKind::RParen) {
+                loop {
+                    let av = compile_expr(c, fb) else { e => return(Err(e), @compile_primary) };
+                    Vec::push(&mut raw_args, av);
+                    if(not(gc_match(c, TokKind::Comma))) { break(()) };
+                };
+            };
+            gc_expect(c, TokKind::RParen, "`)`") else { e => return(Err(e), @compile_primary) };
+
+            let ns = name.as_str();
+            if(ns == "f32" and { raw_args.len() == 1usize }) {
+                return(Ok(coerce_val(c, fb, raw_args[0], VK_F32)), @compile_primary)
+            };
+            if(ns == "i64" and { raw_args.len() == 1usize }) {
+                return(Ok(coerce_val(c, fb, raw_args[0], VK_I64)), @compile_primary)
+            };
+            if(lookup_gbc_builtin(ns)) {
+                bi => {
+                    let ename = bi.0;
+                    let arity = bi.1;
+                    let rvk = bi.2;
+                    let mode = bi.3;
+                    if(raw_args.len() != arity) {
+                        return(
+                            Err(ScriptDiagnostic::new(
+                                ln, cl, String::from("wrong argument count for `") + ns + "`"
+                            )),
+                            @compile_primary
+                        )
+                    };
+                    let mut cargs: Vec<u32> = Vec::with_capacity(arity);
+                    for(0usize..arity) {
+                        ai => {
+                            let want = if(mode == 0u8) {
+                                VK_F32
+                            } else if(mode == 1u8) {
+                                VK_STR
+                            } else if(mode == 2u8) {
+                                if(ai == 0usize) { VK_I64 } else { VK_F32 }
+                            } else if(mode == 3u8) {
+                                if(ai == 0usize) { VK_I64 } else { VK_BOOL }
+                            } else if(mode == 4u8) {
+                                if(ai == 1usize) { VK_I64 } else { VK_STR }
+                            } else if(mode == 5u8) {
+                                if(ai == 1usize) { VK_I64 }
+                                else if(ai == 3usize) { VK_F32 } else { VK_STR }
+                            } else {
+                                VK_I64
+                            };
+                            let cv = coerce_val(c, fb, raw_args[ai], want);
+                            Vec::push(&mut cargs, cv.reg);
+                        }
+                    };
+                    let eid = gc_intern_ext(c, ename);
+                    return(Ok(fb_emit_call_ext(fb, eid, &cargs, rvk)), @compile_primary)
+                }
+            };
+            if(gc_find_fn(c, ns)) {
+                fi => {
+                    let arity = c.fns[fi].arity;
+                    let fid = c.fns[fi].fn_id;
+                    let rvk = c.fns[fi].ret_vk;
+                    if(raw_args.len() != arity) {
+                        return(
+                            Err(ScriptDiagnostic::new(
+                                ln, cl, String::from("wrong argument count for `") + ns + "`"
+                            )),
+                            @compile_primary
+                        )
+                    };
+                    let mut cargs: Vec<u32> = Vec::with_capacity(arity);
+                    for(0usize..arity) {
+                        ai => {
+                            let pvk = c.fn_param_vks[fi][ai];
+                            let cv = coerce_val(c, fb, raw_args[ai], pvk);
+                            Vec::push(&mut cargs, cv.reg);
+                        }
+                    };
+                    return(Ok(fb_emit_call(fb, fid, &cargs, rvk)), @compile_primary)
+                }
+            };
+            return(
+                Err(ScriptDiagnostic::new(ln, cl, String::from("unknown function `") + ns + "`")),
+                @compile_primary
+            )
+        };
+        if(gc_find_local(c, name.as_str())) {
+            lv => return(Ok(fb_emit_slot_get(fb, lv.0, lv.2)), @compile_primary)
+        };
+        if(gc_find_global(c, name.as_str())) {
+            gv => return(Ok(fb_emit_global_load(fb, gv.0, gv.2)), @compile_primary)
+        };
+        return(
+            Err(ScriptDiagnostic::new(
+                ln,
+                cl,
+                String::from("unknown identifier `") + name.as_str() + "`"
+            )),
+            @compile_primary
+        )
+    };
+    Err(gc_err(c, String::from("expected expression")))
+}
+
+fn compile_unary(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    if(gc_match(c, TokKind::Minus)) {
+        let v = compile_unary(c, fb) else { e => return(Err(e), @compile_unary) };
+        if(v.vk == VK_F32) {
+            let z = fb_emit_const_f32(fb, 0.0f32);
+            return(Ok(fb_emit_bin(fb, 14u32, TY_F32, VK_F32, z.reg, v.reg)), @compile_unary)
+        };
+        let iv = coerce_val(c, fb, v, VK_I64);
+        let z = fb_emit_const_i64(fb, 0i64);
+        return(Ok(fb_emit_bin(fb, 1u32, TY_I64, VK_I64, z.reg, iv.reg)), @compile_unary)
+    };
+    if(gc_match(c, TokKind::Bang)) {
+        let v = compile_unary(c, fb) else { e => return(Err(e), @compile_unary) };
+        let bv = coerce_val(c, fb, v, VK_BOOL);
+        let one = fb_emit_const_bool(fb, true);
+        return(Ok(fb_emit_bin(fb, 9u32, TY_I1, VK_BOOL, bv.reg, one.reg)), @compile_unary)
+    };
+    compile_primary(c, fb)
+}
+
+fn emit_arith(
+    c: &mut GbcCompiler,
+    fb: &mut FnBuilder,
+    op: TokKind,
+    a: ValReg,
+    b: ValReg
+) -> ValReg {
+    if(op == TokKind::Plus and { a.vk == VK_STR or { b.vk == VK_STR } }) {
+        let sa = coerce_val(c, fb, a, VK_STR);
+        let sb = coerce_val(c, fb, b, VK_STR);
+        let mut args: Vec<u32> = Vec::with_capacity(2);
+        Vec::push(&mut args, sa.reg);
+        Vec::push(&mut args, sb.reg);
+        let e = gc_intern_ext(c, "sc_str_concat");
+        return(fb_emit_call_ext(fb, e, &args, VK_STR), @emit_arith)
+    };
+    if(a.vk == VK_F32 or { b.vk == VK_F32 }) {
+        let fa = coerce_val(c, fb, a, VK_F32);
+        let fbv = coerce_val(c, fb, b, VK_F32);
+        let sub = if(op == TokKind::Plus) { 13u32 }
+        else if(op == TokKind::Minus) { 14u32 }
+        else if(op == TokKind::Star) { 15u32 }
+        else { 16u32 };
+        return(fb_emit_bin(fb, sub, TY_F32, VK_F32, fa.reg, fbv.reg), @emit_arith)
+    };
+    let ia = coerce_val(c, fb, a, VK_I64);
+    let ib = coerce_val(c, fb, b, VK_I64);
+    let sub = if(op == TokKind::Plus) { 0u32 }
+    else if(op == TokKind::Minus) { 1u32 }
+    else if(op == TokKind::Star) { 2u32 }
+    else if(op == TokKind::Slash) { 3u32 }
+    else { 5u32 };
+    fb_emit_bin(fb, sub, TY_I64, VK_I64, ia.reg, ib.reg)
+}
+
+fn compile_mul(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    let mut v = compile_unary(c, fb) else { e => return(Err(e), @compile_mul) };
+    loop {
+        let k = gc_cur_kind(c);
+        if(k == TokKind::Star or { k == TokKind::Slash } or { k == TokKind::Percent }) {
+            gc_advance(c);
+            let rhs = compile_unary(c, fb) else { e => return(Err(e), @compile_mul) };
+            v = emit_arith(c, fb, k, v, rhs);
+        } else { break(()) };
+    };
+    Ok(v)
+}
+
+fn compile_add(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    let mut v = compile_mul(c, fb) else { e => return(Err(e), @compile_add) };
+    loop {
+        let k = gc_cur_kind(c);
+        if(k == TokKind::Plus or { k == TokKind::Minus }) {
+            gc_advance(c);
+            let rhs = compile_mul(c, fb) else { e => return(Err(e), @compile_add) };
+            v = emit_arith(c, fb, k, v, rhs);
+        } else { break(()) };
+    };
+    Ok(v)
+}
+
+fn compile_cmp(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    let mut v = compile_add(c, fb) else { e => return(Err(e), @compile_cmp) };
+    loop {
+        let k = gc_cur_kind(c);
+        if(k == TokKind::Lt or { k == TokKind::Le } or { k == TokKind::Gt }
+            or { k == TokKind::Ge }) {
+            gc_advance(c);
+            let rhs = compile_add(c, fb) else { e => return(Err(e), @compile_cmp) };
+            if(v.vk == VK_F32 or { rhs.vk == VK_F32 }) {
+                let fa = coerce_val(c, fb, v, VK_F32);
+                let fbv = coerce_val(c, fb, rhs, VK_F32);
+                let sub = if(k == TokKind::Lt) { 12u32 }
+                else if(k == TokKind::Le) { 13u32 }
+                else if(k == TokKind::Gt) { 14u32 }
+                else { 15u32 };
+                v = fb_emit_cmp(fb, sub, fa.reg, fbv.reg);
+            } else {
+                let ia = coerce_val(c, fb, v, VK_I64);
+                let ib = coerce_val(c, fb, rhs, VK_I64);
+                let sub = if(k == TokKind::Lt) { 2u32 }
+                else if(k == TokKind::Le) { 3u32 }
+                else if(k == TokKind::Gt) { 4u32 }
+                else { 5u32 };
+                v = fb_emit_cmp(fb, sub, ia.reg, ib.reg);
+            };
+        } else { break(()) };
+    };
+    Ok(v)
+}
+
+fn compile_eq(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    let mut v = compile_cmp(c, fb) else { e => return(Err(e), @compile_eq) };
+    loop {
+        let k = gc_cur_kind(c);
+        if(k == TokKind::EqEq or { k == TokKind::BangEq }) {
+            gc_advance(c);
+            let rhs = compile_cmp(c, fb) else { e => return(Err(e), @compile_eq) };
+            if(v.vk == VK_STR or { rhs.vk == VK_STR }) {
+                let sa = coerce_val(c, fb, v, VK_STR);
+                let sb = coerce_val(c, fb, rhs, VK_STR);
+                let mut args: Vec<u32> = Vec::with_capacity(2);
+                Vec::push(&mut args, sa.reg);
+                Vec::push(&mut args, sb.reg);
+                let e = gc_intern_ext(c, "sc_str_eq");
+                let eq = fb_emit_call_ext(fb, e, &args, VK_BOOL);
+                v = if(k == TokKind::EqEq) {
+                    eq
+                } else {
+                    let one = fb_emit_const_bool(fb, true);
+                    fb_emit_bin(fb, 9u32, TY_I1, VK_BOOL, eq.reg, one.reg)
+                };
+            } else if(v.vk == VK_F32 or { rhs.vk == VK_F32 }) {
+                let fa = coerce_val(c, fb, v, VK_F32);
+                let fbv = coerce_val(c, fb, rhs, VK_F32);
+                let sub = if(k == TokKind::EqEq) { 10u32 } else { 11u32 };
+                v = fb_emit_cmp(fb, sub, fa.reg, fbv.reg);
+            } else if(v.vk == VK_BOOL and { rhs.vk == VK_BOOL }) {
+                let sub = if(k == TokKind::EqEq) { 0u32 } else { 1u32 };
+                v = fb_emit_cmp(fb, sub, v.reg, rhs.reg);
+            } else {
+                let ia = coerce_val(c, fb, v, VK_I64);
+                let ib = coerce_val(c, fb, rhs, VK_I64);
+                let sub = if(k == TokKind::EqEq) { 0u32 } else { 1u32 };
+                v = fb_emit_cmp(fb, sub, ia.reg, ib.reg);
+            };
+        } else { break(()) };
+    };
+    Ok(v)
+}
+
+fn compile_and(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    let mut v = compile_eq(c, fb) else { e => return(Err(e), @compile_and) };
+    while({ gc_cur_kind(c) == TokKind::AmpAmp or { gc_cur_kind(c) == TokKind::KwAnd } }) {
+        let is_kw = gc_cur_kind(c) == TokKind::KwAnd;
+        gc_advance(c);
+        let lhs = coerce_val(c, fb, v, VK_BOOL);
+        let res_slot = fb_alloc_slot(fb, TY_I1);
+        fb_emit_slot_set(fb, res_slot, lhs.reg);
+        let rhs_blk = fb_new_blk(fb);
+        let join_blk = fb_new_blk(fb);
+        fb_term_branch(fb, lhs.reg, rhs_blk, join_blk);
+        fb_switch_blk(fb, rhs_blk);
+        let rval = if(is_kw and { gc_match(c, TokKind::LBrace) }) {
+            let rv = compile_eq(c, fb) else { e => return(Err(e), @compile_and) };
+            gc_expect(c, TokKind::RBrace, "`}`") else { e => return(Err(e), @compile_and) };
+            rv
+        } else {
+            compile_eq(c, fb) else { e => return(Err(e), @compile_and) }
+        };
+        let rb = coerce_val(c, fb, rval, VK_BOOL);
+        fb_emit_slot_set(fb, res_slot, rb.reg);
+        fb_term_jump(fb, join_blk);
+        fb_switch_blk(fb, join_blk);
+        v = fb_emit_slot_get(fb, res_slot, VK_BOOL);
+    };
+    Ok(v)
+}
+
+fn compile_or(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    let mut v = compile_and(c, fb) else { e => return(Err(e), @compile_or) };
+    while({ gc_cur_kind(c) == TokKind::PipePipe or { gc_cur_kind(c) == TokKind::KwOr } }) {
+        let is_kw = gc_cur_kind(c) == TokKind::KwOr;
+        gc_advance(c);
+        let lhs = coerce_val(c, fb, v, VK_BOOL);
+        let res_slot = fb_alloc_slot(fb, TY_I1);
+        fb_emit_slot_set(fb, res_slot, lhs.reg);
+        let rhs_blk = fb_new_blk(fb);
+        let join_blk = fb_new_blk(fb);
+        fb_term_branch(fb, lhs.reg, join_blk, rhs_blk);
+        fb_switch_blk(fb, rhs_blk);
+        let rval = if(is_kw and { gc_match(c, TokKind::LBrace) }) {
+            let rv = compile_and(c, fb) else { e => return(Err(e), @compile_or) };
+            gc_expect(c, TokKind::RBrace, "`}`") else { e => return(Err(e), @compile_or) };
+            rv
+        } else {
+            compile_and(c, fb) else { e => return(Err(e), @compile_or) }
+        };
+        let rb = coerce_val(c, fb, rval, VK_BOOL);
+        fb_emit_slot_set(fb, res_slot, rb.reg);
+        fb_term_jump(fb, join_blk);
+        fb_switch_blk(fb, join_blk);
+        v = fb_emit_slot_get(fb, res_slot, VK_BOOL);
+    };
+    Ok(v)
+}
+
+fn compile_expr(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    compile_or(c, fb)
+}
+
+fn compile_cond(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<ValReg, ScriptDiagnostic> {
+    if(gc_match(c, TokKind::LParen)) {
+        let v = compile_expr(c, fb) else { e => return(Err(e), @compile_cond) };
+        gc_expect(c, TokKind::RParen, "`)`") else { e => return(Err(e), @compile_cond) };
+        Ok(coerce_val(c, fb, v, VK_BOOL))
+    } else {
+        let v = compile_expr(c, fb) else { e => return(Err(e), @compile_cond) };
+        Ok(coerce_val(c, fb, v, VK_BOOL))
+    }
+}
+
+fn compile_block(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<(), ScriptDiagnostic> {
+    gc_expect(c, TokKind::LBrace, "`{`") else { e => return(Err(e), @compile_block) };
+    let saved_locals = c.locals.len();
+    while({ gc_cur_kind(c) != TokKind::RBrace and { gc_cur_kind(c) != TokKind::Eof } }) {
+        compile_stmt(c, fb) else { e => return(Err(e), @compile_block) };
+    };
+    gc_expect(c, TokKind::RBrace, "`}`") else { e => return(Err(e), @compile_block) };
+    Vec::truncate(&mut c.locals, saved_locals);
+    Ok(())
+}
+
+fn is_assign_op(k: TokKind) -> Bool {
+    k == TokKind::Eq or { k == TokKind::PlusEq } or { k == TokKind::MinusEq }
+        or { k == TokKind::StarEq } or { k == TokKind::SlashEq }
+}
+
+fn compile_stmt(c: &mut GbcCompiler, fb: &mut FnBuilder) -> Result<(), ScriptDiagnostic> {
+    let k = gc_cur_kind(c);
+    if(k == TokKind::Semi) { gc_advance(c); return(Ok(()), @compile_stmt) };
+    if(k == TokKind::KwLet) {
+        gc_advance(c);
+        let mutable = gc_match(c, TokKind::KwMut);
+        if(gc_cur_kind(c) != TokKind::Ident) {
+            return(Err(gc_err(c, String::from("expected variable name"))), @compile_stmt)
+        };
+        let nm = String::from(c.toks[c.pos].text.as_str());
+        gc_advance(c);
+        let ann_vk = if(gc_match(c, TokKind::Colon)) {
+            let av = parse_type_vk(c) else { e => return(Err(e), @compile_stmt) };
+            Some(av)
+        } else { None };
+        gc_expect(c, TokKind::Eq, "`=`") else { e => return(Err(e), @compile_stmt) };
+        let val = compile_expr(c, fb) else { e => return(Err(e), @compile_stmt) };
+        let _ = gc_match(c, TokKind::Semi);
+        let final_vk = ann_vk else { val.vk };
+        let cv = coerce_val(c, fb, val, final_vk);
+        if(nm.as_str() != "_") {
+            if(c.locals.len() >= MAX_LOCALS) {
+                return(Err(gc_err(c, String::from("too many local variables"))), @compile_stmt)
+            };
+            let sidx = fb_alloc_slot(fb, vk_to_gbc_ty(final_vk));
+            fb_emit_slot_set(fb, sidx, cv.reg);
+            Vec::push(&mut c.locals, LocalVar {
+                name: nm, slot_idx: sidx, mutable: mutable, vk: final_vk
+            });
+        };
+        return(Ok(()), @compile_stmt)
+    };
+    if(k == TokKind::KwIf) {
+        gc_advance(c);
+        let cond = compile_cond(c, fb) else { e => return(Err(e), @compile_stmt) };
+        let then_blk = fb_new_blk(fb);
+        let else_blk = fb_new_blk(fb);
+        let join_blk = fb_new_blk(fb);
+        fb_term_branch(fb, cond.reg, then_blk, else_blk);
+        fb_switch_blk(fb, then_blk);
+        compile_block(c, fb) else { e => return(Err(e), @compile_stmt) };
+        fb_term_jump(fb, join_blk);
+        fb_switch_blk(fb, else_blk);
+        if(gc_match(c, TokKind::KwElse)) {
+            if(gc_cur_kind(c) == TokKind::KwIf) {
+                compile_stmt(c, fb) else { e => return(Err(e), @compile_stmt) };
+            } else {
+                compile_block(c, fb) else { e => return(Err(e), @compile_stmt) };
+            };
+        };
+        fb_term_jump(fb, join_blk);
+        fb_switch_blk(fb, join_blk);
+        return(Ok(()), @compile_stmt)
+    };
+    if(k == TokKind::KwWhile) {
+        gc_advance(c);
+        let hdr_blk = fb_new_blk(fb);
+        let body_blk = fb_new_blk(fb);
+        let exit_blk = fb_new_blk(fb);
+        fb_term_jump(fb, hdr_blk);
+        fb_switch_blk(fb, hdr_blk);
+        let cond = compile_cond(c, fb) else { e => return(Err(e), @compile_stmt) };
+        fb_term_branch(fb, cond.reg, body_blk, exit_blk);
+        Vec::push(&mut c.loops, LoopCtx { break_blk: exit_blk });
+        fb_switch_blk(fb, body_blk);
+        compile_block(c, fb) else { e => return(Err(e), @compile_stmt) };
+        fb_term_jump(fb, hdr_blk);
+        let _ = Vec::pop(&mut c.loops);
+        fb_switch_blk(fb, exit_blk);
+        return(Ok(()), @compile_stmt)
+    };
+    if(k == TokKind::KwBreak) {
+        gc_advance(c);
+        let _ = gc_match(c, TokKind::Semi);
+        if(c.loops.len() == 0usize) {
+            return(Err(gc_err(c, String::from("`break` outside of `while` loop"))), @compile_stmt)
+        };
+        let dst = c.loops[c.loops.len() - 1usize].break_blk;
+        fb_term_jump(fb, dst);
+        let dead_blk = fb_new_blk(fb);
+        fb_switch_blk(fb, dead_blk);
+        return(Ok(()), @compile_stmt)
+    };
+    if(k == TokKind::KwReturn) {
+        gc_advance(c);
+        if(gc_cur_kind(c) == TokKind::Semi or { gc_cur_kind(c) == TokKind::RBrace }) {
+            let _ = gc_match(c, TokKind::Semi);
+            fb_term_ret(fb, GBC_NONE_U32);
+        } else {
+            let rv = compile_expr(c, fb) else { e => return(Err(e), @compile_stmt) };
+            let _ = gc_match(c, TokKind::Semi);
+            let cv = coerce_val(c, fb, rv, fb.ret_vk);
+            fb_term_ret(fb, cv.reg);
+        };
+        let dead_blk = fb_new_blk(fb);
+        fb_switch_blk(fb, dead_blk);
+        return(Ok(()), @compile_stmt)
+    };
+    if(k == TokKind::Ident and { c.pos + 1usize < c.toks.len() }
+        and { is_assign_op(c.toks[c.pos + 1usize].kind) }) {
+        let nm = String::from(c.toks[c.pos].text.as_str());
+        let ln = gc_cur_line(c);
+        let cl = gc_cur_col(c);
+        gc_advance(c);
+        let op = gc_cur_kind(c);
+        gc_advance(c);
+        let rhs = compile_expr(c, fb) else { e => return(Err(e), @compile_stmt) };
+        let _ = gc_match(c, TokKind::Semi);
+        let aop = if(op == TokKind::PlusEq) { TokKind::Plus }
+        else if(op == TokKind::MinusEq) { TokKind::Minus }
+        else if(op == TokKind::StarEq) { TokKind::Star }
+        else { TokKind::Slash };
+
+        if(gc_find_local(c, nm.as_str())) {
+            lv => {
+                if(not(lv.1)) {
+                    return(
+                        Err(ScriptDiagnostic::new(
+                            ln,
+                            cl,
+                            String::from("cannot assign to immutable local `") + nm.as_str() + "`"
+                        )),
+                        @compile_stmt
+                    )
+                };
+                let next_v = if(op == TokKind::Eq) {
+                    coerce_val(c, fb, rhs, lv.2)
+                } else {
+                    let cur = fb_emit_slot_get(fb, lv.0, lv.2);
+                    let res = emit_arith(c, fb, aop, cur, rhs);
+                    coerce_val(c, fb, res, lv.2)
+                };
+                fb_emit_slot_set(fb, lv.0, next_v.reg);
+                return(Ok(()), @compile_stmt)
+            }
+        };
+        if(gc_find_global(c, nm.as_str())) {
+            gv => {
+                if(not(gv.1)) {
+                    return(
+                        Err(ScriptDiagnostic::new(
+                            ln,
+                            cl,
+                            String::from("cannot assign to immutable global `") + nm.as_str() + "`"
+                        )),
+                        @compile_stmt
+                    )
+                };
+                let next_v = if(op == TokKind::Eq) {
+                    coerce_val(c, fb, rhs, gv.2)
+                } else {
+                    let cur = fb_emit_global_load(fb, gv.0, gv.2);
+                    let res = emit_arith(c, fb, aop, cur, rhs);
+                    coerce_val(c, fb, res, gv.2)
+                };
+                fb_emit_global_store(fb, gv.0, next_v);
+                return(Ok(()), @compile_stmt)
+            }
+        };
+        return(
+            Err(ScriptDiagnostic::new(
+                ln,
+                cl,
+                String::from("unknown variable `") + nm.as_str() + "`"
+            )),
+            @compile_stmt
+        )
+    };
+    let _ = compile_expr(c, fb) else { e => return(Err(e), @compile_stmt) };
+    let _ = gc_match(c, TokKind::Semi);
+    Ok(())
+}
+
+struct PendingGlobal {
+    idx: usize,
+    vk: u8,
+    expr_pos: usize
+}
+
+struct PendingFn {
+    fn_idx: usize,
+    body_pos: usize,
+    param_names: Vec<String>,
+    param_vks: Vec<u8>
+}
+
+fn skip_balanced_braces(toks: &Vec<Tok>, mut pos: usize) -> Result<usize, ScriptDiagnostic> {
+    if(pos >= toks.len() or { toks[pos].kind != TokKind::LBrace }) {
+        return(
+            Err(ScriptDiagnostic::new(toks[pos].line, toks[pos].col, String::from("expected `{`"))),
+            @skip_balanced_braces
+        )
+    };
+    let mut depth = 0i32;
+    while({ pos < toks.len() and { toks[pos].kind != TokKind::Eof } }) {
+        if(toks[pos].kind == TokKind::LBrace) { depth = depth + 1i32; }
+        else if(toks[pos].kind == TokKind::RBrace) {
+            depth = depth - 1i32;
+            if(depth == 0i32) { return(Ok(pos + 1usize), @skip_balanced_braces) };
+        } else {};
+        pos = pos + 1usize;
+    };
+    Err(ScriptDiagnostic::new(toks[toks.len() - 1usize].line, 1usize, String::from("unclosed `{`")))
+}
+
+// Compile Glorious script source directly to a real ABI-3 `GbcModule` (`GBC1`)!
+pub fn compile_script(source: &str) -> Result<CompiledScript, ScriptDiagnostic> {
+    let toks = lex_script(source) else { e => return(Err(e), @compile_script) };
+    let mut c = GbcCompiler {
+        toks: toks,
+        pos: 0usize,
+        statics: Vec::new(),
+        ext_names: Vec::new(),
+        globals: Vec::new(),
+        fns: Vec::new(),
+        fn_param_vks: Vec::new(),
+        locals: Vec::new(),
+        loops: Vec::new()
+    };
+    let mut pending_globals: Vec<PendingGlobal> = Vec::new();
+    let mut pending_fns: Vec<PendingFn> = Vec::new();
+
+    // Pass 1: collect global declarations & function signatures (reserving fn_id 0 for `__init_globals`).
+    while({ gc_cur_kind(&c) != TokKind::Eof }) {
+        let k = gc_cur_kind(&c);
+        if(k == TokKind::Semi) { gc_advance(&mut c); continue() };
+        if(k == TokKind::KwLet) {
+            gc_advance(&mut c);
+            let mutable = gc_match(&mut c, TokKind::KwMut);
+            if(gc_cur_kind(&c) != TokKind::Ident) {
+                return(
+                    Err(gc_err(&c, String::from("expected global variable name"))),
+                    @compile_script
+                )
+            };
+            let nm = String::from(c.toks[c.pos].text.as_str());
+            gc_advance(&mut c);
+            let mut gvk = VK_I64;
+            let mut has_ann = false;
+            if(gc_match(&mut c, TokKind::Colon)) {
+                gvk = parse_type_vk(&mut c) else { e => return(Err(e), @compile_script) };
+                has_ann = true;
+            };
+            gc_expect(&mut c, TokKind::Eq, "`=`") else { e => return(Err(e), @compile_script) };
+            let expr_pos = c.pos;
+            if(not(has_ann)) {
+                let tk = gc_cur_kind(&c);
+                if(tk == TokKind::FloatLit) { gvk = VK_F32; }
+                else if(tk == TokKind::StrLit) { gvk = VK_STR; }
+                else if(tk == TokKind::KwTrue or { tk == TokKind::KwFalse }) { gvk = VK_BOOL; }
+                else {};
+            };
+            while({ gc_cur_kind(&c) != TokKind::Semi and { gc_cur_kind(&c) != TokKind::Eof } }) {
+                gc_advance(&mut c);
+            };
+            let _ = gc_match(&mut c, TokKind::Semi);
+            let gidx = c.globals.len();
+            Vec::push(&mut c.globals, GlobalMeta { name: nm, mutable: mutable, vk: gvk });
+            Vec::push(&mut pending_globals, PendingGlobal {
+                idx: gidx, vk: gvk, expr_pos: expr_pos
+            });
+            continue()
+        };
+        if(k == TokKind::KwFn) {
+            gc_advance(&mut c);
+            if(gc_cur_kind(&c) != TokKind::Ident) {
+                return(Err(gc_err(&c, String::from("expected function name"))), @compile_script)
+            };
+            let fnm = String::from(c.toks[c.pos].text.as_str());
+            gc_advance(&mut c);
+            gc_expect(&mut c, TokKind::LParen, "`(`") else {
+                e => return(Err(e), @compile_script)
+            };
+            let mut pnames: Vec<String> = Vec::new();
+            let mut pvks: Vec<u8> = Vec::new();
+            if(gc_cur_kind(&c) != TokKind::RParen) {
+                loop {
+                    if(gc_cur_kind(&c) != TokKind::Ident) {
+                        return(
+                            Err(gc_err(&c, String::from("expected parameter name"))),
+                            @compile_script
+                        )
+                    };
+                    Vec::push(&mut pnames, String::from(c.toks[c.pos].text.as_str()));
+                    gc_advance(&mut c);
+                    let pvk = if(gc_match(&mut c, TokKind::Colon)) {
+                        parse_type_vk(&mut c) else { e => return(Err(e), @compile_script) }
+                    } else { VK_F32 };
+                    Vec::push(&mut pvks, pvk);
+                    if(not(gc_match(&mut c, TokKind::Comma))) { break(()) };
+                };
+            };
+            gc_expect(&mut c, TokKind::RParen, "`)`") else {
+                e => return(Err(e), @compile_script)
+            };
+            let rvk = if(gc_match(&mut c, TokKind::Arrow)) {
+                parse_type_vk(&mut c) else { e => return(Err(e), @compile_script) }
+            } else { VK_UNIT };
+            let body_pos = c.pos;
+            let next_pos = skip_balanced_braces(&c.toks, body_pos) else {
+                e => return(Err(e), @compile_script)
+            };
+            c.pos = next_pos;
+            let fmeta_idx = c.fns.len();
+            let gbc_fid = fmeta_idx + 1usize; // fn 0 is `__init_globals`
+            let mut pvks_cp: Vec<u8> = Vec::with_capacity(pvks.len());
+            for(0usize..pvks.len()) { i => Vec::push(&mut pvks_cp, pvks[i]); };
+            Vec::push(&mut c.fns, FnMeta {
+                name: fnm, arity: pnames.len(), fn_id: gbc_fid, ret_vk: rvk
+            });
+            Vec::push(&mut c.fn_param_vks, pvks_cp);
+            Vec::push(&mut pending_fns, PendingFn {
+                fn_idx: fmeta_idx, body_pos: body_pos, param_names: pnames, param_vks: pvks
+            });
+            continue()
+        };
+        return(
+            Err(gc_err(&c, String::from("expected `let` or `fn` at top level"))),
+            @compile_script
+        )
+    };
+
+    // Pass 2: compile `__init_globals` (fn 0) + every user function directly into `GbcFn`!
+    let mut gbc_fns: Vec<GbcFn> = Vec::with_capacity(pending_fns.len() + 1usize);
+    let mut init_fb = fb_new(String::from("__init_globals"), VK_UNIT);
+    for(0usize..pending_globals.len()) {
+        gi => {
+            c.pos = pending_globals[gi].expr_pos;
+            Vec::clear(&mut c.locals);
+            Vec::clear(&mut c.loops);
+            let v = compile_expr(&mut c, &mut init_fb) else {
+                e => return(Err(e), @compile_script)
+            };
+            let cv = coerce_val(&mut c, &mut init_fb, v, pending_globals[gi].vk);
+            fb_emit_global_store(&mut init_fb, pending_globals[gi].idx, cv);
+        }
+    };
+    fb_term_ret(&mut init_fb, GBC_NONE_U32);
+    Vec::push(&mut gbc_fns, fb_finish(init_fb));
+
+    for(0usize..pending_fns.len()) {
+        pi => {
+            let fmeta_idx = pending_fns[pi].fn_idx;
+            let fnm = String::from(c.fns[fmeta_idx].name.as_str());
+            let rvk = c.fns[fmeta_idx].ret_vk;
+            let mut fb = fb_new(fnm, rvk);
+            Vec::clear(&mut c.locals);
+            Vec::clear(&mut c.loops);
+            for(0usize..pending_fns[pi].param_names.len()) {
+                k => {
+                    let pvk = pending_fns[pi].param_vks[k];
+                    let pty = vk_to_gbc_ty(pvk);
+                    let preg = fb_alloc_reg(&mut fb, pty);
+                    Vec::push(&mut fb.params, preg);
+                    let sidx = fb_alloc_slot(&mut fb, pty);
+                    fb_emit_slot_set(&mut fb, sidx, preg);
+                    Vec::push(&mut c.locals, LocalVar {
+                        name: String::from(pending_fns[pi].param_names[k].as_str()),
+                        slot_idx: sidx,
+                        mutable: true,
+                        vk: pvk
+                    });
+                }
+            };
+            c.pos = pending_fns[pi].body_pos;
+            compile_block(&mut c, &mut fb) else { e => return(Err(e), @compile_script) };
+            if(not(fb.terminated)) {
+                if(rvk == VK_UNIT) { fb_term_ret(&mut fb, GBC_NONE_U32); }
+                else if(rvk == VK_F32) {
+                    let z = fb_emit_const_f32(&mut fb, 0.0f32);
+                    fb_term_ret(&mut fb, z.reg);
+                } else {
+                    let z = fb_emit_const_i64(&mut fb, 0i64);
+                    fb_term_ret(&mut fb, z.reg);
+                };
+            };
+            Vec::push(&mut gbc_fns, fb_finish(fb));
+        }
+    };
+
+    let mut global_sizes: Vec<u32> = Vec::with_capacity(c.globals.len());
+    for(0usize..c.globals.len()) { _ => Vec::push(&mut global_sizes, 8u32); };
+    let module = GbcModule {
+        has_main: false,
+        main_fn: 0u32,
+        statics: c.statics,
+        ext_names: c.ext_names,
+        global_sizes: global_sizes,
+        fns: gbc_fns
+    };
+    Ok(CompiledScript {
+        source: String::from(source),
+        module: module,
+        fns: c.fns,
+        globals: c.globals,
+        init_fn: Some(0usize)
+    })
+}
+
+// =========================================================================
+// Unified `GbcVm`-Backed `ScriptEngine` (Source Scripts + `.gbc` Binaries!)
+// =========================================================================
+
+fn read_global_val(vm: &GbcVm, gidx: usize, vk: u8) -> ScriptVal {
+    let raw = vm.read_global_u64(gidx);
+    if(vk == VK_I64) { ScriptVal::Int(i64_of_u64(raw)) }
+    else if(vk == VK_F32) { ScriptVal::Float(f32_from_u64(raw)) }
+    else if(vk == VK_BOOL) { ScriptVal::Bool((raw % 2u64) != 0u64) }
+    else if(vk == VK_STR) { ScriptVal::Str(vm.resolve_str(raw)) }
+    else { ScriptVal::Unit }
+}
+
+fn write_global_val(vm: &mut GbcVm, gidx: usize, vk: u8, val: &ScriptVal) {
+    let raw = if(vk == VK_I64) { u64_of_i64(ScriptVal::as_i64(val)) }
+    else if(vk == VK_F32) { u64_from_f32(ScriptVal::as_f32(val)) }
+    else if(vk == VK_BOOL) { if(ScriptVal::as_bool(val)) { 1u64 } else { 0u64 } }
+    else if(vk == VK_STR) {
+        let s = match(val) { ScriptVal::Str(st) => String::from(st.as_str()), _ => String::new() };
+        vm.intern_str(s)
+    } else { 0u64 };
+    vm.write_global_u64(gidx, raw);
+}
+
+fn encode_hook_arg(vm: &mut GbcVm, val: &ScriptVal, expected_ty: u8) -> u64 {
+    if(expected_ty == TY_F32) { u64_from_f32(ScriptVal::as_f32(val)) }
+    else if(expected_ty == TY_I1) { if(ScriptVal::as_bool(val)) { 1u64 } else { 0u64 } }
+    else if(expected_ty == TY_PTR) {
+        let s = match(val) { ScriptVal::Str(st) => String::from(st.as_str()), _ => String::new() };
+        vm.intern_str(s)
+    } else {
+        u64_of_i64(ScriptVal::as_i64(val))
+    }
+}
+
+fn gbc_status_to_script(st: GbcStatus, msg: String) -> ScriptStatus {
+    match(st) {
+        GbcStatus::Success => ScriptStatus::Ok,
+        GbcStatus::FuelExhausted => ScriptStatus::FuelExhausted,
+        GbcStatus::StackOverflow => ScriptStatus::CallDepthExceeded,
+        GbcStatus::CommandLimitExceeded => ScriptStatus::CommandLimitExceeded,
+        GbcStatus::RuntimeError => ScriptStatus::RuntimeError(msg)
+    }
+}
+
+fn clone_cmd(c: &ScriptCommand) -> ScriptCommand {
+    match(c) {
+        ScriptCommand::SetPosition(v) => ScriptCommand::SetPosition(*v),
+        ScriptCommand::SetRotation(v) => ScriptCommand::SetRotation(*v),
+        ScriptCommand::SetScale(v) => ScriptCommand::SetScale(*v),
+        ScriptCommand::MoveBy(v) => ScriptCommand::MoveBy(*v),
+        ScriptCommand::RotateBy(v) => ScriptCommand::RotateBy(*v),
+        ScriptCommand::SetColor(r, g, b, a) => ScriptCommand::SetColor(*r, *g, *b, *a),
+        ScriptCommand::SetEmissive(r, g, b, s) => ScriptCommand::SetEmissive(*r, *g, *b, *s),
+        ScriptCommand::SetLight(r, g, b, i, rng) => ScriptCommand::SetLight(*r, *g, *b, *i, *rng),
+        ScriptCommand::ApplyImpulse(v) => ScriptCommand::ApplyImpulse(*v),
+        ScriptCommand::SpawnPrimitive(k, v) => ScriptCommand::SpawnPrimitive(*k, *v),
+        ScriptCommand::EmitParticles(n, r, g, b) => ScriptCommand::EmitParticles(*n, *r, *g, *b),
+        ScriptCommand::PlayTone(f, d, v) => ScriptCommand::PlayTone(*f, *d, *v),
+        ScriptCommand::SetUiText(s) => ScriptCommand::SetUiText(String::from(s.as_str())),
+        ScriptCommand::Log(s) => ScriptCommand::Log(String::from(s.as_str()))
+    }
+}
+
+pub struct ScriptSlot {
+    pub slot_id: u64,
+    pub compiled: CompiledScript,
+    pub vm: GbcVm,
+    pub started: Bool,
+    pub last_error: Option<ScriptDiagnostic>,
+    pub last_fuel_used: u32
+}
+
+pub struct ScriptEngine {
+    pub slots: Vec<ScriptSlot>,
+    pub fuel_limit: u32,
+    pub world: ScriptWorld,
+    pub console: ScriptConsole,
+    pub scratch_db: NexusDb
+}
+
+fn diag_text(d: &ScriptDiagnostic) -> String {
+    String::from("line ") + (d.line as i64).to_string().as_str() + ":"
+        + (d.col as i64).to_string().as_str() + ": " + d.message.as_str()
+}
+
+impl ScriptEngine {
+    pub fn new() -> Self {
+        let mut sdb = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut sdb);
+        ScriptEngine {
+            slots: Vec::new(),
+            fuel_limit: DEFAULT_FUEL_LIMIT,
+            world: ScriptWorld::new(),
+            console: ScriptConsole::new(),
+            scratch_db: sdb
+        }
+    }
+
+    pub fn set_fuel_limit(eng: &mut Self, max_fuel: u32) {
+        eng.fuel_limit = if(max_fuel < 16u32) { 16u32 } else { max_fuel };
+    }
+
+    pub fn slot_count(eng: &Self) -> usize { eng.slots.len() }
+
+    fn find_slot_idx(eng: &Self, slot_id: u64) -> Option<usize> {
+        for(0usize..eng.slots.len()) {
+            i => if(eng.slots[i].slot_id == slot_id) { return(Some(i), @find_slot_idx) };
+        };
+        None
+    }
+
+    pub fn register_world_slot(eng: &mut Self, slot_id: u64, name: &str, position: Vec3) -> Bool {
+        ScriptWorld::upsert(&mut eng.world, slot_id, name, position)
+    }
+
+    pub fn update_world_slot_pos(eng: &mut Self, slot_id: u64, position: Vec3) -> Bool {
+        ScriptWorld::set_position(&mut eng.world, slot_id, position)
+    }
+
+    pub fn unregister_world_slot(eng: &mut Self, slot_id: u64) -> Bool {
+        ScriptWorld::remove(&mut eng.world, slot_id)
+    }
+
+    pub fn world_slot(eng: &Self, slot_id: u64) -> Option<WorldSlotInfo> {
+        let i = ScriptWorld::index_of(&eng.world, slot_id) else { return(None, @world_slot) };
+        let w = &eng.world.slots[i];
+        Some(WorldSlotInfo {
+            slot_id: w.slot_id,
+            name: String::from(w.name.as_str()),
+            position: w.position,
+            color: w.color,
+            active: w.active,
+            last_signal: w.last_signal
+        })
+    }
+
+    pub fn drain_slot_commands(eng: &mut Self) -> Vec<SlotCommand> {
+        ScriptWorld::drain_outbox(&mut eng.world)
+    }
+
+    pub fn pending_signal_count(eng: &Self) -> usize { eng.world.signals.len() }
+
+    pub fn console_log(eng: &mut Self, slot_id: u64, level: u8, text: String) {
+        eng.console.push(slot_id, level, 0.0f32, text);
+    }
+
+    pub fn load_script(
+        eng: &mut Self,
+        slot_id: u64,
+        source: &str
+    ) -> Result<(), ScriptDiagnostic> {
+        let compiled = compile_script(source) else {
+            d => {
+                eng.console.push(slot_id, LOG_ERROR, 0.0f32, diag_text(&d));
+                return(Err(d), @load_script)
+            }
+        };
+        let mut vm = GbcVm::instantiate(&compiled.module) else {
+            e => {
+                let d = ScriptDiagnostic::new(1usize, 1usize, e);
+                eng.console.push(slot_id, LOG_ERROR, 0.0f32, diag_text(&d));
+                return(Err(d), @load_script)
+            }
+        };
+        if(compiled.init_fn) {
+            ifid => {
+                let empty_args: Vec<u64> = Vec::new();
+                let dctx = ScriptContext::default_ctx();
+                let _ = vm.call_script_fn(
+                    &compiled.module,
+                    ifid,
+                    &empty_args,
+                    slot_id,
+                    &dctx,
+                    &mut eng.world,
+                    &mut eng.console,
+                    &mut eng.scratch_db,
+                    eng.fuel_limit as u64
+                );
+            }
+        };
+        let slot = ScriptSlot {
+            slot_id: slot_id,
+            compiled: compiled,
+            vm: vm,
+            started: false,
+            last_error: None,
+            last_fuel_used: 0u32
+        };
+        match(ScriptEngine::find_slot_idx(eng, slot_id)) {
+            Some(idx) => eng.slots[idx] = slot,
+            None => Vec::push(&mut eng.slots, slot)
+        };
+        Ok(())
+    }
+
+    // Load a compiled `.gbc` binary (from `glorious2 bytecode --sandbox`) directly onto any world slot!
+    pub fn load_gbc_bytes(eng: &mut Self, slot_id: u64, bytes: &Vec<u8>) -> Result<(), String> {
+        let module = GbcModule::decode(bytes) else { e => return(Err(e), @load_gbc_bytes) };
+        let vm = GbcVm::instantiate(&module) else { e => return(Err(e), @load_gbc_bytes) };
+        let mut fns: Vec<FnMeta> = Vec::with_capacity(module.fns.len());
+        for(0usize..module.fns.len()) {
+            i => Vec::push(&mut fns, FnMeta {
+                name: String::from(module.fns[i].name.as_str()),
+                arity: module.fns[i].params.len(),
+                fn_id: i,
+                ret_vk: VK_I64
+            });
+        };
+        let compiled = CompiledScript {
+            source: String::from("// Loaded ABI-3 GBC1 binary module"),
+            module: module,
+            fns: fns,
+            globals: Vec::new(),
+            init_fn: None
+        };
+        let slot = ScriptSlot {
+            slot_id: slot_id,
+            compiled: compiled,
+            vm: vm,
+            started: false,
+            last_error: None,
+            last_fuel_used: 0u32
+        };
+        match(ScriptEngine::find_slot_idx(eng, slot_id)) {
+            Some(idx) => eng.slots[idx] = slot,
+            None => Vec::push(&mut eng.slots, slot)
+        };
+        Ok(())
+    }
+
+    pub fn reload_script(
+        eng: &mut Self,
+        slot_id: u64,
+        source: &str
+    ) -> Result<usize, ScriptDiagnostic> {
+        let compiled = compile_script(source) else {
+            d => {
+                eng.console.push(slot_id, LOG_ERROR, 0.0f32, diag_text(&d));
+                if(ScriptEngine::find_slot_idx(eng, slot_id)) {
+                    idx => eng.slots[idx].last_error = Some(ScriptDiagnostic::new(
+                        d.line, d.col, String::from(d.message.as_str())
+                    ));
+                };
+                return(Err(d), @reload_script)
+            }
+        };
+        let mut vm = GbcVm::instantiate(&compiled.module) else {
+            e => return(Err(ScriptDiagnostic::new(1usize, 1usize, e)), @reload_script)
+        };
+        if(compiled.init_fn) {
+            ifid => {
+                let empty_args: Vec<u64> = Vec::new();
+                let dctx = ScriptContext::default_ctx();
+                let _ = vm.call_script_fn(
+                    &compiled.module,
+                    ifid,
+                    &empty_args,
+                    slot_id,
+                    &dctx,
+                    &mut eng.world,
+                    &mut eng.console,
+                    &mut eng.scratch_db,
+                    eng.fuel_limit as u64
+                );
+            }
+        };
+        let mut preserved = 0usize;
+        match(ScriptEngine::find_slot_idx(eng, slot_id)) {
+            Some(idx) => {
+                for(0usize..compiled.globals.len()) {
+                    ni => {
+                        let gname = compiled.globals[ni].name.as_str();
+                        let gvk = compiled.globals[ni].vk;
+                        for(0usize..eng.slots[idx].compiled.globals.len()) {
+                            oi => if(eng.slots[idx].compiled.globals[oi].name.as_str() == gname) {
+                                let old_v = read_global_val(
+                                    &eng.slots[idx].vm,
+                                    oi,
+                                    eng.slots[idx].compiled.globals[oi].vk
+                                );
+                                write_global_val(&mut vm, ni, gvk, &old_v);
+                                preserved = preserved + 1usize;
+                                break(())
+                            };
+                        };
+                    }
+                };
+                let was_started = eng.slots[idx].started;
+                eng.slots[idx] = ScriptSlot {
+                    slot_id: slot_id,
+                    compiled: compiled,
+                    vm: vm,
+                    started: was_started,
+                    last_error: None,
+                    last_fuel_used: 0u32
+                };
+            },
+            None => Vec::push(&mut eng.slots, ScriptSlot {
+                slot_id: slot_id,
+                compiled: compiled,
+                vm: vm,
+                started: false,
+                last_error: None,
+                last_fuel_used: 0u32
+            })
+        };
+        Ok(preserved)
+    }
+
+    pub fn unload_script(eng: &mut Self, slot_id: u64) -> Bool {
+        match(ScriptEngine::find_slot_idx(eng, slot_id)) {
+            Some(idx) => { let _ = Vec::remove(&mut eng.slots, idx); true },
+            None => false
+        }
+    }
+
+    fn exec_hook_on_idx(
+        eng: &mut Self,
+        idx: usize,
+        hook: u32,
+        args: &Vec<ScriptVal>,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
+        let hname = hook_name(hook);
+        let fid = eng.slots[idx].compiled.module.find_export(hname) else {
+            return(TickResult::ok(0u32, Vec::new()), @exec_hook_on_idx)
+        };
+        let sid = eng.slots[idx].slot_id;
+        let pcount = eng.slots[idx].compiled.module.fns[fid].params.len();
+        let mut gargs: Vec<u64> = Vec::with_capacity(pcount);
+        for(0usize..pcount) {
+            i => {
+                let pvid = eng.slots[idx].compiled.module.fns[fid].params[i] as usize;
+                let pty = eng.slots[idx].compiled.module.fns[fid].val_tys[pvid];
+                let v = if(i < args.len()) {
+                    encode_hook_arg(&mut eng.slots[idx].vm, &args[i], pty)
+                } else { 0u64 };
+                Vec::push(&mut gargs, v);
+            }
+        };
+        let slot = &mut eng.slots[idx];
+        let r = slot.vm.call_script_fn(
+            &slot.compiled.module,
+            fid,
+            &gargs,
+            sid,
+            ctx,
+            &mut eng.world,
+            &mut eng.console,
+            db,
+            eng.fuel_limit as u64
+        );
+        let fuel_u32 = r.fuel_used as u32;
+        slot.last_fuel_used = fuel_u32;
+        let cmd_len = slot.vm.commands.len();
+        let mut cmds: Vec<ScriptCommand> = Vec::with_capacity(cmd_len);
+        for(0usize..cmd_len) {
+            i => {
+                let c_ref = &slot.vm.commands[i];
+                Vec::push(&mut cmds, clone_cmd(c_ref));
+            }
+        };
+        let st = gbc_status_to_script(r.status, r.error);
+        if(not(ScriptStatus::is_ok(&st))) {
+            eng.console.push(sid, LOG_ERROR, ctx.time, status_text(&st));
+        };
+        TickResult { status: st, commands: cmds, fuel_used: fuel_u32 }
+    }
+
+    pub fn run_hook_db(
+        eng: &mut Self,
+        slot_id: u64,
+        hook: u32,
+        args: &Vec<ScriptVal>,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
+        match(ScriptEngine::find_slot_idx(eng, slot_id)) {
+            Some(idx) => {
+                if(hook == HOOK_START) { eng.slots[idx].started = true; };
+                ScriptEngine::exec_hook_on_idx(eng, idx, hook, args, ctx, db)
+            },
+            None =>
+                TickResult { status: ScriptStatus::NotFound, commands: Vec::new(), fuel_used: 0u32 }
+        }
+    }
+
+    pub fn run_hook(
+        eng: &mut Self,
+        slot_id: u64,
+        hook: u32,
+        args: &Vec<ScriptVal>,
+        ctx: &ScriptContext
+    ) -> TickResult {
+        let mut tmp = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut tmp);
+        ScriptEngine::run_hook_db(eng, slot_id, hook, args, ctx, &mut tmp)
+    }
+
+    pub fn trigger_start(eng: &mut Self, slot_id: u64, ctx: &ScriptContext) -> TickResult {
+        let args: Vec<ScriptVal> = Vec::new();
+        ScriptEngine::run_hook(eng, slot_id, HOOK_START, &args, ctx)
+    }
+
+    pub fn tick_slot_db(
+        eng: &mut Self,
+        slot_id: u64,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
+        let idx = ScriptEngine::find_slot_idx(eng, slot_id) else {
+            return(
+                TickResult {
+                    status: ScriptStatus::NotFound,
+                    commands: Vec::new(),
+                    fuel_used: 0u32
+                },
+                @tick_slot_db
+            )
+        };
+        let mut all_cmds: Vec<ScriptCommand> = Vec::new();
+        let mut total_fuel = 0u32;
+        if(not(eng.slots[idx].started)) {
+            eng.slots[idx].started = true;
+            let empty_args: Vec<ScriptVal> = Vec::new();
+            let sr = ScriptEngine::exec_hook_on_idx(eng, idx, HOOK_START, &empty_args, ctx, db);
+            total_fuel = total_fuel + sr.fuel_used;
+            for(0usize..sr.commands.len()) {
+                i => Vec::push(&mut all_cmds, clone_cmd(&sr.commands[i]));
+            };
+            if(not(ScriptStatus::is_ok(&sr.status))) {
+                return(
+                    TickResult { status: sr.status, commands: all_cmds, fuel_used: total_fuel },
+                    @tick_slot_db
+                )
+            };
+        };
+        let mut uargs: Vec<ScriptVal> = Vec::with_capacity(1);
+        Vec::push(&mut uargs, ScriptVal::Float(ctx.dt));
+        let ur = ScriptEngine::exec_hook_on_idx(eng, idx, HOOK_UPDATE, &uargs, ctx, db);
+        total_fuel = total_fuel + ur.fuel_used;
+        for(0usize..ur.commands.len()) {
+            i => Vec::push(&mut all_cmds, clone_cmd(&ur.commands[i]));
+        };
+        eng.slots[idx].last_fuel_used = total_fuel;
+        TickResult { status: ur.status, commands: all_cmds, fuel_used: total_fuel }
+    }
+
+    pub fn tick_slot(eng: &mut Self, slot_id: u64, ctx: &ScriptContext) -> TickResult {
+        let mut tmp = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut tmp);
+        ScriptEngine::tick_slot_db(eng, slot_id, ctx, &mut tmp)
+    }
+
+    pub fn trigger_interact_db(
+        eng: &mut Self,
+        slot_id: u64,
+        user_id: u64,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
+        let mut args: Vec<ScriptVal> = Vec::with_capacity(1);
+        Vec::push(&mut args, ScriptVal::Int(user_id as i64));
+        let mut ictx = *ctx;
+        ictx.interacted = true;
+        ictx.user_id = user_id;
+        ScriptEngine::run_hook_db(eng, slot_id, HOOK_INTERACT, &args, &ictx, db)
+    }
+
+    pub fn trigger_interact(
+        eng: &mut Self,
+        slot_id: u64,
+        user_id: u64,
+        ctx: &ScriptContext
+    ) -> TickResult {
+        let mut tmp = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut tmp);
+        ScriptEngine::trigger_interact_db(eng, slot_id, user_id, ctx, &mut tmp)
+    }
+
+    pub fn trigger_grab(
+        eng: &mut Self,
+        slot_id: u64,
+        user_id: u64,
+        ctx: &ScriptContext
+    ) -> TickResult {
+        let mut args: Vec<ScriptVal> = Vec::with_capacity(1);
+        Vec::push(&mut args, ScriptVal::Int(user_id as i64));
+        ScriptEngine::run_hook(eng, slot_id, HOOK_GRAB, &args, ctx)
+    }
+
+    pub fn trigger_release(
+        eng: &mut Self,
+        slot_id: u64,
+        user_id: u64,
+        ctx: &ScriptContext
+    ) -> TickResult {
+        let mut args: Vec<ScriptVal> = Vec::with_capacity(1);
+        Vec::push(&mut args, ScriptVal::Int(user_id as i64));
+        ScriptEngine::run_hook(eng, slot_id, HOOK_RELEASE, &args, ctx)
+    }
+
+    pub fn trigger_collision(
+        eng: &mut Self,
+        slot_id: u64,
+        other_slot_id: u64,
+        impact_speed: f32,
+        ctx: &ScriptContext
+    ) -> TickResult {
+        let mut args: Vec<ScriptVal> = Vec::with_capacity(2);
+        Vec::push(&mut args, ScriptVal::Int(other_slot_id as i64));
+        Vec::push(&mut args, ScriptVal::Float(impact_speed));
+        ScriptEngine::run_hook(eng, slot_id, HOOK_COLLISION, &args, ctx)
+    }
+
+    pub fn trigger_proximity(
+        eng: &mut Self,
+        slot_id: u64,
+        user_id: u64,
+        dist: f32,
+        ctx: &ScriptContext
+    ) -> TickResult {
+        let mut args: Vec<ScriptVal> = Vec::with_capacity(2);
+        Vec::push(&mut args, ScriptVal::Int(user_id as i64));
+        Vec::push(&mut args, ScriptVal::Float(dist));
+        ScriptEngine::run_hook(eng, slot_id, HOOK_PROXIMITY, &args, ctx)
+    }
+
+    pub fn dispatch_signals(eng: &mut Self, ctx: &ScriptContext) -> Vec<(u64, TickResult)> {
+        let sigs = replace(&mut eng.world.signals, Vec::new());
+        let mut out: Vec<(u64, TickResult)> = Vec::with_capacity(sigs.len());
+        for(0usize..sigs.len()) {
+            i => {
+                let sg = sigs[i];
+                let mut args: Vec<ScriptVal> = Vec::with_capacity(2);
+                Vec::push(&mut args, ScriptVal::Int(sg.from_slot as i64));
+                Vec::push(&mut args, ScriptVal::Float(sg.value));
+                let r = ScriptEngine::run_hook(eng, sg.to_slot, HOOK_SIGNAL, &args, ctx);
+                Vec::push(&mut out, (sg.to_slot, r));
+            }
+        };
+        out
+    }
+
+    pub fn tick_all(eng: &mut Self, ctx: &ScriptContext) -> Vec<(u64, TickResult)> {
+        let mut ids: Vec<u64> = Vec::with_capacity(eng.slots.len());
+        for(0usize..eng.slots.len()) { i => Vec::push(&mut ids, eng.slots[i].slot_id); };
+        let mut out: Vec<(u64, TickResult)> = Vec::with_capacity(ids.len());
+        for(0usize..ids.len()) {
+            i => {
+                let r = ScriptEngine::tick_slot(eng, ids[i], ctx);
+                Vec::push(&mut out, (ids[i], r));
+            }
+        };
+        out
+    }
+
+    pub fn get_state_var(eng: &Self, slot_id: u64, name: &str) -> Option<ScriptVal> {
+        let idx = ScriptEngine::find_slot_idx(eng, slot_id) else {
+            return(None, @get_state_var)
+        };
+        for(0usize..eng.slots[idx].compiled.globals.len()) {
+            gi => if(eng.slots[idx].compiled.globals[gi].name.as_str() == name) {
+                return(
+                    Some(read_global_val(
+                        &eng.slots[idx].vm, gi, eng.slots[idx].compiled.globals[gi].vk
+                    )),
+                    @get_state_var
+                )
+            };
+        };
+        None
+    }
+
+    pub fn set_state_var(eng: &mut Self, slot_id: u64, name: &str, val: ScriptVal) -> Bool {
+        let idx = ScriptEngine::find_slot_idx(eng, slot_id) else {
+            return(false, @set_state_var)
+        };
+        for(0usize..eng.slots[idx].compiled.globals.len()) {
+            gi => if(eng.slots[idx].compiled.globals[gi].name.as_str() == name) {
+                let vk = eng.slots[idx].compiled.globals[gi].vk;
+                write_global_val(&mut eng.slots[idx].vm, gi, vk, &val);
+                return(true, @set_state_var)
+            };
+        };
+        false
+    }
+
+    pub fn last_error(eng: &Self, slot_id: u64) -> Option<ScriptDiagnostic> {
+        let idx = ScriptEngine::find_slot_idx(eng, slot_id) else { return(None, @last_error) };
+        match(&eng.slots[idx].last_error) {
+            Some(d) => Some(ScriptDiagnostic::new(d.line, d.col, String::from(d.message.as_str()))),
+            None => None
+        }
+    }
+}

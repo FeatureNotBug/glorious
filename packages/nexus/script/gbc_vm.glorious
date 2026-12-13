@@ -15,13 +15,16 @@ use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr, int_wrapping_a
     int_wrapping_mul, f32_of, f32_bits, f64_of, f64_bits, f64_add, f64_sub, f64_mul, f64_div,
     f64_lt, f64_eq, f64_of_int, f64_to_int, f64_narrow, f64_widen, f64_sqrt};
 use std::vec::{Vec};
-use covey_math::{Vec3, Quat, sin, cos, tan, abs_f32, sqrt_f32, min_f32, max_f32};
+use covey_math::{Vec3, Quat, Color, sin, cos, tan, abs_f32, sqrt_f32, min_f32, max_f32, clamp_f32};
 use nexus_db::{NexusDb, RefId, FieldDrive, FieldVal, MoveOp, table_id_from_name};
+use super::api::{ScriptContext, ScriptCommand, ScriptConsole, ScriptWorld, SlotCommand,
+    PendingSignal, MAX_COMMANDS_PER_TICK, MAX_SLOT_OUTBOX, MAX_PENDING_SIGNALS, LOG_INFO};
 
 pub enum GbcStatus {
     Success,
     FuelExhausted,
     StackOverflow,
+    CommandLimitExceeded,
     RuntimeError
 }
 impl Use<[0, *]> for GbcStatus {}
@@ -33,9 +36,10 @@ pub const GBC_MAGIC_3: u8 = 49u8; // '1'
 pub const GBC_NONE_U32: u32 = 4294967295u32;
 
 pub const GBC_DEFAULT_FUEL: u64 = 250000u64;
-pub const GBC_MAX_CALL_DEPTH: usize = 64usize;
+pub const GBC_MAX_CALL_DEPTH: usize = 32usize;
 pub const GBC_MAX_HEAP_BYTES: usize = 4194304usize; // 4 MB sandbox heap cap
 const FN_REGION_TAG: u64 = 2147483648u64; // 0x8000_0000 -> function pointer tag
+pub const STR_HANDLE_TAG: u64 = 1073741824u64; // 0x4000_0000 -> script string handle tag
 
 // STy tags matching `compiler/stage2/bytecode/bytecode.glorious`
 pub const TY_VOID: u8 = 0u8;
@@ -57,13 +61,13 @@ fn ty_byte_width(ty: u8) -> usize {
     else { 0usize }
 }
 
-fn u64_of_i64(x: i64) -> u64 {
+pub fn u64_of_i64(x: i64) -> u64 {
     if(x >= 0i64) { x as u64 } else {
         int_or(int_and(x, 9223372036854775807i64) as u64, 9223372036854775808u64)
     }
 }
 
-fn i64_of_u64(x: u64) -> i64 {
+pub fn i64_of_u64(x: u64) -> i64 {
     if(x < 9223372036854775808u64) { x as i64 } else {
         int_or(int_and(x, 9223372036854775807u64) as i64, -9223372036854775807i64 - 1i64)
     }
@@ -94,9 +98,38 @@ fn sign_extend_u64(v: u64, ty: u8) -> i64 {
     }
 }
 
-fn f32_from_u64(bits: u64) -> f32 { f32_of(sign_extend_u64(bits, TY_I32)) }
+pub fn f32_from_u64(bits: u64) -> f32 { f32_of(sign_extend_u64(bits, TY_I32)) }
 
-fn u64_from_f32(f: f32) -> u64 { int_and(u64_of_i64(f32_bits(f)), 4294967295u64) }
+pub fn u64_from_f32(f: f32) -> u64 { int_and(u64_of_i64(f32_bits(f)), 4294967295u64) }
+
+fn floor_f32_gbc(x: f32) -> f32 {
+    let i = x as i64;
+    let fi = i as f32;
+    if(x < fi) { fi - 1.0f32 } else { fi }
+}
+
+fn ceil_f32_gbc(x: f32) -> f32 {
+    let i = x as i64;
+    let fi = i as f32;
+    if(x > fi) { fi + 1.0f32 } else { fi }
+}
+
+fn f32_to_clean_str(x: f32) -> String {
+    let neg = x < 0.0f32;
+    let ax = if(neg) { 0.0f32 - x } else { x };
+    let scaled = (ax * 100.0f32 + 0.5f32) as i64;
+    let whole = scaled / 100i64;
+    let frac = scaled - whole * 100i64;
+    let mut s = String::with_capacity(16);
+    if(neg and { scaled > 0i64 }) { s.push('-'); };
+    s.push_str(whole.to_string().as_str());
+    if(frac > 0i64) {
+        s.push('.');
+        if(frac < 10i64) { s.push('0'); };
+        s.push_str(frac.to_string().as_str());
+    };
+    s
+}
 
 // =========================================================================
 // Decoded `GBC1` Module Data Structures
@@ -796,15 +829,28 @@ pub struct GbcVm {
     pub fuel_limit: u64,
     pub fuel_remaining: u64,
     pub call_depth: usize,
-    pub logs: Vec<String>
+    pub logs: Vec<String>,
+    pub str_pool: Vec<String>,
+    pub slot_id: u64,
+    pub ctx: ScriptContext,
+    pub commands: Vec<ScriptCommand>
 }
 
 impl GbcVm {
     pub fn instantiate(module: &GbcModule) -> Result<GbcVm, String> {
         let mut mem = GbcMem::new();
         let mut static_ptrs: Vec<u64> = Vec::with_capacity(module.statics.len());
+        let mut str_pool: Vec<String> = Vec::with_capacity(module.statics.len() + 8usize);
         for(0usize..module.statics.len()) {
-            i => Vec::push(&mut static_ptrs, mem.alloc_static(&module.statics[i]));
+            i => {
+                Vec::push(&mut static_ptrs, mem.alloc_static(&module.statics[i]));
+                let mut cp: Vec<u8> = Vec::with_capacity(module.statics[i].len());
+                for(0usize..module.statics[i].len()) {
+                    k => Vec::push(&mut cp, module.statics[i][k]);
+                };
+                let s = String::from_utf8(cp) else { _ => String::new() };
+                Vec::push(&mut str_pool, s);
+            }
         };
         let mut global_ptrs: Vec<u64> = Vec::with_capacity(module.global_sizes.len());
         for(0usize..module.global_sizes.len()) {
@@ -825,8 +871,39 @@ impl GbcVm {
             fuel_limit: GBC_DEFAULT_FUEL,
             fuel_remaining: GBC_DEFAULT_FUEL,
             call_depth: 0usize,
-            logs: Vec::new()
+            logs: Vec::new(),
+            str_pool: str_pool,
+            slot_id: 0u64,
+            ctx: ScriptContext::default_ctx(),
+            commands: Vec::new()
         })
+    }
+
+    pub fn intern_str(self: &mut Self, s: String) -> u64 {
+        let idx = self.str_pool.len();
+        Vec::push(&mut self.str_pool, s);
+        int_or(int_shl(STR_HANDLE_TAG, 32u64), idx as u64)
+    }
+
+    pub fn resolve_str(self: &Self, hdl: u64) -> String {
+        if(int_shr(hdl, 32u64) == STR_HANDLE_TAG) {
+            let idx = int_and(hdl, 4294967295u64) as usize;
+            if(idx < self.str_pool.len()) {
+                return(String::from(String::as_str(&self.str_pool[idx])), @resolve_str)
+            };
+        };
+        String::new()
+    }
+
+    pub fn read_global_u64(self: &Self, gidx: usize) -> u64 {
+        if(gidx >= self.global_ptrs.len()) { return(0u64, @read_global_u64) };
+        self.mem.load_word(self.global_ptrs[gidx], 8usize) else { _ => 0u64 }
+    }
+
+    pub fn write_global_u64(self: &mut Self, gidx: usize, val: u64) {
+        if(gidx < self.global_ptrs.len()) {
+            let _ = self.mem.store_word(self.global_ptrs[gidx], val, 8usize);
+        };
     }
 
     pub fn call_export(
@@ -860,11 +937,46 @@ impl GbcVm {
         db: &mut NexusDb,
         fuel_limit: u64
     ) -> GbcRunResult {
+        let mut dummy_world = ScriptWorld::new();
+        let mut dummy_console = ScriptConsole::new();
+        let dctx = ScriptContext::default_ctx();
+        let sid = self.slot_id;
+        self.call_script_fn(
+            module,
+            fid,
+            args,
+            sid,
+            &dctx,
+            &mut dummy_world,
+            &mut dummy_console,
+            db,
+            fuel_limit
+        )
+    }
+
+    pub fn call_script_fn(
+        self: &mut Self,
+        module: &GbcModule,
+        fid: usize,
+        args: &Vec<u64>,
+        slot_id: u64,
+        ctx: &ScriptContext,
+        world: &mut ScriptWorld,
+        console: &mut ScriptConsole,
+        db: &mut NexusDb,
+        fuel_limit: u64
+    ) -> GbcRunResult {
+        self.slot_id = slot_id;
+        self.ctx = *ctx;
         self.fuel_limit = fuel_limit;
         self.fuel_remaining = fuel_limit;
         self.call_depth = 0usize;
         Vec::truncate(&mut self.logs, 0usize);
-        let r = self.exec_fn(module, fid, args, db);
+        Vec::truncate(&mut self.commands, 0usize);
+        if(self.str_pool.len() > 2048usize) {
+            Vec::truncate(&mut self.str_pool, module.statics.len() + 64usize);
+        };
+        let r = self.exec_fn(module, fid, args, world, console, db);
         let used = self.fuel_limit - self.fuel_remaining;
         let mut out_logs: Vec<String> = Vec::with_capacity(self.logs.len());
         for(0usize..self.logs.len()) {
@@ -893,6 +1005,8 @@ impl GbcVm {
         module: &GbcModule,
         fid: usize,
         args: &Vec<u64>,
+        world: &mut ScriptWorld,
+        console: &mut ScriptConsole,
         db: &mut NexusDb
     ) -> Result<u64, (GbcStatus, String)> {
         if(fid >= module.fns.len()) {
@@ -950,7 +1064,9 @@ impl GbcVm {
                     self.fuel_remaining = self.fuel_remaining - 1u64;
                     let inst = f.insts[blk.insts[ii] as usize];
                     if(inst.dead) { continue() };
-                    match(self.exec_inst(module, f, &inst, &mut regs, &mut slots, &fbufs, db)) {
+                    match(self.exec_inst(
+                        module, f, &inst, &mut regs, &mut slots, &fbufs, world, console, db
+                    )) {
                         Ok(val) => {
                             if(inst.res != GBC_NONE_U32 and { (inst.res as usize) < regs.len() }) {
                                 regs[inst.res as usize] = val;
@@ -1040,6 +1156,8 @@ impl GbcVm {
         regs: &mut Vec<u64>,
         slots: &mut Vec<u64>,
         fbufs: &Vec<u64>,
+        world: &mut ScriptWorld,
+        console: &mut ScriptConsole,
         db: &mut NexusDb
     ) -> Result<u64, (GbcStatus, String)> {
         let op = inst.op;
@@ -1202,12 +1320,12 @@ impl GbcVm {
         if(op == 32u8) { return(Ok(0u64), @exec_inst) };
         if(op == 33u8) {
             let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
-            return(self.exec_fn(module, inst.a as usize, &cargs, db), @exec_inst)
+            return(self.exec_fn(module, inst.a as usize, &cargs, world, console, db), @exec_inst)
         };
         if(op == 34u8) {
             let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
             let ename = String::as_str(&module.ext_names[inst.a as usize]);
-            return(self.exec_ext(ename, &cargs, db), @exec_inst)
+            return(self.exec_ext(ename, &cargs, world, console, db), @exec_inst)
         };
         if(op == 35u8) {
             let fptr = regs[inst.a as usize];
@@ -1219,18 +1337,367 @@ impl GbcVm {
             };
             let fid = int_and(fptr, 4294967295u64) as usize;
             let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
-            return(self.exec_fn(module, fid, &cargs, db), @exec_inst)
+            return(self.exec_fn(module, fid, &cargs, world, console, db), @exec_inst)
         };
         Err((GbcStatus::RuntimeError, String::from("unsupported GBC1 opcode")))
     }
 
-    // Zero-marshaling allowlisted host capability dispatch directly into `&mut NexusDb`!
+    fn push_script_cmd(self: &mut Self, cmd: ScriptCommand) -> Result<u64, (GbcStatus, String)> {
+        if(self.commands.len() >= MAX_COMMANDS_PER_TICK) {
+            return(
+                Err((GbcStatus::CommandLimitExceeded, String::from("command limit exceeded"))),
+                @push_script_cmd
+            )
+        };
+        Vec::push(&mut self.commands, cmd);
+        Ok(0u64)
+    }
+
+    // Zero-marshaling allowlisted host capability dispatch directly into `&mut NexusDb` + World!
     fn exec_ext(
         self: &mut Self,
         ename: &str,
         args: &Vec<u64>,
+        world: &mut ScriptWorld,
+        console: &mut ScriptConsole,
         db: &mut NexusDb
     ) -> Result<u64, (GbcStatus, String)> {
+        // ---- In-World Script String & Ergonomic NexusDb Helpers ----
+        if(ename == "sc_static_str" and { args.len() >= 1usize }) {
+            return(Ok(int_or(int_shl(STR_HANDLE_TAG, 32u64), args[0])), @exec_ext)
+        };
+        if(ename == "sc_str_concat" and { args.len() >= 2usize }) {
+            let a = self.resolve_str(args[0]);
+            let b = self.resolve_str(args[1]);
+            let mut out = String::with_capacity(a.len() + b.len());
+            out.push_str(a.as_str());
+            out.push_str(b.as_str());
+            return(Ok(self.intern_str(out)), @exec_ext)
+        };
+        if(ename == "sc_i64_to_str" and { args.len() >= 1usize }) {
+            return(Ok(self.intern_str(i64_of_u64(args[0]).to_string())), @exec_ext)
+        };
+        if(ename == "sc_f32_to_str" and { args.len() >= 1usize }) {
+            return(Ok(self.intern_str(f32_to_clean_str(f32_from_u64(args[0])))), @exec_ext)
+        };
+        if(ename == "sc_bool_to_str" and { args.len() >= 1usize }) {
+            let s = if(int_and(args[0], 1u64) != 0u64) { "true" } else { "false" };
+            return(Ok(self.intern_str(String::from(s))), @exec_ext)
+        };
+        if(ename == "sc_str_eq" and { args.len() >= 2usize }) {
+            let a = self.resolve_str(args[0]);
+            let b = self.resolve_str(args[1]);
+            return(Ok(if(a.as_str() == b.as_str()) { 1u64 } else { 0u64 }), @exec_ext)
+        };
+
+        // Ergonomic in-world NexusDb API (using script string handles directly!)
+        if(ename == "db_row_count" and { args.len() >= 1usize }) {
+            let tname = self.resolve_str(args[0]);
+            let tid = table_id_from_name(&tname);
+            let n = match(db.table_index(tid)) {
+                Some(ti) => db.tables[ti].len() as u64,
+                None => 0u64
+            };
+            return(Ok(n), @exec_ext)
+        };
+        if(ename == "db_spawn_row" and { args.len() >= 1usize }) {
+            let tname = self.resolve_str(args[0]);
+            let tid = table_id_from_name(&tname);
+            let rref = db.alloc_ref();
+            if(db.insert_row(tid, rref).is_some()) { return(Ok(rref.raw), @exec_ext) };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "db_get_f32" and { args.len() >= 3usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let cname = self.resolve_str(args[2]);
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(cname.as_str())) {
+                    ci => match(db.tables[ti].get_cell(rref, ci)) {
+                        Some(FieldVal::F32(v)) => return(Ok(u64_from_f32(v)), @exec_ext),
+                        _ => {}
+                    };
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "db_set_f32" and { args.len() >= 4usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let cname = self.resolve_str(args[2]);
+            let val = f32_from_u64(args[3]);
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(cname.as_str())) {
+                    ci => {
+                        let ok = db.set_cell_local(tid, rref, ci, FieldVal::F32(val)).is_some();
+                        return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+                    }
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "db_reparent" and { args.len() >= 2usize }) {
+            let child = RefId::new(args[0]);
+            let np = if(args[1] != 0u64) { Some(RefId::new(args[1])) } else { None };
+            let st = db.next_stamp();
+            let ok = db.tree.apply_move(MoveOp { stamp: st, child: child, new_parent: np });
+            return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+        };
+
+        // ---- In-World Script Context, Math & World Commands ----
+        if(ename == "sc_time") { return(Ok(u64_from_f32(self.ctx.time)), @exec_ext) };
+        if(ename == "sc_dt") { return(Ok(u64_from_f32(self.ctx.dt)), @exec_ext) };
+        if(ename == "sc_pos_x") { return(Ok(u64_from_f32(self.ctx.position.x)), @exec_ext) };
+        if(ename == "sc_pos_y") { return(Ok(u64_from_f32(self.ctx.position.y)), @exec_ext) };
+        if(ename == "sc_pos_z") { return(Ok(u64_from_f32(self.ctx.position.z)), @exec_ext) };
+        if(ename == "sc_player_dist") {
+            return(Ok(u64_from_f32(self.ctx.player_dist)), @exec_ext)
+        };
+        if(ename == "sc_self_slot") { return(Ok(self.slot_id), @exec_ext) };
+        if(ename == "sc_interacted") {
+            return(Ok(if(self.ctx.interacted) { 1u64 } else { 0u64 }), @exec_ext)
+        };
+        if(ename == "sc_user_id") { return(Ok(self.ctx.user_id), @exec_ext) };
+        if(ename == "sc_slot_exists" and { args.len() >= 1usize }) {
+            let sid = i64_of_u64(args[0]);
+            let ok = sid >= 0i64 and { ScriptWorld::index_of(world, sid as u64).is_some() };
+            return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+        };
+        if(ename == "sc_clamp" and { args.len() >= 3usize }) {
+            let v = clamp_f32(f32_from_u64(args[0]), f32_from_u64(args[1]), f32_from_u64(args[2]));
+            return(Ok(u64_from_f32(v)), @exec_ext)
+        };
+        if(ename == "sc_lerp" and { args.len() >= 3usize }) {
+            let a = f32_from_u64(args[0]);
+            let b = f32_from_u64(args[1]);
+            let t = f32_from_u64(args[2]);
+            return(Ok(u64_from_f32(a + (b - a) * t)), @exec_ext)
+        };
+        if(ename == "sc_floor" and { args.len() >= 1usize }) {
+            return(Ok(u64_from_f32(floor_f32_gbc(f32_from_u64(args[0])))), @exec_ext)
+        };
+        if(ename == "sc_ceil" and { args.len() >= 1usize }) {
+            return(Ok(u64_from_f32(ceil_f32_gbc(f32_from_u64(args[0])))), @exec_ext)
+        };
+        if(ename == "sc_set_position" and { args.len() >= 3usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::SetPosition(Vec3::new(
+                    f32_from_u64(args[0]), f32_from_u64(args[1]), f32_from_u64(args[2])
+                ))),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_set_rotation" and { args.len() >= 3usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::SetRotation(Vec3::new(
+                    f32_from_u64(args[0]), f32_from_u64(args[1]), f32_from_u64(args[2])
+                ))),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_set_scale" and { args.len() >= 3usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::SetScale(Vec3::new(
+                    f32_from_u64(args[0]), f32_from_u64(args[1]), f32_from_u64(args[2])
+                ))),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_move_by" and { args.len() >= 3usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::MoveBy(Vec3::new(
+                    f32_from_u64(args[0]), f32_from_u64(args[1]), f32_from_u64(args[2])
+                ))),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_rotate_by" and { args.len() >= 3usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::RotateBy(Vec3::new(
+                    f32_from_u64(args[0]), f32_from_u64(args[1]), f32_from_u64(args[2])
+                ))),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_set_color" and { args.len() >= 4usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::SetColor(
+                    f32_from_u64(args[0]),
+                    f32_from_u64(args[1]),
+                    f32_from_u64(args[2]),
+                    f32_from_u64(args[3])
+                )),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_set_emissive" and { args.len() >= 4usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::SetEmissive(
+                    f32_from_u64(args[0]),
+                    f32_from_u64(args[1]),
+                    f32_from_u64(args[2]),
+                    f32_from_u64(args[3])
+                )),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_set_light" and { args.len() >= 5usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::SetLight(
+                    f32_from_u64(args[0]),
+                    f32_from_u64(args[1]),
+                    f32_from_u64(args[2]),
+                    f32_from_u64(args[3]),
+                    f32_from_u64(args[4])
+                )),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_apply_impulse" and { args.len() >= 3usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::ApplyImpulse(Vec3::new(
+                    f32_from_u64(args[0]), f32_from_u64(args[1]), f32_from_u64(args[2])
+                ))),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_spawn_primitive" and { args.len() >= 4usize }) {
+            let k = i64_of_u64(args[0]);
+            let ku = if(k < 0i64) { 0u32 } else { k as u32 };
+            return(
+                self.push_script_cmd(ScriptCommand::SpawnPrimitive(
+                    ku,
+                    Vec3::new(f32_from_u64(args[1]), f32_from_u64(args[2]), f32_from_u64(args[3]))
+                )),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_emit_particles" and { args.len() >= 4usize }) {
+            let cnt = i64_of_u64(args[0]);
+            let cu = if(cnt < 0i64) { 0u32 } else if(cnt > 256i64) { 256u32 } else { cnt as u32 };
+            return(
+                self.push_script_cmd(ScriptCommand::EmitParticles(
+                    cu,
+                    f32_from_u64(args[1]),
+                    f32_from_u64(args[2]),
+                    f32_from_u64(args[3])
+                )),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_play_tone" and { args.len() >= 3usize }) {
+            return(
+                self.push_script_cmd(ScriptCommand::PlayTone(
+                    f32_from_u64(args[0]), f32_from_u64(args[1]), f32_from_u64(args[2])
+                )),
+                @exec_ext
+            )
+        };
+        if(ename == "sc_set_ui_text" and { args.len() >= 1usize }) {
+            let s = self.resolve_str(args[0]);
+            return(self.push_script_cmd(ScriptCommand::SetUiText(s)), @exec_ext)
+        };
+        if(ename == "sc_log" and { args.len() >= 1usize }) {
+            let s = self.resolve_str(args[0]);
+            console.push(self.slot_id, LOG_INFO, self.ctx.time, String::from(s.as_str()));
+            Vec::push(&mut self.logs, String::from(s.as_str()));
+            return(self.push_script_cmd(ScriptCommand::Log(s)), @exec_ext)
+        };
+        if(ename == "sc_find_slot" and { args.len() >= 1usize }) {
+            let name = self.resolve_str(args[0]);
+            let res = match(ScriptWorld::find_by_name(world, name.as_str())) {
+                Some(id) => u64_of_i64(id as i64),
+                None => u64_of_i64(-1i64)
+            };
+            return(Ok(res), @exec_ext)
+        };
+        if(ename == "sc_set_slot_color" and { args.len() >= 4usize }) {
+            let sid = i64_of_u64(args[0]);
+            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
+            let r = f32_from_u64(args[1]);
+            let g = f32_from_u64(args[2]);
+            let b = f32_from_u64(args[3]);
+            if(ScriptWorld::index_of(world, su)) {
+                wi => world.slots[wi].color = Color::rgb(r, g, b);
+            };
+            if(world.outbox.len() >= MAX_SLOT_OUTBOX) {
+                return(
+                    Err((GbcStatus::CommandLimitExceeded, String::from("slot outbox limit"))),
+                    @exec_ext
+                )
+            };
+            Vec::push(&mut world.outbox, SlotCommand::SetSlotColor(su, r, g, b));
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "sc_set_slot_pos" and { args.len() >= 4usize }) {
+            let sid = i64_of_u64(args[0]);
+            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
+            let p = Vec3::new(f32_from_u64(args[1]), f32_from_u64(args[2]), f32_from_u64(args[3]));
+            let _ = ScriptWorld::set_position(world, su, p);
+            if(world.outbox.len() >= MAX_SLOT_OUTBOX) {
+                return(
+                    Err((GbcStatus::CommandLimitExceeded, String::from("slot outbox limit"))),
+                    @exec_ext
+                )
+            };
+            Vec::push(&mut world.outbox, SlotCommand::SetSlotPos(su, p));
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "sc_get_slot_pos_x" and { args.len() >= 1usize }) {
+            let sid = i64_of_u64(args[0]);
+            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
+            let v = ScriptWorld::position(world, su).x;
+            return(Ok(u64_from_f32(v)), @exec_ext)
+        };
+        if(ename == "sc_get_slot_pos_y" and { args.len() >= 1usize }) {
+            let sid = i64_of_u64(args[0]);
+            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
+            let v = ScriptWorld::position(world, su).y;
+            return(Ok(u64_from_f32(v)), @exec_ext)
+        };
+        if(ename == "sc_get_slot_pos_z" and { args.len() >= 1usize }) {
+            let sid = i64_of_u64(args[0]);
+            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
+            let v = ScriptWorld::position(world, su).z;
+            return(Ok(u64_from_f32(v)), @exec_ext)
+        };
+        if(ename == "sc_set_slot_active" and { args.len() >= 2usize }) {
+            let sid = i64_of_u64(args[0]);
+            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
+            let act = int_and(args[1], 1u64) != 0u64;
+            if(ScriptWorld::index_of(world, su)) {
+                wi => world.slots[wi].active = act;
+            };
+            if(world.outbox.len() >= MAX_SLOT_OUTBOX) {
+                return(
+                    Err((GbcStatus::CommandLimitExceeded, String::from("slot outbox limit"))),
+                    @exec_ext
+                )
+            };
+            Vec::push(&mut world.outbox, SlotCommand::SetSlotActive(su, act));
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "sc_send_signal" and { args.len() >= 2usize }) {
+            let sid = i64_of_u64(args[0]);
+            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
+            let val = f32_from_u64(args[1]);
+            if(world.signals.len() < MAX_PENDING_SIGNALS) {
+                Vec::push(&mut world.signals, PendingSignal {
+                    to_slot: su, from_slot: self.slot_id, value: val
+                });
+            };
+            if(world.outbox.len() >= MAX_SLOT_OUTBOX) {
+                return(
+                    Err((GbcStatus::CommandLimitExceeded, String::from("slot outbox limit"))),
+                    @exec_ext
+                )
+            };
+            Vec::push(&mut world.outbox, SlotCommand::SendSignal(su, self.slot_id, val));
+            return(Ok(0u64), @exec_ext)
+        };
+
         // ---- Direct ABI-3 Zero-Marshaling NexusDb Host Capabilities ----
         if(ename == "nexus_db_row_count" and { args.len() >= 2usize }) {
             let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
