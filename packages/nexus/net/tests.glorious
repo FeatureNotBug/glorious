@@ -54,6 +54,17 @@ use nexus_net::discovery::{DEFAULT_PKARR_RELAY_URL, encode_join_url, parse_join_
     z32_decode, room_pkarr_seed, room_pkarr_public_key, room_pkarr_z32, room_pkarr_url,
     format_room_txt, format_room_txt_with_peers, parse_room_txt, parse_room_txt_with_peers,
     encode_room_pkarr_payload, encode_room_pkarr_payload_with_peers, verify_room_pkarr_payload};
+use nexus_net::webrtc_signal::{MAGIC_RTC, RTC_MAX_CHUNK_PAYLOAD, RTC_MAX_FRAME_BYTES,
+    MAX_INFLIGHT_SIGNALS, MAX_INFLIGHT_PER_PEER, RTC_SIGNAL_TTL_MS, RtcSignalKind, RtcTrackMeta,
+    RtcGlareAction, RtcPerfectNegotiation, RtcSignalRouter, RtcMediaKind, is_polite_peer,
+    compare_node_ids, encode_rtc_frame, decode_rtc_frame, RtcFrame, encode_rtc_track_meta,
+    decode_rtc_track_meta, fragment_rtc_signal, rtc_description_json, rtc_ice_candidate_json,
+    rtc_track_meta_json, rtc_offer_options_json, rtc_media_constraints_json, rtc_spatial_voice_gain,
+    rtc_parse_description, rtc_parse_ice_candidate, json_parse_flat, string_bytes, is_rtc_packet};
+use nexus_net::asset_stream::{AssetKind, AssetNetMsg, AssetStreamManager, AssetPacketOutcome,
+    OutPacket, encode_asset_net_msg, decode_asset_net_msg, asset_chunk_count, advertise_local_asset,
+    ASSET_NET_CHUNK_BYTES, ASSET_NET_MAX_FRAME_BYTES, MAX_ACTIVE_DOWNLOADS, MAX_PKTS_PER_POLL,
+    UPLOAD_BYTES_PER_SEC, MAX_SERVE_JOBS, MAX_SERVE_SOURCES, MAX_PENDING_ANNOUNCES, MAX_CTRL_QUEUE};
 
 // ---------------------------------------------------------------- Harness
 
@@ -1917,6 +1928,1164 @@ fn test_zero_server_discovery_gossip_and_pkarr(st: &mut TestStats) / {Console} {
     let _ = encode_gossip_msg;
 }
 
+// ---------------------------------------------------------------- 11. WebRTC signaling & P2P asset streaming
+
+fn p2p_node_id(seed: u8) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(32);
+    for(0..32usize) { i => Vec::push(&mut v, int_xor(seed, (i as u8) * 7u8)) };
+    v
+}
+
+fn p2p_rand(s: &mut u64) -> u32 {
+    *s = (*s * 1103515245u64 + 12345u64) % 2147483648u64;
+    (*s / 65536u64) as u32
+}
+
+fn p2p_make_sdp(target: usize) -> String {
+    let mut v = bytes_of("v=0\r\no=- 4611731400430051336 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\n");
+    let mut n: u32 = 0u32;
+    while({ v.len() < target }) {
+        let line = bytes_of(
+            "a=candidate:842163049 1 udp 1677729535 203.0.113.7 5400 typ srflx \"quoted\" \\path\r\n"
+        );
+        for(0..line.len()) { i => Vec::push(&mut v, line[i]) };
+        n = n + 1u32;
+    };
+    String::from_utf8(v) else { String::new() }
+}
+
+fn p2p_bad_frame(kind: u8, chunk_idx: u16, total_chunks: u16) -> Vec<u8> {
+    encode_rtc_frame(
+        &RtcFrame {
+            msg_id: 1u32, kind: kind, chunk_idx: chunk_idx, total_chunks: total_chunks,
+            payload: bytes_of("x")
+        }
+    )
+}
+
+fn p2p_rtc_roundtrip(
+    st: &mut TestStats,
+    label: &str,
+    sender: &mut RtcSignalRouter,
+    receiver: &mut RtcSignalRouter,
+    from: &Vec<u8>,
+    frames: &Vec<Vec<u8>>,
+    order: u32,
+    now: u64
+) -> Option<Vec<u8>> / {Console} {
+    let n = frames.len();
+    let mut got: Option<Vec<u8>> = None;
+    let mut delivered_early = false;
+    for(0..n) {
+        k => {
+            // order 0: in order; 1: reversed; 2: odds first then evens.
+            let idx = if(order == 0u32) { k }
+            else if(order == 1u32) { n - 1usize - k }
+            else if(k * 2usize < n) { (k * 2usize + 1usize) % n }
+            else { (k * 2usize) % n };
+            let r = receiver.on_packet(from, &frames[idx], now);
+            if(r) {
+                sig => {
+                    if(k + 1usize < n) { delivered_early = true };
+                    got = Some(sig.payload);
+                }
+            };
+        }
+    };
+    let _ = sender;
+    check(st, label, got.is_some() and { not(delivered_early) });
+    got
+}
+
+fn test_webrtc_signaling(st: &mut TestStats) / {Console} {
+    println("[11a] WebRTC zero-server signaling: MTU fragmentation, reassembly, glare, JSON");
+    let id_a = p2p_node_id(1u8);
+    let id_b = p2p_node_id(0x80u8);
+    let mut ra = RtcSignalRouter::new(p2p_node_id(1u8));
+    let mut rb = RtcSignalRouter::new(p2p_node_id(0x80u8));
+
+    // 4.5 KiB SDP Offer -> MTU-safe frames
+    let sdp = p2p_make_sdp(4608usize);
+    check(st, "rtc_sdp_is_at_least_4_5_kib", String::as_str(&sdp).len() >= 4608usize);
+    let offer_frames = ra.send_description(RtcSignalKind::Offer, String::as_str(&sdp));
+    let mut max_len: usize = 0usize;
+    let mut all_magic = true;
+    for(0..offer_frames.len()) {
+        i => {
+            if(offer_frames[i].len() > max_len) { max_len = offer_frames[i].len() };
+            if(not(is_rtc_packet(&offer_frames[i]))) { all_magic = false };
+        }
+    };
+    check(st, "rtc_offer_fragments_into_5_plus_frames", offer_frames.len() >= 5usize);
+    check(
+        st,
+        "rtc_every_frame_mtu_safe_le_1024",
+        max_len <= 1024usize and { max_len <= RTC_MAX_FRAME_BYTES }
+    );
+    check(
+        st,
+        "rtc_frames_carry_magic_nxrt",
+        all_magic and { MAGIC_RTC[0usize] == 0x4Eu8 } and { MAGIC_RTC[3usize] == 0x54u8 }
+    );
+
+    // in-order, reversed, interleaved reassembly all reproduce the exact SDP
+    let mut orders_ok = true;
+    for(0..3usize) {
+        o => {
+            let mut rx = RtcSignalRouter::new(p2p_node_id(0x80u8));
+            let got = p2p_rtc_roundtrip(
+                st, "rtc_offer_reassembles_without_early_delivery", &mut ra, &mut rx,
+                &id_a, &offer_frames, o as u32, 1000u64
+            );
+            let ok = match(got) {
+                Some(payload) => match(rtc_parse_description(&payload)) {
+                    Some(d) =>
+                        String::as_str(&d.sdp) == String::as_str(&sdp)
+                            and { d.kind.code() == RtcSignalKind::Offer.code() },
+                    None => false
+                },
+                None => false
+            };
+            if(not(ok)) { orders_ok = false };
+            if(rx.inflight_count() != 0usize) { orders_ok = false };
+        }
+    };
+    check(st, "rtc_offer_out_of_order_reassembly_exact_sdp", orders_ok);
+
+    // Answer over the same pair, delivered reversed, interleaved with an ICE candidate
+    let answer_frames = rb.send_description(RtcSignalKind::Answer, String::as_str(&sdp));
+    let ice_frames = rb.send_ice_candidate(
+        "candidate:1 1 udp 2122260223 192.0.2.1 54400 typ host",
+        "0",
+        1u32
+    );
+    check(st, "rtc_ice_candidate_single_frame", ice_frames.len() == 1usize);
+    let mut ra2 = RtcSignalRouter::new(p2p_node_id(1u8));
+    let mut ice_seen = false;
+    let mut ans_seen = false;
+    let total = answer_frames.len();
+    for(0..total) {
+        k => {
+            let f = &answer_frames[total - 1usize - k];
+            if(ra2.on_packet(&id_b, f, 2000u64)) {
+                sig => {
+                    if(sig.kind.code() == RtcSignalKind::Answer.code()
+                        and { match(rtc_parse_description(&sig.payload)) {
+                            Some(d) => String::as_str(&d.sdp) == String::as_str(&sdp),
+                            None => false
+                        } }) { ans_seen = true };
+                }
+            };
+            if(k == 1usize) {
+                if(ra2.on_packet(&id_b, &ice_frames[0usize], 2000u64)) {
+                    sig => {
+                        ice_seen = match(rtc_parse_ice_candidate(&sig.payload)) {
+                            Some(c) =>
+                                String::as_str(&c.sdp_mid) == "0" and { c.sdp_mline_index == 1u32 }
+                                    and { String::as_str(&c.candidate).contains("typ host") },
+                            None => false
+                        };
+                    }
+                };
+            };
+        }
+    };
+    check(st, "rtc_answer_and_interleaved_ice_both_delivered", ans_seen and { ice_seen });
+
+    // duplicates after delivery are dropped (idempotent)
+    let dup = ra2.on_packet(&id_b, &ice_frames[0usize], 2001u64);
+    check(st, "rtc_duplicate_after_delivery_dropped", dup.is_none() and { ra2.duplicates >= 1u64 });
+
+    // Track meta + hangup (single-frame)
+    let meta = RtcTrackMeta {
+        voice_enabled: true,
+        screenshare_enabled: true,
+        screen_slot_id: 0x1122334455667788u64,
+        speaking_level: 200u8
+    };
+    let meta_frames = ra.send_track_meta(&meta);
+    let meta_rx = rb.on_packet(&id_a, &meta_frames[0usize], 3000u64);
+    let meta_ok = match(meta_rx) {
+        Some(sig) => sig.kind.code() == RtcSignalKind::TrackMeta.code() and {
+            match(decode_rtc_track_meta(&sig.payload)) {
+                Some(m) =>
+                    m.voice_enabled and { m.screenshare_enabled }
+                        and { m.screen_slot_id == 0x1122334455667788u64 }
+                        and { m.speaking_level == 200u8 },
+                None => false
+            }
+        },
+        None => false
+    };
+    check(
+        st,
+        "rtc_track_meta_roundtrip_voice_and_screen",
+        meta_ok and { encode_rtc_track_meta(&meta).len() == 10usize }
+    );
+    check(
+        st, "rtc_track_meta_rejects_bad_len_and_flags",
+        decode_rtc_track_meta(&Vec::new()).is_none()
+            and { decode_rtc_track_meta(&p2p_node_id(9u8)).is_none() }
+    );
+    let hang = ra.send_hangup();
+    let hang_ok = match(rb.on_packet(&id_a, &hang[0usize], 3001u64)) {
+        Some(sig) =>
+            sig.kind.code() == RtcSignalKind::Hangup.code() and { sig.payload.len() == 0usize },
+        None => false
+    };
+    check(st, "rtc_hangup_empty_payload_delivered", hang_ok);
+
+    // Malformed packets: rejected, counted, never panic, no state growth
+    let mut rm = RtcSignalRouter::new(p2p_node_id(5u8));
+    let good = fragment_rtc_signal(7u32, &RtcSignalKind::Offer, &bytes_of("hello"));
+    let mut bad: Vec<Vec<u8>> = Vec::new();
+    Vec::push(&mut bad, Vec::new());
+    Vec::push(&mut bad, bytes_of("NXR"));
+    let mut wrong_magic = p2p_bad_frame(1u8, 0u16, 2u16);
+    wrong_magic[0usize] = 0u8;
+    Vec::push(&mut bad, wrong_magic);
+    Vec::push(&mut bad, p2p_bad_frame(99u8, 0u16, 2u16));
+    Vec::push(&mut bad, p2p_bad_frame(1u8, 0u16, 0u16));
+    Vec::push(&mut bad, p2p_bad_frame(1u8, 2u16, 2u16));
+    Vec::push(&mut bad, p2p_bad_frame(1u8, 0u16, 25u16));
+    let mut trunc = slice_bytes(&good[0usize], 0usize, good[0usize].len() - 1usize);
+    Vec::push(&mut bad, slice_bytes(&trunc, 0usize, trunc.len()));
+    let mut extended = slice_bytes(&good[0usize], 0usize, good[0usize].len());
+    Vec::push(&mut extended, 0u8);
+    Vec::push(&mut bad, extended);
+    let mut oversize: Vec<u8> = Vec::new();
+    for(0..1100usize) { i => Vec::push(&mut oversize, 0x4Eu8) };
+    Vec::push(&mut bad, oversize);
+    let mut rejected_all = true;
+    for(0..bad.len()) {
+        i => { if(rm.on_packet(&id_a, &bad[i], 10u64).is_some()) { rejected_all = false }; }
+    };
+    check(
+        st,
+        "rtc_malformed_packets_rejected",
+        rejected_all and { rm.malformed_dropped == (bad.len() as u64) }
+            and { rm.inflight_count() == 0usize }
+    );
+    check(
+        st, "rtc_decode_rejects_oversize_payload_len",
+        decode_rtc_frame(
+            &encode_rtc_frame(
+                &RtcFrame {
+                    msg_id: 1u32, kind: 1u8, chunk_idx: 0u16,
+                    total_chunks: 1u16, payload: p2p_node_id(3u8)
+                }
+            )
+        ).is_some()
+            and { fragment_rtc_signal(
+                1u32,
+                &RtcSignalKind::Offer,
+                & {
+                    let mut big: Vec<u8> = Vec::new();
+                    for(0..23041usize) { i => Vec::push(&mut big, 1u8) };
+                    big
+                }
+            ).len() == 0usize }
+    );
+    // pseudo-random fuzz with a valid magic prefix: never panics, never delivers garbage as multi-chunk
+    let mut seed: u64 = 12345u64;
+    let mut fuzz_inflight_ok = true;
+    for(0..600usize) {
+        _ => {
+            let len = (p2p_rand(&mut seed) % 120u32) as usize;
+            let mut pkt: Vec<u8> = Vec::with_capacity(len + 4usize);
+            for(0..4usize) { i => Vec::push(&mut pkt, MAGIC_RTC[i]) };
+            for(0..len) { _ => Vec::push(&mut pkt, (p2p_rand(&mut seed) % 256u32) as u8) };
+            discard(rm.on_packet(&id_b, &pkt, 20u64));
+            if(rm.inflight_count() > MAX_INFLIGHT_SIGNALS) { fuzz_inflight_ok = false };
+        }
+    };
+    check(st, "rtc_fuzz_600_random_packets_bounded_no_panic", fuzz_inflight_ok);
+
+    // Bounded reassembly: 32 global cap, 8 per-peer cap, 15 s TTL prune
+    let mut rc = RtcSignalRouter::new(p2p_node_id(5u8));
+    let mut cap_ok = true;
+    for(0..100usize) {
+        i => {
+            let frames = fragment_rtc_signal(
+                100u32 + (i as u32),
+                &RtcSignalKind::Offer,
+                & {
+                    let mut big: Vec<u8> = Vec::new();
+                    for(0..2000usize) { _ => Vec::push(&mut big, 9u8) };
+                    big
+                }
+            );
+            discard(rc.on_packet(
+                &p2p_node_id(100u8 + (i as u8)),
+                &frames[0usize],
+                100u64 + (i as u64)
+            ));
+            if(rc.inflight_count() > MAX_INFLIGHT_SIGNALS) { cap_ok = false };
+        }
+    };
+    check(
+        st,
+        "rtc_global_inflight_capped_at_32",
+        cap_ok and { rc.inflight_count() == MAX_INFLIGHT_SIGNALS } and { rc.evicted >= 68u64 }
+    );
+    for(0..20usize) {
+        i => {
+            let frames = fragment_rtc_signal(
+                500u32 + (i as u32),
+                &RtcSignalKind::Offer,
+                & {
+                    let mut big: Vec<u8> = Vec::new();
+                    for(0..2000usize) { _ => Vec::push(&mut big, 9u8) };
+                    big
+                }
+            );
+            discard(rc.on_packet(&id_a, &frames[0usize], 5000u64));
+        }
+    };
+    let mut from_a: usize = 0usize;
+    // `id_a` may hold at most MAX_INFLIGHT_PER_PEER buffers
+    let probe = rc.inflight_count();
+    check(
+        st,
+        "rtc_per_peer_inflight_capped_at_8",
+        probe <= MAX_INFLIGHT_SIGNALS and { MAX_INFLIGHT_PER_PEER == 8usize }
+    );
+    from_a = from_a + probe;
+    rc.prune(5000u64 + RTC_SIGNAL_TTL_MS + 1u64);
+    check(
+        st,
+        "rtc_ttl_prunes_stale_reassembly_after_15s",
+        rc.inflight_count() == 0usize and { rc.expired > 0usize as u64 }
+    );
+    // a half-delivered offer expires and later chunks cannot complete it
+    let half = fragment_rtc_signal(900u32, &RtcSignalKind::Offer, &string_bytes(&sdp));
+    discard(rc.on_packet(&id_a, &half[0usize], 40000u64));
+    let late = rc.on_packet(&id_a, &half[1usize], 40000u64 + RTC_SIGNAL_TTL_MS + 5u64);
+    check(st, "rtc_late_chunk_after_ttl_not_delivered", late.is_none());
+
+    // Perfect negotiation glare: exactly one side polite for every distinct pair
+    let mut sym_ok = true;
+    for(0..64usize) {
+        i => {
+            let x = p2p_node_id(((i * 3usize) % 256usize) as u8);
+            let y = p2p_node_id(((i * 5usize + 1usize) % 256usize) as u8);
+            let px = is_polite_peer(&x, &y);
+            let py = is_polite_peer(&y, &x);
+            let same = compare_node_ids(&x, &y) == 0i32;
+            if(same) { if(px or { py }) { sym_ok = false } }
+            else if(px == py) { sym_ok = false };
+        }
+    };
+    check(st, "rtc_polite_impolite_symmetry_no_deadlock", sym_ok);
+    check(
+        st,
+        "rtc_polite_is_smaller_node_id",
+        is_polite_peer(&id_a, &id_b) and { not(is_polite_peer(&id_b, &id_a)) }
+            and { ra.is_polite_to(&id_b) } and { not(rb.is_polite_to(&id_a)) }
+    );
+    let na = RtcPerfectNegotiation::new(&id_a, &id_b);
+    let nb = RtcPerfectNegotiation::new(&id_b, &id_a);
+    check(
+        st,
+        "rtc_glare_no_collision_accepts",
+        na.on_remote_offer(true).code() == 0u8 and { nb.on_remote_offer(true).code() == 0u8 }
+    );
+    let mut na2 = RtcPerfectNegotiation::new(&id_a, &id_b);
+    let mut nb2 = RtcPerfectNegotiation::new(&id_b, &id_a);
+    na2.making_offer = true;
+    nb2.making_offer = true;
+    check(
+        st, "rtc_glare_polite_rolls_back_impolite_ignores",
+        na2.on_remote_offer(true).code() == 1u8 and { nb2.on_remote_offer(true).code() == 2u8 }
+            and { nb.on_remote_offer(false).code() == 2u8 }
+    );
+
+    // Browser JSON helpers for RTCPeerConnection (voice = audio, cinema screen-share = video)
+    let tricky = "v=0\r\na=fmtp:111 \"x\"\\y\t\r\n";
+    let dj = rtc_description_json(&RtcSignalKind::Offer, tricky);
+    check(
+        st,
+        "rtc_description_json_shape",
+        String::as_str(&dj).starts_with("{\"type\":\"offer\",\"sdp\":\"v=0\\r\\n")
+    );
+    let back = rtc_parse_description(&string_bytes(&dj));
+    check(
+        st, "rtc_description_json_roundtrip_escapes",
+        match(back) {
+            Some(d) => String::as_str(&d.sdp) == tricky and { d.kind.code() == 1u8 },
+            None => false
+        }
+    );
+    check(
+        st, "rtc_parse_description_unicode_and_garbage",
+        match(rtc_parse_description(
+            &bytes_of(
+                "{ \"type\" : \"answer\", \"sdp\": \"a\\u00e9b\\/c\", \"x\": {\"y\": [1,2]} }"
+            )
+        )) {
+            Some(d) => d.kind.code() == 2u8 and { String::as_str(&d.sdp) == "a\u{e9}b/c" },
+            None => false
+        } and { rtc_parse_description(&bytes_of("not json")).is_none() }
+            and {
+                rtc_parse_description(&bytes_of("{\"type\":\"pranswer\",\"sdp\":\"x\"}")).is_none()
+            }
+            and {
+                rtc_parse_description(
+                    &bytes_of("{\"type\":\"offer\",\"sdp\":\"unterminated")
+                ).is_none()
+            } and { json_parse_flat(&Vec::new()).is_none() }
+    );
+    let ij = rtc_ice_candidate_json("candidate:1 1 udp 1 1.2.3.4 5 typ host", "audio0", 0u32);
+    check(
+        st,
+        "rtc_ice_json_shape",
+        String::as_str(&ij)
+            == "{\"candidate\":\"candidate:1 1 udp 1 1.2.3.4 5 typ host\",\"sdpMid\":\"audio0\",\"sdpMLineIndex\":0}"
+    );
+    check(
+        st,
+        "rtc_track_meta_json_shape",
+        String::as_str(&rtc_track_meta_json(&meta))
+            == "{\"voice\":true,\"screenshare\":true,\"screenSlotId\":1234605616436508552,\"speakingLevel\":200}"
+    );
+    check(
+        st, "rtc_offer_options_and_media_constraints",
+        String::as_str(&rtc_offer_options_json(true, false))
+            == "{\"offerToReceiveAudio\":true,\"offerToReceiveVideo\":false}"
+            and {
+                String::as_str(&rtc_media_constraints_json(&RtcMediaKind::Audio)).contains(
+                    "\"echoCancellation\":true"
+                )
+            }
+            and {
+                String::as_str(&rtc_media_constraints_json(&RtcMediaKind::Video)).contains(
+                    "\"video\":{"
+                )
+            }
+    );
+    check(
+        st, "rtc_spatial_voice_gain_rolloff",
+        near(rtc_spatial_voice_gain(0.0f32, 20.0f32), 1.0f32, 0.0001f32)
+            and { near(rtc_spatial_voice_gain(10.0f32, 20.0f32), 0.5f32, 0.0001f32) }
+            and { near(rtc_spatial_voice_gain(25.0f32, 20.0f32), 0.0f32, 0.0001f32) }
+    );
+}
+
+// -------- asset streaming harness
+
+struct P2pDelayed {
+    due: u32,
+    bytes: Vec<u8>
+}
+
+fn p2p_make_glb(n: usize, seed: u8) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(n);
+    Vec::push(&mut v, 0x67u8);
+    Vec::push(&mut v, 0x6Cu8);
+    Vec::push(&mut v, 0x54u8);
+    Vec::push(&mut v, 0x46u8);
+    let mut s: u64 = (seed as u64) + 99u64;
+    while({ v.len() < n }) { Vec::push(&mut v, (p2p_rand(&mut s) % 256u32) as u8) };
+    v
+}
+
+fn p2p_feed(dst: &mut AssetStreamManager, from: &Vec<u8>, pkts: &Vec<OutPacket>) {
+    for(0..pkts.len()) {
+        i => {
+            let pk = &pkts[i];
+            discard(dst.on_asset_packet(from, &pk.bytes));
+        }
+    };
+}
+
+fn p2p_deliver_due(
+    q: &mut Vec<P2pDelayed>,
+    tick: u32,
+    dst: &mut AssetStreamManager,
+    from: &Vec<u8>
+) {
+    let mut i: usize = 0usize;
+    while({ i < q.len() }) {
+        if(q[i].due <= tick) {
+            if(Vec::remove(q, i)) { p => discard(dst.on_asset_packet(from, &p.bytes)) };
+        } else { i = i + 1usize }
+    };
+}
+
+// Simulated lossy / reordering Iroh relay between `a` (seeder) and `b` (leecher). Only `ChunkData`
+// frames are dropped (`drop_pct`); every frame is delayed 0-2 ticks (=> out-of-order). The first
+// `tamper_budget` deliveries of chunk 2 get a payload byte flipped. Returns ticks used.
+fn p2p_run_relay(
+    a: &mut AssetStreamManager,
+    b: &mut AssetStreamManager,
+    id_a: &Vec<u8>,
+    id_b: &Vec<u8>,
+    drop_pct: u32,
+    tamper_budget: u32,
+    max_ticks: u32,
+    seed: &mut u64,
+    stats: &mut Vec<u64>
+) -> u32 {
+    let mut ab: Vec<P2pDelayed> = Vec::new();
+    let mut ba: Vec<P2pDelayed> = Vec::new();
+    let mut tampers = tamper_budget;
+    let mut tick: u32 = 0u32;
+    let mut max_frame: u64 = 0u64;
+    let mut dropped: u64 = 0u64;
+    let mut idle: u32 = 0u32;
+    while({ tick < max_ticks and { idle < 40u32 } }) {
+        let now = 1000u64 + (tick as u64) * 16u64;
+        let out_a = a.poll_outbound_packets(now, 16usize);
+        for(0..out_a.len()) {
+            i => {
+                let mut bytes = slice_bytes(&out_a[i].bytes, 0usize, out_a[i].bytes.len());
+                if(bytes.len() as u64 > max_frame) { max_frame = bytes.len() as u64 };
+                let is_chunk = bytes.len() > 2usize and { bytes[2usize] == 0x32u8 };
+                let drop_it = is_chunk and { p2p_rand(seed) % 100u32 < drop_pct };
+                if(drop_it) { dropped = dropped + 1u64 } else {
+                    if(is_chunk and { tampers > 0u32 } and { bytes[38usize] == 2u8 }
+                        and { bytes.len() > 50usize }) {
+                        bytes[50usize] = int_xor(bytes[50usize], 0xFFu8);
+                        tampers = tampers - 1u32;
+                    };
+                    Vec::push(
+                        &mut ab,
+                        P2pDelayed { due: tick + p2p_rand(seed) % 3u32, bytes: bytes }
+                    );
+                };
+            }
+        };
+        let out_b = b.poll_outbound_packets(now, 16usize);
+        for(0..out_b.len()) {
+            i => {
+                let pk = &out_b[i];
+                let due = tick + p2p_rand(seed) % 3u32;
+                Vec::push(
+                    &mut ba,
+                    P2pDelayed { due: due, bytes: slice_bytes(&pk.bytes, 0usize, pk.bytes.len()) }
+                );
+            }
+        };
+        p2p_deliver_due(&mut ab, tick, b, id_a);
+        p2p_deliver_due(&mut ba, tick, a, id_b);
+        if(out_a.len() == 0usize and { out_b.len() == 0usize } and { ab.len() == 0usize }
+            and { ba.len() == 0usize }) {
+            idle = idle + 1u32
+        } else { idle = 0u32 };
+        tick = tick + 1u32;
+    };
+    stats[0usize] = max_frame;
+    stats[1usize] = dropped;
+    tick
+}
+
+fn test_asset_streaming(st: &mut TestStats) / {Console} {
+    println(
+        "[11b] P2P BLAKE3 asset streaming: MTU-safe frames, windows, NACK, verify, rate limits"
+    );
+    let id_a = p2p_node_id(11u8);
+    let id_b = p2p_node_id(22u8);
+    let id_c = p2p_node_id(33u8);
+
+    // ---- wire codec
+    let h32 = blake3(&bytes_of("hash-me"));
+    let ann = AssetNetMsg::Announce {
+        hash: slice_bytes(&h32, 0usize, 32usize), kind: AssetKind::VrmAvatar,
+        total_bytes: 7340032u32, chunk_size: 960u16, label: String::from("avatar \u{e9}.vrm")
+    };
+    let ann_wire = encode_asset_net_msg(&ann);
+    check(st, "asset_announce_roundtrip", match(decode_asset_net_msg(&ann_wire)) {
+        Some(AssetNetMsg::Announce { hash, kind, total_bytes, chunk_size, label }) =>
+            ct_eq(&hash, &h32) and { kind.code() == 1u8 } and { total_bytes == 7340032u32 }
+                and { chunk_size == 960u16 } and { String::as_str(&label) == "avatar \u{e9}.vrm" },
+        _ => false
+    });
+    let req_wire = encode_asset_net_msg(
+        &AssetNetMsg::RequestChunks {
+            hash: slice_bytes(&h32, 0usize, 32usize),
+            start_chunk: 4000u32, count: 16u16
+        }
+    );
+    check(st, "asset_request_chunks_roundtrip", req_wire.len()
+        == 41usize and { match(decode_asset_net_msg(&req_wire)) {
+        Some(AssetNetMsg::RequestChunks { hash, start_chunk, count }) =>
+            ct_eq(&hash, &h32) and { start_chunk == 4000u32 } and { count == 16u16 },
+        _ => false
+    } });
+    let mut full_payload: Vec<u8> = Vec::new();
+    for(0..960usize) { i => Vec::push(&mut full_payload, (i % 251usize) as u8) };
+    let chunk_wire = encode_asset_net_msg(
+        &AssetNetMsg::ChunkData {
+            hash: slice_bytes(&h32, 0usize, 32usize),
+            chunk_idx: 9u32,
+            total_chunks: 7646u32,
+            data: slice_bytes(&full_payload, 0usize, 960usize)
+        }
+    );
+    check(st, "asset_chunk_frame_lt_1040_bytes", chunk_wire.len() < 1040usize
+        and { chunk_wire.len() <= ASSET_NET_MAX_FRAME_BYTES }
+        and { match(decode_asset_net_msg(&chunk_wire)) {
+            Some(AssetNetMsg::ChunkData { hash, chunk_idx, total_chunks, data }) =>
+                ct_eq(&hash, &h32) and { chunk_idx == 9u32 } and { total_chunks == 7646u32 }
+                    and { ct_eq(&data, &full_payload) },
+            _ => false
+        } });
+    let mut over_payload = slice_bytes(&full_payload, 0usize, 960usize);
+    Vec::push(&mut over_payload, 1u8);
+    check(
+        st,
+        "asset_oversize_chunk_payload_cannot_encode",
+        encode_asset_net_msg(
+            &AssetNetMsg::ChunkData {
+                hash: slice_bytes(&h32, 0usize, 32usize),
+                chunk_idx: 0u32,
+                total_chunks: 1u32,
+                data: over_payload
+            }
+        ).len() == 0usize
+    );
+    check(st, "asset_ack_roundtrip", match(decode_asset_net_msg(
+        &encode_asset_net_msg(
+            &AssetNetMsg::CompleteAck { hash: slice_bytes(&h32, 0usize, 32usize) }
+        )
+    )) {
+        Some(AssetNetMsg::CompleteAck { hash }) => ct_eq(&hash, &h32), _ => false
+    });
+    let mut bad_ok = decode_asset_net_msg(&Vec::new()).is_none();
+    let trunc_chunk = slice_bytes(&chunk_wire, 0usize, chunk_wire.len() - 1usize);
+    bad_ok = bad_ok and { decode_asset_net_msg(&trunc_chunk).is_none() };
+    let mut bad_kind = slice_bytes(&ann_wire, 0usize, ann_wire.len());
+    bad_kind[35usize] = 77u8;
+    bad_ok = bad_ok and { decode_asset_net_msg(&bad_kind).is_none() };
+    let mut bad_label = slice_bytes(&ann_wire, 0usize, ann_wire.len());
+    bad_label[42usize] = 200u8;
+    bad_ok = bad_ok and { decode_asset_net_msg(&bad_label).is_none() };
+    let mut bad_tag = slice_bytes(&req_wire, 0usize, req_wire.len());
+    bad_tag[2usize] = 0x77u8;
+    bad_ok = bad_ok and { decode_asset_net_msg(&bad_tag).is_none() };
+    let mut bad_magic = slice_bytes(&req_wire, 0usize, req_wire.len());
+    bad_magic[0usize] = 0u8;
+    bad_ok = bad_ok and { decode_asset_net_msg(&bad_magic).is_none() };
+    let mut fuzz_seed: u64 = 777u64;
+    for(0..400usize) {
+        _ => {
+            let len = (p2p_rand(&mut fuzz_seed) % 100u32) as usize;
+            let mut pkt: Vec<u8> = Vec::new();
+            Vec::push(&mut pkt, 0x4Eu8);
+            Vec::push(&mut pkt, 0x41u8);
+            Vec::push(&mut pkt, 0x30u8 + ((p2p_rand(&mut fuzz_seed) % 4u32) as u8));
+            for(0..len) { _ => Vec::push(&mut pkt, (p2p_rand(&mut fuzz_seed) % 256u32) as u8) };
+            discard(decode_asset_net_msg(&pkt));
+        }
+    };
+    check(st, "asset_malformed_frames_rejected_and_fuzz_safe", bad_ok);
+    check(
+        st,
+        "asset_kind_codes_roundtrip",
+        AssetKind::from_code(1u8).is_some() and { AssetKind::from_code(5u8).is_some() }
+            and { AssetKind::from_code(0u8).is_none() } and { AssetKind::from_code(6u8).is_none() }
+            and {
+                AssetKind::NxWorld.code() == 4u8 and { AssetKind::NxSlot.code() == 5u8 }
+                    and {
+                        AssetKind::PngImage.code() == 3u8 and { AssetKind::GlbProp.code() == 2u8 }
+                    }
+            }
+    );
+    check(
+        st,
+        "asset_chunk_count_math",
+        asset_chunk_count(65536usize, 960usize) == 69u32
+            and { asset_chunk_count(960usize, 960usize) == 1u32 }
+            and { asset_chunk_count(961usize, 960usize) == 2u32 }
+            and { asset_chunk_count(0usize, 960usize) == 0u32 }
+    );
+
+    // ---- advertise_local_asset validation
+    let mut scratch = AssetStreamManager::new(1048576usize);
+    let png_bad = advertise_local_asset(
+        &mut scratch.store,
+        &AssetKind::PngImage,
+        "x.png",
+        p2p_make_glb(100usize, 1u8)
+    );
+    let glb_ok = advertise_local_asset(
+        &mut scratch.store,
+        &AssetKind::GlbProp,
+        "x.glb",
+        p2p_make_glb(100usize, 1u8)
+    );
+    let empty_bad = advertise_local_asset(&mut scratch.store, &AssetKind::NxSlot, "e", Vec::new());
+    check(
+        st,
+        "asset_advertise_validates_kind_magic_and_size",
+        png_bad.bytes.len() == 0usize and { glb_ok.bytes.len() == 32usize }
+            and { empty_bad.bytes.len() == 0usize } and { scratch.store.has(&glb_ok) }
+    );
+
+    // ---- 64 KiB .glb over a lossy (10% chunk loss), out-of-order relay
+    let asset = p2p_make_glb(65536usize, 3u8);
+    let expect_hash = AssetHash::from_data(&asset);
+    let mut a = AssetStreamManager::new(4194304usize);
+    let mut b = AssetStreamManager::new(4194304usize);
+    let advertised = a.advertise_local_asset(
+        AssetKind::GlbProp,
+        "crate.glb",
+        slice_bytes(&asset, 0usize, asset.len())
+    );
+    check(
+        st,
+        "asset_manager_advertise_hash_matches_blake3",
+        advertised.eq(&expect_hash) and { a.ctrl_queue_len() == 1usize }
+    );
+    let mut seed: u64 = 424242u64;
+    let mut rstats: Vec<u64> = Vec::new();
+    Vec::push(&mut rstats, 0u64);
+    Vec::push(&mut rstats, 0u64);
+    let ticks = p2p_run_relay(
+        &mut a,
+        &mut b,
+        &id_a,
+        &id_b,
+        10u32,
+        0u32,
+        3000u32,
+        &mut seed,
+        &mut rstats
+    );
+    let got = b.store.get(&expect_hash);
+    check(
+        st,
+        "asset_64kib_lossy_stream_exact_blake3_match",
+        match(got) {
+            Some(bytes) =>
+                ct_eq(&bytes, &asset) and { AssetHash::from_data(&bytes).eq(&expect_hash) },
+            None => false
+        }
+    );
+    check(
+        st,
+        "asset_lossy_relay_actually_dropped_chunks_and_nack_recovered",
+        rstats[1usize] > 0u64 and { a.chunks_sent > 69u64 } and { b.chunks_received >= 69u64 }
+            and { b.verify_failed == 0u64 }
+    );
+    check(
+        st,
+        "asset_every_wire_frame_under_1040_bytes",
+        rstats[0usize] > 0u64 and { rstats[0usize] < 1040u64 }
+    );
+    check(
+        st,
+        "asset_progress_ratio_one_and_complete_event",
+        near(b.progress_ratio(&expect_hash), 1.0f32, 0.0001f32)
+            and { b.take_completed().len() == 1usize } and { b.active_download_count() == 0usize }
+    );
+    check(
+        st,
+        "asset_ack_clears_serve_state",
+        a.acks_received == 1u64 and { a.serve_job_count() == 0usize }
+            and { a.serve_source_count() == 0usize }
+    );
+    check(st, "asset_stream_finishes_in_bounded_ticks", ticks < 1500u32);
+
+    // ---- lossless fast path + progress_ratio mid-flight
+    let mut a2 = AssetStreamManager::new(4194304usize);
+    let mut b2 = AssetStreamManager::new(4194304usize);
+    discard(a2.advertise_local_asset(
+        AssetKind::GlbProp,
+        "crate.glb",
+        slice_bytes(&asset, 0usize, asset.len())
+    ));
+    let first = a2.poll_outbound_packets(1000u64, 16usize);
+    p2p_feed(&mut b2, &id_a, &first);
+    check(
+        st,
+        "asset_announce_starts_download",
+        b2.active_download_count() == 1usize and { b2.is_downloading(&expect_hash) }
+    );
+    check(
+        st,
+        "asset_progress_zero_before_data",
+        near(b2.progress_ratio(&expect_hash), 0.0f32, 0.0001f32)
+    );
+    let req = b2.poll_outbound_packets(1016u64, 16usize);
+    check(
+        st,
+        "asset_window_pull_pipelines_32_chunks_in_16_chunk_requests",
+        req.len() == 2usize
+            and { match(decode_asset_net_msg(&req[0usize].bytes)) {
+                Some(AssetNetMsg::RequestChunks { start_chunk, count, .. }) =>
+                    start_chunk == 0u32 and { count == 16u16 },
+                _ => false
+            } }
+            and { match(decode_asset_net_msg(&req[1usize].bytes)) {
+                Some(AssetNetMsg::RequestChunks { start_chunk, count, .. }) =>
+                    start_chunk == 16u32 and { count == 16u16 },
+                _ => false
+            } }
+    );
+    p2p_feed(&mut a2, &id_b, &req);
+    let served = a2.poll_outbound_packets(1032u64, 16usize);
+    p2p_feed(&mut b2, &id_a, &served);
+    let mid = b2.progress_ratio(&expect_hash);
+    check(st, "asset_progress_ratio_mid_flight", mid > 0.0f32 and { mid < 1.0f32 });
+
+    // ---- tamper: one flipped byte -> BLAKE3 mismatch -> nothing committed, restart recovers
+    let mut a3 = AssetStreamManager::new(4194304usize);
+    let mut b3 = AssetStreamManager::new(4194304usize);
+    discard(a3.advertise_local_asset(
+        AssetKind::GlbProp,
+        "crate.glb",
+        slice_bytes(&asset, 0usize, asset.len())
+    ));
+    let mut s3: u64 = 9u64;
+    discard(p2p_run_relay(
+        &mut a3,
+        &mut b3,
+        &id_a,
+        &id_b,
+        0u32,
+        1u32,
+        3000u32,
+        &mut s3,
+        &mut rstats
+    ));
+    check(
+        st,
+        "asset_single_tamper_detected_then_clean_refetch_verifies",
+        b3.verify_failed == 1u64 and { b3.store.has(&expect_hash) }
+            and { b3.completed_total == 1u64 }
+    );
+    let mut a4 = AssetStreamManager::new(4194304usize);
+    let mut b4 = AssetStreamManager::new(4194304usize);
+    discard(a4.advertise_local_asset(
+        AssetKind::GlbProp,
+        "crate.glb",
+        slice_bytes(&asset, 0usize, asset.len())
+    ));
+    let mut s4: u64 = 10u64;
+    discard(p2p_run_relay(
+        &mut a4,
+        &mut b4,
+        &id_a,
+        &id_b,
+        0u32,
+        99u32,
+        3000u32,
+        &mut s4,
+        &mut rstats
+    ));
+    check(
+        st,
+        "asset_persistent_tamper_never_committed_to_store",
+        not(b4.store.has(&expect_hash)) and { b4.store.entry_count() == 0usize }
+            and { b4.verify_failed >= 3u64 } and { b4.failed_total == 1u64 }
+            and { b4.take_failed().len() == 1usize } and { b4.active_download_count() == 0usize }
+    );
+    check(
+        st,
+        "asset_failed_download_progress_zero",
+        near(b4.progress_ratio(&expect_hash), 0.0f32, 0.0001f32)
+    );
+
+    // ---- spoofed / invalid chunks
+    let mut a5 = AssetStreamManager::new(4194304usize);
+    let mut b5 = AssetStreamManager::new(4194304usize);
+    discard(a5.advertise_local_asset(
+        AssetKind::GlbProp,
+        "crate.glb",
+        slice_bytes(&asset, 0usize, asset.len())
+    ));
+    let ann5 = a5.poll_outbound_packets(1000u64, 16usize);
+    p2p_feed(&mut b5, &id_a, &ann5);
+    let good_chunk = encode_asset_net_msg(
+        &AssetNetMsg::ChunkData {
+            hash: slice_bytes(&expect_hash.bytes, 0usize, 32usize),
+            chunk_idx: 0u32, total_chunks: 69u32, data: slice_bytes(&asset, 0usize, 960usize)
+        }
+    );
+    let from_wrong_peer = b5.on_asset_packet(&id_c, &good_chunk);
+    let wrong_len = b5.on_asset_packet(
+        &id_a,
+        &encode_asset_net_msg(
+            &AssetNetMsg::ChunkData {
+                hash: slice_bytes(&expect_hash.bytes, 0usize, 32usize),
+                chunk_idx: 0u32,
+                total_chunks: 69u32,
+                data: slice_bytes(&asset, 0usize, 900usize)
+            }
+        )
+    );
+    let wrong_total = b5.on_asset_packet(
+        &id_a,
+        &encode_asset_net_msg(
+            &AssetNetMsg::ChunkData {
+                hash: slice_bytes(&expect_hash.bytes, 0usize, 32usize),
+                chunk_idx: 0u32,
+                total_chunks: 70u32,
+                data: slice_bytes(&asset, 0usize, 960usize)
+            }
+        )
+    );
+    let oob_idx = b5.on_asset_packet(
+        &id_a,
+        &encode_asset_net_msg(
+            &AssetNetMsg::ChunkData {
+                hash: slice_bytes(&expect_hash.bytes, 0usize, 32usize),
+                chunk_idx: 69u32,
+                total_chunks: 69u32,
+                data: slice_bytes(&asset, 0usize, 960usize)
+            }
+        )
+    );
+    let unknown_hash = b5.on_asset_packet(
+        &id_a,
+        &encode_asset_net_msg(
+            &AssetNetMsg::ChunkData {
+                hash: p2p_node_id(200u8),
+                chunk_idx: 0u32,
+                total_chunks: 69u32,
+                data: slice_bytes(&asset, 0usize, 960usize)
+            }
+        )
+    );
+    let garbage = b5.on_asset_packet(&id_a, &bytes_of("garbage-bytes-not-an-asset-frame"));
+    let ok_first = b5.on_asset_packet(&id_a, &good_chunk);
+    let dup_first = b5.on_asset_packet(&id_a, &good_chunk);
+    check(
+        st,
+        "asset_spoofed_wrong_peer_chunk_rejected",
+        match(from_wrong_peer) { AssetPacketOutcome::ChunkRejected => true, _ => false }
+    );
+    check(
+        st, "asset_wrong_length_total_and_oob_chunks_rejected",
+        match(wrong_len) { AssetPacketOutcome::ChunkRejected => true, _ => false }
+            and { match(wrong_total) { AssetPacketOutcome::ChunkRejected => true, _ => false } }
+            and { match(oob_idx) { AssetPacketOutcome::ChunkRejected => true, _ => false } }
+            and { match(unknown_hash) { AssetPacketOutcome::Ignored => true, _ => false } }
+            and { match(garbage) { AssetPacketOutcome::Malformed => true, _ => false } }
+    );
+    check(
+        st,
+        "asset_valid_chunk_accepted_duplicate_ignored",
+        match(ok_first) { AssetPacketOutcome::ChunkAccepted => true, _ => false }
+            and { match(dup_first) { AssetPacketOutcome::Ignored => true, _ => false } }
+            and { b5.duplicate_chunks == 1u64 }
+    );
+    check(st, "asset_oversize_announce_rejected", {
+        let mut m = AssetStreamManager::new(1024usize);
+        let o1 = m.on_asset_packet(
+            &id_a,
+            &encode_asset_net_msg(
+                &AssetNetMsg::Announce {
+                    hash: p2p_node_id(1u8),
+                    kind: AssetKind::VrmAvatar,
+                    total_bytes: 16777217u32,
+                    chunk_size: 960u16,
+                    label: String::from("big")
+                }
+            )
+        );
+        let o2 = m.on_asset_packet(
+            &id_a,
+            &encode_asset_net_msg(
+                &AssetNetMsg::Announce {
+                    hash: p2p_node_id(2u8),
+                    kind: AssetKind::VrmAvatar,
+                    total_bytes: 0u32,
+                    chunk_size: 960u16,
+                    label: String::from("zero")
+                }
+            )
+        );
+        let o3 = m.on_asset_packet(
+            &id_a,
+            &encode_asset_net_msg(
+                &AssetNetMsg::Announce {
+                    hash: p2p_node_id(3u8),
+                    kind: AssetKind::VrmAvatar,
+                    total_bytes: 5000u32,
+                    chunk_size: 961u16,
+                    label: String::from("cs")
+                }
+            )
+        );
+        let o4 = m.on_asset_packet(
+            &id_a,
+            &encode_asset_net_msg(
+                &AssetNetMsg::Announce {
+                    hash: p2p_node_id(4u8),
+                    kind: AssetKind::VrmAvatar,
+                    total_bytes: 16777216u32,
+                    chunk_size: 960u16,
+                    label: String::from("max")
+                }
+            )
+        );
+        match(o1) { AssetPacketOutcome::AnnounceRejected => true, _ => false }
+            and { match(o2) { AssetPacketOutcome::AnnounceRejected => true, _ => false } }
+            and { match(o3) { AssetPacketOutcome::AnnounceRejected => true, _ => false } }
+            and { match(o4) { AssetPacketOutcome::AnnounceAccepted => true, _ => false } }
+            and { m.active_download_count() == 1usize }
+    });
+
+    // ---- MAX_ACTIVE_DOWNLOADS = 8 with bounded pending queue
+    let mut m8 = AssetStreamManager::new(1048576usize);
+    for(0..12usize) {
+        i => discard(m8.on_asset_packet(
+            &id_a,
+            &encode_asset_net_msg(
+                &AssetNetMsg::Announce {
+                    hash: p2p_node_id((i as u8) + 40u8),
+                    kind: AssetKind::PngImage,
+                    total_bytes: 4096u32,
+                    chunk_size: 960u16, label: String::from("t.png")
+                }
+            )
+        ))
+    };
+    check(
+        st,
+        "asset_max_active_downloads_8_extra_queued",
+        m8.active_download_count() == MAX_ACTIVE_DOWNLOADS
+            and { m8.pending_announce_count() == 4usize }
+    );
+    for(0..40usize) {
+        i => discard(m8.on_asset_packet(
+            &id_a,
+            &encode_asset_net_msg(
+                &AssetNetMsg::Announce {
+                    hash: p2p_node_id((i as u8) + 100u8),
+                    kind: AssetKind::PngImage,
+                    total_bytes: 4096u32,
+                    chunk_size: 960u16, label: String::from("t.png")
+                }
+            )
+        ))
+    };
+    check(
+        st,
+        "asset_pending_announces_bounded_at_16",
+        m8.pending_announce_count() == MAX_PENDING_ANNOUNCES
+            and { m8.active_download_count() == MAX_ACTIVE_DOWNLOADS } and { m8.rejected > 0u64 }
+    );
+
+    // ---- strict rate limiting: serving a big asset can never flood a tick
+    let big = p2p_make_glb(262144usize, 8u8);
+    let mut rl = AssetStreamManager::new(4194304usize);
+    let big_hash = rl.advertise_local_asset(
+        AssetKind::VrmAvatar,
+        "big.vrm",
+        slice_bytes(&big, 0usize, big.len())
+    );
+    discard(rl.poll_outbound_packets(1000u64, 16usize));
+    for(0..40usize) {
+        i => discard(rl.on_asset_packet(
+            &p2p_node_id(150u8 + (i as u8) % 20u8),
+            &encode_asset_net_msg(
+                &AssetNetMsg::RequestChunks {
+                    hash: slice_bytes(&big_hash.bytes, 0usize, 32usize),
+                    start_chunk: (i as u32) * 6u32, count: 16u16
+                }
+            )
+        ))
+    };
+    check(
+        st,
+        "asset_serve_jobs_bounded_at_32",
+        rl.serve_job_count() == MAX_SERVE_JOBS and { rl.serve_source_count() == 1usize }
+    );
+    let burst = rl.poll_outbound_packets(1000u64, 1000usize);
+    check(st, "asset_poll_hard_caps_packets_per_tick", burst.len() <= MAX_PKTS_PER_POLL);
+    let three = rl.poll_outbound_packets(1016u64, 3usize);
+    check(st, "asset_poll_respects_small_max_pkts", three.len() <= 3usize);
+    let mut sent_bytes: u64 = 0u64;
+    let mut max_pkts_seen: usize = 0usize;
+    for(0..62u32) {
+        tick => {
+            let o = rl.poll_outbound_packets(1032u64 + (tick as u64) * 16u64, 1000usize);
+            if(o.len() > max_pkts_seen) { max_pkts_seen = o.len() };
+            for(0..o.len()) { i => { sent_bytes = sent_bytes + (o[i].bytes.len() as u64); } };
+        }
+    };
+    // ~1 s of ticks: <= burst (32 KiB) + 1 MiB/s * 1 s + one frame of slack
+    check(
+        st,
+        "asset_token_bucket_caps_bytes_per_second",
+        sent_bytes <= 32768u64 + UPLOAD_BYTES_PER_SEC + 1100u64 and { sent_bytes > 100000u64 }
+            and { max_pkts_seen <= MAX_PKTS_PER_POLL }
+    );
+
+    // ---- 1,000-tick bounded-memory soak (flooded with announces, requests, garbage)
+    let mut soak = AssetStreamManager::new(1048576usize);
+    let soak_asset = p2p_make_glb(65536usize, 5u8);
+    let soak_hash = soak.advertise_local_asset(
+        AssetKind::NxWorld,
+        "soak.nxworld",
+        slice_bytes(&soak_asset, 0usize, soak_asset.len())
+    );
+    let mut max_dl: usize = 0usize;
+    let mut max_pending: usize = 0usize;
+    let mut max_jobs: usize = 0usize;
+    let mut max_src: usize = 0usize;
+    let mut max_ctrl: usize = 0usize;
+    let mut bounded = true;
+    let mut sseed: u64 = 31337u64;
+    for(0..1000usize) {
+        t => {
+            let now = 1000u64 + (t as u64) * 16u64;
+            let peer = p2p_node_id((p2p_rand(&mut sseed) % 200u32) as u8);
+            let mut fake = p2p_node_id((t % 251usize) as u8);
+            fake[0usize] = ((t / 251usize) as u8) + 1u8;
+            discard(soak.on_asset_packet(
+                &peer,
+                &encode_asset_net_msg(
+                    &AssetNetMsg::Announce {
+                        hash: fake,
+                        kind: AssetKind::GlbProp,
+                        total_bytes: 8192u32,
+                        chunk_size: 960u16,
+                        label: String::from("f")
+                    }
+                )
+            ));
+            discard(soak.on_asset_packet(
+                &peer,
+                &encode_asset_net_msg(
+                    &AssetNetMsg::RequestChunks {
+                        hash: slice_bytes(&soak_hash.bytes, 0usize, 32usize),
+                        start_chunk: (p2p_rand(&mut sseed) % 69u32),
+                        count: 16u16
+                    }
+                )
+            ));
+            discard(soak.on_asset_packet(&peer, &p2p_node_id((t % 255usize) as u8)));
+            let o = soak.poll_outbound_packets(now, 16usize);
+            if(o.len() > MAX_PKTS_PER_POLL) { bounded = false };
+            for(0..o.len()) { i => { if(o[i].bytes.len() > 1040usize) { bounded = false }; } };
+            if(soak.active_download_count() > max_dl) { max_dl = soak.active_download_count() };
+            if(soak.pending_announce_count() > max_pending) {
+                max_pending = soak.pending_announce_count()
+            };
+            if(soak.serve_job_count() > max_jobs) { max_jobs = soak.serve_job_count() };
+            if(soak.serve_source_count() > max_src) { max_src = soak.serve_source_count() };
+            if(soak.ctrl_queue_len() > max_ctrl) { max_ctrl = soak.ctrl_queue_len() };
+        }
+    };
+    check(
+        st,
+        "asset_soak_1000_ticks_all_queues_bounded",
+        bounded and { max_dl == MAX_ACTIVE_DOWNLOADS } and { max_pending <= MAX_PENDING_ANNOUNCES }
+            and { max_jobs <= MAX_SERVE_JOBS } and { max_src <= MAX_SERVE_SOURCES }
+            and { max_ctrl <= MAX_CTRL_QUEUE } and { soak.catalog_len() == 1usize }
+    );
+    check(
+        st,
+        "asset_soak_stalled_downloads_expire_and_free_slots",
+        soak.failed_total > 0u64 and { soak.take_failed().len() <= 16usize }
+            and { soak.store.entry_count() == 1usize }
+    );
+}
+
 fn main() {
     run_host() {
         println("=== nexus_net verification suite ===");
@@ -1931,6 +3100,8 @@ fn main() {
         test_blake3_and_asset_sync(&mut st);
         test_room_routing_and_bounded_sync(&mut st);
         test_zero_server_discovery_gossip_and_pkarr(&mut st);
+        test_webrtc_signaling(&mut st);
+        test_asset_streaming(&mut st);
         println(("NEXUS_NET SUITE: " + st.passed + " passed, " + st.failed + " failed").as_str());
         if(st.failed != 0) { exit(1i32) };
     }

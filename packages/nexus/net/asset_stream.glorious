@@ -1,0 +1,1031 @@
+// `nexus_net::asset_stream` — Live P2P BLAKE3 `.vrm` / `.glb` / `.png` chunked asset streaming over
+// real MTU-safe Iroh relay datagrams (every frame <= 1005 B). Built on `assets` (`AssetStore`,
+// `AssetHash`, pure-Glorious `blake3`): sliding-window pull (16-chunk windows), selective
+// missing-chunk NACK retry, strict BLAKE3 verification before committing into the `AssetStore`,
+// and a hard per-tick packet + token-bucket byte budget so streaming a 7 MB `.vrm` never stalls a
+// 60 FPS frame or floods the relay. Zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+//
+// Frames (big-endian), `magic = 4E 41 ("NA")`:
+//   Announce      30 | hash[32] | kind u8 | total_bytes u32 | chunk_size u16 | label_len u8 | label
+//   RequestChunks 31 | hash[32] | start_chunk u32 | count u16
+//   ChunkData     32 | hash[32] | chunk_idx u32 | total_chunks u32 | data_len u16 | data (<= 960)
+//   CompleteAck   33 | hash[32]
+
+use std::vec::{Vec};
+use iroh::crypto::{slice_bytes, ct_eq, push_bytes, push_be16, push_be32, load_be32};
+use super::assets::{AssetHash, AssetStore};
+
+pub const ASSET_NET_MAGIC_0: u8 = 0x4Eu8;
+pub const ASSET_NET_MAGIC_1: u8 = 0x41u8;
+pub const ASSET_NET_TAG_ANNOUNCE: u8 = 0x30u8;
+pub const ASSET_NET_TAG_REQUEST: u8 = 0x31u8;
+pub const ASSET_NET_TAG_CHUNK: u8 = 0x32u8;
+pub const ASSET_NET_TAG_ACK: u8 = 0x33u8;
+
+pub const ASSET_NET_CHUNK_BYTES: usize = 960usize;
+pub const ASSET_NET_MIN_CHUNK_BYTES: usize = 256usize;
+pub const ASSET_NET_MAX_FRAME_BYTES: usize = 1005usize;
+pub const MAX_LABEL_BYTES: usize = 64usize;
+pub const MAX_ACTIVE_DOWNLOADS: usize = 8usize;
+pub const MAX_ASSET_BYTES: usize = 16777216usize;
+pub const MAX_INFLIGHT_DOWNLOAD_BYTES: usize = 67108864usize;
+pub const REQUEST_WINDOW_CHUNKS: u32 = 16u32;
+pub const PIPELINE_SPAN_CHUNKS: u32 = 32u32;
+pub const REORDER_TOLERANCE_CHUNKS: u32 = 8u32;
+pub const RETRY_TIMEOUT_MS: u64 = 400u64;
+pub const NACK_MIN_INTERVAL_MS: u64 = 100u64;
+pub const MAX_STALL_RETRIES: u32 = 25u32;
+pub const MAX_VERIFY_FAILURES: u32 = 3u32;
+pub const MAX_PKTS_PER_POLL: usize = 16usize;
+pub const UPLOAD_BYTES_PER_SEC: u64 = 1048576u64;
+pub const UPLOAD_BURST_BYTES: u64 = 32768u64;
+pub const MAX_CTRL_QUEUE: usize = 64usize;
+pub const MAX_SERVE_JOBS: usize = 32usize;
+pub const MAX_SERVE_SOURCES: usize = 8usize;
+pub const MAX_PENDING_ANNOUNCES: usize = 16usize;
+pub const MAX_CATALOG: usize = 64usize;
+pub const MAX_RESULT_LOG: usize = 16usize;
+
+// ---------------------------------------------------------------- Wire Messages
+
+pub enum AssetKind {
+    VrmAvatar,
+    GlbProp,
+    PngImage,
+    NxWorld,
+    NxSlot
+}
+
+impl AssetKind {
+    pub fn code(self: &Self) -> u8 {
+        match(self) {
+            AssetKind::VrmAvatar => 1u8,
+            AssetKind::GlbProp => 2u8,
+            AssetKind::PngImage => 3u8,
+            AssetKind::NxWorld => 4u8,
+            AssetKind::NxSlot => 5u8
+        }
+    }
+
+    pub fn from_code(c: u8) -> Option<AssetKind> {
+        if(c == 1u8) { Some(AssetKind::VrmAvatar) }
+        else if(c == 2u8) { Some(AssetKind::GlbProp) }
+        else if(c == 3u8) { Some(AssetKind::PngImage) }
+        else if(c == 4u8) { Some(AssetKind::NxWorld) }
+        else if(c == 5u8) { Some(AssetKind::NxSlot) }
+        else { None }
+    }
+}
+
+fn clone_kind(k: &AssetKind) -> AssetKind {
+    match(k) {
+        AssetKind::VrmAvatar => AssetKind::VrmAvatar,
+        AssetKind::GlbProp => AssetKind::GlbProp,
+        AssetKind::PngImage => AssetKind::PngImage,
+        AssetKind::NxWorld => AssetKind::NxWorld,
+        AssetKind::NxSlot => AssetKind::NxSlot
+    }
+}
+
+fn clone_bytes(v: &Vec<u8>) -> Vec<u8> { slice_bytes(v, 0usize, v.len()) }
+fn clone_string(s: &String) -> String { String::from(String::as_str(s)) }
+
+pub enum AssetNetMsg {
+    Announce { hash: Vec<u8>, kind: AssetKind, total_bytes: u32, chunk_size: u16, label: String },
+    RequestChunks { hash: Vec<u8>, start_chunk: u32, count: u16 },
+    ChunkData { hash: Vec<u8>, chunk_idx: u32, total_chunks: u32, data: Vec<u8> },
+    CompleteAck { hash: Vec<u8> }
+}
+
+fn load_be16_local(b: &Vec<u8>, o: usize) -> u16 {
+    ((b[o] as u32) * 256u32 + (b[o + 1usize] as u32)) as u16
+}
+
+pub fn is_asset_net_packet(b: &Vec<u8>) -> Bool {
+    b.len() >= 3usize and { b[0usize] == ASSET_NET_MAGIC_0 } and { b[1usize] == ASSET_NET_MAGIC_1 }
+}
+
+fn push_head(out: &mut Vec<u8>, tag: u8, hash: &Vec<u8>) {
+    Vec::push(out, ASSET_NET_MAGIC_0);
+    Vec::push(out, ASSET_NET_MAGIC_1);
+    Vec::push(out, tag);
+    push_bytes(out, hash);
+}
+
+// Largest prefix of `bytes` that is <= MAX_LABEL_BYTES and ends on a UTF-8 boundary.
+fn label_prefix_len(bytes: &Vec<u8>) -> usize {
+    let mut n = if(bytes.len() > MAX_LABEL_BYTES) { MAX_LABEL_BYTES } else { bytes.len() };
+    if(n < bytes.len()) {
+        while({ n > 0usize and { bytes[n] >= 128u8 and { bytes[n] < 192u8 } } }) { n = n - 1usize };
+    };
+    n
+}
+
+// Encode to one relay datagram. Returns an EMPTY Vec for invalid input (bad hash length or a
+// `ChunkData` payload > 960 B), so callers can never emit an over-MTU frame.
+pub fn encode_asset_net_msg(m: &AssetNetMsg) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(ASSET_NET_MAX_FRAME_BYTES);
+    match(m) {
+        AssetNetMsg::Announce { hash, kind, total_bytes, chunk_size, label } => {
+            if(hash.len() != 32usize) { return(Vec::new(), @encode_asset_net_msg) };
+            push_head(&mut out, ASSET_NET_TAG_ANNOUNCE, hash);
+            Vec::push(&mut out, kind.code());
+            push_be32(&mut out, *total_bytes);
+            push_be16(&mut out, *chunk_size);
+            let lb = String::as_bytes(label);
+            let mut lv: Vec<u8> = Vec::with_capacity(lb.len());
+            for(0..lb.len()) { i => Vec::push(&mut lv, lb[i]) };
+            let n = label_prefix_len(&lv);
+            Vec::push(&mut out, n as u8);
+            for(0..n) { i => Vec::push(&mut out, lv[i]) };
+        },
+        AssetNetMsg::RequestChunks { hash, start_chunk, count } => {
+            if(hash.len() != 32usize) { return(Vec::new(), @encode_asset_net_msg) };
+            push_head(&mut out, ASSET_NET_TAG_REQUEST, hash);
+            push_be32(&mut out, *start_chunk);
+            push_be16(&mut out, *count);
+        },
+        AssetNetMsg::ChunkData { hash, chunk_idx, total_chunks, data } => {
+            if(hash.len() != 32usize or { data.len() > ASSET_NET_CHUNK_BYTES }) {
+                return(Vec::new(), @encode_asset_net_msg)
+            };
+            push_head(&mut out, ASSET_NET_TAG_CHUNK, hash);
+            push_be32(&mut out, *chunk_idx);
+            push_be32(&mut out, *total_chunks);
+            push_be16(&mut out, data.len() as u16);
+            push_bytes(&mut out, data);
+        },
+        AssetNetMsg::CompleteAck { hash } => {
+            if(hash.len() != 32usize) { return(Vec::new(), @encode_asset_net_msg) };
+            push_head(&mut out, ASSET_NET_TAG_ACK, hash);
+        }
+    };
+    out
+}
+
+// Strict decode: exact lengths, valid kind / label UTF-8, bounded chunk payload. Never panics.
+pub fn decode_asset_net_msg(b: &Vec<u8>) -> Option<AssetNetMsg> {
+    if(not(is_asset_net_packet(b)) or { b.len() < 35usize }
+        or { b.len() > ASSET_NET_MAX_FRAME_BYTES }) {
+        return(None, @decode_asset_net_msg)
+    };
+    let tag = b[2usize];
+    if(tag == ASSET_NET_TAG_ANNOUNCE) {
+        if(b.len() < 43usize) { return(None, @decode_asset_net_msg) };
+        let kind = AssetKind::from_code(b[35usize]) else { return(None, @decode_asset_net_msg) };
+        let llen = b[42usize] as usize;
+        if(llen > MAX_LABEL_BYTES or { 43usize + llen != b.len() }) {
+            return(None, @decode_asset_net_msg)
+        };
+        let label = String::from_utf8(slice_bytes(b, 43usize, llen)) else {
+            return(None, @decode_asset_net_msg)
+        };
+        Some(AssetNetMsg::Announce {
+            hash: slice_bytes(b, 3usize, 32usize),
+            kind: kind,
+            total_bytes: load_be32(b, 36usize),
+            chunk_size: load_be16_local(b, 40usize),
+            label: label
+        })
+    } else if(tag == ASSET_NET_TAG_REQUEST) {
+        if(b.len() != 41usize) { return(None, @decode_asset_net_msg) };
+        Some(AssetNetMsg::RequestChunks {
+            hash: slice_bytes(b, 3usize, 32usize),
+            start_chunk: load_be32(b, 35usize),
+            count: load_be16_local(b, 39usize)
+        })
+    } else if(tag == ASSET_NET_TAG_CHUNK) {
+        if(b.len() < 45usize) { return(None, @decode_asset_net_msg) };
+        let dlen = load_be16_local(b, 43usize) as usize;
+        if(dlen > ASSET_NET_CHUNK_BYTES or { 45usize + dlen != b.len() }) {
+            return(None, @decode_asset_net_msg)
+        };
+        Some(AssetNetMsg::ChunkData {
+            hash: slice_bytes(b, 3usize, 32usize),
+            chunk_idx: load_be32(b, 35usize),
+            total_chunks: load_be32(b, 39usize),
+            data: slice_bytes(b, 45usize, dlen)
+        })
+    } else if(tag == ASSET_NET_TAG_ACK) {
+        if(b.len() != 35usize) { return(None, @decode_asset_net_msg) };
+        Some(AssetNetMsg::CompleteAck { hash: slice_bytes(b, 3usize, 32usize) })
+    } else { None }
+}
+
+pub fn asset_chunk_count(total_bytes: usize, chunk_size: usize) -> u32 {
+    if(chunk_size == 0usize or { total_bytes == 0usize }) { 0u32 }
+    else { ((total_bytes + chunk_size - 1usize) / chunk_size) as u32 }
+}
+
+// ---------------------------------------------------------------- Local Advertisement
+
+// Sender-side sanity check that `bytes` really looks like `kind` (GLB/VRM `glTF`, PNG signature).
+fn asset_magic_ok(kind: &AssetKind, bytes: &Vec<u8>) -> Bool {
+    match(kind) {
+        AssetKind::VrmAvatar =>
+            bytes.len() >= 12usize and { bytes[0usize] == 0x67u8 } and { bytes[1usize] == 0x6Cu8 }
+                and { bytes[2usize] == 0x54u8 } and { bytes[3usize] == 0x46u8 },
+        AssetKind::GlbProp =>
+            bytes.len() >= 12usize and { bytes[0usize] == 0x67u8 } and { bytes[1usize] == 0x6Cu8 }
+                and { bytes[2usize] == 0x54u8 } and { bytes[3usize] == 0x46u8 },
+        AssetKind::PngImage =>
+            bytes.len() >= 8usize and { bytes[0usize] == 0x89u8 } and { bytes[1usize] == 0x50u8 }
+                and { bytes[2usize] == 0x4Eu8 } and { bytes[3usize] == 0x47u8 },
+        _ => bytes.len() > 0usize
+    }
+}
+
+// Put `bytes` into `store` under its BLAKE3 hash. Returns the hash, or an EMPTY-bytes `AssetHash`
+// (`.bytes.len() == 0`) if the asset is empty, > `MAX_ASSET_BYTES`, does not match `kind`, or does
+// not fit the store budget.
+pub fn advertise_local_asset(
+    store: &mut AssetStore,
+    kind: &AssetKind,
+    label: &str,
+    bytes: Vec<u8>
+) -> AssetHash {
+    let _ = label;
+    if(bytes.len() == 0usize or { bytes.len() > MAX_ASSET_BYTES }
+        or { not(asset_magic_ok(kind, &bytes)) }) {
+        return(AssetHash { bytes: Vec::new() }, @advertise_local_asset)
+    };
+    let h = store.put(bytes) else { AssetHash { bytes: Vec::new() } };
+    h
+}
+
+// ---------------------------------------------------------------- Manager State
+
+pub struct OutPacket {
+    // Destination node id; EMPTY = broadcast to every peer in the room.
+    pub to: Vec<u8>,
+    pub bytes: Vec<u8>
+}
+
+pub enum AssetPacketOutcome {
+    Malformed,
+    Ignored,
+    AnnounceAccepted,
+    AnnounceQueued,
+    AnnounceRejected,
+    RequestQueued,
+    RequestRejected,
+    ChunkAccepted,
+    ChunkRejected,
+    Completed,
+    VerifyFailed,
+    AckReceived
+}
+
+struct LocalAsset {
+    hash: Vec<u8>,
+    kind: AssetKind,
+    label: String,
+    total_bytes: u32
+}
+
+struct Download {
+    peer: Vec<u8>,
+    hash: Vec<u8>,
+    kind: AssetKind,
+    label: String,
+    total_bytes: u32,
+    chunk_size: usize,
+    total_chunks: u32,
+    chunks: Vec<Vec<u8>>,
+    have: Vec<Bool>,
+    received: u32,
+    low_missing: u32,
+    highest_plus1: u32,
+    requested_upto: u32,
+    last_progress_ms: u64,
+    last_nack_ms: u64,
+    stall_retries: u32,
+    verify_failures: u32,
+    clock_synced: Bool
+}
+
+struct PendingAnnounce {
+    peer: Vec<u8>,
+    hash: Vec<u8>,
+    kind: AssetKind,
+    label: String,
+    total_bytes: u32,
+    chunk_size: u16
+}
+
+struct ServeJob {
+    peer: Vec<u8>,
+    hash: Vec<u8>,
+    start: u32,
+    next: u32,
+    end: u32
+}
+
+struct ServeSource {
+    hash: Vec<u8>,
+    data: Vec<u8>
+}
+
+pub struct AssetStreamManager {
+    pub store: AssetStore,
+    pub now_ms: u64,
+    pub chunks_sent: u64,
+    pub chunks_received: u64,
+    pub duplicate_chunks: u64,
+    pub malformed_dropped: u64,
+    pub rejected: u64,
+    pub verify_failed: u64,
+    pub completed_total: u64,
+    pub failed_total: u64,
+    pub acks_received: u64,
+    pub ctrl_dropped: u64,
+    catalog: Vec<LocalAsset>,
+    downloads: Vec<Download>,
+    pending: Vec<PendingAnnounce>,
+    jobs: Vec<ServeJob>,
+    sources: Vec<ServeSource>,
+    ctrl_out: Vec<OutPacket>,
+    completed: Vec<AssetHash>,
+    failed: Vec<Vec<u8>>,
+    tokens: u64,
+    last_refill_ms: u64,
+    refill_started: Bool,
+    rr: usize
+}
+
+fn hash_eq(a: &Vec<u8>, b: &Vec<u8>) -> Bool {
+    a.len() == 32usize and { b.len() == 32usize } and { ct_eq(a, b) }
+}
+
+impl AssetStreamManager {
+    pub fn new(store_budget_bytes: usize) -> AssetStreamManager {
+        AssetStreamManager {
+            store: AssetStore::new(store_budget_bytes),
+            now_ms: 0u64,
+            chunks_sent: 0u64,
+            chunks_received: 0u64,
+            duplicate_chunks: 0u64,
+            malformed_dropped: 0u64,
+            rejected: 0u64,
+            verify_failed: 0u64,
+            completed_total: 0u64,
+            failed_total: 0u64,
+            acks_received: 0u64,
+            ctrl_dropped: 0u64,
+            catalog: Vec::new(),
+            downloads: Vec::new(),
+            pending: Vec::new(),
+            jobs: Vec::new(),
+            sources: Vec::new(),
+            ctrl_out: Vec::new(),
+            completed: Vec::new(),
+            failed: Vec::new(),
+            tokens: UPLOAD_BURST_BYTES,
+            last_refill_ms: 0u64,
+            refill_started: false,
+            rr: 0usize
+        }
+    }
+
+    // ------------------------------------------------ introspection (all O(1)-bounded)
+
+    pub fn active_download_count(self: &Self) -> usize { self.downloads.len() }
+    pub fn pending_announce_count(self: &Self) -> usize { self.pending.len() }
+    pub fn serve_job_count(self: &Self) -> usize { self.jobs.len() }
+    pub fn serve_source_count(self: &Self) -> usize { self.sources.len() }
+    pub fn ctrl_queue_len(self: &Self) -> usize { self.ctrl_out.len() }
+    pub fn catalog_len(self: &Self) -> usize { self.catalog.len() }
+
+    pub fn is_downloading(self: &Self, hash: &AssetHash) -> Bool {
+        self.find_download(&hash.bytes).is_some()
+    }
+
+    // 1.0 once committed to the store, `received/total` while downloading, else 0.0.
+    pub fn progress_ratio(self: &Self, hash: &AssetHash) -> f32 {
+        if(self.store.has(hash)) { return(1.0f32, @progress_ratio) };
+        match(self.find_download(&hash.bytes)) {
+            Some(i) => {
+                let d = &self.downloads[i];
+                if(d.total_chunks == 0u32) { 0.0f32 }
+                else { (d.received as f32) / (d.total_chunks as f32) }
+            },
+            None => 0.0f32
+        }
+    }
+
+    pub fn take_completed(self: &mut Self) -> Vec<AssetHash> {
+        let out = self.completed.len();
+        let mut v: Vec<AssetHash> = Vec::with_capacity(out);
+        while({ self.completed.len() > 0usize }) {
+            if(Vec::remove(&mut self.completed, 0usize)) { h => Vec::push(&mut v, h) };
+        };
+        v
+    }
+
+    pub fn take_failed(self: &mut Self) -> Vec<Vec<u8>> {
+        let mut v: Vec<Vec<u8>> = Vec::new();
+        while({ self.failed.len() > 0usize }) {
+            if(Vec::remove(&mut self.failed, 0usize)) { h => Vec::push(&mut v, h) };
+        };
+        v
+    }
+
+    fn find_download(self: &Self, hash: &Vec<u8>) -> Option<usize> {
+        for(0..self.downloads.len()) {
+            i => { if(hash_eq(&self.downloads[i].hash, hash)) { return(Some(i), @find_download) }; }
+        };
+        None
+    }
+
+    fn inflight_bytes(self: &Self) -> usize {
+        let mut n: usize = 0usize;
+        for(0..self.downloads.len()) { i => { n = n + (self.downloads[i].total_bytes as usize); } };
+        n
+    }
+
+    fn push_ctrl(self: &mut Self, to: Vec<u8>, bytes: Vec<u8>) {
+        if(bytes.len() == 0usize) { return((), @push_ctrl) };
+        if(self.ctrl_out.len() >= MAX_CTRL_QUEUE) {
+            discard(Vec::remove(&mut self.ctrl_out, 0usize));
+            self.ctrl_dropped = self.ctrl_dropped + 1u64;
+        };
+        Vec::push(&mut self.ctrl_out, OutPacket { to: to, bytes: bytes });
+    }
+
+    fn push_result(log: &mut Vec<Vec<u8>>, hash: Vec<u8>) {
+        if(log.len() >= MAX_RESULT_LOG) { discard(Vec::remove(log, 0usize)) };
+        Vec::push(log, hash);
+    }
+
+    // ------------------------------------------------ advertising (serving side)
+
+    // Store + catalog a local asset and queue a broadcast `Announce`. Empty-bytes hash on rejection.
+    pub fn advertise_local_asset(
+        self: &mut Self,
+        kind: AssetKind,
+        label: &str,
+        bytes: Vec<u8>
+    ) -> AssetHash {
+        let total = bytes.len();
+        let h = advertise_local_asset(&mut self.store, &kind, label, bytes);
+        if(h.bytes.len() != 32usize) { return(h, @advertise_local_asset) };
+        let mut known = false;
+        for(0..self.catalog.len()) {
+            i => { if(hash_eq(&self.catalog[i].hash, &h.bytes)) { known = true }; }
+        };
+        if(not(known)) {
+            if(self.catalog.len() >= MAX_CATALOG) {
+                discard(Vec::remove(&mut self.catalog, 0usize))
+            };
+            Vec::push(&mut self.catalog, LocalAsset {
+                hash: clone_bytes(&h.bytes),
+                kind: clone_kind(&kind),
+                label: String::from(label),
+                total_bytes: total as u32
+            });
+        };
+        let msg = AssetNetMsg::Announce {
+            hash: clone_bytes(&h.bytes),
+            kind: kind,
+            total_bytes: total as u32,
+            chunk_size: ASSET_NET_CHUNK_BYTES as u16,
+            label: String::from(label)
+        };
+        self.push_ctrl(Vec::new(), encode_asset_net_msg(&msg));
+        h
+    }
+
+    // Re-announce the whole local catalog to a freshly joined peer.
+    pub fn on_peer_joined(self: &mut Self, peer: &Vec<u8>) {
+        for(0..self.catalog.len()) {
+            i => {
+                let c = &self.catalog[i];
+                let msg = AssetNetMsg::Announce {
+                    hash: clone_bytes(&c.hash),
+                    kind: clone_kind(&c.kind),
+                    total_bytes: c.total_bytes,
+                    chunk_size: ASSET_NET_CHUNK_BYTES as u16,
+                    label: clone_string(&c.label)
+                };
+                self.push_ctrl(clone_bytes(peer), encode_asset_net_msg(&msg));
+            }
+        };
+    }
+
+    // Drop every download / serve job / pending announce tied to a departed peer.
+    pub fn on_peer_gone(self: &mut Self, peer: &Vec<u8>) {
+        let mut i: usize = 0usize;
+        while({ i < self.downloads.len() }) {
+            if(ct_eq(&self.downloads[i].peer, peer)) {
+                discard(Vec::remove(&mut self.downloads, i));
+            } else { i = i + 1usize }
+        };
+        i = 0usize;
+        while({ i < self.pending.len() }) {
+            if(ct_eq(&self.pending[i].peer, peer)) { discard(Vec::remove(&mut self.pending, i)) }
+            else { i = i + 1usize }
+        };
+        i = 0usize;
+        while({ i < self.jobs.len() }) {
+            if(ct_eq(&self.jobs[i].peer, peer)) { discard(Vec::remove(&mut self.jobs, i)) }
+            else { i = i + 1usize }
+        };
+        self.gc_sources();
+    }
+
+    fn gc_sources(self: &mut Self) {
+        let mut i: usize = 0usize;
+        while({ i < self.sources.len() }) {
+            let mut used = false;
+            for(0..self.jobs.len()) {
+                j => { if(hash_eq(&self.jobs[j].hash, &self.sources[i].hash)) { used = true }; }
+            };
+            if(used) { i = i + 1usize } else { discard(Vec::remove(&mut self.sources, i)) };
+        };
+        if(self.rr >= self.jobs.len()) { self.rr = 0usize };
+    }
+
+    fn source_index(self: &Self, hash: &Vec<u8>) -> Option<usize> {
+        for(0..self.sources.len()) {
+            i => { if(hash_eq(&self.sources[i].hash, hash)) { return(Some(i), @source_index) }; }
+        };
+        None
+    }
+
+    // ------------------------------------------------ inbound
+
+    pub fn on_asset_packet(
+        self: &mut Self,
+        from_peer: &Vec<u8>,
+        bytes: &Vec<u8>
+    ) -> AssetPacketOutcome {
+        let msg = decode_asset_net_msg(bytes) else {
+            self.malformed_dropped = self.malformed_dropped + 1u64;
+            return(AssetPacketOutcome::Malformed, @on_asset_packet)
+        };
+        match(msg) {
+            AssetNetMsg::Announce { hash, kind, total_bytes, chunk_size, label } =>
+                self.on_announce(from_peer, hash, kind, total_bytes, chunk_size, label),
+            AssetNetMsg::RequestChunks { hash, start_chunk, count } =>
+                self.on_request(from_peer, &hash, start_chunk, count),
+            AssetNetMsg::ChunkData { hash, chunk_idx, total_chunks, data } =>
+                self.on_chunk(from_peer, &hash, chunk_idx, total_chunks, data),
+            AssetNetMsg::CompleteAck { hash } => {
+                let mut i: usize = 0usize;
+                while({ i < self.jobs.len() }) {
+                    if(ct_eq(&self.jobs[i].peer, from_peer)
+                        and { hash_eq(&self.jobs[i].hash, &hash) }) {
+                        discard(Vec::remove(&mut self.jobs, i));
+                    } else { i = i + 1usize }
+                };
+                self.gc_sources();
+                self.acks_received = self.acks_received + 1u64;
+                AssetPacketOutcome::AckReceived
+            }
+        }
+    }
+
+    fn can_start_download(self: &Self, total_bytes: u32) -> Bool {
+        self.downloads.len() < MAX_ACTIVE_DOWNLOADS
+            and { self.inflight_bytes() + (total_bytes as usize) <= MAX_INFLIGHT_DOWNLOAD_BYTES }
+    }
+
+    fn start_download(
+        self: &mut Self,
+        peer: Vec<u8>,
+        hash: Vec<u8>,
+        kind: AssetKind,
+        label: String,
+        total_bytes: u32,
+        chunk_size: usize
+    ) {
+        let total_chunks = asset_chunk_count(total_bytes as usize, chunk_size);
+        let mut chunks: Vec<Vec<u8>> = Vec::with_capacity(total_chunks as usize);
+        let mut have: Vec<Bool> = Vec::with_capacity(total_chunks as usize);
+        for(0..(total_chunks as usize)) {
+            _ => {
+                Vec::push(&mut chunks, Vec::new());
+                Vec::push(&mut have, false);
+            }
+        };
+        Vec::push(&mut self.downloads, Download {
+            peer: peer,
+            hash: hash,
+            kind: kind,
+            label: label,
+            total_bytes: total_bytes,
+            chunk_size: chunk_size,
+            total_chunks: total_chunks,
+            chunks: chunks,
+            have: have,
+            received: 0u32,
+            low_missing: 0u32,
+            highest_plus1: 0u32,
+            requested_upto: 0u32,
+            last_progress_ms: self.now_ms,
+            last_nack_ms: self.now_ms,
+            stall_retries: 0u32,
+            verify_failures: 0u32,
+            clock_synced: false
+        });
+    }
+
+    fn on_announce(
+        self: &mut Self,
+        from: &Vec<u8>,
+        hash: Vec<u8>,
+        kind: AssetKind,
+        total_bytes: u32,
+        chunk_size: u16,
+        label: String
+    ) -> AssetPacketOutcome {
+        let cs = chunk_size as usize;
+        if(hash.len() != 32usize or { total_bytes == 0u32 }
+            or { (total_bytes as usize) > MAX_ASSET_BYTES } or { cs < ASSET_NET_MIN_CHUNK_BYTES }
+            or { cs > ASSET_NET_CHUNK_BYTES }) {
+            self.rejected = self.rejected + 1u64;
+            return(AssetPacketOutcome::AnnounceRejected, @on_announce)
+        };
+        if(self.store.has(&AssetHash { bytes: clone_bytes(&hash) })
+            or { self.find_download(&hash).is_some() }) {
+            return(AssetPacketOutcome::Ignored, @on_announce)
+        };
+        for(0..self.pending.len()) {
+            i => {
+                if(hash_eq(&self.pending[i].hash, &hash)) {
+                    return(AssetPacketOutcome::Ignored, @on_announce)
+                };
+            }
+        };
+        if(self.can_start_download(total_bytes)) {
+            self.start_download(clone_bytes(from), hash, kind, label, total_bytes, cs);
+            return(AssetPacketOutcome::AnnounceAccepted, @on_announce)
+        };
+        if(self.pending.len() < MAX_PENDING_ANNOUNCES) {
+            Vec::push(&mut self.pending, PendingAnnounce {
+                peer: clone_bytes(from),
+                hash: hash,
+                kind: kind,
+                label: label,
+                total_bytes: total_bytes,
+                chunk_size: chunk_size
+            });
+            return(AssetPacketOutcome::AnnounceQueued, @on_announce)
+        };
+        self.rejected = self.rejected + 1u64;
+        AssetPacketOutcome::AnnounceRejected
+    }
+
+    fn on_request(
+        self: &mut Self,
+        from: &Vec<u8>,
+        hash: &Vec<u8>,
+        start_chunk: u32,
+        count: u16
+    ) -> AssetPacketOutcome {
+        if(count == 0u16) { return(AssetPacketOutcome::RequestRejected, @on_request) };
+        let ah = AssetHash { bytes: clone_bytes(hash) };
+        let total_bytes = self.store.byte_len(&ah) else {
+            self.rejected = self.rejected + 1u64;
+            return(AssetPacketOutcome::RequestRejected, @on_request)
+        };
+        let total_chunks = asset_chunk_count(total_bytes, ASSET_NET_CHUNK_BYTES);
+        if(start_chunk >= total_chunks) {
+            self.rejected = self.rejected + 1u64;
+            return(AssetPacketOutcome::RequestRejected, @on_request)
+        };
+        let want = if((count as u32) > REQUEST_WINDOW_CHUNKS) { REQUEST_WINDOW_CHUNKS }
+        else { count as u32 };
+        let end = if(start_chunk + want > total_chunks) { total_chunks } else {
+            start_chunk + want
+        };
+        for(0..self.jobs.len()) {
+            i => {
+                if(ct_eq(&self.jobs[i].peer, from) and { hash_eq(&self.jobs[i].hash, hash) }
+                    and { self.jobs[i].start == start_chunk } and { self.jobs[i].end == end }) {
+                    return(AssetPacketOutcome::Ignored, @on_request)
+                };
+            }
+        };
+        if(self.jobs.len() >= MAX_SERVE_JOBS) {
+            self.rejected = self.rejected + 1u64;
+            return(AssetPacketOutcome::RequestRejected, @on_request)
+        };
+        if(self.source_index(hash).is_none()) {
+            if(self.sources.len() >= MAX_SERVE_SOURCES) {
+                self.rejected = self.rejected + 1u64;
+                return(AssetPacketOutcome::RequestRejected, @on_request)
+            };
+            // One O(size) copy per served asset (not per chunk); released when its jobs drain.
+            let data = self.store.get(&ah) else {
+                return(AssetPacketOutcome::RequestRejected, @on_request)
+            };
+            Vec::push(&mut self.sources, ServeSource { hash: clone_bytes(hash), data: data });
+        };
+        Vec::push(&mut self.jobs, ServeJob {
+            peer: clone_bytes(from),
+            hash: clone_bytes(hash),
+            start: start_chunk,
+            next: start_chunk,
+            end: end
+        });
+        AssetPacketOutcome::RequestQueued
+    }
+
+    fn on_chunk(
+        self: &mut Self,
+        from: &Vec<u8>,
+        hash: &Vec<u8>,
+        idx: u32,
+        total_chunks: u32,
+        data: Vec<u8>
+    ) -> AssetPacketOutcome {
+        let di = self.find_download(hash) else { return(AssetPacketOutcome::Ignored, @on_chunk) };
+        let now = self.now_ms;
+        {
+            let d = &mut self.downloads[di];
+            if(not(ct_eq(&d.peer, from)) or { total_chunks != d.total_chunks }
+                or { idx >= d.total_chunks }) {
+                self.rejected = self.rejected + 1u64;
+                return(AssetPacketOutcome::ChunkRejected, @on_chunk)
+            };
+            let off = (idx as usize) * d.chunk_size;
+            let rem = (d.total_bytes as usize) - off;
+            let expect = if(rem > d.chunk_size) { d.chunk_size } else { rem };
+            if(data.len() != expect) {
+                self.rejected = self.rejected + 1u64;
+                return(AssetPacketOutcome::ChunkRejected, @on_chunk)
+            };
+            if(d.have[idx as usize]) {
+                self.duplicate_chunks = self.duplicate_chunks + 1u64;
+                return(AssetPacketOutcome::Ignored, @on_chunk)
+            };
+            d.have[idx as usize] = true;
+            d.chunks[idx as usize] = data;
+            d.received = d.received + 1u32;
+            if(idx + 1u32 > d.highest_plus1) { d.highest_plus1 = idx + 1u32 };
+            while({ d.low_missing < d.total_chunks and { d.have[d.low_missing as usize] } }) {
+                d.low_missing = d.low_missing + 1u32;
+            };
+            if(d.requested_upto < d.low_missing) { d.requested_upto = d.low_missing };
+            d.last_progress_ms = now;
+            d.stall_retries = 0u32;
+        };
+        self.chunks_received = self.chunks_received + 1u64;
+        if(self.downloads[di].received == self.downloads[di].total_chunks) {
+            self.finish_download(di)
+        } else {
+            AssetPacketOutcome::ChunkAccepted
+        }
+    }
+
+    // All chunks present: reassemble, STRICTLY verify BLAKE3 == announced hash, then commit.
+    fn finish_download(self: &mut Self, di: usize) -> AssetPacketOutcome {
+        let mut full: Vec<u8> = Vec::with_capacity(self.downloads[di].total_bytes as usize);
+        {
+            let dl = &self.downloads[di];
+            for(0..dl.chunks.len()) { i => push_bytes(&mut full, &dl.chunks[i]) };
+        };
+        let actual = AssetHash::from_data(&full);
+        let ok = full.len() == (self.downloads[di].total_bytes as usize)
+            and { ct_eq(&actual.bytes, &self.downloads[di].hash) };
+        if(ok) {
+            let peer = clone_bytes(&self.downloads[di].peer);
+            let hash = clone_bytes(&self.downloads[di].hash);
+            discard(Vec::remove(&mut self.downloads, di));
+            match(self.store.put(full)) {
+                Some(h) => {
+                    Vec::push(&mut self.completed, h);
+                    if(self.completed.len() > MAX_RESULT_LOG) {
+                        discard(Vec::remove(&mut self.completed, 0usize))
+                    };
+                    self.completed_total = self.completed_total + 1u64;
+                    let ack = AssetNetMsg::CompleteAck { hash: hash };
+                    self.push_ctrl(peer, encode_asset_net_msg(&ack));
+                    AssetPacketOutcome::Completed
+                },
+                None => {
+                    self.failed_total = self.failed_total + 1u64;
+                    AssetStreamManager::push_result(&mut self.failed, hash);
+                    AssetPacketOutcome::VerifyFailed
+                }
+            }
+        } else {
+            self.verify_failed = self.verify_failed + 1u64;
+            let fails = self.downloads[di].verify_failures + 1u32;
+            if(fails >= MAX_VERIFY_FAILURES) {
+                let hash = clone_bytes(&self.downloads[di].hash);
+                discard(Vec::remove(&mut self.downloads, di));
+                self.failed_total = self.failed_total + 1u64;
+                AssetStreamManager::push_result(&mut self.failed, hash);
+            } else {
+                // Discard everything from this attempt and restart the pull from chunk 0.
+                let now = self.now_ms;
+                let d = &mut self.downloads[di];
+                for(0..d.chunks.len()) {
+                    i => {
+                        d.chunks[i] = Vec::new();
+                        d.have[i] = false;
+                    }
+                };
+                d.verify_failures = fails;
+                d.received = 0u32;
+                d.low_missing = 0u32;
+                d.highest_plus1 = 0u32;
+                d.requested_upto = 0u32;
+                d.last_progress_ms = now;
+                d.last_nack_ms = now;
+            };
+            AssetPacketOutcome::VerifyFailed
+        }
+    }
+
+    // ------------------------------------------------ outbound (strictly rate-limited per tick)
+
+    fn refill_tokens(self: &mut Self, now_ms: u64) {
+        if(not(self.refill_started)) {
+            self.refill_started = true;
+            self.last_refill_ms = now_ms;
+            self.tokens = UPLOAD_BURST_BYTES;
+            return((), @refill_tokens)
+        };
+        if(now_ms > self.last_refill_ms) {
+            let el = now_ms - self.last_refill_ms;
+            let el = if(el > 1000u64) { 1000u64 } else { el };
+            self.tokens = self.tokens + el * UPLOAD_BYTES_PER_SEC / 1000u64;
+            if(self.tokens > UPLOAD_BURST_BYTES) { self.tokens = UPLOAD_BURST_BYTES };
+            self.last_refill_ms = now_ms;
+        };
+    }
+
+    // Emit at most `min(max_pkts, MAX_PKTS_PER_POLL)` datagrams: control frames first, then
+    // download pull requests / NACKs, then paced `ChunkData` under the token-bucket byte budget.
+    pub fn poll_outbound_packets(self: &mut Self, now_ms: u64, max_pkts: usize) -> Vec<OutPacket> {
+        self.now_ms = now_ms;
+        self.refill_tokens(now_ms);
+        let cap = if(max_pkts > MAX_PKTS_PER_POLL) { MAX_PKTS_PER_POLL } else { max_pkts };
+        let mut out: Vec<OutPacket> = Vec::with_capacity(cap);
+        // 1. control frames (Announce / CompleteAck)
+        while({ out.len() < cap and { self.ctrl_out.len() > 0usize } }) {
+            if(Vec::remove(&mut self.ctrl_out, 0usize)) { p => Vec::push(&mut out, p) };
+        };
+        // 2. promote queued announces into free download slots
+        while({
+            self.pending.len() > 0usize
+                and { self.can_start_download(self.pending[0usize].total_bytes) }
+        }) {
+            if(Vec::remove(&mut self.pending, 0usize)) {
+                p => {
+                    if(not(self.store.has(&AssetHash { bytes: clone_bytes(&p.hash) }))
+                        and { self.find_download(&p.hash).is_none() }) {
+                        self.start_download(
+                            p.peer,
+                            p.hash,
+                            p.kind,
+                            p.label,
+                            p.total_bytes,
+                            p.chunk_size as usize
+                        );
+                    };
+                }
+            };
+        };
+        // 3. pull requests, selective NACK retries, stall detection
+        let mut di: usize = 0usize;
+        while({ di < self.downloads.len() and { out.len() < cap } }) {
+            if(self.pump_download(di, now_ms, cap, &mut out)) { di = di + 1usize };
+        };
+        // 4. paced chunk serving
+        self.serve_jobs(&mut out, cap);
+        self.gc_sources();
+        out
+    }
+
+    // Round-robin over serve jobs, emitting `ChunkData` until the packet cap or the token bucket runs out.
+    fn serve_jobs(self: &mut Self, out: &mut Vec<OutPacket>, cap: usize) {
+        while({ out.len() < cap and { self.jobs.len() > 0usize } }) {
+            if(self.rr >= self.jobs.len()) { self.rr = 0usize };
+            let ji = self.rr;
+            let hash = clone_bytes(&self.jobs[ji].hash);
+            let idx = self.jobs[ji].next;
+            let end = self.jobs[ji].end;
+            if(self.source_index(&hash)) {
+                si => {
+                    let src_len = self.sources[si].data.len();
+                    let off = (idx as usize) * ASSET_NET_CHUNK_BYTES;
+                    if(off >= src_len or { idx >= end }) {
+                        discard(Vec::remove(&mut self.jobs, ji));
+                    } else {
+                        let rem = src_len - off;
+                        let clen = if(rem > ASSET_NET_CHUNK_BYTES) { ASSET_NET_CHUNK_BYTES }
+                        else { rem };
+                        let flen = (45usize + clen) as u64;
+                        if(self.tokens < flen) { return((), @serve_jobs) };
+                        self.tokens = self.tokens - flen;
+                        let piece = slice_bytes(&self.sources[si].data, off, clen);
+                        let peer = clone_bytes(&self.jobs[ji].peer);
+                        let msg = AssetNetMsg::ChunkData {
+                            hash: hash,
+                            chunk_idx: idx,
+                            total_chunks: asset_chunk_count(src_len, ASSET_NET_CHUNK_BYTES),
+                            data: piece
+                        };
+                        Vec::push(out, OutPacket { to: peer, bytes: encode_asset_net_msg(&msg) });
+                        self.chunks_sent = self.chunks_sent + 1u64;
+                        self.jobs[ji].next = idx + 1u32;
+                        if(idx + 1u32 >= end) { discard(Vec::remove(&mut self.jobs, ji)); }
+                        else { self.rr = ji + 1usize };
+                    };
+                }
+            } else {
+                discard(Vec::remove(&mut self.jobs, ji));
+            };
+        };
+    }
+
+    fn push_request(
+        out: &mut Vec<OutPacket>,
+        peer: &Vec<u8>,
+        hash: &Vec<u8>,
+        start: u32,
+        count: u32
+    ) {
+        let msg = AssetNetMsg::RequestChunks {
+            hash: clone_bytes(hash),
+            start_chunk: start,
+            count: count as u16
+        };
+        Vec::push(out, OutPacket { to: clone_bytes(peer), bytes: encode_asset_net_msg(&msg) });
+    }
+
+    // Returns `true` if download `di` is still alive (so the caller advances), `false` if removed.
+    fn pump_download(
+        self: &mut Self,
+        di: usize,
+        now_ms: u64,
+        cap: usize,
+        out: &mut Vec<OutPacket>
+    ) -> Bool {
+        let d = &mut self.downloads[di];
+        if(not(d.clock_synced)) {
+            d.clock_synced = true;
+            d.last_progress_ms = now_ms;
+            d.last_nack_ms = now_ms;
+        };
+        if(d.requested_upto < d.low_missing) { d.requested_upto = d.low_missing };
+        // Sliding window: keep up to PIPELINE_SPAN_CHUNKS chunks requested ahead of the first hole.
+        while({
+            out.len() < cap and { d.requested_upto < d.total_chunks }
+                and { d.requested_upto - d.low_missing < PIPELINE_SPAN_CHUNKS }
+        }) {
+            let left = d.total_chunks - d.requested_upto;
+            let n = if(left > REQUEST_WINDOW_CHUNKS) { REQUEST_WINDOW_CHUNKS } else { left };
+            AssetStreamManager::push_request(out, &d.peer, &d.hash, d.requested_upto, n);
+            d.requested_upto = d.requested_upto + n;
+        };
+        if(d.received >= d.total_chunks or { out.len() >= cap }) { return(true, @pump_download) };
+        let since_nack = if(now_ms > d.last_nack_ms) { now_ms - d.last_nack_ms } else { 0u64 };
+        let since_progress = if(now_ms > d.last_progress_ms) { now_ms - d.last_progress_ms }
+        else { 0u64 };
+        let outstanding = d.requested_upto > d.low_missing;
+        let gap_evidence = d.highest_plus1 > d.low_missing + REORDER_TOLERANCE_CHUNKS
+            and { since_nack >= NACK_MIN_INTERVAL_MS };
+        let timed_out = outstanding and { since_progress >= RETRY_TIMEOUT_MS }
+            and { since_nack >= RETRY_TIMEOUT_MS };
+        if(not(gap_evidence or { timed_out })) { return(true, @pump_download) };
+        if(timed_out and { not(gap_evidence) }) {
+            d.stall_retries = d.stall_retries + 1u32;
+        };
+        let stalled_out = d.stall_retries > MAX_STALL_RETRIES;
+        if(stalled_out) {
+            let h = clone_bytes(&d.hash);
+            discard(Vec::remove(&mut self.downloads, di));
+            self.failed_total = self.failed_total + 1u64;
+            AssetStreamManager::push_result(&mut self.failed, h);
+            return(false, @pump_download)
+        };
+        let d = &mut self.downloads[di];
+        d.last_nack_ms = now_ms;
+        // Selective NACK: re-request only the missing runs (<= 2 requests of <= 16 chunks).
+        let limit = if(d.requested_upto < d.low_missing + 64u32) { d.requested_upto } else {
+            d.low_missing + 64u32
+        };
+        let mut i = d.low_missing;
+        let mut sent: usize = 0usize;
+        while({ i < limit and { sent < 2usize } and { out.len() < cap } }) {
+            if(d.have[i as usize]) { i = i + 1u32 } else {
+                let start = i;
+                let mut n: u32 = 0u32;
+                while({
+                    i < limit and { not(d.have[i as usize]) } and { n < REQUEST_WINDOW_CHUNKS }
+                }) {
+                    i = i + 1u32;
+                    n = n + 1u32;
+                };
+                AssetStreamManager::push_request(out, &d.peer, &d.hash, start, n);
+                sent = sent + 1usize;
+            }
+        };
+        true
+    }
+}

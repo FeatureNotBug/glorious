@@ -1,0 +1,822 @@
+// `nexus_net::webrtc_signal` — Zero-server WebRTC voice & screen-share signaling over public
+// n0 Iroh relays. Browser `RTCPeerConnection` SDP offers/answers (2-6 KiB) and ICE candidates
+// are fragmented into MTU-safe datagrams (<= 975 B frames, payload <= 960 B), reassembled with a
+// bounded, TTL-pruned buffer, and negotiated with WebRTC "perfect negotiation" glare tie-breaking
+// so two browsers connecting simultaneously never deadlock. Pure Glorious, zero `unsafe`,
+// Native (LLVM) and WebAssembly compatible. Malformed packets are dropped, never panic.
+//
+// Frame layout (big-endian):
+//   magic[4] = 4E 58 52 54 ("NXRT") | msg_id u32 | kind u8 | chunk_idx u16 | total_chunks u16 |
+//   payload_len u16 | payload[payload_len <= 960]
+
+use std::vec::{Vec};
+use iroh::crypto::{slice_bytes, ct_eq, push_bytes, push_be16, push_be32, push_be64, load_be32,
+    load_be64};
+
+pub const MAGIC_RTC: [u8; 4] = [0x4E, 0x58, 0x52, 0x54];
+pub const RTC_HEADER_BYTES: usize = 15usize;
+pub const RTC_MAX_CHUNK_PAYLOAD: usize = 960usize;
+pub const RTC_MAX_FRAME_BYTES: usize = 975usize;
+pub const RTC_MAX_TOTAL_CHUNKS: usize = 24usize;
+pub const RTC_MAX_MESSAGE_BYTES: usize = 23040usize;
+pub const MAX_INFLIGHT_SIGNALS: usize = 32usize;
+pub const MAX_INFLIGHT_PER_PEER: usize = 8usize;
+pub const RTC_SIGNAL_TTL_MS: u64 = 15000u64;
+pub const RTC_RECENT_DELIVERED: usize = 32usize;
+pub const RTC_TRACK_META_BYTES: usize = 10usize;
+
+// ---------------------------------------------------------------- Kinds & Track Metadata
+
+pub enum RtcSignalKind {
+    Offer,
+    Answer,
+    IceCandidate,
+    TrackMeta,
+    Hangup
+}
+
+impl RtcSignalKind {
+    pub fn code(self: &Self) -> u8 {
+        match(self) {
+            RtcSignalKind::Offer => 1u8,
+            RtcSignalKind::Answer => 2u8,
+            RtcSignalKind::IceCandidate => 3u8,
+            RtcSignalKind::TrackMeta => 4u8,
+            RtcSignalKind::Hangup => 5u8
+        }
+    }
+
+    pub fn from_code(c: u8) -> Option<RtcSignalKind> {
+        if(c == 1u8) { Some(RtcSignalKind::Offer) }
+        else if(c == 2u8) { Some(RtcSignalKind::Answer) }
+        else if(c == 3u8) { Some(RtcSignalKind::IceCandidate) }
+        else if(c == 4u8) { Some(RtcSignalKind::TrackMeta) }
+        else if(c == 5u8) { Some(RtcSignalKind::Hangup) }
+        else { None }
+    }
+}
+
+pub struct RtcTrackMeta {
+    pub voice_enabled: Bool,
+    pub screenshare_enabled: Bool,
+    pub screen_slot_id: u64,
+    pub speaking_level: u8
+}
+
+// 10 bytes: flags u8 (bit0 voice, bit1 screenshare) | screen_slot_id u64 | speaking_level u8.
+pub fn encode_rtc_track_meta(m: &RtcTrackMeta) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(RTC_TRACK_META_BYTES);
+    let mut flags: u8 = 0u8;
+    if(m.voice_enabled) { flags = flags + 1u8 };
+    if(m.screenshare_enabled) { flags = flags + 2u8 };
+    Vec::push(&mut out, flags);
+    push_be64(&mut out, m.screen_slot_id);
+    Vec::push(&mut out, m.speaking_level);
+    out
+}
+
+pub fn decode_rtc_track_meta(b: &Vec<u8>) -> Option<RtcTrackMeta> {
+    if(b.len() != RTC_TRACK_META_BYTES or { b[0usize] > 3u8 }) {
+        return(None, @decode_rtc_track_meta)
+    };
+    let flags = b[0usize];
+    Some(RtcTrackMeta {
+        voice_enabled: flags == 1u8 or { flags == 3u8 },
+        screenshare_enabled: flags == 2u8 or { flags == 3u8 },
+        screen_slot_id: load_be64(b, 1usize),
+        speaking_level: b[9usize]
+    })
+}
+
+// ---------------------------------------------------------------- Perfect Negotiation (glare)
+
+// Byte-wise lexicographic compare of two node ids: -1 / 0 / 1.
+pub fn compare_node_ids(a: &Vec<u8>, b: &Vec<u8>) -> i32 {
+    let n = if(a.len() < b.len()) { a.len() } else { b.len() };
+    for(0..n) {
+        i => {
+            if(a[i] < b[i]) { return(-1i32, @compare_node_ids) };
+            if(a[i] > b[i]) { return(1i32, @compare_node_ids) };
+        }
+    };
+    if(a.len() < b.len()) { -1i32 } else if(a.len() > b.len()) { 1i32 } else { 0i32 }
+}
+
+// Deterministic role split: the peer with the lexicographically smaller node id is polite
+// (rolls back its own offer on glare); the other is impolite (ignores the colliding offer).
+// Exactly one side of any distinct pair is polite, so simultaneous Offers never deadlock.
+pub fn is_polite_peer(local_node_id: &Vec<u8>, remote_node_id: &Vec<u8>) -> Bool {
+    compare_node_ids(local_node_id, remote_node_id) < 0i32
+}
+
+pub enum RtcGlareAction {
+    Accept,
+    AcceptWithRollback,
+    Ignore
+}
+
+impl RtcGlareAction {
+    pub fn code(self: &Self) -> u8 {
+        match(self) {
+            RtcGlareAction::Accept => 0u8,
+            RtcGlareAction::AcceptWithRollback => 1u8,
+            RtcGlareAction::Ignore => 2u8
+        }
+    }
+}
+
+// Per-peer perfect-negotiation state mirrored from the browser's `RTCPeerConnection`.
+pub struct RtcPerfectNegotiation {
+    pub polite: Bool,
+    pub making_offer: Bool
+}
+
+impl RtcPerfectNegotiation {
+    pub fn new(local_node_id: &Vec<u8>, remote_node_id: &Vec<u8>) -> RtcPerfectNegotiation {
+        RtcPerfectNegotiation {
+            polite: is_polite_peer(local_node_id, remote_node_id),
+            making_offer: false
+        }
+    }
+
+    // Decide what to do with an incoming Offer; `signaling_stable` is `pc.signalingState == "stable"`.
+    pub fn on_remote_offer(self: &Self, signaling_stable: Bool) -> RtcGlareAction {
+        let collision = self.making_offer or { not(signaling_stable) };
+        if(not(collision)) { RtcGlareAction::Accept }
+        else if(self.polite) { RtcGlareAction::AcceptWithRollback }
+        else { RtcGlareAction::Ignore }
+    }
+}
+
+// ---------------------------------------------------------------- Frame Codec
+
+fn load_be16_local(b: &Vec<u8>, o: usize) -> u16 {
+    ((b[o] as u32) * 256u32 + (b[o + 1usize] as u32)) as u16
+}
+
+fn clone_bytes(v: &Vec<u8>) -> Vec<u8> { slice_bytes(v, 0usize, v.len()) }
+
+fn magic_ok(b: &Vec<u8>) -> Bool {
+    b.len() >= 4usize and { b[0usize] == MAGIC_RTC[0usize] } and { b[1usize] == MAGIC_RTC[1usize] }
+        and { b[2usize] == MAGIC_RTC[2usize] } and { b[3usize] == MAGIC_RTC[3usize] }
+}
+
+pub fn is_rtc_packet(b: &Vec<u8>) -> Bool { magic_ok(b) }
+
+pub struct RtcFrame {
+    pub msg_id: u32,
+    pub kind: u8,
+    pub chunk_idx: u16,
+    pub total_chunks: u16,
+    pub payload: Vec<u8>
+}
+
+pub fn encode_rtc_frame(f: &RtcFrame) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(RTC_HEADER_BYTES + f.payload.len());
+    for(0..4usize) { i => Vec::push(&mut out, MAGIC_RTC[i]) };
+    push_be32(&mut out, f.msg_id);
+    Vec::push(&mut out, f.kind);
+    push_be16(&mut out, f.chunk_idx);
+    push_be16(&mut out, f.total_chunks);
+    push_be16(&mut out, f.payload.len() as u16);
+    push_bytes(&mut out, &f.payload);
+    out
+}
+
+// Strict decode: exact length, valid kind, `total_chunks` in 1..=24, `chunk_idx < total_chunks`,
+// payload <= 960 B. Anything else yields `None` (no OOB reads, no panics).
+pub fn decode_rtc_frame(b: &Vec<u8>) -> Option<RtcFrame> {
+    if(b.len() < RTC_HEADER_BYTES or { b.len() > RTC_MAX_FRAME_BYTES } or { not(magic_ok(b)) }) {
+        return(None, @decode_rtc_frame)
+    };
+    let kind = b[8usize];
+    if(RtcSignalKind::from_code(kind).is_none()) { return(None, @decode_rtc_frame) };
+    let chunk_idx = load_be16_local(b, 9usize);
+    let total_chunks = load_be16_local(b, 11usize);
+    let plen = load_be16_local(b, 13usize) as usize;
+    if(total_chunks == 0u16 or { (total_chunks as usize) > RTC_MAX_TOTAL_CHUNKS }
+        or { chunk_idx >= total_chunks } or { plen > RTC_MAX_CHUNK_PAYLOAD }
+        or { RTC_HEADER_BYTES + plen != b.len() }) {
+        return(None, @decode_rtc_frame)
+    };
+    Some(RtcFrame {
+        msg_id: load_be32(b, 4usize),
+        kind: kind,
+        chunk_idx: chunk_idx,
+        total_chunks: total_chunks,
+        payload: slice_bytes(b, RTC_HEADER_BYTES, plen)
+    })
+}
+
+// Fragment `payload` into MTU-safe frames (always >= 1 frame). Empty Vec if `payload` is too big.
+pub fn fragment_rtc_signal(msg_id: u32, kind: &RtcSignalKind, payload: &Vec<u8>) -> Vec<Vec<u8>> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    if(payload.len() > RTC_MAX_MESSAGE_BYTES) { return(out, @fragment_rtc_signal) };
+    let total = if(payload.len() == 0usize) { 1usize }
+    else { (payload.len() + RTC_MAX_CHUNK_PAYLOAD - 1usize) / RTC_MAX_CHUNK_PAYLOAD };
+    for(0..total) {
+        i => {
+            let off = i * RTC_MAX_CHUNK_PAYLOAD;
+            let rem = if(payload.len() > off) { payload.len() - off } else { 0usize };
+            let clen = if(rem > RTC_MAX_CHUNK_PAYLOAD) { RTC_MAX_CHUNK_PAYLOAD } else { rem };
+            Vec::push(&mut out, encode_rtc_frame(
+                &RtcFrame {
+                    msg_id: msg_id,
+                    kind: kind.code(),
+                    chunk_idx: i as u16,
+                    total_chunks: total as u16,
+                    payload: slice_bytes(payload, off, clen)
+                }
+            ));
+        }
+    };
+    out
+}
+
+// ---------------------------------------------------------------- Bounded Reassembly Router
+
+pub struct RtcSignal {
+    pub from: Vec<u8>,
+    pub msg_id: u32,
+    pub kind: RtcSignalKind,
+    pub payload: Vec<u8>
+}
+
+struct InflightSignal {
+    from: Vec<u8>,
+    msg_id: u32,
+    kind: u8,
+    total: usize,
+    received: usize,
+    first_ms: u64,
+    have: Vec<Bool>,
+    parts: Vec<Vec<u8>>
+}
+
+struct RecentKey {
+    from: Vec<u8>,
+    msg_id: u32
+}
+
+pub struct RtcSignalRouter {
+    pub local_node_id: Vec<u8>,
+    pub delivered: u64,
+    pub malformed_dropped: u64,
+    pub evicted: u64,
+    pub expired: u64,
+    pub duplicates: u64,
+    next_msg_id: u32,
+    inflight: Vec<InflightSignal>,
+    recent: Vec<RecentKey>
+}
+
+impl RtcSignalRouter {
+    pub fn new(local_node_id: Vec<u8>) -> RtcSignalRouter {
+        RtcSignalRouter {
+            local_node_id: local_node_id,
+            delivered: 0u64,
+            malformed_dropped: 0u64,
+            evicted: 0u64,
+            expired: 0u64,
+            duplicates: 0u64,
+            next_msg_id: 1u32,
+            inflight: Vec::new(),
+            recent: Vec::new()
+        }
+    }
+
+    pub fn inflight_count(self: &Self) -> usize { self.inflight.len() }
+
+    pub fn is_polite_to(self: &Self, remote_node_id: &Vec<u8>) -> Bool {
+        is_polite_peer(&self.local_node_id, remote_node_id)
+    }
+
+    fn alloc_msg_id(self: &mut Self) -> u32 {
+        let id = self.next_msg_id;
+        self.next_msg_id = if(id == 4294967295u32) { 1u32 } else { id + 1u32 };
+        id
+    }
+
+    // Fragment an outbound signal into relay datagrams (each <= 975 B). Empty if oversize.
+    pub fn send(self: &mut Self, kind: RtcSignalKind, payload: &Vec<u8>) -> Vec<Vec<u8>> {
+        let id = self.alloc_msg_id();
+        fragment_rtc_signal(id, &kind, payload)
+    }
+
+    pub fn send_description(self: &mut Self, kind: RtcSignalKind, sdp: &str) -> Vec<Vec<u8>> {
+        let json = rtc_description_json(&kind, sdp);
+        self.send(kind, &string_bytes(&json))
+    }
+
+    pub fn send_ice_candidate(
+        self: &mut Self,
+        candidate: &str,
+        sdp_mid: &str,
+        mline: u32
+    ) -> Vec<Vec<u8>> {
+        let json = rtc_ice_candidate_json(candidate, sdp_mid, mline);
+        self.send(RtcSignalKind::IceCandidate, &string_bytes(&json))
+    }
+
+    pub fn send_track_meta(self: &mut Self, meta: &RtcTrackMeta) -> Vec<Vec<u8>> {
+        self.send(RtcSignalKind::TrackMeta, &encode_rtc_track_meta(meta))
+    }
+
+    pub fn send_hangup(self: &mut Self) -> Vec<Vec<u8>> {
+        self.send(RtcSignalKind::Hangup, &Vec::new())
+    }
+
+    // Drop reassembly buffers older than `RTC_SIGNAL_TTL_MS`.
+    pub fn prune(self: &mut Self, now_ms: u64) {
+        let mut i: usize = 0usize;
+        while({ i < self.inflight.len() }) {
+            let age = if(now_ms > self.inflight[i].first_ms) { now_ms - self.inflight[i].first_ms }
+            else { 0u64 };
+            if(age >= RTC_SIGNAL_TTL_MS) {
+                discard(Vec::remove(&mut self.inflight, i));
+                self.expired = self.expired + 1u64;
+            } else {
+                i = i + 1usize;
+            }
+        };
+    }
+
+    fn find_inflight(self: &Self, from: &Vec<u8>, msg_id: u32) -> Option<usize> {
+        for(0..self.inflight.len()) {
+            i => {
+                if(self.inflight[i].msg_id == msg_id and { ct_eq(&self.inflight[i].from, from) }) {
+                    return(Some(i), @find_inflight)
+                };
+            }
+        };
+        None
+    }
+
+    fn was_delivered(self: &Self, from: &Vec<u8>, msg_id: u32) -> Bool {
+        for(0..self.recent.len()) {
+            i => {
+                if(self.recent[i].msg_id == msg_id and { ct_eq(&self.recent[i].from, from) }) {
+                    return(true, @was_delivered)
+                };
+            }
+        };
+        false
+    }
+
+    fn remember_delivered(self: &mut Self, from: &Vec<u8>, msg_id: u32) {
+        if(self.recent.len() >= RTC_RECENT_DELIVERED) {
+            discard(Vec::remove(&mut self.recent, 0usize))
+        };
+        Vec::push(&mut self.recent, RecentKey { from: clone_bytes(from), msg_id: msg_id });
+    }
+
+    // Evict the oldest in-flight buffer (optionally restricted to `from`'s buffers).
+    fn evict_oldest(self: &mut Self, only_from: Option<&Vec<u8>>) {
+        let mut best: Option<usize> = None;
+        for(0..self.inflight.len()) {
+            i => {
+                let eligible = match(only_from) {
+                    Some(f) => ct_eq(&self.inflight[i].from, f),
+                    None => true
+                };
+                if(eligible) {
+                    let better = match(best) {
+                        Some(b) => self.inflight[i].first_ms < self.inflight[b].first_ms,
+                        None => true
+                    };
+                    if(better) { best = Some(i) };
+                };
+            }
+        };
+        if(best) {
+            b => {
+                discard(Vec::remove(&mut self.inflight, b));
+                self.evicted = self.evicted + 1u64;
+            }
+        };
+    }
+
+    fn peer_inflight(self: &Self, from: &Vec<u8>) -> usize {
+        let mut n: usize = 0usize;
+        for(0..self.inflight.len()) {
+            i => { if(ct_eq(&self.inflight[i].from, from)) { n = n + 1usize }; }
+        };
+        n
+    }
+
+    // Feed one relay datagram from `from`. Returns a fully reassembled signal once all fragments
+    // arrived (in any order). Malformed / duplicate / conflicting frames are dropped.
+    pub fn on_packet(
+        self: &mut Self,
+        from: &Vec<u8>,
+        bytes: &Vec<u8>,
+        now_ms: u64
+    ) -> Option<RtcSignal> {
+        self.prune(now_ms);
+        let f = decode_rtc_frame(bytes) else {
+            self.malformed_dropped = self.malformed_dropped + 1u64;
+            return(None, @on_packet)
+        };
+        if(self.was_delivered(from, f.msg_id)) {
+            self.duplicates = self.duplicates + 1u64;
+            return(None, @on_packet)
+        };
+        let total = f.total_chunks as usize;
+        let idx = f.chunk_idx as usize;
+        // Single-fragment fast path (TrackMeta, Hangup, small ICE candidates).
+        if(total == 1usize) {
+            let kind = RtcSignalKind::from_code(f.kind) else {
+                return(None, @on_packet)
+            };
+            self.remember_delivered(from, f.msg_id);
+            self.delivered = self.delivered + 1u64;
+            return(
+                Some(RtcSignal {
+                    from: clone_bytes(from),
+                    msg_id: f.msg_id,
+                    kind: kind,
+                    payload: f.payload
+                }),
+                @on_packet
+            )
+        };
+        if(self.find_inflight(from, f.msg_id).is_none()) {
+            {
+                if(self.peer_inflight(from) >= MAX_INFLIGHT_PER_PEER) {
+                    self.evict_oldest(Some(from))
+                };
+                if(self.inflight.len() >= MAX_INFLIGHT_SIGNALS) { self.evict_oldest(None) };
+                let mut have: Vec<Bool> = Vec::with_capacity(total);
+                let mut parts: Vec<Vec<u8>> = Vec::with_capacity(total);
+                for(0..total) {
+                    _ => {
+                        Vec::push(&mut have, false);
+                        Vec::push(&mut parts, Vec::new());
+                    }
+                };
+                Vec::push(&mut self.inflight, InflightSignal {
+                    from: clone_bytes(from),
+                    msg_id: f.msg_id,
+                    kind: f.kind,
+                    total: total,
+                    received: 0usize,
+                    first_ms: now_ms,
+                    have: have,
+                    parts: parts
+                });
+            }
+        };
+        let slot = self.find_inflight(from, f.msg_id) else { return(None, @on_packet) };
+        // Conflicting header for the same (from, msg_id): discard the whole buffer.
+        if(self.inflight[slot].total != total or { self.inflight[slot].kind != f.kind }) {
+            discard(Vec::remove(&mut self.inflight, slot));
+            self.malformed_dropped = self.malformed_dropped + 1u64;
+            return(None, @on_packet)
+        };
+        if(self.inflight[slot].have[idx]) {
+            self.duplicates = self.duplicates + 1u64;
+            return(None, @on_packet)
+        };
+        let entry = &mut self.inflight[slot];
+        entry.have[idx] = true;
+        entry.parts[idx] = f.payload;
+        entry.received = entry.received + 1usize;
+        if(entry.received < total) { return(None, @on_packet) };
+        // Complete: concatenate in order and deliver.
+        let done = Vec::remove(&mut self.inflight, slot) else { return(None, @on_packet) };
+        let mut full: Vec<u8> = Vec::with_capacity(total * RTC_MAX_CHUNK_PAYLOAD);
+        for(0..total) { i => push_bytes(&mut full, &done.parts[i]) };
+        let kind = RtcSignalKind::from_code(done.kind) else { return(None, @on_packet) };
+        self.remember_delivered(from, done.msg_id);
+        self.delivered = self.delivered + 1u64;
+        Some(RtcSignal { from: clone_bytes(from), msg_id: done.msg_id, kind: kind, payload: full })
+    }
+}
+
+// ---------------------------------------------------------------- Browser JSON / String Helpers
+
+pub fn string_bytes(s: &String) -> Vec<u8> {
+    str_to_vec(String::as_str(s))
+}
+
+fn str_to_vec(s: &str) -> Vec<u8> {
+    let b = s.as_bytes();
+    let mut v: Vec<u8> = Vec::with_capacity(b.len());
+    for(0..b.len()) { i => Vec::push(&mut v, b[i]) };
+    v
+}
+
+fn push_str_bytes(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    for(0..b.len()) { i => Vec::push(out, b[i]) };
+}
+
+fn hex_digit_char(n: u8) -> u8 { if(n < 10u8) { 48u8 + n } else { 87u8 + n } }
+
+fn json_push_escaped(out: &mut Vec<u8>, src: &Vec<u8>) {
+    for(0..src.len()) {
+        i => {
+            let c = src[i];
+            if(c == 34u8) { Vec::push(out, 92u8); Vec::push(out, 34u8) }
+            else if(c == 92u8) { Vec::push(out, 92u8); Vec::push(out, 92u8) }
+            else if(c == 10u8) { Vec::push(out, 92u8); Vec::push(out, 110u8) }
+            else if(c == 13u8) { Vec::push(out, 92u8); Vec::push(out, 114u8) }
+            else if(c == 9u8) { Vec::push(out, 92u8); Vec::push(out, 116u8) }
+            else if(c < 32u8) {
+                push_str_bytes(out, "\\u00");
+                Vec::push(out, hex_digit_char((c >> 4u8) & 15u8));
+                Vec::push(out, hex_digit_char(c & 15u8));
+            }
+            else { Vec::push(out, c) }
+        }
+    };
+}
+
+fn push_json_string(out: &mut Vec<u8>, s: &str) {
+    Vec::push(out, 34u8);
+    json_push_escaped(out, &str_to_vec(s));
+    Vec::push(out, 34u8);
+}
+
+fn push_decimal(out: &mut Vec<u8>, v: u64) {
+    if(v == 0u64) { Vec::push(out, 48u8); return((), @push_decimal) };
+    let mut digits: Vec<u8> = Vec::new();
+    let mut n = v;
+    while({ n > 0u64 }) {
+        Vec::push(&mut digits, 48u8 + ((n % 10u64) as u8));
+        n = n / 10u64;
+    };
+    let mut i = digits.len();
+    while({ i > 0usize }) {
+        i = i - 1usize;
+        Vec::push(out, digits[i]);
+    };
+}
+
+fn bytes_to_string(v: Vec<u8>) -> String { String::from_utf8(v) else { String::new() } }
+
+// `{"type":"offer"|"answer","sdp":"..."}` — feed to `pc.setRemoteDescription(JSON.parse(..))`.
+pub fn rtc_description_json(kind: &RtcSignalKind, sdp: &str) -> String {
+    let ty = match(kind) {
+        RtcSignalKind::Offer => "offer",
+        RtcSignalKind::Answer => "answer",
+        _ => "rollback"
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(sdp.len() + 32usize);
+    push_str_bytes(&mut out, "{\"type\":");
+    push_json_string(&mut out, ty);
+    push_str_bytes(&mut out, ",\"sdp\":");
+    push_json_string(&mut out, sdp);
+    Vec::push(&mut out, 125u8);
+    bytes_to_string(out)
+}
+
+// `{"candidate":"...","sdpMid":"0","sdpMLineIndex":0}` — feed to `pc.addIceCandidate(JSON.parse(..))`.
+pub fn rtc_ice_candidate_json(candidate: &str, sdp_mid: &str, mline: u32) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(candidate.len() + 64usize);
+    push_str_bytes(&mut out, "{\"candidate\":");
+    push_json_string(&mut out, candidate);
+    push_str_bytes(&mut out, ",\"sdpMid\":");
+    push_json_string(&mut out, sdp_mid);
+    push_str_bytes(&mut out, ",\"sdpMLineIndex\":");
+    push_decimal(&mut out, mline as u64);
+    Vec::push(&mut out, 125u8);
+    bytes_to_string(out)
+}
+
+pub fn rtc_track_meta_json(m: &RtcTrackMeta) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(96usize);
+    push_str_bytes(&mut out, "{\"voice\":");
+    push_str_bytes(&mut out, if(m.voice_enabled) { "true" } else { "false" });
+    push_str_bytes(&mut out, ",\"screenshare\":");
+    push_str_bytes(&mut out, if(m.screenshare_enabled) { "true" } else { "false" });
+    push_str_bytes(&mut out, ",\"screenSlotId\":");
+    push_decimal(&mut out, m.screen_slot_id);
+    push_str_bytes(&mut out, ",\"speakingLevel\":");
+    push_decimal(&mut out, m.speaking_level as u64);
+    Vec::push(&mut out, 125u8);
+    bytes_to_string(out)
+}
+
+// `pc.createOffer(options)` for 3D spatial voice (`audio`) and/or cinema screen-share (`video`).
+pub fn rtc_offer_options_json(want_audio: Bool, want_video: Bool) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(64usize);
+    push_str_bytes(&mut out, "{\"offerToReceiveAudio\":");
+    push_str_bytes(&mut out, if(want_audio) { "true" } else { "false" });
+    push_str_bytes(&mut out, ",\"offerToReceiveVideo\":");
+    push_str_bytes(&mut out, if(want_video) { "true" } else { "false" });
+    Vec::push(&mut out, 125u8);
+    bytes_to_string(out)
+}
+
+pub enum RtcMediaKind {
+    Audio,
+    Video
+}
+
+// Constraints for `navigator.mediaDevices.getUserMedia` (Audio) / `getDisplayMedia` (Video).
+pub fn rtc_media_constraints_json(kind: &RtcMediaKind) -> String {
+    match(kind) {
+        RtcMediaKind::Audio => String::from(
+            "{\"audio\":{\"echoCancellation\":true,\"noiseSuppression\":true,\"autoGainControl\":true},\"video\":false}"
+        ),
+        RtcMediaKind::Video => String::from(
+            "{\"video\":{\"frameRate\":{\"ideal\":30,\"max\":60}},\"audio\":false}"
+        )
+    }
+}
+
+// Linear distance rolloff for a Web Audio `PannerNode`/gain: 1.0 at the source, 0.0 at `max_dist`.
+pub fn rtc_spatial_voice_gain(dist_m: f32, max_dist_m: f32) -> f32 {
+    if(max_dist_m <= 0.0f32 or { dist_m >= max_dist_m }) {
+        return(0.0f32, @rtc_spatial_voice_gain)
+    };
+    if(dist_m <= 0.0f32) { return(1.0f32, @rtc_spatial_voice_gain) };
+    1.0f32 - dist_m / max_dist_m
+}
+
+// -------- Minimal bounded flat-JSON parser (top-level string / scalar fields only).
+
+pub const RTC_JSON_MAX_FIELDS: usize = 16usize;
+
+pub struct JsonField {
+    pub key: String,
+    pub value: String
+}
+
+fn json_ws(c: u8) -> Bool { c == 32u8 or { c == 9u8 } or { c == 10u8 } or { c == 13u8 } }
+
+fn hex_val(c: u8) -> Option<u32> {
+    if(c >= 48u8 and { c <= 57u8 }) { Some((c - 48u8) as u32) }
+    else if(c >= 97u8 and { c <= 102u8 }) { Some((c - 87u8) as u32) }
+    else if(c >= 65u8 and { c <= 70u8 }) { Some((c - 55u8) as u32) }
+    else { None }
+}
+
+fn push_utf8(out: &mut Vec<u8>, cp: u32) {
+    if(cp < 128u32) { Vec::push(out, cp as u8) }
+    else if(cp < 2048u32) {
+        Vec::push(out, (192u32 + cp / 64u32) as u8);
+        Vec::push(out, (128u32 + cp % 64u32) as u8);
+    } else {
+        Vec::push(out, (224u32 + cp / 4096u32) as u8);
+        Vec::push(out, (128u32 + (cp / 64u32) % 64u32) as u8);
+        Vec::push(out, (128u32 + cp % 64u32) as u8);
+    }
+}
+
+// Parse a JSON string literal starting at `pos` (which must point at the opening quote).
+fn json_parse_string(b: &Vec<u8>, pos: usize) -> Option<(Vec<u8>, usize)> {
+    if(pos >= b.len() or { b[pos] != 34u8 }) { return(None, @json_parse_string) };
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = pos + 1usize;
+    while({ i < b.len() }) {
+        let c = b[i];
+        if(c == 34u8) { return(Some((out, i + 1usize)), @json_parse_string) };
+        if(c == 92u8) {
+            if(i + 1usize >= b.len()) { return(None, @json_parse_string) };
+            let e = b[i + 1usize];
+            i = i + 2usize;
+            if(e == 110u8) { Vec::push(&mut out, 10u8) }
+            else if(e == 114u8) { Vec::push(&mut out, 13u8) }
+            else if(e == 116u8) { Vec::push(&mut out, 9u8) }
+            else if(e == 98u8) { Vec::push(&mut out, 8u8) }
+            else if(e == 102u8) { Vec::push(&mut out, 12u8) }
+            else if(e == 34u8 or { e == 92u8 } or { e == 47u8 }) { Vec::push(&mut out, e) }
+            else if(e == 117u8) {
+                if(i + 4usize > b.len()) { return(None, @json_parse_string) };
+                let mut cp: u32 = 0u32;
+                for(0..4usize) {
+                    k => {
+                        let d = hex_val(b[i + k]) else { return(None, @json_parse_string) };
+                        cp = cp * 16u32 + d;
+                    }
+                };
+                i = i + 4usize;
+                push_utf8(
+                    &mut out,
+                    if(cp >= 55296u32 and { cp <= 57343u32 }) { 63u32 } else { cp }
+                );
+            }
+            else { return(None, @json_parse_string) }
+        } else {
+            Vec::push(&mut out, c);
+            i = i + 1usize;
+        }
+    };
+    None
+}
+
+// Parse `{ "k": "v" | scalar | {nested} ... }`; non-string values keep their raw text.
+pub fn json_parse_flat(b: &Vec<u8>) -> Option<Vec<JsonField>> {
+    if(b.len() > RTC_MAX_MESSAGE_BYTES) { return(None, @json_parse_flat) };
+    let mut fields: Vec<JsonField> = Vec::new();
+    let mut i: usize = 0usize;
+    while({ i < b.len() and { json_ws(b[i]) } }) { i = i + 1usize };
+    if(i >= b.len() or { b[i] != 123u8 }) { return(None, @json_parse_flat) };
+    i = i + 1usize;
+    let mut open = true;
+    while({ open }) {
+        while({ i < b.len() and { json_ws(b[i]) or { b[i] == 44u8 } } }) { i = i + 1usize };
+        if(i >= b.len()) { return(None, @json_parse_flat) };
+        if(b[i] == 125u8) { open = false } else {
+            if(fields.len() >= RTC_JSON_MAX_FIELDS) { return(None, @json_parse_flat) };
+            let (kb, after_key) = json_parse_string(b, i) else { return(None, @json_parse_flat) };
+            i = after_key;
+            while({ i < b.len() and { json_ws(b[i]) } }) { i = i + 1usize };
+            if(i >= b.len() or { b[i] != 58u8 }) { return(None, @json_parse_flat) };
+            i = i + 1usize;
+            while({ i < b.len() and { json_ws(b[i]) } }) { i = i + 1usize };
+            if(i >= b.len()) { return(None, @json_parse_flat) };
+            let val: Vec<u8> = if(b[i] == 34u8) {
+                let (vb, after_val) = json_parse_string(b, i) else {
+                    return(None, @json_parse_flat)
+                };
+                i = after_val;
+                vb
+            } else {
+                let start = i;
+                let mut depth: i32 = 0i32;
+                let mut in_str = false;
+                let mut scanning = true;
+                while({ scanning and { i < b.len() } }) {
+                    let c = b[i];
+                    if(in_str) {
+                        if(c == 92u8) { i = i + 1usize }
+                        else { if(c == 34u8) { in_str = false }; };
+                    } else {
+                        if(c == 34u8) { in_str = true }
+                        else if(c == 123u8 or { c == 91u8 }) { depth = depth + 1i32 }
+                        else if(c == 125u8 or { c == 93u8 }) {
+                            if(depth == 0i32) { scanning = false } else { depth = depth - 1i32 }
+                        }
+                        else { if(c == 44u8 and { depth == 0i32 }) { scanning = false }; };
+                    };
+                    if(scanning) { i = i + 1usize };
+                };
+                let mut end = i;
+                while({ end > start and { json_ws(b[end - 1usize]) } }) { end = end - 1usize };
+                slice_bytes(b, start, end - start)
+            };
+            let key = String::from_utf8(kb) else { return(None, @json_parse_flat) };
+            let value = String::from_utf8(val) else { return(None, @json_parse_flat) };
+            Vec::push(&mut fields, JsonField { key: key, value: value });
+        }
+    };
+    Some(fields)
+}
+
+pub fn json_field(fields: &Vec<JsonField>, key: &str) -> Option<String> {
+    for(0..fields.len()) {
+        i => {
+            if(String::as_str(&fields[i].key) == key) {
+                return(Some(String::from(String::as_str(&fields[i].value))), @json_field)
+            };
+        }
+    };
+    None
+}
+
+pub struct RtcDescription {
+    pub kind: RtcSignalKind,
+    pub sdp: String
+}
+
+pub struct RtcIceCandidate {
+    pub candidate: String,
+    pub sdp_mid: String,
+    pub sdp_mline_index: u32
+}
+
+pub fn rtc_parse_description(payload: &Vec<u8>) -> Option<RtcDescription> {
+    let fields = json_parse_flat(payload) else { return(None, @rtc_parse_description) };
+    let ty = json_field(&fields, "type") else { return(None, @rtc_parse_description) };
+    let sdp = json_field(&fields, "sdp") else { return(None, @rtc_parse_description) };
+    let is_offer = String::as_str(&ty) == "offer";
+    let is_answer = String::as_str(&ty) == "answer";
+    if(not(is_offer or { is_answer })) { return(None, @rtc_parse_description) };
+    let kind = if(is_offer) { RtcSignalKind::Offer } else { RtcSignalKind::Answer };
+    Some(RtcDescription { kind: kind, sdp: sdp })
+}
+
+fn parse_decimal_u32(s: &str) -> Option<u32> {
+    let b = s.as_bytes();
+    if(b.len() == 0usize or { b.len() > 9usize }) { return(None, @parse_decimal_u32) };
+    let mut v: u32 = 0u32;
+    for(0..b.len()) {
+        i => {
+            if(b[i] < 48u8 or { b[i] > 57u8 }) { return(None, @parse_decimal_u32) };
+            v = v * 10u32 + ((b[i] - 48u8) as u32);
+        }
+    };
+    Some(v)
+}
+
+pub fn rtc_parse_ice_candidate(payload: &Vec<u8>) -> Option<RtcIceCandidate> {
+    let fields = json_parse_flat(payload) else { return(None, @rtc_parse_ice_candidate) };
+    let cand = json_field(&fields, "candidate") else { return(None, @rtc_parse_ice_candidate) };
+    let mid = json_field(&fields, "sdpMid") else { String::new() };
+    let idx_text = json_field(&fields, "sdpMLineIndex") else { String::from("0") };
+    let idx = parse_decimal_u32(String::as_str(&idx_text)) else { 0u32 };
+    Some(RtcIceCandidate { candidate: cand, sdp_mid: mid, sdp_mline_index: idx })
+}
