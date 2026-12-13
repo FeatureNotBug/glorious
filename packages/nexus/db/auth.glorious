@@ -1,0 +1,442 @@
+// `nexus_db::auth` — Matrix-style Signed Causal Auth DAG (`WorldAuthDag`) for
+// zero-central-server World Ownership, Roles (`Owner`/`Admin`/`Builder`/`Visitor`),
+// Bans, and Per-Slot Subtree ACLs with deterministic State Resolution.
+// Pure Glorious, zero `unsafe`, Native + WASM.
+
+use std::vec::{Vec};
+use iroh::crypto::{ed25519_public, ed25519_sign, ed25519_verify};
+use nexus_net::{blake3};
+use super::schema::{RefId, push_u8, push_u64};
+
+pub const ROLE_VISITOR: u8 = 0u8;
+pub const ROLE_BUILDER: u8 = 1u8;
+pub const ROLE_ADMIN: u8 = 2u8;
+pub const ROLE_OWNER: u8 = 3u8;
+
+pub const AUTH_GENESIS_OWNER: u8 = 1u8;
+pub const AUTH_SET_ROLE: u8 = 2u8;
+pub const AUTH_BAN: u8 = 3u8;
+pub const AUTH_UNBAN: u8 = 4u8;
+pub const AUTH_SET_DEFAULT_ROLE: u8 = 5u8;
+pub const AUTH_SET_SLOT_ACL: u8 = 6u8;
+
+pub const ACL_INHERIT: u8 = 0u8;
+pub const ACL_OPEN_BUILD: u8 = 1u8;
+pub const ACL_OWNER_ONLY: u8 = 2u8;
+
+pub const MAX_AUTH_EVENTS: usize = 512usize;
+
+pub fn key_eq(a: &[u8; 32], b: &[u8; 32]) -> Bool {
+    for(0usize..32usize) { i => if(a[i] != b[i]) { return(false, @key_eq) }; };
+    true
+}
+
+pub fn key_cmp(a: &[u8; 32], b: &[u8; 32]) -> i32 {
+    for(0usize..32usize) {
+        i => {
+            if(a[i] < b[i]) { return(-1i32, @key_cmp) };
+            if(a[i] > b[i]) { return(1i32, @key_cmp) };
+        }
+    };
+    0i32
+}
+
+fn key_to_vec(k: &[u8; 32]) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(32usize);
+    for(0usize..32usize) { i => Vec::push(&mut v, k[i]); };
+    v
+}
+
+fn sig_to_vec(s: &[u8; 64]) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(64usize);
+    for(0usize..64usize) { i => Vec::push(&mut v, s[i]); };
+    v
+}
+
+fn vec_to_key(v: &Vec<u8>) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    let n = if(v.len() < 32usize) { v.len() } else { 32usize };
+    for(0usize..n) { i => out[i] = v[i]; };
+    out
+}
+
+fn vec_to_sig(v: &Vec<u8>) -> [u8; 64] {
+    let mut out = [0u8; 64];
+    let n = if(v.len() < 64usize) { v.len() } else { 64usize };
+    for(0usize..n) { i => out[i] = v[i]; };
+    out
+}
+
+pub struct AuthEvent {
+    pub parents: Vec<[u8; 32]>,
+    pub actor_pubkey: [u8; 32],
+    pub seq: u64,
+    pub action: u8,
+    pub target_pubkey: [u8; 32],
+    pub target_slot: RefId,
+    pub value: u8,
+    pub event_hash: [u8; 32],
+    pub signature: [u8; 64]
+}
+
+pub fn clone_auth_event(e: &AuthEvent) -> AuthEvent {
+    let mut ps: Vec<[u8; 32]> = Vec::with_capacity(e.parents.len());
+    for(0usize..e.parents.len()) { i => Vec::push(&mut ps, e.parents[i]); };
+    AuthEvent {
+        parents: ps,
+        actor_pubkey: e.actor_pubkey,
+        seq: e.seq,
+        action: e.action,
+        target_pubkey: e.target_pubkey,
+        target_slot: e.target_slot,
+        value: e.value,
+        event_hash: e.event_hash,
+        signature: e.signature
+    }
+}
+
+pub fn compute_auth_event_hash(
+    parents: &Vec<[u8; 32]>,
+    actor_pubkey: &[u8; 32],
+    seq: u64,
+    action: u8,
+    target_pubkey: &[u8; 32],
+    target_slot: RefId,
+    value: u8
+) -> [u8; 32] {
+    let mut buf: Vec<u8> = Vec::new();
+    // Domain tag "NXAUTH1"
+    push_u8(&mut buf, 78u8);
+    push_u8(&mut buf, 88u8);
+    push_u8(&mut buf, 65u8);
+    push_u8(&mut buf, 85u8);
+    push_u8(&mut buf, 84u8);
+    push_u8(&mut buf, 72u8);
+    push_u8(&mut buf, 49u8);
+    push_u8(&mut buf, parents.len() as u8);
+    for(0usize..parents.len()) {
+        p => for(0usize..32usize) { j => Vec::push(&mut buf, parents[p][j]); };
+    };
+    for(0usize..32usize) { i => Vec::push(&mut buf, actor_pubkey[i]); };
+    push_u64(&mut buf, seq);
+    push_u8(&mut buf, action);
+    for(0usize..32usize) { i => Vec::push(&mut buf, target_pubkey[i]); };
+    push_u64(&mut buf, target_slot.raw);
+    push_u8(&mut buf, value);
+    let h = blake3(&buf);
+    vec_to_key(&h)
+}
+
+pub fn sign_auth_event(
+    actor_seed: &[u8; 32],
+    parents: Vec<[u8; 32]>,
+    seq: u64,
+    action: u8,
+    target_pubkey: [u8; 32],
+    target_slot: RefId,
+    value: u8
+) -> AuthEvent {
+    let seed_v = key_to_vec(actor_seed);
+    let pub_v = ed25519_public(&seed_v);
+    let actor_pk = vec_to_key(&pub_v);
+    let hash = compute_auth_event_hash(
+        &parents,
+        &actor_pk,
+        seq,
+        action,
+        &target_pubkey,
+        target_slot,
+        value
+    );
+    let hash_v = key_to_vec(&hash);
+    let sig_v = ed25519_sign(&seed_v, &hash_v);
+    AuthEvent {
+        parents: parents,
+        actor_pubkey: actor_pk,
+        seq: seq,
+        action: action,
+        target_pubkey: target_pubkey,
+        target_slot: target_slot,
+        value: value,
+        event_hash: hash,
+        signature: vec_to_sig(&sig_v)
+    }
+}
+
+pub fn verify_auth_event_sig(e: &AuthEvent) -> Bool {
+    let expected = compute_auth_event_hash(
+        &e.parents,
+        &e.actor_pubkey,
+        e.seq,
+        e.action,
+        &e.target_pubkey,
+        e.target_slot,
+        e.value
+    );
+    if(not(key_eq(&expected, &e.event_hash))) { return(false, @verify_auth_event_sig) };
+    let pk_v = key_to_vec(&e.actor_pubkey);
+    let h_v = key_to_vec(&e.event_hash);
+    let sig_v = sig_to_vec(&e.signature);
+    ed25519_verify(&pk_v, &h_v, &sig_v)
+}
+
+struct RoleEntry {
+    pubkey: [u8; 32],
+    role: u8
+}
+impl Use<[0, *]> for RoleEntry {}
+
+struct SlotAclEntry {
+    slot: RefId,
+    acl: u8
+}
+impl Use<[0, *]> for SlotAclEntry {}
+
+pub struct ResolvedAuthState {
+    pub has_owner: Bool,
+    pub owner_pubkey: [u8; 32],
+    pub default_role: u8,
+    roles: Vec<RoleEntry>,
+    banned: Vec<[u8; 32]>,
+    slot_acls: Vec<SlotAclEntry>
+}
+
+impl ResolvedAuthState {
+    pub fn empty() -> ResolvedAuthState {
+        ResolvedAuthState {
+            has_owner: false,
+            owner_pubkey: [0u8; 32],
+            default_role: ROLE_BUILDER,
+            roles: Vec::new(),
+            banned: Vec::new(),
+            slot_acls: Vec::new()
+        }
+    }
+
+    pub fn is_banned(self: &Self, pk: &[u8; 32]) -> Bool {
+        for(0usize..self.banned.len()) {
+            i => if(key_eq(&self.banned[i], pk)) { return(true, @is_banned) };
+        };
+        false
+    }
+
+    pub fn role_of(self: &Self, pk: &[u8; 32]) -> u8 {
+        if(self.has_owner and { key_eq(&self.owner_pubkey, pk) }) {
+            return(ROLE_OWNER, @role_of)
+        };
+        if(self.is_banned(pk)) { return(ROLE_VISITOR, @role_of) };
+        for(0usize..self.roles.len()) {
+            i => if(key_eq(&self.roles[i].pubkey, pk)) { return(self.roles[i].role, @role_of) };
+        };
+        self.default_role
+    }
+
+    pub fn slot_acl(self: &Self, slot: RefId) -> u8 {
+        for(0usize..self.slot_acls.len()) {
+            i => if(self.slot_acls[i].slot.raw == slot.raw) {
+                return(self.slot_acls[i].acl, @slot_acl)
+            };
+        };
+        ACL_INHERIT
+    }
+
+    fn set_role(self: &mut Self, pk: [u8; 32], role: u8) {
+        for(0usize..self.roles.len()) {
+            i => if(key_eq(&self.roles[i].pubkey, &pk)) {
+                self.roles[i].role = role;
+                return((), @set_role)
+            };
+        };
+        Vec::push(&mut self.roles, RoleEntry { pubkey: pk, role: role });
+    }
+
+    fn add_ban(self: &mut Self, pk: [u8; 32]) {
+        if(not(self.is_banned(&pk))) { Vec::push(&mut self.banned, pk); };
+    }
+
+    fn remove_ban(self: &mut Self, pk: &[u8; 32]) {
+        for(0usize..self.banned.len()) {
+            i => if(key_eq(&self.banned[i], pk)) {
+                let _ = Vec::remove(&mut self.banned, i);
+                return((), @remove_ban)
+            };
+        };
+    }
+
+    fn set_slot_acl(self: &mut Self, slot: RefId, acl: u8) {
+        for(0usize..self.slot_acls.len()) {
+            i => if(self.slot_acls[i].slot.raw == slot.raw) {
+                self.slot_acls[i].acl = acl;
+                return((), @set_slot_acl)
+            };
+        };
+        Vec::push(&mut self.slot_acls, SlotAclEntry { slot: slot, acl: acl });
+    }
+
+    pub fn can_edit_slot(self: &Self, actor: &[u8; 32], slot: RefId) -> Bool {
+        if(self.is_banned(actor)) { return(false, @can_edit_slot) };
+        let r = self.role_of(actor);
+        if(r >= ROLE_ADMIN) { return(true, @can_edit_slot) };
+        let acl = self.slot_acl(slot);
+        if(acl == ACL_OPEN_BUILD) { return(true, @can_edit_slot) };
+        if(acl == ACL_OWNER_ONLY) { return(false, @can_edit_slot) };
+        r >= ROLE_BUILDER
+    }
+}
+
+pub struct WorldAuthDag {
+    pub events: Vec<AuthEvent>,
+    pub state: ResolvedAuthState
+}
+
+fn event_before(a: &AuthEvent, b: &AuthEvent) -> Bool {
+    if(a.seq < b.seq) { true }
+    else if(a.seq > b.seq) { false }
+    else { key_cmp(&a.event_hash, &b.event_hash) < 0i32 }
+}
+
+impl WorldAuthDag {
+    pub fn new() -> WorldAuthDag {
+        WorldAuthDag { events: Vec::new(), state: ResolvedAuthState::empty() }
+    }
+
+    pub fn head_hashes(self: &Self) -> Vec<[u8; 32]> {
+        let mut heads: Vec<[u8; 32]> = Vec::new();
+        for(0usize..self.events.len()) {
+            i => {
+                let h = &self.events[i].event_hash;
+                let mut referenced = false;
+                for(0usize..self.events.len()) {
+                    j => {
+                        for(0usize..self.events[j].parents.len()) {
+                            p => if(key_eq(&self.events[j].parents[p], h)) {
+                                referenced = true;
+                            };
+                        };
+                    }
+                };
+                if(not(referenced)) { Vec::push(&mut heads, *h); };
+            }
+        };
+        heads
+    }
+
+    // Ingest a signed AuthEvent (any delivery order). Verifies Ed25519 signature + hash,
+    // deduplicates, and deterministically resolves the causal DAG via Matrix power-level rules.
+    pub fn ingest(self: &mut Self, ev: AuthEvent) -> Bool {
+        if(self.events.len() >= MAX_AUTH_EVENTS) { return(false, @ingest) };
+        if(not(verify_auth_event_sig(&ev))) { return(false, @ingest) };
+        for(0usize..self.events.len()) {
+            i => if(key_eq(&self.events[i].event_hash, &ev.event_hash)) {
+                return(false, @ingest)
+            };
+        };
+        Vec::push(&mut self.events, ev);
+        self.resolve();
+        true
+    }
+
+    // Deterministic causal topological resolution (Kahn's algorithm with deterministic
+    // `(seq, event_hash)` tie-break). Out-of-order delivery ALWAYS yields identical state.
+    pub fn resolve(self: &mut Self) {
+        let n = self.events.len();
+        let mut done: Vec<Bool> = Vec::with_capacity(n);
+        for(0usize..n) { _ => Vec::push(&mut done, false); };
+        let mut order: Vec<usize> = Vec::with_capacity(n);
+
+        for(0usize..n) {
+            _ => {
+                let mut best: Option<usize> = None;
+                for(0usize..n) {
+                    i => {
+                        if(not(done[i])) {
+                            // Check if all known parents inside the DAG are already resolved.
+                            let mut ready = true;
+                            for(0usize..self.events[i].parents.len()) {
+                                p => {
+                                    let ph = &self.events[i].parents[p];
+                                    for(0usize..n) {
+                                        j => if(key_eq(&self.events[j].event_hash, ph)
+                                            and { not(done[j]) }) {
+                                            ready = false;
+                                        };
+                                    };
+                                }
+                            };
+                            if(ready) {
+                                match(best) {
+                                    None => { best = Some(i); },
+                                    Some(bi) => {
+                                        if(event_before(&self.events[i], &self.events[bi])) {
+                                            best = Some(i);
+                                        };
+                                    }
+                                };
+                            };
+                        };
+                    }
+                };
+                match(best) {
+                    Some(idx) => {
+                        done[idx] = true;
+                        Vec::push(&mut order, idx);
+                    },
+                    None => break(())
+                };
+            }
+        };
+
+        let mut st = ResolvedAuthState::empty();
+        for(0usize..order.len()) {
+            oi => {
+                let e = &self.events[order[oi]];
+                if(e.action == AUTH_GENESIS_OWNER) {
+                    if(not(st.has_owner) and { e.parents.len() == 0usize }) {
+                        st.has_owner = true;
+                        st.owner_pubkey = e.actor_pubkey;
+                        st.default_role = if(e.value <= ROLE_BUILDER) {
+                            e.value
+                        } else {
+                            ROLE_BUILDER
+                        };
+                    };
+                } else if(st.has_owner) {
+                    let actor_role = st.role_of(&e.actor_pubkey);
+                    let target_role = st.role_of(&e.target_pubkey);
+                    if(e.action == AUTH_SET_ROLE) {
+                        // Must outrank target AND cannot grant >= own role (except Owner -> Admin).
+                        let capped = if(e.value > ROLE_ADMIN) { ROLE_ADMIN } else { e.value };
+                        if(actor_role >= ROLE_ADMIN and { actor_role > target_role }
+                            and { actor_role > capped }
+                            and { not(key_eq(&e.target_pubkey, &st.owner_pubkey)) }) {
+                            st.set_role(e.target_pubkey, capped);
+                        };
+                    } else if(e.action == AUTH_BAN) {
+                        if(actor_role >= ROLE_ADMIN and { actor_role > target_role }
+                            and { not(key_eq(&e.target_pubkey, &st.owner_pubkey)) }) {
+                            st.add_ban(e.target_pubkey);
+                        };
+                    } else if(e.action == AUTH_UNBAN) {
+                        if(actor_role >= ROLE_ADMIN) {
+                            st.remove_ban(&e.target_pubkey);
+                        };
+                    } else if(e.action == AUTH_SET_DEFAULT_ROLE) {
+                        let capped = if(e.value > ROLE_BUILDER) { ROLE_BUILDER } else { e.value };
+                        if(actor_role >= ROLE_ADMIN) {
+                            st.default_role = capped;
+                        };
+                    } else if(e.action == AUTH_SET_SLOT_ACL) {
+                        if(actor_role >= ROLE_ADMIN) {
+                            st.set_slot_acl(e.target_slot, e.value);
+                        };
+                    } else {
+                        ()
+                    };
+                } else {
+                    ()
+                };
+            }
+        };
+        self.state = st;
+    }
+}

@@ -1,0 +1,161 @@
+// `nexus_db::index` — O(1) open-addressing `U64Map` (u64 -> usize) with zero `unsafe`.
+// Used for RefId -> RowIdx, TableId -> TableIdx, and SpatialCellKey -> BucketIdx lookups.
+
+use std::intrinsics::{int_and, int_shr, int_wrapping_mul};
+use std::vec::{Vec};
+
+const SLOT_EMPTY: u8 = 0u8;
+const SLOT_FULL: u8 = 1u8;
+const SLOT_TOMB: u8 = 2u8;
+
+// Fibonacci hashing multiplier for 64-bit keys (2^64 / phi).
+const FIB_HASH_64: u64 = 11400714819323198485u64;
+
+fn hash_u64(k: u64, shift: u32) -> usize {
+    let mixed = int_wrapping_mul(k, FIB_HASH_64);
+    (int_shr(mixed, shift as u64) as usize)
+}
+
+pub struct U64Map {
+    keys: Vec<u64>,
+    vals: Vec<usize>,
+    states: Vec<u8>,
+    count: usize,
+    used: usize,
+    mask: usize,
+    shift: u32
+}
+
+impl U64Map {
+    pub fn new() -> U64Map { U64Map::with_capacity(16usize) }
+
+    pub fn with_capacity(min_cap: usize) -> U64Map {
+        let mut cap = 16usize;
+        let mut bits = 4u32;
+        while({ cap < min_cap * 2usize and { bits < 30u32 } }) {
+            cap = cap * 2usize;
+            bits = bits + 1u32;
+        };
+        let mut keys: Vec<u64> = Vec::with_capacity(cap);
+        let mut vals: Vec<usize> = Vec::with_capacity(cap);
+        let mut states: Vec<u8> = Vec::with_capacity(cap);
+        for(0usize..cap) {
+            _ => {
+                Vec::push(&mut keys, 0u64);
+                Vec::push(&mut vals, 0usize);
+                Vec::push(&mut states, SLOT_EMPTY);
+            }
+        };
+        U64Map {
+            keys: keys,
+            vals: vals,
+            states: states,
+            count: 0usize,
+            used: 0usize,
+            mask: cap - 1usize,
+            shift: 64u32 - bits
+        }
+    }
+
+    pub fn len(self: &Self) -> usize { self.count }
+
+    pub fn clear(self: &mut Self) {
+        for(0usize..self.states.len()) { i => self.states[i] = SLOT_EMPTY; };
+        self.count = 0usize;
+        self.used = 0usize;
+    }
+
+    fn grow(self: &mut Self, new_cap: usize) {
+        let old_keys = &self.keys;
+        let old_vals = &self.vals;
+        let old_states = &self.states;
+        let mut next = U64Map::with_capacity(new_cap);
+        for(0usize..old_states.len()) {
+            i => {
+                if(old_states[i] == SLOT_FULL) {
+                    next.insert(old_keys[i], old_vals[i]);
+                };
+            }
+        };
+        *self = next;
+    }
+
+    pub fn get(self: &Self, key: u64) -> Option<usize> {
+        let cap = self.states.len();
+        if(cap == 0usize or { self.count == 0usize }) { return(None, @get) };
+        let mut idx = (int_and(hash_u64(key, self.shift) as u64, self.mask as u64)) as usize;
+        for(0usize..cap) {
+            _ => {
+                let st = self.states[idx];
+                if(st == SLOT_EMPTY) { return(None, @get) };
+                if(st == SLOT_FULL and { self.keys[idx] == key }) {
+                    return(Some(self.vals[idx]), @get)
+                };
+                idx = (int_and((idx + 1usize) as u64, self.mask as u64)) as usize;
+            }
+        };
+        None
+    }
+
+    pub fn insert(self: &mut Self, key: u64, val: usize) -> Option<usize> {
+        let cap = self.states.len();
+        if(cap == 0usize or { (self.used + 1usize) * 10usize >= cap * 7usize }) {
+            let target = if(self.count * 2usize < cap and { cap >= 32usize }) {
+                cap / 2usize
+            } else {
+                if(cap < 16usize) { 16usize } else { cap }
+            };
+            self.grow(target);
+        };
+        let cap2 = self.states.len();
+        let mut idx = (int_and(hash_u64(key, self.shift) as u64, self.mask as u64)) as usize;
+        let mut first_tomb: Option<usize> = None;
+        for(0usize..cap2) {
+            _ => {
+                let st = self.states[idx];
+                if(st == SLOT_EMPTY) {
+                    let target = first_tomb else { idx };
+                    if(self.states[target] == SLOT_EMPTY) { self.used = self.used + 1usize; };
+                    self.keys[target] = key;
+                    self.vals[target] = val;
+                    self.states[target] = SLOT_FULL;
+                    self.count = self.count + 1usize;
+                    return(None, @insert)
+                };
+                if(st == SLOT_FULL and { self.keys[idx] == key }) {
+                    let prev = self.vals[idx];
+                    self.vals[idx] = val;
+                    return(Some(prev), @insert)
+                };
+                if(st == SLOT_TOMB) {
+                    match(first_tomb) {
+                        None => { first_tomb = Some(idx); },
+                        Some(_) => {}
+                    };
+                };
+                idx = (int_and((idx + 1usize) as u64, self.mask as u64)) as usize;
+            }
+        };
+        None
+    }
+
+    pub fn remove(self: &mut Self, key: u64) -> Option<usize> {
+        let cap = self.states.len();
+        if(cap == 0usize or { self.count == 0usize }) { return(None, @remove) };
+        let mut idx = (int_and(hash_u64(key, self.shift) as u64, self.mask as u64)) as usize;
+        for(0usize..cap) {
+            _ => {
+                let st = self.states[idx];
+                if(st == SLOT_EMPTY) { return(None, @remove) };
+                if(st == SLOT_FULL and { self.keys[idx] == key }) {
+                    let prev = self.vals[idx];
+                    self.states[idx] = SLOT_TOMB;
+                    self.count = self.count - 1usize;
+                    return(Some(prev), @remove)
+                };
+                idx = (int_and((idx + 1usize) as u64, self.mask as u64)) as usize;
+            }
+        };
+        None
+    }
+}

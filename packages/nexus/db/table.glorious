@@ -1,0 +1,1139 @@
+// `nexus_db::table` — Hot/Cold SoA `Table` with O(1) `RefId` index, inline per-field
+// LWW-Register CRDT + Resonite `FieldDrive`, native 4-sample `Interpolated` columns,
+// atomic row-level `Predicted` (local simulation + remote dead-reckoning + fast
+// consensus reconciliation with smooth `visual_err` decay + auto settle-to-CRDT),
+// and deterministic incremental BLAKE3 Table Merkle root.
+// Pure Glorious, zero `unsafe`, Native + WASM.
+
+use std::intrinsics::{int_and, int_or, int_shl};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat};
+
+fn exp_decay(rate_dt: f32) -> f32 {
+    let x = if(rate_dt < 0.0f32) { 0.0f32 } else if(rate_dt > 20.0f32) { 20.0f32 } else { rate_dt };
+    1.0f32 / (1.0f32 + x + 0.5f32 * x * x + 0.1666667f32 * x * x * x)
+}
+use nexus_net::{blake3};
+use super::index::{U64Map};
+use super::schema::{RefId, TableId, LamportStamp, FieldDrive, ColPolicy, TablePolicy, FieldVal,
+    TableSchema, FT_BOOL, FT_I64, FT_F32, FT_VEC3, FT_QUAT, FT_REF_ID, ROLE_POS, ROLE_ROT, ROLE_VEL,
+    clone_val, val_type_tag, val_approx_eq, lerp_val, push_u8, push_u16, push_u32, push_u64,
+    encode_field_val};
+
+// =========================================================================
+// 4-Sample Timestamped Interpolation Ring (Fixed-Size, Zero Per-Sample Alloc)
+// =========================================================================
+
+pub struct InterpRing {
+    pub t0: u64,
+    pub t1: u64,
+    pub t2: u64,
+    pub t3: u64,
+    pub v0: FieldVal,
+    pub v1: FieldVal,
+    pub v2: FieldVal,
+    pub v3: FieldVal,
+    pub count: u8
+}
+
+impl InterpRing {
+    pub fn new(init: &FieldVal) -> InterpRing {
+        InterpRing {
+            t0: 0u64,
+            t1: 0u64,
+            t2: 0u64,
+            t3: 0u64,
+            v0: clone_val(init),
+            v1: clone_val(init),
+            v2: clone_val(init),
+            v3: clone_val(init),
+            count: 0u8
+        }
+    }
+
+    pub fn push_sample(self: &mut Self, ts_ms: u64, val: FieldVal) {
+        if(self.count == 0u8) {
+            self.t0 = ts_ms;
+            self.v0 = val;
+            self.count = 1u8;
+            return((), @push_sample)
+        };
+        if(self.count == 1u8) {
+            if(ts_ms < self.t0) { return((), @push_sample) };
+            self.t1 = ts_ms;
+            self.v1 = val;
+            self.count = 2u8;
+            return((), @push_sample)
+        };
+        if(self.count == 2u8) {
+            if(ts_ms < self.t1) { return((), @push_sample) };
+            self.t2 = ts_ms;
+            self.v2 = val;
+            self.count = 3u8;
+            return((), @push_sample)
+        };
+        if(self.count == 3u8) {
+            if(ts_ms < self.t2) { return((), @push_sample) };
+            self.t3 = ts_ms;
+            self.v3 = val;
+            self.count = 4u8;
+            return((), @push_sample)
+        };
+        // Full 4-sample ring: ignore out-of-order older samples, shift forward cleanly.
+        if(ts_ms < self.t3) { return((), @push_sample) };
+        self.t0 = self.t1;
+        self.v0 = clone_val(&self.v1);
+        self.t1 = self.t2;
+        self.v1 = clone_val(&self.v2);
+        self.t2 = self.t3;
+        self.v2 = clone_val(&self.v3);
+        self.t3 = ts_ms;
+        self.v3 = val;
+    }
+
+    pub fn sample_at(self: &Self, query_ms: u64) -> FieldVal {
+        if(self.count == 0u8 or { self.count == 1u8 }) { return(clone_val(&self.v0), @sample_at) };
+        if(query_ms <= self.t0) { return(clone_val(&self.v0), @sample_at) };
+        if(self.count == 2u8) {
+            if(query_ms >= self.t1 or { self.t1 <= self.t0 }) {
+                return(clone_val(&self.v1), @sample_at)
+            };
+            let t = ((query_ms - self.t0) as f32) / ((self.t1 - self.t0) as f32);
+            return(lerp_val(&self.v0, &self.v1, t), @sample_at)
+        };
+        if(self.count == 3u8) {
+            if(query_ms >= self.t2) { return(clone_val(&self.v2), @sample_at) };
+            if(query_ms <= self.t1 and { self.t1 > self.t0 }) {
+                let t = ((query_ms - self.t0) as f32) / ((self.t1 - self.t0) as f32);
+                return(lerp_val(&self.v0, &self.v1, t), @sample_at)
+            };
+            if(self.t2 > self.t1) {
+                let t = ((query_ms - self.t1) as f32) / ((self.t2 - self.t1) as f32);
+                return(lerp_val(&self.v1, &self.v2, t), @sample_at)
+            };
+            return(clone_val(&self.v2), @sample_at)
+        };
+        // 4 samples available.
+        if(query_ms >= self.t3) { return(clone_val(&self.v3), @sample_at) };
+        if(query_ms <= self.t1 and { self.t1 > self.t0 }) {
+            let t = ((query_ms - self.t0) as f32) / ((self.t1 - self.t0) as f32);
+            return(lerp_val(&self.v0, &self.v1, t), @sample_at)
+        };
+        if(query_ms <= self.t2 and { self.t2 > self.t1 }) {
+            let t = ((query_ms - self.t1) as f32) / ((self.t2 - self.t1) as f32);
+            return(lerp_val(&self.v1, &self.v2, t), @sample_at)
+        };
+        if(self.t3 > self.t2) {
+            let t = ((query_ms - self.t2) as f32) / ((self.t3 - self.t2) as f32);
+            return(lerp_val(&self.v2, &self.v3, t), @sample_at)
+        };
+        clone_val(&self.v3)
+    }
+}
+
+// =========================================================================
+// Atomic Row-Level Prediction, Extrapolation & Fast Consensus Reconciliation
+// =========================================================================
+
+pub const PREDICT_HISTORY_LEN: usize = 8usize;
+
+pub struct PredictSnap {
+    pub tick: u64,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub vel: Vec3,
+    pub valid: Bool
+}
+impl Use<[0, *]> for PredictSnap {}
+
+impl PredictSnap {
+    pub fn empty() -> PredictSnap {
+        PredictSnap {
+            tick: 0u64,
+            pos: Vec3::ZERO,
+            rot: Quat::IDENTITY,
+            vel: Vec3::ZERO,
+            valid: false
+        }
+    }
+}
+
+pub enum ReconcileOutcome {
+    FastPathMatch,
+    ReconciledSmooth,
+    OwnershipChanged,
+    IgnoredStale
+}
+impl Use<[0, *]> for ReconcileOutcome {}
+
+pub struct PredictSlot {
+    pub owner_peer: u32,
+    pub owner_seq: u32,
+    pub confirmed_tick: u64,
+    pub predicted_tick: u64,
+    pub confirmed_pos: Vec3,
+    pub confirmed_rot: Quat,
+    pub confirmed_vel: Vec3,
+    pub visual_err_pos: Vec3,
+    pub visual_err_rot: Quat,
+    pub extrap_elapsed_ms: f32,
+    pub settle_accum_ms: f32,
+    pub settled: Bool,
+    pub hist_head: usize,
+    pub history: Vec<PredictSnap>
+}
+
+impl PredictSlot {
+    pub fn new(owner_peer: u32, pos: Vec3, rot: Quat, vel: Vec3) -> PredictSlot {
+        let mut history: Vec<PredictSnap> = Vec::with_capacity(PREDICT_HISTORY_LEN);
+        for(0usize..PREDICT_HISTORY_LEN) { _ => Vec::push(&mut history, PredictSnap::empty()); };
+        PredictSlot {
+            owner_peer: owner_peer,
+            owner_seq: 1u32,
+            confirmed_tick: 0u64,
+            predicted_tick: 0u64,
+            confirmed_pos: pos,
+            confirmed_rot: rot,
+            confirmed_vel: vel,
+            visual_err_pos: Vec3::ZERO,
+            visual_err_rot: Quat::IDENTITY,
+            extrap_elapsed_ms: 0.0f32,
+            settle_accum_ms: 0.0f32,
+            settled: false,
+            hist_head: 0usize,
+            history: history
+        }
+    }
+
+    pub fn record_history(self: &mut Self, tick: u64, pos: Vec3, rot: Quat, vel: Vec3) {
+        let idx = self.hist_head;
+        self.history[idx] = PredictSnap {
+            tick: tick,
+            pos: pos,
+            rot: rot,
+            vel: vel,
+            valid: true
+        };
+        self.hist_head = (idx + 1usize) % PREDICT_HISTORY_LEN;
+    }
+
+    pub fn find_history(self: &Self, tick: u64) -> Option<PredictSnap> {
+        for(0usize..self.history.len()) {
+            i => {
+                if(self.history[i].valid and { self.history[i].tick == tick }) {
+                    return(Some(self.history[i]), @find_history)
+                };
+            }
+        };
+        None
+    }
+}
+
+// =========================================================================
+// Hot/Cold Typed Primitive SoA Column Storage
+// =========================================================================
+
+pub enum ColData {
+    Bool(Vec<Bool>),
+    I64(Vec<i64>),
+    F32(Vec<f32>),
+    Vec3(Vec<Vec3>),
+    Quat(Vec<Quat>),
+    RefId(Vec<RefId>),
+    Dynamic(Vec<FieldVal>)
+}
+
+impl ColData {
+    pub fn for_type(field_ty: u8) -> ColData {
+        if(field_ty == FT_BOOL) { ColData::Bool(Vec::new()) }
+        else if(field_ty == FT_I64) { ColData::I64(Vec::new()) }
+        else if(field_ty == FT_F32) { ColData::F32(Vec::new()) }
+        else if(field_ty == FT_VEC3) { ColData::Vec3(Vec::new()) }
+        else if(field_ty == FT_QUAT) { ColData::Quat(Vec::new()) }
+        else if(field_ty == FT_REF_ID) { ColData::RefId(Vec::new()) }
+        else { ColData::Dynamic(Vec::new()) }
+    }
+
+    pub fn len(self: &Self) -> usize {
+        match(self) {
+            ColData::Bool(v) => v.len(),
+            ColData::I64(v) => v.len(),
+            ColData::F32(v) => v.len(),
+            ColData::Vec3(v) => v.len(),
+            ColData::Quat(v) => v.len(),
+            ColData::RefId(v) => v.len(),
+            ColData::Dynamic(v) => v.len()
+        }
+    }
+
+    pub fn push_val(self: &mut Self, val: &FieldVal) {
+        match(self) {
+            ColData::Bool(v) => {
+                let b = match(val) { FieldVal::Bool(x) => *x, _ => false };
+                Vec::push(v, b);
+            },
+            ColData::I64(v) => {
+                let n = match(val) { FieldVal::I64(x) => *x, _ => 0i64 };
+                Vec::push(v, n);
+            },
+            ColData::F32(v) => {
+                let f = match(val) { FieldVal::F32(x) => *x, _ => 0.0f32 };
+                Vec::push(v, f);
+            },
+            ColData::Vec3(v) => {
+                let p = match(val) { FieldVal::Vec3(x) => *x, _ => Vec3::ZERO };
+                Vec::push(v, p);
+            },
+            ColData::Quat(v) => {
+                let q = match(val) { FieldVal::Quat(x) => *x, _ => Quat::IDENTITY };
+                Vec::push(v, q);
+            },
+            ColData::RefId(v) => {
+                let r = match(val) { FieldVal::RefId(x) => *x, _ => RefId::zero() };
+                Vec::push(v, r);
+            },
+            ColData::Dynamic(v) => Vec::push(v, clone_val(val))
+        };
+    }
+
+    pub fn get_val(self: &Self, r: usize) -> FieldVal {
+        match(self) {
+            ColData::Bool(v) => FieldVal::Bool(v[r]),
+            ColData::I64(v) => FieldVal::I64(v[r]),
+            ColData::F32(v) => FieldVal::F32(v[r]),
+            ColData::Vec3(v) => FieldVal::Vec3(v[r]),
+            ColData::Quat(v) => FieldVal::Quat(v[r]),
+            ColData::RefId(v) => FieldVal::RefId(v[r]),
+            ColData::Dynamic(v) => clone_val(&v[r])
+        }
+    }
+
+    pub fn set_val(self: &mut Self, r: usize, val: FieldVal) {
+        match(self) {
+            ColData::Bool(v) => match(val) { FieldVal::Bool(x) => v[r] = x, _ => {} },
+            ColData::I64(v) => match(val) { FieldVal::I64(x) => v[r] = x, _ => {} },
+            ColData::F32(v) => match(val) { FieldVal::F32(x) => v[r] = x, _ => {} },
+            ColData::Vec3(v) => match(val) { FieldVal::Vec3(x) => v[r] = x, _ => {} },
+            ColData::Quat(v) => match(val) { FieldVal::Quat(x) => v[r] = x, _ => {} },
+            ColData::RefId(v) => match(val) { FieldVal::RefId(x) => v[r] = x, _ => {} },
+            ColData::Dynamic(v) => v[r] = val
+        };
+    }
+
+    pub fn get_vec3(self: &Self, r: usize) -> Vec3 {
+        match(self) {
+            ColData::Vec3(v) => v[r],
+            ColData::Dynamic(v) => val_as_vec3(&v[r]),
+            _ => Vec3::ZERO
+        }
+    }
+
+    pub fn set_vec3(self: &mut Self, r: usize, p: Vec3) {
+        match(self) {
+            ColData::Vec3(v) => v[r] = p,
+            ColData::Dynamic(v) => v[r] = FieldVal::Vec3(p),
+            _ => {}
+        };
+    }
+
+    pub fn get_quat(self: &Self, r: usize) -> Quat {
+        match(self) {
+            ColData::Quat(v) => v[r],
+            ColData::Dynamic(v) => val_as_quat(&v[r]),
+            _ => Quat::IDENTITY
+        }
+    }
+
+    pub fn set_quat(self: &mut Self, r: usize, q: Quat) {
+        match(self) {
+            ColData::Quat(v) => v[r] = q,
+            ColData::Dynamic(v) => v[r] = FieldVal::Quat(q),
+            _ => {}
+        };
+    }
+
+    pub fn swap_remove(self: &mut Self, row_idx: usize) {
+        match(self) {
+            ColData::Bool(v) => {
+                let last = v.len() - 1usize;
+                if(row_idx < last) { v[row_idx] = v[last]; };
+                let _ = Vec::pop(v);
+            },
+            ColData::I64(v) => {
+                let last = v.len() - 1usize;
+                if(row_idx < last) { v[row_idx] = v[last]; };
+                let _ = Vec::pop(v);
+            },
+            ColData::F32(v) => {
+                let last = v.len() - 1usize;
+                if(row_idx < last) { v[row_idx] = v[last]; };
+                let _ = Vec::pop(v);
+            },
+            ColData::Vec3(v) => {
+                let last = v.len() - 1usize;
+                if(row_idx < last) { v[row_idx] = v[last]; };
+                let _ = Vec::pop(v);
+            },
+            ColData::Quat(v) => {
+                let last = v.len() - 1usize;
+                if(row_idx < last) { v[row_idx] = v[last]; };
+                let _ = Vec::pop(v);
+            },
+            ColData::RefId(v) => {
+                let last = v.len() - 1usize;
+                if(row_idx < last) { v[row_idx] = v[last]; };
+                let _ = Vec::pop(v);
+            },
+            ColData::Dynamic(v) => {
+                let last = v.len() - 1usize;
+                if(row_idx < last) { v[row_idx] = clone_val(&v[last]); };
+                let _ = Vec::pop(v);
+            }
+        };
+    }
+}
+
+pub struct ColStorage {
+    pub policy: ColPolicy,
+    pub data: ColData,
+    pub dirty_tick: Vec<u64>,
+    // Cold CRDT metadata (populated iff ColPolicy::CrdtLww)
+    pub stamps: Vec<LamportStamp>,
+    pub drives: Vec<Option<FieldDrive>>,
+    // Cold 4-sample ring (populated iff ColPolicy::Interpolated(_))
+    pub rings: Vec<InterpRing>
+}
+
+impl ColStorage {
+    pub fn new(policy: ColPolicy, field_ty: u8) -> ColStorage {
+        ColStorage {
+            policy: policy,
+            data: ColData::for_type(field_ty),
+            dirty_tick: Vec::new(),
+            stamps: Vec::new(),
+            drives: Vec::new(),
+            rings: Vec::new()
+        }
+    }
+
+    pub fn len(self: &Self) -> usize { self.data.len() }
+    pub fn get_val(self: &Self, r: usize) -> FieldVal { self.data.get_val(r) }
+    pub fn set_val(self: &mut Self, r: usize, val: FieldVal) { self.data.set_val(r, val); }
+    pub fn get_vec3(self: &Self, r: usize) -> Vec3 { self.data.get_vec3(r) }
+    pub fn set_vec3(self: &mut Self, r: usize, p: Vec3) { self.data.set_vec3(r, p); }
+    pub fn get_quat(self: &Self, r: usize) -> Quat { self.data.get_quat(r) }
+    pub fn set_quat(self: &mut Self, r: usize, q: Quat) { self.data.set_quat(r, q); }
+
+    // Direct dense primitive column accessors for zero-boxing physics/render tight loops.
+    pub fn vec3s(self: &Self) -> Option<&Vec<Vec3>> {
+        match(&self.data) { ColData::Vec3(v) => Some(v), _ => None }
+    }
+
+    pub fn quats(self: &Self) -> Option<&Vec<Quat>> {
+        match(&self.data) { ColData::Quat(v) => Some(v), _ => None }
+    }
+
+    pub fn f32s(self: &Self) -> Option<&Vec<f32>> {
+        match(&self.data) { ColData::F32(v) => Some(v), _ => None }
+    }
+
+    pub fn i64s(self: &Self) -> Option<&Vec<i64>> {
+        match(&self.data) { ColData::I64(v) => Some(v), _ => None }
+    }
+
+    pub fn bools(self: &Self) -> Option<&Vec<Bool>> {
+        match(&self.data) { ColData::Bool(v) => Some(v), _ => None }
+    }
+
+    pub fn ref_ids(self: &Self) -> Option<&Vec<RefId>> {
+        match(&self.data) { ColData::RefId(v) => Some(v), _ => None }
+    }
+
+    pub fn push_row(self: &mut Self, default_val: &FieldVal, stamp: LamportStamp, tick: u64) {
+        self.data.push_val(default_val);
+        Vec::push(&mut self.dirty_tick, tick);
+        match(self.policy) {
+            ColPolicy::CrdtLww => {
+                Vec::push(&mut self.stamps, stamp);
+                Vec::push(&mut self.drives, None);
+            },
+            ColPolicy::Interpolated(_) => {
+                Vec::push(&mut self.rings, InterpRing::new(default_val));
+            },
+            ColPolicy::Volatile => {}
+        };
+    }
+
+    pub fn swap_remove_row(self: &mut Self, row_idx: usize) {
+        let last = self.data.len() - 1usize;
+        self.data.swap_remove(row_idx);
+        if(row_idx < last) { self.dirty_tick[row_idx] = self.dirty_tick[last]; };
+        let _ = Vec::pop(&mut self.dirty_tick);
+        match(self.policy) {
+            ColPolicy::CrdtLww => {
+                if(row_idx < last) {
+                    self.stamps[row_idx] = self.stamps[last];
+                    self.drives[row_idx] = self.drives[last];
+                };
+                let _ = Vec::pop(&mut self.stamps);
+                let _ = Vec::pop(&mut self.drives);
+            },
+            ColPolicy::Interpolated(_) => {
+                if(row_idx < last) {
+                    let lr = &self.rings[last];
+                    self.rings[row_idx] = InterpRing {
+                        t0: lr.t0,
+                        t1: lr.t1,
+                        t2: lr.t2,
+                        t3: lr.t3,
+                        v0: clone_val(&lr.v0),
+                        v1: clone_val(&lr.v1),
+                        v2: clone_val(&lr.v2),
+                        v3: clone_val(&lr.v3),
+                        count: lr.count
+                    };
+                };
+                let _ = Vec::pop(&mut self.rings);
+            },
+            ColPolicy::Volatile => {}
+        };
+    }
+}
+
+// =========================================================================
+// SoA Table with O(1) RefId Map, Prediction & Deterministic Merkle Root
+// =========================================================================
+
+pub struct CellDelta {
+    pub table_id: TableId,
+    pub row_ref: RefId,
+    pub col_idx: u16,
+    pub stamp: LamportStamp,
+    pub val: FieldVal
+}
+
+pub fn clone_cell_delta(d: &CellDelta) -> CellDelta {
+    CellDelta {
+        table_id: d.table_id,
+        row_ref: d.row_ref,
+        col_idx: d.col_idx,
+        stamp: d.stamp,
+        val: clone_val(&d.val)
+    }
+}
+
+pub const MERKLE_BUCKETS: usize = 64usize;
+pub const MERKLE_ALL_DIRTY: u64 = 18446744073709551615u64;
+
+pub struct Table {
+    pub schema: TableSchema,
+    pub refs: Vec<RefId>,
+    pub row_stamps: Vec<LamportStamp>,
+    pub ref_to_row: U64Map,
+    pub cols: Vec<ColStorage>,
+    // Cold prediction array (populated iff TablePolicy::Predicted)
+    pub predict: Vec<PredictSlot>,
+    pub pos_col: Option<u16>,
+    pub rot_col: Option<u16>,
+    pub vel_col: Option<u16>,
+    pub merkle_dirty_mask: u64,
+    pub bucket_hashes: Vec<[u8; 32]>,
+    pub cached_merkle: [u8; 32],
+    pub last_merkle_buckets_rehashed: usize
+}
+
+fn val_as_vec3(v: &FieldVal) -> Vec3 {
+    match(v) { FieldVal::Vec3(p) => *p, _ => Vec3::ZERO }
+}
+
+fn val_as_quat(v: &FieldVal) -> Quat {
+    match(v) { FieldVal::Quat(q) => *q, _ => Quat::IDENTITY }
+}
+
+fn merkle_bucket_of(ref_id: RefId) -> usize { int_and(ref_id.raw, 63u64) as usize }
+
+impl Table {
+    pub fn new(schema: TableSchema) -> Table {
+        let mut cols: Vec<ColStorage> = Vec::with_capacity(schema.columns.len());
+        for(0usize..schema.columns.len()) {
+            i => {
+                let cdef = &schema.columns[i];
+                Vec::push(&mut cols, ColStorage::new(cdef.policy, cdef.ty));
+            }
+        };
+        let pos_col = schema.find_role_col(ROLE_POS);
+        let rot_col = schema.find_role_col(ROLE_ROT);
+        let vel_col = schema.find_role_col(ROLE_VEL);
+        let mut bucket_hashes: Vec<[u8; 32]> = Vec::with_capacity(MERKLE_BUCKETS);
+        for(0usize..MERKLE_BUCKETS) { _ => Vec::push(&mut bucket_hashes, [0u8; 32]); };
+        Table {
+            schema: schema,
+            refs: Vec::new(),
+            row_stamps: Vec::new(),
+            ref_to_row: U64Map::new(),
+            cols: cols,
+            predict: Vec::new(),
+            pos_col: pos_col,
+            rot_col: rot_col,
+            vel_col: vel_col,
+            merkle_dirty_mask: MERKLE_ALL_DIRTY,
+            bucket_hashes: bucket_hashes,
+            cached_merkle: [0u8; 32],
+            last_merkle_buckets_rehashed: 0usize
+        }
+    }
+
+    fn mark_bucket_dirty(self: &mut Self, ref_id: RefId) {
+        let b = int_and(ref_id.raw, 63u64);
+        self.merkle_dirty_mask = int_or(self.merkle_dirty_mask, int_shl(1u64, b));
+    }
+
+    pub fn len(self: &Self) -> usize { self.refs.len() }
+
+    pub fn row_of(self: &Self, ref_id: RefId) -> Option<usize> { self.ref_to_row.get(ref_id.raw) }
+
+    pub fn is_predicted(self: &Self) -> Bool {
+        match(self.schema.policy) {
+            TablePolicy::Predicted(_, _, _, _, _) => true,
+            TablePolicy::Standard => false
+        }
+    }
+
+    // Additive schema evolution: append a brand-new column and backfill existing rows with default.
+    pub fn evolve_add_column(self: &mut Self, col: super::schema::ColDef) -> u16 {
+        let idx = self.schema.add_col(col.clone_def());
+        let mut storage = ColStorage::new(col.policy, col.ty);
+        for(0usize..self.refs.len()) {
+            r => storage.push_row(&col.default_val, self.row_stamps[r], 0u64);
+        };
+        Vec::push(&mut self.cols, storage);
+        if(col.spatial_role == ROLE_POS) { self.pos_col = Some(idx); };
+        if(col.spatial_role == ROLE_ROT) { self.rot_col = Some(idx); };
+        if(col.spatial_role == ROLE_VEL) { self.vel_col = Some(idx); };
+        self.merkle_dirty_mask = MERKLE_ALL_DIRTY;
+        idx
+    }
+
+    pub fn insert_row(
+        self: &mut Self,
+        ref_id: RefId,
+        owner_peer: u32,
+        stamp: LamportStamp,
+        tick: u64
+    ) -> usize {
+        if(self.ref_to_row.get(ref_id.raw)) { existing => return(existing, @insert_row) };
+        let row_idx = self.refs.len();
+        Vec::push(&mut self.refs, ref_id);
+        Vec::push(&mut self.row_stamps, stamp);
+        let _ = self.ref_to_row.insert(ref_id.raw, row_idx);
+        for(0usize..self.cols.len()) {
+            c => {
+                let def_v = clone_val(&self.schema.columns[c].default_val);
+                let col = &mut self.cols[c];
+                col.push_row(&def_v, stamp, tick);
+            }
+        };
+        if(self.is_predicted()) {
+            let p0 = match(self.pos_col) {
+                Some(ci) => self.cols[ci as usize].get_vec3(row_idx),
+                None => Vec3::ZERO
+            };
+            let r0 = match(self.rot_col) {
+                Some(ci) => self.cols[ci as usize].get_quat(row_idx),
+                None => Quat::IDENTITY
+            };
+            let v0 = match(self.vel_col) {
+                Some(ci) => self.cols[ci as usize].get_vec3(row_idx),
+                None => Vec3::ZERO
+            };
+            Vec::push(&mut self.predict, PredictSlot::new(owner_peer, p0, r0, v0));
+        };
+        self.mark_bucket_dirty(ref_id);
+        row_idx
+    }
+
+    pub fn remove_row(self: &mut Self, ref_id: RefId) -> Bool {
+        let row_idx = self.ref_to_row.remove(ref_id.raw) else { return(false, @remove_row) };
+        let last = self.refs.len() - 1usize;
+        if(row_idx < last) {
+            let moved_ref = self.refs[last];
+            self.refs[row_idx] = moved_ref;
+            self.row_stamps[row_idx] = self.row_stamps[last];
+            let _ = self.ref_to_row.insert(moved_ref.raw, row_idx);
+        };
+        let _ = Vec::pop(&mut self.refs);
+        let _ = Vec::pop(&mut self.row_stamps);
+        for(0usize..self.cols.len()) { c => self.cols[c].swap_remove_row(row_idx); };
+        if(self.is_predicted()) {
+            if(row_idx < last) {
+                let lp = &self.predict[last];
+                let mut hcopy: Vec<PredictSnap> = Vec::with_capacity(lp.history.len());
+                for(0usize..lp.history.len()) { i => Vec::push(&mut hcopy, lp.history[i]); };
+                self.predict[row_idx] = PredictSlot {
+                    owner_peer: lp.owner_peer,
+                    owner_seq: lp.owner_seq,
+                    confirmed_tick: lp.confirmed_tick,
+                    predicted_tick: lp.predicted_tick,
+                    confirmed_pos: lp.confirmed_pos,
+                    confirmed_rot: lp.confirmed_rot,
+                    confirmed_vel: lp.confirmed_vel,
+                    visual_err_pos: lp.visual_err_pos,
+                    visual_err_rot: lp.visual_err_rot,
+                    extrap_elapsed_ms: lp.extrap_elapsed_ms,
+                    settle_accum_ms: lp.settle_accum_ms,
+                    settled: lp.settled,
+                    hist_head: lp.hist_head,
+                    history: hcopy
+                };
+            };
+            let _ = Vec::pop(&mut self.predict);
+        };
+        self.mark_bucket_dirty(ref_id);
+        true
+    }
+
+    pub fn get_cell(self: &Self, ref_id: RefId, col_idx: u16) -> Option<FieldVal> {
+        let ci = col_idx as usize;
+        if(ci >= self.cols.len()) { return(None, @get_cell) };
+        match(self.ref_to_row.get(ref_id.raw)) {
+            Some(r) => Some(self.cols[ci].get_val(r)),
+            None => None
+        }
+    }
+
+    // Set a CRDT / Volatile cell with inline LWW enforcement (returns prior value on success).
+    pub fn set_cell_lww(
+        self: &mut Self,
+        ref_id: RefId,
+        col_idx: u16,
+        val: FieldVal,
+        stamp: LamportStamp,
+        tick: u64
+    ) -> Option<FieldVal> {
+        let ci = col_idx as usize;
+        if(ci >= self.cols.len()) { return(None, @set_cell_lww) };
+        if(val_type_tag(&val) != self.schema.columns[ci].ty) { return(None, @set_cell_lww) };
+        let r = self.ref_to_row.get(ref_id.raw) else { return(None, @set_cell_lww) };
+        match(self.cols[ci].policy) {
+            ColPolicy::CrdtLww => {
+                let col = &mut self.cols[ci];
+                if(not(stamp.is_newer_than(col.stamps[r]))) {
+                    return(None, @set_cell_lww)
+                };
+                col.stamps[r] = stamp;
+                self.mark_bucket_dirty(ref_id);
+            },
+            ColPolicy::Interpolated(_) => {
+                let col = &mut self.cols[ci];
+                col.rings[r].push_sample(stamp.clock, clone_val(&val));
+            },
+            ColPolicy::Volatile => {}
+        };
+        let col_w = &mut self.cols[ci];
+        let prev = col_w.get_val(r);
+        col_w.set_val(r, val);
+        col_w.dirty_tick[r] = tick;
+        Some(prev)
+    }
+
+    pub fn push_interp_sample(
+        self: &mut Self,
+        ref_id: RefId,
+        col_idx: u16,
+        ts_ms: u64,
+        val: FieldVal,
+        tick: u64
+    ) -> Bool {
+        let ci = col_idx as usize;
+        if(ci >= self.cols.len()) { return(false, @push_interp_sample) };
+        let r = self.ref_to_row.get(ref_id.raw) else { return(false, @push_interp_sample) };
+        match(self.cols[ci].policy) {
+            ColPolicy::Interpolated(_) => {
+                let col = &mut self.cols[ci];
+                col.rings[r].push_sample(ts_ms, clone_val(&val));
+                col.set_val(r, val);
+                col.dirty_tick[r] = tick;
+                true
+            },
+            _ => false
+        }
+    }
+
+    // Unified visual read:
+    // - Interpolated col -> evaluates 4-sample ring at (render_ms - delay_ms)
+    // - Predicted table spatial col -> returns predicted + decaying visual_err
+    // - Otherwise -> returns raw dense cell value
+    pub fn get_visual(
+        self: &Self,
+        ref_id: RefId,
+        col_idx: u16,
+        render_ms: u64
+    ) -> Option<FieldVal> {
+        let ci = col_idx as usize;
+        if(ci >= self.cols.len()) { return(None, @get_visual) };
+        let r = self.ref_to_row.get(ref_id.raw) else { return(None, @get_visual) };
+        match(self.cols[ci].policy) {
+            ColPolicy::Interpolated(delay_ms) => {
+                let d = delay_ms as u64;
+                let q = if(render_ms > d) { render_ms - d } else { 0u64 };
+                return(Some(self.cols[ci].rings[r].sample_at(q)), @get_visual)
+            },
+            _ => {}
+        };
+        if(self.is_predicted()) {
+            let role = self.schema.columns[ci].spatial_role;
+            if(role == ROLE_POS) {
+                let p = self.cols[ci].get_vec3(r);
+                return(Some(FieldVal::Vec3(p + self.predict[r].visual_err_pos)), @get_visual)
+            };
+            if(role == ROLE_ROT) {
+                let q = self.cols[ci].get_quat(r);
+                let vr = (self.predict[r].visual_err_rot * q).normalize();
+                return(Some(FieldVal::Quat(vr)), @get_visual)
+            };
+        };
+        Some(self.cols[ci].get_val(r))
+    }
+
+    pub fn set_field_drive(
+        self: &mut Self,
+        ref_id: RefId,
+        col_idx: u16,
+        drive: Option<FieldDrive>
+    ) -> Bool {
+        let ci = col_idx as usize;
+        if(ci >= self.cols.len()) { return(false, @set_field_drive) };
+        let r = self.ref_to_row.get(ref_id.raw) else { return(false, @set_field_drive) };
+        match(self.cols[ci].policy) {
+            ColPolicy::CrdtLww => {
+                let col = &mut self.cols[ci];
+                col.drives[r] = drive;
+                true
+            },
+            _ => false
+        }
+    }
+
+    // Local optimistic ownership claim / steal (increments owner_seq).
+    pub fn claim_predicted_owner(self: &mut Self, ref_id: RefId, new_owner: u32) -> Option<u32> {
+        if(not(self.is_predicted())) { return(None, @claim_predicted_owner) };
+        let r = self.ref_to_row.get(ref_id.raw) else { return(None, @claim_predicted_owner) };
+        self.predict[r].owner_peer = new_owner;
+        self.predict[r].owner_seq = self.predict[r].owner_seq + 1u32;
+        self.predict[r].settled = false;
+        self.predict[r].settle_accum_ms = 0.0f32;
+        Some(self.predict[r].owner_seq)
+    }
+
+    // Step all Predicted rows:
+    // - Locally owned rows integrate & record tick history for fast reconciliation.
+    // - Remotely owned rows dead-reckon forward (clamped to max_extrap_ms).
+    // - All rows exponentially decay visual_err (zero teleport pops!).
+    // - Settled rows emit CRDT checkpoint deltas automatically when settle_to_crdt is true.
+    pub fn step_predicted(
+        self: &mut Self,
+        tick: u64,
+        dt: f32,
+        local_peer: u32,
+        stamp_clock: u64
+    ) -> Vec<CellDelta> {
+        let mut settled_deltas: Vec<CellDelta> = Vec::new();
+        let (max_extrap_ms, blend_rate, settle_eps, settle_ms, settle_to_crdt) = match(
+            self.schema.policy
+        ) {
+            TablePolicy::Predicted(me, br, se, sm, sc) => (me, br, se, sm, sc),
+            TablePolicy::Standard => return(settled_deltas, @step_predicted)
+        };
+        let p_ci = match(self.pos_col) {
+            Some(c) => c as usize,
+            None => return(settled_deltas, @step_predicted)
+        };
+        let decay = exp_decay(blend_rate * dt);
+        let max_ex = max_extrap_ms as f32;
+        let sm_f = settle_ms as f32;
+        for(0usize..self.refs.len()) {
+            r => {
+                let mut pos = self.cols[p_ci].get_vec3(r);
+                let rot = match(self.rot_col) {
+                    Some(rc) => self.cols[rc as usize].get_quat(r),
+                    None => Quat::IDENTITY
+                };
+                let vel = match(self.vel_col) {
+                    Some(vc) => self.cols[vc as usize].get_vec3(r),
+                    None => Vec3::ZERO
+                };
+                if(self.predict[r].owner_peer == local_peer) {
+                    pos = pos + Vec3::scale(vel, dt);
+                    let pcol = &mut self.cols[p_ci];
+                    pcol.set_vec3(r, pos);
+                    pcol.dirty_tick[r] = tick;
+                    self.predict[r].predicted_tick = tick;
+                    self.predict[r].record_history(tick, pos, rot, vel);
+                    self.predict[r].extrap_elapsed_ms = 0.0f32;
+                } else {
+                    let next_ex = self.predict[r].extrap_elapsed_ms + dt * 1000.0f32;
+                    if(next_ex <= max_ex) {
+                        pos = pos + Vec3::scale(vel, dt);
+                        let pcol = &mut self.cols[p_ci];
+                        pcol.set_vec3(r, pos);
+                        pcol.dirty_tick[r] = tick;
+                        self.predict[r].extrap_elapsed_ms = next_ex;
+                    };
+                };
+                // Exponential decay of visual reconciliation error (smooth, zero pops).
+                self.predict[r].visual_err_pos = Vec3::scale(self.predict[r].visual_err_pos, decay);
+                if(self.predict[r].visual_err_pos.length_sq() < 0.000001f32) {
+                    self.predict[r].visual_err_pos = Vec3::ZERO;
+                };
+                self.predict[r].visual_err_rot = Quat::slerp(
+                    Quat::IDENTITY,
+                    self.predict[r].visual_err_rot,
+                    decay
+                );
+
+                // Automatic settle-to-CRDT once velocity stays below settle_eps for settle_ms.
+                let speed_sq = vel.length_sq();
+                if(speed_sq <= settle_eps * settle_eps) {
+                    self.predict[r].settle_accum_ms = self.predict[r].settle_accum_ms
+                        + dt * 1000.0f32;
+                    if(settle_to_crdt and { not(self.predict[r].settled) }
+                        and { self.predict[r].settle_accum_ms >= sm_f }) {
+                        self.predict[r].settled = true;
+                        let st = LamportStamp::new(stamp_clock, local_peer);
+                        let row_ref = self.refs[r];
+                        match(self.cols[p_ci].policy) {
+                            ColPolicy::CrdtLww => {
+                                let pcol = &mut self.cols[p_ci];
+                                pcol.stamps[r] = st;
+                                self.mark_bucket_dirty(row_ref);
+                            },
+                            _ => {}
+                        };
+                        Vec::push(&mut settled_deltas, CellDelta {
+                            table_id: self.schema.id,
+                            row_ref: row_ref,
+                            col_idx: p_ci as u16,
+                            stamp: st,
+                            val: FieldVal::Vec3(pos)
+                        });
+                    };
+                } else {
+                    self.predict[r].settle_accum_ms = 0.0f32;
+                    self.predict[r].settled = false;
+                };
+            }
+        };
+        settled_deltas
+    }
+
+    // Fast atomic consensus reconciliation for a Predicted row:
+    // - Compares confirmed(tick) against our history ring:
+    //   - Within eps -> FastPathMatch (zero rollback!)
+    //   - Diverged -> snaps authoritative state and absorbs delta into visual_err!
+    pub fn reconcile_confirmed(
+        self: &mut Self,
+        ref_id: RefId,
+        confirmed_tick: u64,
+        owner_peer: u32,
+        owner_seq: u32,
+        pos: Vec3,
+        rot: Quat,
+        vel: Vec3,
+        eps: f32
+    ) -> ReconcileOutcome {
+        if(not(self.is_predicted())) {
+            return(ReconcileOutcome::IgnoredStale, @reconcile_confirmed)
+        };
+        let r = self.ref_to_row.get(ref_id.raw) else {
+            return(ReconcileOutcome::IgnoredStale, @reconcile_confirmed)
+        };
+        // Reject stale ownership epochs or older ticks within the same epoch.
+        if(owner_seq < self.predict[r].owner_seq) {
+            return(ReconcileOutcome::IgnoredStale, @reconcile_confirmed)
+        };
+        if(owner_seq == self.predict[r].owner_seq
+            and { confirmed_tick < self.predict[r].confirmed_tick }) {
+            return(ReconcileOutcome::IgnoredStale, @reconcile_confirmed)
+        };
+        let p_ci = match(self.pos_col) {
+            Some(c) => c as usize,
+            None => return(ReconcileOutcome::IgnoredStale, @reconcile_confirmed)
+        };
+        let owner_changed = owner_seq > self.predict[r].owner_seq
+            or { owner_peer != self.predict[r].owner_peer };
+
+        // Fast-path check: if same owner & historical prediction matches within eps, zero rollback!
+        if(not(owner_changed)) {
+            if(self.predict[r].find_history(confirmed_tick)) {
+                snap => {
+                    let pos_ok = (snap.pos - pos).length_sq() <= eps * eps;
+                    let vel_ok = (snap.vel - vel).length_sq() <= eps * eps;
+                    if(pos_ok and { vel_ok }) {
+                        self.predict[r].confirmed_tick = confirmed_tick;
+                        self.predict[r].confirmed_pos = pos;
+                        self.predict[r].confirmed_rot = rot;
+                        self.predict[r].confirmed_vel = vel;
+                        return(ReconcileOutcome::FastPathMatch, @reconcile_confirmed)
+                    };
+                }
+            };
+        };
+
+        // Compute current rendered visual pose BEFORE snapping so we preserve visual continuity!
+        let old_pos = self.cols[p_ci].get_vec3(r) + self.predict[r].visual_err_pos;
+        let old_rot = match(self.rot_col) {
+            Some(rc) => {
+                let err_r = self.predict[r].visual_err_rot;
+                let cur_r = self.cols[rc as usize].get_quat(r);
+                (err_r * cur_r).normalize()
+            },
+            None => Quat::IDENTITY
+        };
+
+        // Commit authoritative confirmed state.
+        self.predict[r].owner_peer = owner_peer;
+        self.predict[r].owner_seq = owner_seq;
+        self.predict[r].confirmed_tick = confirmed_tick;
+        self.predict[r].confirmed_pos = pos;
+        self.predict[r].confirmed_rot = rot;
+        self.predict[r].confirmed_vel = vel;
+        self.predict[r].extrap_elapsed_ms = 0.0f32;
+        let pcol_w = &mut self.cols[p_ci];
+        pcol_w.set_vec3(r, pos);
+        if(self.rot_col) {
+            rc => {
+                let rcol_w = &mut self.cols[rc as usize];
+                rcol_w.set_quat(r, rot);
+            }
+        };
+        if(self.vel_col) {
+            vc => {
+                let vcol_w = &mut self.cols[vc as usize];
+                vcol_w.set_vec3(r, vel);
+            }
+        };
+
+        // Absorb delta into visual_err so the visual position/rotation NEVER teleports!
+        self.predict[r].visual_err_pos = old_pos - pos;
+        self.predict[r].visual_err_rot = (old_rot * rot.conjugate()).normalize();
+
+        if(owner_changed) { ReconcileOutcome::OwnershipChanged }
+        else { ReconcileOutcome::ReconciledSmooth }
+    }
+
+    // Incremental 64-bucket deterministic BLAKE3 Merkle root over all CRDT cells.
+    // Only buckets touched since the last root query are rehashed; order-independent by RefId.
+    pub fn merkle_root(self: &mut Self) -> [u8; 32] {
+        if(self.merkle_dirty_mask == 0u64) {
+            self.last_merkle_buckets_rehashed = 0usize;
+            return(self.cached_merkle, @merkle_root)
+        };
+        let n = self.refs.len();
+        let mut rehashed = 0usize;
+        for(0usize..MERKLE_BUCKETS) {
+            b => {
+                let bit = int_shl(1u64, b as u64);
+                if(int_and(self.merkle_dirty_mask, bit) != 0u64) {
+                    rehashed = rehashed + 1usize;
+                    let mut order: Vec<usize> = Vec::new();
+                    for(0usize..n) {
+                        r => if(merkle_bucket_of(self.refs[r]) == b) { Vec::push(&mut order, r); };
+                    };
+                    let bn = order.len();
+                    for(1usize..bn) {
+                        i => {
+                            let key_idx = order[i];
+                            let key_raw = self.refs[key_idx].raw;
+                            let mut j = i;
+                            while({
+                                j > 0usize and { self.refs[order[j - 1usize]].raw > key_raw }
+                            }) {
+                                order[j] = order[j - 1usize];
+                                j = j - 1usize;
+                            };
+                            order[j] = key_idx;
+                        }
+                    };
+                    let mut bbuf: Vec<u8> = Vec::new();
+                    push_u64(&mut bbuf, self.schema.id.raw);
+                    push_u8(&mut bbuf, b as u8);
+                    push_u32(&mut bbuf, bn as u32);
+                    for(0usize..bn) {
+                        oi => {
+                            let r = order[oi];
+                            push_u64(&mut bbuf, self.refs[r].raw);
+                            for(0usize..self.cols.len()) {
+                                c => {
+                                    match(self.cols[c].policy) {
+                                        ColPolicy::CrdtLww => {
+                                            let col = &self.cols[c];
+                                            let st = col.stamps[r];
+                                            let val = col.get_val(r);
+                                            push_u16(&mut bbuf, c as u16);
+                                            push_u64(&mut bbuf, st.clock);
+                                            push_u32(&mut bbuf, st.peer_tag);
+                                            encode_field_val(&mut bbuf, &val);
+                                        },
+                                        _ => {}
+                                    };
+                                }
+                            };
+                        }
+                    };
+                    let bh = blake3(&bbuf);
+                    let mut bdig = [0u8; 32];
+                    for(0usize..32usize) {
+                        i => if(i < bh.len()) { bdig[i] = bh[i]; };
+                    };
+                    self.bucket_hashes[b] = bdig;
+                };
+            }
+        };
+        let mut rbuf: Vec<u8> = Vec::with_capacity(12usize + MERKLE_BUCKETS * 32usize);
+        push_u64(&mut rbuf, self.schema.id.raw);
+        push_u32(&mut rbuf, n as u32);
+        for(0usize..MERKLE_BUCKETS) {
+            b => {
+                let bh = self.bucket_hashes[b];
+                for(0usize..32usize) { i => Vec::push(&mut rbuf, bh[i]); };
+            }
+        };
+        let h = blake3(&rbuf);
+        let mut root = [0u8; 32];
+        for(0usize..32usize) {
+            i => if(i < h.len()) { root[i] = h[i]; };
+        };
+        self.cached_merkle = root;
+        self.merkle_dirty_mask = 0u64;
+        self.last_merkle_buckets_rehashed = rehashed;
+        root
+    }
+
+    pub fn export_crdt_deltas(self: &Self) -> Vec<CellDelta> {
+        let mut out: Vec<CellDelta> = Vec::new();
+        for(0usize..self.refs.len()) {
+            r => {
+                for(0usize..self.cols.len()) {
+                    c => {
+                        match(self.cols[c].policy) {
+                            ColPolicy::CrdtLww => {
+                                let col = &self.cols[c];
+                                let st = col.stamps[r];
+                                let cv = col.get_val(r);
+                                Vec::push(&mut out, CellDelta {
+                                    table_id: self.schema.id,
+                                    row_ref: self.refs[r],
+                                    col_idx: c as u16,
+                                    stamp: st,
+                                    val: cv
+                                });
+                            },
+                            _ => {}
+                        };
+                    }
+                };
+            }
+        };
+        out
+    }
+}

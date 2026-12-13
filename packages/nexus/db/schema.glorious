@@ -1,0 +1,584 @@
+// `nexus_db::schema` — Collision-free 64-bit `RefId`, `LamportStamp`, `FieldDrive`,
+// typed `FieldVal` + math/codec helpers, declarative `ColPolicy`/`TablePolicy`, and
+// dynamic `TableSchema` definitions (with additive schema evolution).
+// Pure Glorious, zero `unsafe`, Native + WASM.
+
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, f32_bits, f32_of};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Color};
+use nexus_net::{blake3};
+
+// =========================================================================
+// Global 64-bit RefId = (peer_tag: u24 << 40) | counter: u40
+// Collision-free across peers with zero central ID server.
+// =========================================================================
+
+pub const REF_COUNTER_MASK: u64 = 1099511627775u64; // (1 << 40) - 1
+pub const REF_PEER_MASK: u64 = 16777215u64; // (1 << 24) - 1
+
+pub struct RefId {
+    pub raw: u64
+}
+impl Use<[0, *]> for RefId {}
+
+impl RefId {
+    pub fn zero() -> RefId { RefId { raw: 0u64 } }
+    pub fn new(raw: u64) -> RefId { RefId { raw: raw } }
+
+    pub fn from_parts(peer_tag: u32, counter: u64) -> RefId {
+        let p = int_and(peer_tag as u64, REF_PEER_MASK);
+        let c = int_and(counter, REF_COUNTER_MASK);
+        RefId { raw: int_or(int_shl(p, 40u64), c) }
+    }
+
+    pub fn peer_tag(self: Self) -> u32 { (int_shr(self.raw, 40u64) as u32) }
+    pub fn counter(self: Self) -> u64 { int_and(self.raw, REF_COUNTER_MASK) }
+    pub fn is_zero(self: Self) -> Bool { self.raw == 0u64 }
+    pub fn eq(self: Self, other: RefId) -> Bool { self.raw == other.raw }
+}
+
+pub struct TableId {
+    pub raw: u64
+}
+impl Use<[0, *]> for TableId {}
+
+impl TableId {
+    pub fn new(raw: u64) -> TableId { TableId { raw: raw } }
+    pub fn eq(self: Self, other: TableId) -> Bool { self.raw == other.raw }
+}
+
+pub fn table_id_from_name(name: &String) -> TableId {
+    let bytes = String::as_bytes(name);
+    let mut bv: Vec<u8> = Vec::with_capacity(bytes.len());
+    for(0usize..bytes.len()) { i => Vec::push(&mut bv, bytes[i]); };
+    let digest = blake3(&bv);
+    let mut raw = 0u64;
+    for(0usize..8usize) {
+        i => {
+            let b = if(i < digest.len()) { digest[i] as u64 } else { 0u64 };
+            raw = int_or(int_shl(raw, 8u64), b);
+        }
+    };
+    if(raw == 0u64) { raw = 1u64; };
+    TableId { raw: raw }
+}
+
+// =========================================================================
+// LamportStamp & Resonite FieldDrive
+// =========================================================================
+
+pub struct LamportStamp {
+    pub clock: u64,
+    pub peer_tag: u32
+}
+impl Use<[0, *]> for LamportStamp {}
+
+impl LamportStamp {
+    pub fn zero() -> LamportStamp { LamportStamp { clock: 0u64, peer_tag: 0u32 } }
+    pub fn new(clock: u64, peer_tag: u32) -> LamportStamp {
+        LamportStamp { clock: clock, peer_tag: peer_tag }
+    }
+
+    pub fn is_newer_than(self: Self, other: LamportStamp) -> Bool {
+        if(self.clock > other.clock) { true }
+        else if(self.clock == other.clock) { self.peer_tag > other.peer_tag }
+        else { false }
+    }
+
+    pub fn eq(self: Self, other: LamportStamp) -> Bool {
+        self.clock == other.clock and { self.peer_tag == other.peer_tag }
+    }
+}
+
+pub struct FieldDrive {
+    pub src_table: TableId,
+    pub src_row: RefId,
+    pub src_col: u16
+}
+impl Use<[0, *]> for FieldDrive {}
+
+impl FieldDrive {
+    pub fn new(src_table: TableId, src_row: RefId, src_col: u16) -> FieldDrive {
+        FieldDrive { src_table: src_table, src_row: src_row, src_col: src_col }
+    }
+}
+
+// =========================================================================
+// Typed Field Definitions & Column / Table Sync Policies
+// =========================================================================
+
+pub const FT_BOOL: u8 = 1u8;
+pub const FT_I64: u8 = 2u8;
+pub const FT_F32: u8 = 3u8;
+pub const FT_VEC3: u8 = 4u8;
+pub const FT_QUAT: u8 = 5u8;
+pub const FT_COLOR: u8 = 6u8;
+pub const FT_STRING: u8 = 7u8;
+pub const FT_REF_ID: u8 = 8u8;
+pub const FT_ASSET_HASH: u8 = 9u8;
+pub const FT_BYTES: u8 = 10u8;
+
+pub const ROLE_NONE: u8 = 0u8;
+pub const ROLE_POS: u8 = 1u8;
+pub const ROLE_ROT: u8 = 2u8;
+pub const ROLE_VEL: u8 = 3u8;
+pub const ROLE_ANG_VEL: u8 = 4u8;
+
+pub enum ColPolicy {
+    CrdtLww,
+    Interpolated(u16),
+    Volatile
+}
+impl Use<[0, *]> for ColPolicy {}
+
+pub enum TablePolicy {
+    Standard,
+    // max_extrap_ms, blend_rate (1/s), settle_eps, settle_ms, settle_to_crdt
+    Predicted(u16, f32, f32, u16, Bool)
+}
+impl Use<[0, *]> for TablePolicy {}
+
+pub enum FieldVal {
+    Bool(Bool),
+    I64(i64),
+    F32(f32),
+    Vec3(Vec3),
+    Quat(Quat),
+    Color(Color),
+    String(String),
+    RefId(RefId),
+    AssetHash([u8; 32]),
+    Bytes(Vec<u8>)
+}
+
+pub fn clone_str(s: &String) -> String { String::from(String::as_str(s)) }
+
+pub fn clone_bytes(b: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    for(0usize..b.len()) { i => Vec::push(&mut out, b[i]); };
+    out
+}
+
+pub fn clone_val(v: &FieldVal) -> FieldVal {
+    match(v) {
+        FieldVal::Bool(b) => FieldVal::Bool(*b),
+        FieldVal::I64(x) => FieldVal::I64(*x),
+        FieldVal::F32(x) => FieldVal::F32(*x),
+        FieldVal::Vec3(x) => FieldVal::Vec3(*x),
+        FieldVal::Quat(x) => FieldVal::Quat(*x),
+        FieldVal::Color(x) => FieldVal::Color(*x),
+        FieldVal::String(s) => FieldVal::String(clone_str(s)),
+        FieldVal::RefId(r) => FieldVal::RefId(*r),
+        FieldVal::AssetHash(h) => FieldVal::AssetHash(*h),
+        FieldVal::Bytes(b) => FieldVal::Bytes(clone_bytes(b))
+    }
+}
+
+pub fn val_type_tag(v: &FieldVal) -> u8 {
+    match(v) {
+        FieldVal::Bool(_) => FT_BOOL,
+        FieldVal::I64(_) => FT_I64,
+        FieldVal::F32(_) => FT_F32,
+        FieldVal::Vec3(_) => FT_VEC3,
+        FieldVal::Quat(_) => FT_QUAT,
+        FieldVal::Color(_) => FT_COLOR,
+        FieldVal::String(_) => FT_STRING,
+        FieldVal::RefId(_) => FT_REF_ID,
+        FieldVal::AssetHash(_) => FT_ASSET_HASH,
+        FieldVal::Bytes(_) => FT_BYTES
+    }
+}
+
+pub fn default_val_for_type(ty: u8) -> FieldVal {
+    if(ty == FT_BOOL) { FieldVal::Bool(false) }
+    else if(ty == FT_I64) { FieldVal::I64(0i64) }
+    else if(ty == FT_F32) { FieldVal::F32(0.0f32) }
+    else if(ty == FT_VEC3) { FieldVal::Vec3(Vec3::ZERO) }
+    else if(ty == FT_QUAT) { FieldVal::Quat(Quat::IDENTITY) }
+    else if(ty == FT_COLOR) { FieldVal::Color(Color::WHITE) }
+    else if(ty == FT_STRING) { FieldVal::String(String::from("")) }
+    else if(ty == FT_REF_ID) { FieldVal::RefId(RefId::zero()) }
+    else if(ty == FT_ASSET_HASH) { FieldVal::AssetHash([0u8; 32]) }
+    else { FieldVal::Bytes(Vec::new()) }
+}
+
+fn abs_f32(x: f32) -> f32 { if(x < 0.0f32) { 0.0f32 - x } else { x } }
+
+pub fn val_approx_eq(a: &FieldVal, b: &FieldVal, eps: f32) -> Bool {
+    match(a) {
+        FieldVal::Bool(x) => match(b) { FieldVal::Bool(y) => *x == *y, _ => false },
+        FieldVal::I64(x) => match(b) { FieldVal::I64(y) => *x == *y, _ => false },
+        FieldVal::F32(x) => match(b) { FieldVal::F32(y) => abs_f32(*x - *y) <= eps, _ => false },
+        FieldVal::Vec3(x) => match(b) {
+            FieldVal::Vec3(y) => (*x - *y).length_sq() <= eps * eps,
+            _ => false
+        },
+        FieldVal::Quat(x) => match(b) {
+            FieldVal::Quat(y) => {
+                let d = abs_f32(x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w);
+                (1.0f32 - d) <= eps
+            },
+            _ => false
+        },
+        FieldVal::Color(x) => match(b) {
+            FieldVal::Color(y) => {
+                abs_f32(x.r - y.r) <= eps and { abs_f32(x.g - y.g) <= eps }
+                    and { abs_f32(x.b - y.b) <= eps } and { abs_f32(x.a - y.a) <= eps }
+            },
+            _ => false
+        },
+        FieldVal::String(x) => match(b) {
+            FieldVal::String(y) => String::as_str(x) == String::as_str(y),
+            _ => false
+        },
+        FieldVal::RefId(x) => match(b) { FieldVal::RefId(y) => x.raw == y.raw, _ => false },
+        FieldVal::AssetHash(x) => match(b) {
+            FieldVal::AssetHash(y) => {
+                for(0usize..32usize) {
+                    i => if(x[i] != y[i]) { return(false, @val_approx_eq) };
+                };
+                true
+            },
+            _ => false
+        },
+        FieldVal::Bytes(x) => match(b) {
+            FieldVal::Bytes(y) => {
+                if(x.len() != y.len()) { return(false, @val_approx_eq) };
+                for(0usize..x.len()) {
+                    i => if(x[i] != y[i]) { return(false, @val_approx_eq) };
+                };
+                true
+            },
+            _ => false
+        }
+    }
+}
+
+pub fn lerp_val(a: &FieldVal, b: &FieldVal, t: f32) -> FieldVal {
+    let ct = if(t < 0.0f32) { 0.0f32 } else if(t > 1.0f32) { 1.0f32 } else { t };
+    match(a) {
+        FieldVal::F32(x) => match(b) {
+            FieldVal::F32(y) => FieldVal::F32(*x + (*y - *x) * ct),
+            _ => clone_val(b)
+        },
+        FieldVal::Vec3(x) => match(b) {
+            FieldVal::Vec3(y) => FieldVal::Vec3(Vec3::lerp(*x, *y, ct)),
+            _ => clone_val(b)
+        },
+        FieldVal::Quat(x) => match(b) {
+            FieldVal::Quat(y) => FieldVal::Quat(Quat::slerp(*x, *y, ct)),
+            _ => clone_val(b)
+        },
+        FieldVal::Color(x) => match(b) {
+            FieldVal::Color(y) => FieldVal::Color(covey_math::Color {
+                r: x.r + (y.r - x.r) * ct,
+                g: x.g + (y.g - x.g) * ct,
+                b: x.b + (y.b - x.b) * ct,
+                a: x.a + (y.a - x.a) * ct
+            }),
+            _ => clone_val(b)
+        },
+        _ => if(ct < 0.5f32) { clone_val(a) } else { clone_val(b) }
+    }
+}
+
+// =========================================================================
+// TableSchema & Column Descriptor
+// =========================================================================
+
+pub struct ColDef {
+    pub name: String,
+    pub ty: u8,
+    pub policy: ColPolicy,
+    pub default_val: FieldVal,
+    pub spatial_role: u8
+}
+
+impl ColDef {
+    pub fn crdt(name: &str, ty: u8, default_val: FieldVal) -> ColDef {
+        ColDef {
+            name: String::from(name),
+            ty: ty,
+            policy: ColPolicy::CrdtLww,
+            default_val: default_val,
+            spatial_role: ROLE_NONE
+        }
+    }
+
+    pub fn interpolated(name: &str, ty: u8, delay_ms: u16, default_val: FieldVal) -> ColDef {
+        ColDef {
+            name: String::from(name),
+            ty: ty,
+            policy: ColPolicy::Interpolated(delay_ms),
+            default_val: default_val,
+            spatial_role: ROLE_NONE
+        }
+    }
+
+    pub fn volatile(name: &str, ty: u8, role: u8, default_val: FieldVal) -> ColDef {
+        ColDef {
+            name: String::from(name),
+            ty: ty,
+            policy: ColPolicy::Volatile,
+            default_val: default_val,
+            spatial_role: role
+        }
+    }
+
+    pub fn crdt_spatial(name: &str, ty: u8, role: u8, default_val: FieldVal) -> ColDef {
+        ColDef {
+            name: String::from(name),
+            ty: ty,
+            policy: ColPolicy::CrdtLww,
+            default_val: default_val,
+            spatial_role: role
+        }
+    }
+
+    pub fn clone_def(self: &Self) -> ColDef {
+        ColDef {
+            name: clone_str(&self.name),
+            ty: self.ty,
+            policy: self.policy,
+            default_val: clone_val(&self.default_val),
+            spatial_role: self.spatial_role
+        }
+    }
+}
+
+pub struct TableSchema {
+    pub id: TableId,
+    pub name: String,
+    pub policy: TablePolicy,
+    pub columns: Vec<ColDef>
+}
+
+impl TableSchema {
+    pub fn new(name: &str, policy: TablePolicy) -> TableSchema {
+        let s = String::from(name);
+        let tid = table_id_from_name(&s);
+        TableSchema { id: tid, name: s, policy: policy, columns: Vec::new() }
+    }
+
+    pub fn add_col(self: &mut Self, col: ColDef) -> u16 {
+        let idx = self.columns.len() as u16;
+        Vec::push(&mut self.columns, col);
+        idx
+    }
+
+    pub fn find_col(self: &Self, name: &str) -> Option<u16> {
+        for(0usize..self.columns.len()) {
+            i => if(String::as_str(&self.columns[i].name) == name) {
+                return(Some(i as u16), @find_col)
+            };
+        };
+        None
+    }
+
+    pub fn find_role_col(self: &Self, role: u8) -> Option<u16> {
+        for(0usize..self.columns.len()) {
+            i => if(self.columns[i].spatial_role == role) {
+                return(Some(i as u16), @find_role_col)
+            };
+        };
+        None
+    }
+
+    pub fn clone_schema(self: &Self) -> TableSchema {
+        let mut cols: Vec<ColDef> = Vec::with_capacity(self.columns.len());
+        for(0usize..self.columns.len()) { i => Vec::push(&mut cols, self.columns[i].clone_def()); };
+        TableSchema {
+            id: self.id,
+            name: clone_str(&self.name),
+            policy: self.policy,
+            columns: cols
+        }
+    }
+}
+
+// =========================================================================
+// Deterministic Big-Endian Wire Helpers
+// =========================================================================
+
+pub fn push_u8(buf: &mut Vec<u8>, v: u8) { Vec::push(buf, v); }
+
+pub fn push_u16(buf: &mut Vec<u8>, v: u16) {
+    Vec::push(buf, (int_shr(v as u64, 8u64) as u8));
+    Vec::push(buf, (int_and(v as u64, 255u64) as u8));
+}
+
+pub fn push_u32(buf: &mut Vec<u8>, v: u32) {
+    Vec::push(buf, (int_shr(v as u64, 24u64) as u8));
+    Vec::push(buf, (int_and(int_shr(v as u64, 16u64), 255u64) as u8));
+    Vec::push(buf, (int_and(int_shr(v as u64, 8u64), 255u64) as u8));
+    Vec::push(buf, (int_and(v as u64, 255u64) as u8));
+}
+
+pub fn push_u64(buf: &mut Vec<u8>, v: u64) {
+    push_u32(buf, (int_shr(v, 32u64) as u32));
+    push_u32(buf, (int_and(v, 4294967295u64) as u32));
+}
+
+pub fn push_f32(buf: &mut Vec<u8>, v: f32) {
+    let bits = f32_bits(v) as u32;
+    push_u32(buf, bits);
+}
+
+pub fn push_str(buf: &mut Vec<u8>, s: &String) {
+    let bytes = String::as_bytes(s);
+    push_u32(buf, bytes.len() as u32);
+    for(0usize..bytes.len()) { i => Vec::push(buf, bytes[i]); };
+}
+
+pub fn read_u8(buf: &Vec<u8>, off: &mut usize) -> Option<u8> {
+    if(*off >= buf.len()) { return(None, @read_u8) };
+    let v = buf[*off];
+    *off = *off + 1usize;
+    Some(v)
+}
+
+pub fn read_u16(buf: &Vec<u8>, off: &mut usize) -> Option<u16> {
+    if(*off + 2usize > buf.len()) { return(None, @read_u16) };
+    let v = int_or(int_shl(buf[*off] as u64, 8u64), buf[*off + 1usize] as u64) as u16;
+    *off = *off + 2usize;
+    Some(v)
+}
+
+pub fn read_u32(buf: &Vec<u8>, off: &mut usize) -> Option<u32> {
+    if(*off + 4usize > buf.len()) { return(None, @read_u32) };
+    let b0 = int_shl(buf[*off] as u64, 24u64);
+    let b1 = int_shl(buf[*off + 1usize] as u64, 16u64);
+    let b2 = int_shl(buf[*off + 2usize] as u64, 8u64);
+    let b3 = buf[*off + 3usize] as u64;
+    *off = *off + 4usize;
+    Some(int_or(int_or(b0, b1), int_or(b2, b3)) as u32)
+}
+
+pub fn read_u64(buf: &Vec<u8>, off: &mut usize) -> Option<u64> {
+    let hi = match(read_u32(buf, off)) { Some(v) => v as u64, None => return(None, @read_u64) };
+    let lo = match(read_u32(buf, off)) { Some(v) => v as u64, None => return(None, @read_u64) };
+    Some(int_or(int_shl(hi, 32u64), lo))
+}
+
+pub fn read_f32(buf: &Vec<u8>, off: &mut usize) -> Option<f32> {
+    let bits = read_u32(buf, off) else { return(None, @read_f32) };
+    Some(f32_of(bits as i64))
+}
+
+pub fn read_str(buf: &Vec<u8>, off: &mut usize, max_len: usize) -> Option<String> {
+    let len = match(read_u32(buf, off)) {
+        Some(v) => v as usize,
+        None => return(None, @read_str)
+    };
+    if(len > max_len or { *off + len > buf.len() }) { return(None, @read_str) };
+    let mut bytes: Vec<u8> = Vec::with_capacity(len);
+    for(0usize..len) { i => Vec::push(&mut bytes, buf[*off + i]); };
+    *off = *off + len;
+    match(String::from_utf8(bytes)) { Ok(s) => Some(s), Err(_) => None }
+}
+
+fn zigzag_encode_i64(x: i64) -> u64 {
+    if(x < 0i64) {
+        let mag = (0i64 - (x + 1i64)) as u64;
+        int_or(int_shl(mag, 1u64), 1u64)
+    } else {
+        int_shl(x as u64, 1u64)
+    }
+}
+
+fn zigzag_decode_i64(u: u64) -> i64 {
+    let half = (int_shr(u, 1u64)) as i64;
+    if(int_and(u, 1u64) != 0u64) { (0i64 - half) - 1i64 } else { half }
+}
+
+pub fn encode_field_val(buf: &mut Vec<u8>, v: &FieldVal) {
+    push_u8(buf, val_type_tag(v));
+    match(v) {
+        FieldVal::Bool(b) => push_u8(buf, if(*b) { 1u8 } else { 0u8 }),
+        FieldVal::I64(x) => push_u64(buf, zigzag_encode_i64(*x)),
+        FieldVal::F32(x) => push_f32(buf, *x),
+        FieldVal::Vec3(p) => {
+            push_f32(buf, p.x);
+            push_f32(buf, p.y);
+            push_f32(buf, p.z);
+        },
+        FieldVal::Quat(q) => {
+            push_f32(buf, q.x);
+            push_f32(buf, q.y);
+            push_f32(buf, q.z);
+            push_f32(buf, q.w);
+        },
+        FieldVal::Color(c) => {
+            push_f32(buf, c.r);
+            push_f32(buf, c.g);
+            push_f32(buf, c.b);
+            push_f32(buf, c.a);
+        },
+        FieldVal::String(s) => push_str(buf, s),
+        FieldVal::RefId(r) => push_u64(buf, r.raw),
+        FieldVal::AssetHash(h) => {
+            for(0usize..32usize) { i => Vec::push(buf, h[i]); };
+        },
+        FieldVal::Bytes(b) => {
+            push_u32(buf, b.len() as u32);
+            for(0usize..b.len()) { i => Vec::push(buf, b[i]); };
+        }
+    };
+}
+
+pub fn decode_field_val(buf: &Vec<u8>, off: &mut usize) -> Option<FieldVal> {
+    let tag = read_u8(buf, off) else { return(None, @decode_field_val) };
+    if(tag == FT_BOOL) {
+        let b = (read_u8(buf, off) else { return(None, @decode_field_val) }) != 0u8;
+        Some(FieldVal::Bool(b))
+    } else if(tag == FT_I64) {
+        let u = read_u64(buf, off) else { return(None, @decode_field_val) };
+        Some(FieldVal::I64(zigzag_decode_i64(u)))
+    } else if(tag == FT_F32) {
+        let x = read_f32(buf, off) else { return(None, @decode_field_val) };
+        Some(FieldVal::F32(x))
+    } else if(tag == FT_VEC3) {
+        let x = read_f32(buf, off) else { return(None, @decode_field_val) };
+        let y = read_f32(buf, off) else { return(None, @decode_field_val) };
+        let z = read_f32(buf, off) else { return(None, @decode_field_val) };
+        Some(FieldVal::Vec3(Vec3::new(x, y, z)))
+    } else if(tag == FT_QUAT) {
+        let x = read_f32(buf, off) else { return(None, @decode_field_val) };
+        let y = read_f32(buf, off) else { return(None, @decode_field_val) };
+        let z = read_f32(buf, off) else { return(None, @decode_field_val) };
+        let w = read_f32(buf, off) else { return(None, @decode_field_val) };
+        Some(FieldVal::Quat(covey_math::Quat { x: x, y: y, z: z, w: w }))
+    } else if(tag == FT_COLOR) {
+        let r = read_f32(buf, off) else { return(None, @decode_field_val) };
+        let g = read_f32(buf, off) else { return(None, @decode_field_val) };
+        let b = read_f32(buf, off) else { return(None, @decode_field_val) };
+        let a = read_f32(buf, off) else { return(None, @decode_field_val) };
+        Some(FieldVal::Color(covey_math::Color { r: r, g: g, b: b, a: a }))
+    } else if(tag == FT_STRING) {
+        match(read_str(buf, off, 65536usize)) {
+            Some(s) => Some(FieldVal::String(s)),
+            None => None
+        }
+    } else if(tag == FT_REF_ID) {
+        let r = read_u64(buf, off) else { return(None, @decode_field_val) };
+        Some(FieldVal::RefId(RefId::new(r)))
+    } else if(tag == FT_ASSET_HASH) {
+        if(*off + 32usize > buf.len()) { return(None, @decode_field_val) };
+        let mut h = [0u8; 32];
+        for(0usize..32usize) { i => h[i] = buf[*off + i]; };
+        *off = *off + 32usize;
+        Some(FieldVal::AssetHash(h))
+    } else if(tag == FT_BYTES) {
+        let len = match(read_u32(buf, off)) {
+            Some(v) => v as usize,
+            None => return(None, @decode_field_val)
+        };
+        if(len > 262144usize or { *off + len > buf.len() }) { return(None, @decode_field_val) };
+        let mut out: Vec<u8> = Vec::with_capacity(len);
+        for(0usize..len) { i => Vec::push(&mut out, buf[*off + i]); };
+        *off = *off + len;
+        Some(FieldVal::Bytes(out))
+    } else {
+        None
+    }
+}

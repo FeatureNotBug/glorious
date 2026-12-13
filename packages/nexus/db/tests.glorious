@@ -1,0 +1,595 @@
+// Comprehensive test suite for `nexus_db` (Decentralized CRDT-Native Predictive Spatial ECS).
+
+use std::host::{run_host, println, exit, Console, Process};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Color};
+use iroh::crypto::{ed25519_public};
+use nexus_db::{U64Map, RefId, TableId, LamportStamp, FieldDrive, ColPolicy, TablePolicy, FieldVal,
+    ColDef, TableSchema, FT_BOOL, FT_I64, FT_F32, FT_VEC3, FT_QUAT, FT_COLOR, FT_STRING, ROLE_POS,
+    ROLE_ROT, ROLE_VEL, ReconcileOutcome, MoveOp, NexusDb, ROLE_VISITOR, ROLE_BUILDER, ROLE_ADMIN,
+    ROLE_OWNER, AUTH_GENESIS_OWNER, AUTH_SET_ROLE, AUTH_BAN, AUTH_SET_SLOT_ACL, ACL_OPEN_BUILD,
+    LOD_FULL, LOD_NEIGHBOR, LOD_HORIZON, sign_auth_event, verify_auth_event_sig, key_eq,
+    clone_auth_event, val_approx_eq, encode_field_val, decode_field_val, register_builtin_schemas,
+    schema_point_light, schema_dynamic_body, schema_avatar_pose, table_id_from_name};
+
+fn seed_with_byte(b: u8) -> [u8; 32] {
+    let mut s = [0u8; 32];
+    for(0usize..32usize) { i => s[i] = b + (i as u8); };
+    s
+}
+
+fn pubkey_for_seed(seed: &[u8; 32]) -> [u8; 32] {
+    let mut sv: Vec<u8> = Vec::with_capacity(32usize);
+    for(0usize..32usize) { i => Vec::push(&mut sv, seed[i]); };
+    let pv = ed25519_public(&sv);
+    let mut out = [0u8; 32];
+    for(0usize..32usize) { i => if(i < pv.len()) { out[i] = pv[i]; }; };
+    out
+}
+
+fn abs_f(x: f32) -> f32 { if(x < 0.0f32) { 0.0f32 - x } else { x } }
+
+fn fail(msg: &str) / {Console, Process} {
+    println(String::from("FAIL: ") + msg);
+    exit(1i32);
+}
+
+fn assert_true(cond: Bool, msg: &str) / {Console, Process} {
+    if(not(cond)) { fail(msg); };
+}
+
+fn unwrap_usize(opt: Option<usize>, msg: &str) -> usize / {Console, Process} {
+    opt else { fail(msg); 0usize }
+}
+
+fn unwrap_vec3(opt: Option<FieldVal>, msg: &str) -> Vec3 / {Console, Process} {
+    match(opt) { Some(FieldVal::Vec3(p)) => p, _ => { fail(msg); Vec3::ZERO } }
+}
+
+fn test_u64_map_and_ref_ids() / {Console, Process} {
+    let mut m = U64Map::new();
+    for(0usize..512usize) {
+        i => {
+            let k = (i as u64) * 7919u64 + 13u64;
+            let _ = m.insert(k, i);
+        }
+    };
+    assert_true(m.len() == 512usize, "map len 512");
+    for(0usize..512usize) {
+        i => {
+            let k = (i as u64) * 7919u64 + 13u64;
+            match(m.get(k)) {
+                Some(v) => assert_true(v == i, "map get value"),
+                None => fail("missing key")
+            };
+        }
+    };
+    // Remove half and re-insert to verify tombstone reuse + grow.
+    for(0usize..256usize) {
+        i => {
+            let k = (i as u64) * 7919u64 + 13u64;
+            let _ = m.remove(k);
+        }
+    };
+    assert_true(m.len() == 256usize, "map len 256");
+    for(0usize..256usize) {
+        i => {
+            let k = (i as u64) * 7919u64 + 13u64;
+            assert_true(m.get(k).is_none(), "removed key absent");
+        }
+    };
+    // Collision-free 64-bit RefIds across distinct peers.
+    let a = RefId::from_parts(101u32, 1u64);
+    let b = RefId::from_parts(202u32, 1u64);
+    assert_true(not(a.eq(b)), "distinct peer RefIds never collide");
+    assert_true(a.peer_tag() == 101u32 and { a.counter() == 1u64 }, "RefId parts roundtrip");
+    // FieldVal wire codec roundtrip incl. negative i64.
+    let mut buf: Vec<u8> = Vec::new();
+    let v_neg = FieldVal::I64(-9876543210i64);
+    encode_field_val(&mut buf, &v_neg);
+    let mut off = 0usize;
+    match(decode_field_val(&buf, &mut off)) {
+        Some(FieldVal::I64(x)) => assert_true(x == -9876543210i64, "negative i64 codec"),
+        _ => fail("decode i64 failed")
+    };
+}
+
+fn test_crdt_lww_field_drive_and_merkle_anti_entropy() / {Console, Process} {
+    let pk_a = pubkey_for_seed(&seed_with_byte(1u8));
+    let pk_b = pubkey_for_seed(&seed_with_byte(2u8));
+    let mut db_a = NexusDb::new(1u32, pk_a);
+    let mut db_b = NexusDb::new(2u32, pk_b);
+    register_builtin_schemas(&mut db_a);
+    register_builtin_schemas(&mut db_b);
+
+    let light_tid = table_id_from_name(&String::from("PointLight"));
+    let lamp = db_a.alloc_ref();
+    let _ = db_a.insert_row(light_tid, lamp);
+    let _ = db_b.insert_row(light_tid, lamp);
+
+    // Concurrent edits to DIFFERENT fields on the SAME component never clobber!
+    // Peer A sets color (col 0), Peer B sets intensity (col 1).
+    assert_true(
+        db_a
+            .set_cell_local(
+                light_tid,
+                lamp,
+                0u16,
+                FieldVal::Color(Color { r: 1.0f32, g: 0.5f32, b: 0.2f32, a: 1.0f32 })
+            )
+            .is_some(),
+        "set color failed"
+    );
+    assert_true(
+        db_b.set_cell_local(light_tid, lamp, 1u16, FieldVal::F32(7.5f32)).is_some(),
+        "set intensity failed"
+    );
+
+    // Merkle roots differ before sync.
+    assert_true(
+        not(key_eq(&db_a.world_merkle_root(), &db_b.world_merkle_root())),
+        "roots differ before anti-entropy"
+    );
+
+    // 1-RTT Merkle anti-entropy both ways (diff returns ONLY needed cells!).
+    let to_b = db_a.diff_crdt_against(&mut db_b);
+    let to_a = db_b.diff_crdt_against(&mut db_a);
+    let _ = db_b.apply_crdt_deltas(&pk_a, &to_b);
+    let _ = db_a.apply_crdt_deltas(&pk_b, &to_a);
+
+    // Both peers now have BOTH color AND intensity, and bit-exact identical Merkle roots!
+    assert_true(
+        key_eq(&db_a.world_merkle_root(), &db_b.world_merkle_root()),
+        "Merkle roots match bit-for-bit after anti-entropy"
+    );
+    let ti = unwrap_usize(db_a.table_index(light_tid), "no table");
+    match(db_a.tables[ti].get_cell(lamp, 1u16)) {
+        Some(FieldVal::F32(x)) => assert_true(abs_f(x - 7.5f32) < 0.001f32, "intensity synced"),
+        _ => fail("missing intensity")
+    };
+
+    // Undo / Redo test on db_a.
+    let _ = db_a.set_cell_local(light_tid, lamp, 2u16, FieldVal::F32(42.0f32));
+    let _ = db_a.undo();
+    match(db_a.tables[ti].get_cell(lamp, 2u16)) {
+        Some(FieldVal::F32(x)) => assert_true(abs_f(x - 12.0f32) < 0.001f32, "undo restored 12"),
+        _ => fail("undo failed")
+    };
+    let _ = db_a.redo();
+    match(db_a.tables[ti].get_cell(lamp, 2u16)) {
+        Some(FieldVal::F32(x)) => assert_true(abs_f(x - 42.0f32) < 0.001f32, "redo restored 42"),
+        _ => fail("redo failed")
+    };
+
+    // Resonite FieldDrive: drive lamp2.intensity from lamp.intensity.
+    let lamp2 = db_a.alloc_ref();
+    let _ = db_a.insert_row(light_tid, lamp2);
+    assert_true(
+        db_a.tables[ti].set_field_drive(lamp2, 1u16, Some(FieldDrive::new(light_tid, lamp, 1u16))),
+        "set field drive"
+    );
+    let driven = db_a.evaluate_field_drives();
+    assert_true(driven == 1usize, "1 field driven");
+    match(db_a.tables[ti].get_cell(lamp2, 1u16)) {
+        Some(FieldVal::F32(x)) => assert_true(abs_f(x - 7.5f32) < 0.001f32, "driven value = 7.5"),
+        _ => fail("drive value mismatch")
+    };
+}
+
+fn test_interpolated_and_predicted_reconciliation() / {Console, Process} {
+    let pk = pubkey_for_seed(&seed_with_byte(3u8));
+    let mut db = NexusDb::new(10u32, pk);
+    register_builtin_schemas(&mut db);
+
+    // 1. Interpolated column (AvatarPose, delay=80ms): linear Vec3 + Quat::slerp.
+    let av_tid = table_id_from_name(&String::from("AvatarPose"));
+    let av_ti = unwrap_usize(db.table_index(av_tid), "no avatar table");
+    let peer_av = RefId::from_parts(20u32, 1u64);
+    let _ = db.insert_row(av_tid, peer_av);
+    assert_true(
+        db.tables[av_ti].push_interp_sample(
+            peer_av,
+            0u16,
+            100u64,
+            FieldVal::Vec3(Vec3::new(0.0f32, 0.0f32, 0.0f32)),
+            1u64
+        ),
+        "sample 0"
+    );
+    assert_true(
+        db.tables[av_ti].push_interp_sample(
+            peer_av,
+            0u16,
+            200u64,
+            FieldVal::Vec3(Vec3::new(10.0f32, 0.0f32, 0.0f32)),
+            2u64
+        ),
+        "sample 1"
+    );
+    // At render_ms = 230 with delay = 80 -> query_ms = 150 -> exact midpoint x = 5.0!
+    match(db.tables[av_ti].get_visual(peer_av, 0u16, 230u64)) {
+        Some(FieldVal::Vec3(p)) =>
+            assert_true(abs_f(p.x - 5.0f32) < 0.01f32, "interp midpoint x=5"),
+        _ => fail("interp read failed")
+    };
+
+    // 2. Atomic Predicted Table (DynamicBody):
+    //    local sim -> fast-path match -> diverged reconcile (zero pop!) -> smooth decay -> steal -> settle-to-CRDT.
+    let dyn_tid = table_id_from_name(&String::from("DynamicBody"));
+    let dyn_ti = unwrap_usize(db.table_index(dyn_tid), "no dyn table");
+    let crate_ref = db.alloc_ref();
+    let _ = db.insert_row(dyn_tid, crate_ref);
+    let _ = db.set_cell_local(
+        dyn_tid,
+        crate_ref,
+        2u16,
+        FieldVal::Vec3(Vec3::new(6.0f32, 0.0f32, 0.0f32))
+    );
+
+    // Step 5 local ticks (dt = 0.1s -> x = 0.6, 1.2, 1.8, 2.4, 3.0).
+    for(0usize..5usize) { _ => { let _ = db.step_frame(0.1f32); }; };
+    let t3 = 3u64;
+    // Exact confirmation at tick 3 (x = 1.8) -> FastPathMatch (zero rollback!).
+    let r_fast = db.tables[dyn_ti].reconcile_confirmed(
+        crate_ref,
+        t3,
+        10u32,
+        1u32,
+        Vec3::new(1.8f32, 0.0f32, 0.0f32),
+        Quat::IDENTITY,
+        Vec3::new(6.0f32, 0.0f32, 0.0f32),
+        0.05f32
+    );
+    match(r_fast) {
+        ReconcileOutcome::FastPathMatch => {},
+        _ => fail("expected FastPathMatch")
+    };
+
+    // Now simulate a diverged authoritative correction (confirmed x = 2.0 while visual was at x = 3.0).
+    let before_vis = unwrap_vec3(db.tables[dyn_ti].get_visual(crate_ref, 0u16, 0u64), "no vis");
+    let r_div = db.tables[dyn_ti].reconcile_confirmed(
+        crate_ref,
+        5u64,
+        10u32,
+        1u32,
+        Vec3::new(2.0f32, 0.0f32, 0.0f32),
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        0.05f32
+    );
+    match(r_div) {
+        ReconcileOutcome::ReconciledSmooth => {},
+        _ => fail("expected ReconciledSmooth")
+    };
+    // Immediately after reconcile, visual position MUST equal before_vis (ZERO teleport pop!).
+    let right_after_vis = unwrap_vec3(
+        db.tables[dyn_ti].get_visual(crate_ref, 0u16, 0u64),
+        "no vis after"
+    );
+    assert_true(
+        (right_after_vis - before_vis).length() < 0.001f32,
+        "zero teleport pop on reconciliation"
+    );
+
+    // Step 30 frames (dt=0.05s = 1.5s) -> visual smoothly converges to confirmed x=2.0 AND auto-settles to CRDT!
+    let mut settled_count = 0usize;
+    for(0usize..30usize) {
+        _ => {
+            let s = db.step_frame(0.05f32);
+            settled_count = settled_count + s.len();
+        }
+    };
+    let final_vis = unwrap_vec3(
+        db.tables[dyn_ti].get_visual(crate_ref, 0u16, 0u64),
+        "no final vis"
+    );
+    assert_true(abs_f(final_vis.x - 2.0f32) < 0.01f32, "visual smoothly converged to 2.0");
+    assert_true(settled_count == 1usize, "auto settled to CRDT exactly once");
+
+    // Ownership steal by remote peer 99 (owner_seq 1 -> 2) + dead-reckoning extrapolation.
+    let r_steal = db.tables[dyn_ti].reconcile_confirmed(
+        crate_ref,
+        40u64,
+        99u32,
+        2u32,
+        Vec3::new(2.0f32, 1.5f32, 0.0f32),
+        Quat::IDENTITY,
+        Vec3::new(10.0f32, 0.0f32, 0.0f32),
+        0.05f32
+    );
+    match(r_steal) {
+        ReconcileOutcome::OwnershipChanged => {},
+        _ => fail("expected OwnershipChanged")
+    };
+    // Step 0.1s (100ms <= 120ms max_extrap) -> remote dead-reckons to x=3.0; then clamps!
+    let _ = db.step_frame(0.1f32);
+    let _ = db.step_frame(0.1f32); // exceeds 120ms -> clamped!
+    match(db.tables[dyn_ti].get_cell(crate_ref, 0u16)) {
+        Some(FieldVal::Vec3(p)) =>
+            assert_true(abs_f(p.x - 3.0f32) < 0.01f32, "remote dead-reckon clamped"),
+        _ => fail("no dead-reckon pos")
+    };
+}
+
+fn test_kleppmann_move_tree_cycle_freedom_and_dirty_transforms() / {Console, Process} {
+    let mut t1 = nexus_db::MoveTree::new();
+    let mut t2 = nexus_db::MoveTree::new();
+    let a = RefId::from_parts(1u32, 1u64);
+    let b = RefId::from_parts(1u32, 2u64);
+    let c = RefId::from_parts(1u32, 3u64);
+    let _ = t1.ensure_node(a);
+    let _ = t1.ensure_node(b);
+    let _ = t1.ensure_node(c);
+    let _ = t2.ensure_node(a);
+    let _ = t2.ensure_node(b);
+    let _ = t2.ensure_node(c);
+
+    // Concurrent conflicting moves: Move(A -> B) at stamp(1,1) vs Move(B -> A) at stamp(1,2).
+    let op_ab = MoveOp { stamp: LamportStamp::new(1u64, 1u32), child: a, new_parent: Some(b) };
+    let op_ba = MoveOp { stamp: LamportStamp::new(1u64, 2u32), child: b, new_parent: Some(a) };
+
+    // Peer 1 applies AB then BA; Peer 2 applies BA then AB!
+    let _ = t1.apply_move(op_ab);
+    let _ = t1.apply_move(op_ba);
+    let _ = t2.apply_move(op_ba);
+    let _ = t2.apply_move(op_ab);
+
+    assert_true(not(t1.has_any_cycle()), "t1 has zero cycles");
+    assert_true(not(t2.has_any_cycle()), "t2 has zero cycles");
+    assert_true(t1.tree_equals(&t2), "t1 and t2 converged to bit-exact identical tree");
+    // Adjacency consistency: since op_ab (1,1) ran before op_ba (1,2), A is child of B and op_ba was rejected as cycle.
+    let b_kids_1 = t1.children_of(b);
+    let b_kids_2 = t2.children_of(b);
+    assert_true(b_kids_1.len() == 1usize and { b_kids_1[0].eq(a) }, "t1 children_of(B) == [A]");
+    assert_true(b_kids_2.len() == 1usize and { b_kids_2[0].eq(a) }, "t2 children_of(B) == [A]");
+    assert_true(t1.children_of(a).len() == 0usize, "t1 children_of(A) empty");
+
+    // Dirty-subtree transform propagation: clean static nodes must NOT be recomputed!
+    t1.set_local_transform(b, Vec3::new(10.0f32, 0.0f32, 0.0f32), Quat::IDENTITY, Vec3::ONE);
+    t1.set_local_transform(a, Vec3::new(0.0f32, 2.0f32, 0.0f32), Quat::IDENTITY, Vec3::ONE);
+    t1.set_local_transform(c, Vec3::new(50.0f32, 0.0f32, 0.0f32), Quat::IDENTITY, Vec3::ONE);
+    let first_pass = t1.propagate_transforms();
+    assert_true(first_pass == 3usize, "initial pass updates all 3");
+    let zero_pass = t1.propagate_transforms();
+    assert_true(zero_pass == 0usize, "clean frame updates 0 nodes");
+    // Touch ONLY C -> only C (1 node) recomputed, NOT A or B!
+    t1.set_local_transform(c, Vec3::new(51.0f32, 0.0f32, 0.0f32), Quat::IDENTITY, Vec3::ONE);
+    let partial = t1.propagate_transforms();
+    assert_true(partial == 1usize, "dirty-subtree only updates touched node C");
+}
+
+fn test_matrix_signed_auth_dag() / {Console, Process} {
+    let owner_seed = seed_with_byte(10u8);
+    let admin_seed = seed_with_byte(20u8);
+    let builder_seed = seed_with_byte(30u8);
+    let rogue_seed = seed_with_byte(40u8);
+    let owner_pk = pubkey_for_seed(&owner_seed);
+    let admin_pk = pubkey_for_seed(&admin_seed);
+    let builder_pk = pubkey_for_seed(&builder_seed);
+    let rogue_pk = pubkey_for_seed(&rogue_seed);
+    let guest_slot = RefId::from_parts(1u32, 99u64);
+
+    // 1. Owner creates genesis event (default_role = Visitor).
+    let ev_gen = sign_auth_event(
+        &owner_seed,
+        Vec::new(),
+        1u64,
+        AUTH_GENESIS_OWNER,
+        [0u8; 32],
+        RefId::zero(),
+        ROLE_VISITOR
+    );
+    assert_true(verify_auth_event_sig(&ev_gen), "genesis sig valid");
+
+    // 2. Owner promotes Admin & marks guest_slot ACL_OPEN_BUILD.
+    let mut p1: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut p1, ev_gen.event_hash);
+    let ev_admin = sign_auth_event(
+        &owner_seed,
+        p1,
+        2u64,
+        AUTH_SET_ROLE,
+        admin_pk,
+        RefId::zero(),
+        ROLE_ADMIN
+    );
+    let mut p2: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut p2, ev_admin.event_hash);
+    let ev_acl = sign_auth_event(
+        &owner_seed,
+        p2,
+        3u64,
+        AUTH_SET_SLOT_ACL,
+        [0u8; 32],
+        guest_slot,
+        ACL_OPEN_BUILD
+    );
+
+    // 3. Admin promotes Builder, AND Rogue tries to forge SetRole(Rogue, Owner) + Ban(Owner)!
+    let mut p3: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut p3, ev_admin.event_hash);
+    let ev_builder = sign_auth_event(
+        &admin_seed,
+        p3,
+        4u64,
+        AUTH_SET_ROLE,
+        builder_pk,
+        RefId::zero(),
+        ROLE_BUILDER
+    );
+    let mut p4: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut p4, ev_gen.event_hash);
+    let ev_rogue_ban = sign_auth_event(
+        &rogue_seed,
+        p4,
+        5u64,
+        AUTH_BAN,
+        owner_pk,
+        RefId::zero(),
+        0u8
+    );
+
+    // Ingest in OPPOSITE order on two peers!
+    let mut dag1 = nexus_db::WorldAuthDag::new();
+    let mut dag2 = nexus_db::WorldAuthDag::new();
+    assert_true(dag1.ingest(clone_auth_event(&ev_gen)), "d1 gen");
+    assert_true(dag1.ingest(clone_auth_event(&ev_admin)), "d1 admin");
+    assert_true(dag1.ingest(clone_auth_event(&ev_acl)), "d1 acl");
+    assert_true(dag1.ingest(clone_auth_event(&ev_builder)), "d1 builder");
+    assert_true(dag1.ingest(clone_auth_event(&ev_rogue_ban)), "d1 rogue signed");
+
+    // Out-of-order ingestion on dag2!
+    assert_true(dag2.ingest(ev_rogue_ban), "d2 rogue");
+    assert_true(dag2.ingest(ev_builder), "d2 builder");
+    assert_true(dag2.ingest(ev_acl), "d2 acl");
+    assert_true(dag2.ingest(ev_admin), "d2 admin");
+    assert_true(dag2.ingest(ev_gen), "d2 gen");
+
+    // Verify both peers resolved identically & rogue attack was completely rejected!
+    assert_true(dag1.state.role_of(&owner_pk) == ROLE_OWNER, "owner intact");
+    assert_true(not(dag1.state.is_banned(&owner_pk)), "owner NOT banned by rogue");
+    assert_true(dag1.state.role_of(&admin_pk) == ROLE_ADMIN, "admin role");
+    assert_true(dag1.state.role_of(&builder_pk) == ROLE_BUILDER, "builder role");
+    assert_true(dag1.state.role_of(&rogue_pk) == ROLE_VISITOR, "rogue stays visitor");
+    assert_true(dag2.state.role_of(&builder_pk) == ROLE_BUILDER, "dag2 identical builder");
+    assert_true(not(dag2.state.is_banned(&owner_pk)), "dag2 owner not banned");
+    assert_true(
+        not(dag1.state.can_edit_slot(&rogue_pk, RefId::from_parts(1u32, 1u64))),
+        "visitor blocked on normal slot"
+    );
+    assert_true(
+        dag1.state.can_edit_slot(&rogue_pk, guest_slot),
+        "visitor allowed on open-build Guest Workbench slot"
+    );
+}
+
+fn test_custom_user_schema_evolution_spatial_lod_and_soak() / {Console, Process} {
+    let pk = pubkey_for_seed(&seed_with_byte(55u8));
+    let mut db = NexusDb::new(7u32, pk);
+    // Register a custom runtime user-defined `Drone` table (zero fat-enum changes!).
+    let mut drone_schema = TableSchema::new(
+        "Drone",
+        TablePolicy::Predicted(120u16, 10.0f32, 0.05f32, 500u16, true)
+    );
+    let _ = drone_schema.add_col(ColDef::crdt_spatial(
+        "pos",
+        FT_VEC3,
+        ROLE_POS,
+        FieldVal::Vec3(Vec3::ZERO)
+    ));
+    let _ = drone_schema.add_col(ColDef::crdt_spatial(
+        "rot",
+        FT_QUAT,
+        ROLE_ROT,
+        FieldVal::Quat(Quat::IDENTITY)
+    ));
+    let _ = drone_schema.add_col(ColDef::volatile(
+        "vel",
+        FT_VEC3,
+        ROLE_VEL,
+        FieldVal::Vec3(Vec3::ZERO)
+    ));
+    let _ = drone_schema.add_col(ColDef::crdt(
+        "label",
+        FT_STRING,
+        FieldVal::String(String::from("Scout"))
+    ));
+    let drone_tid = db.register_table(drone_schema);
+    let d_ref = db.alloc_ref();
+    let _ = db.insert_row(drone_tid, d_ref);
+
+    // Additive schema evolution: user edits script and adds `battery: f32 = 100.0`!
+    let ti = unwrap_usize(db.table_index(drone_tid), "no drone");
+    let bat_col = db.tables[ti].evolve_add_column(ColDef::crdt(
+        "battery",
+        FT_F32,
+        FieldVal::F32(100.0f32)
+    ));
+    match(db.tables[ti].get_cell(d_ref, bat_col)) {
+        Some(FieldVal::F32(b)) =>
+            assert_true(abs_f(b - 100.0f32) < 0.001f32, "evolved col default"),
+        _ => fail("missing evolved col")
+    };
+    // Verify zero-boxing typed primitive SoA storage for Vec3 & F32 columns!
+    match(db.tables[ti].cols[0].vec3s()) {
+        Some(vs) => assert_true(vs.len() == 1usize, "dense Vec<Vec3> SoA storage"),
+        None => fail("expected ColData::Vec3 for pos")
+    };
+    match(db.tables[ti].cols[bat_col as usize].f32s()) {
+        Some(fs) => assert_true(
+            fs.len() == 1usize and { abs_f(fs[0] - 100.0f32) < 0.001f32 },
+            "dense Vec<f32> SoA storage"
+        ),
+        None => fail("expected ColData::F32 for battery")
+    };
+    // Verify 64-bucket incremental Merkle root: 1-row mutation rehashes ONLY 1 bucket!
+    let _ = db.tables[ti].merkle_root();
+    let _ = db.tables[ti].merkle_root();
+    assert_true(
+        db.tables[ti].last_merkle_buckets_rehashed == 0usize,
+        "clean merkle rehashes 0 buckets"
+    );
+    let _ = db.set_cell_local(drone_tid, d_ref, bat_col, FieldVal::F32(87.5f32));
+    let _ = db.tables[ti].merkle_root();
+    assert_true(
+        db.tables[ti].last_merkle_buckets_rehashed == 1usize,
+        "1-row edit rehashes only 1 of 64 buckets"
+    );
+
+    // Spatial LOD 0/1/2 projection query.
+    let near = db.alloc_ref();
+    let mid = db.alloc_ref();
+    let far = db.alloc_ref();
+    db.tree.set_local_transform(
+        near,
+        Vec3::new(20.0f32, 0.0f32, 0.0f32),
+        Quat::IDENTITY,
+        Vec3::ONE
+    );
+    db.tree.set_local_transform(
+        mid,
+        Vec3::new(120.0f32, 0.0f32, 0.0f32),
+        Quat::IDENTITY,
+        Vec3::ONE
+    );
+    db.tree.set_local_transform(
+        far,
+        Vec3::new(300.0f32, 0.0f32, 0.0f32),
+        Quat::IDENTITY,
+        Vec3::ONE
+    );
+    let _ = db.tree.propagate_transforms();
+    let views = db.query_spatial_lod(Vec3::ZERO, 55.0f32, 180.0f32, 450.0f32);
+    let mut seen0 = false;
+    let mut seen1 = false;
+    let mut seen2 = false;
+    for(0usize..views.len()) {
+        i => {
+            if(views[i].ref_id.eq(near) and { views[i].lod == LOD_FULL }) { seen0 = true; };
+            if(views[i].ref_id.eq(mid) and { views[i].lod == LOD_NEIGHBOR }) { seen1 = true; };
+            if(views[i].ref_id.eq(far) and { views[i].lod == LOD_HORIZON }) { seen2 = true; };
+        }
+    };
+    assert_true(seen0 and { seen1 } and { seen2 }, "spatial LOD 0/1/2 classification");
+
+    // 1,000-tick O(1) bounded soak test.
+    for(0usize..1000usize) {
+        _ => {
+            let _ = db.step_frame(0.016f32);
+            let _ = db.drain_triggers();
+        }
+    };
+    assert_true(db.triggers.len() == 0usize, "triggers drained cleanly");
+}
+
+fn main() {
+    run_host {
+        test_u64_map_and_ref_ids();
+        test_crdt_lww_field_drive_and_merkle_anti_entropy();
+        test_interpolated_and_predicted_reconciliation();
+        test_kleppmann_move_tree_cycle_freedom_and_dirty_transforms();
+        test_matrix_signed_auth_dag();
+        test_custom_user_schema_evolution_spatial_lod_and_soak();
+        println("ALL NEXUS_DB TESTS PASSED (6/6)");
+    }
+}
