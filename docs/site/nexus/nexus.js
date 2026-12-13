@@ -8,6 +8,8 @@
 //   - Zero per-frame GL/GPU resource creation (`bufferSubData`/`texSubImage2D`/`writeBuffer`/
 //     `writeTexture` ONLY — all shadow/mirror/bloom FBOs & textures are allocated once!).
 
+import { WorldspaceUiEngine } from "./worldspace_ui.js";
+
 const textDecoder = new TextDecoder("utf-8");
 const textEncoder = new TextEncoder();
 
@@ -840,6 +842,39 @@ export class NexusWasmHost {
     return n > 0 ? this.readOutJson() : null;
   }
 
+  wsPanelTexId(idx) {
+    return typeof this.ex.nexus_ws_panel_tex_id === "function" ? this.ex.nexus_ws_panel_tex_id(idx | 0) : -1;
+  }
+
+  wsPanelSet(idx, active, px, py, pz, qx, qy, qz, qw, w, h) {
+    if (typeof this.ex.nexus_ws_panel_set !== "function") return false;
+    return this.ex.nexus_ws_panel_set(idx | 0, active ? 1 : 0, px, py, pz, qx, qy, qz, qw, w, h) !== 0;
+  }
+
+  wsWiresClear() {
+    if (typeof this.ex.nexus_ws_wires_clear === "function") this.ex.nexus_ws_wires_clear();
+  }
+
+  wsWiresAdd(x0, y0, z0, c1x, c1y, c1z, c2x, c2y, c2z, x1, y1, z1, r, g, b, a, hw) {
+    if (typeof this.ex.nexus_ws_wires_add === "function") {
+      this.ex.nexus_ws_wires_add(x0, y0, z0, c1x, c1y, c1z, c2x, c2y, c2z, x1, y1, z1, r, g, b, a, hw);
+    }
+  }
+
+  wsWiresCommit() {
+    if (typeof this.ex.nexus_ws_wires_commit === "function") this.ex.nexus_ws_wires_commit();
+  }
+
+  cameraPoseJson() {
+    if (typeof this.ex.nexus_camera_pose_json !== "function") return null;
+    const n = this.ex.nexus_camera_pose_json();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  playUiTone(freq, dur = 0.04) {
+    if (typeof this.ex.nexus_play_ui_tone === "function") this.ex.nexus_play_ui_tone(freq, dur);
+  }
+
   // Settings
   setQuality(level) {
     if (typeof this.ex.nexus_set_quality === "function") {
@@ -1313,6 +1348,34 @@ fn fs_live(in_v: VertexOutput) -> @location(0) vec4<f32> {
         [vw, vh]
       );
     } catch (_err) {}
+  }
+
+  uploadCanvasToTexture(texId, canvasEl) {
+    if (!canvasEl || texId < 0 || texId >= this.textures.length) return false;
+    const entry = this.textures[texId];
+    if (!entry) return false;
+    const cw = canvasEl.width | 0;
+    const ch = canvasEl.height | 0;
+    if (cw < 2 || ch < 2) return false;
+    if (entry.w !== cw || entry.h !== ch) {
+      entry.tex.destroy();
+      const tex = this.device.createTexture({
+        size: [cw, ch, 1], format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
+      });
+      this.textures[texId] = { tex, view: tex.createView(), w: cw, h: ch };
+      this.texBindGroups.delete(texId);
+    }
+    try {
+      this.device.queue.copyExternalImageToTexture(
+        { source: canvasEl },
+        { texture: this.textures[texId].tex },
+        [cw, ch]
+      );
+      return true;
+    } catch (_err) {
+      return false;
+    }
   }
 
   makeBuf(size, usage) {
@@ -2923,6 +2986,30 @@ class WebGl2Renderer {
     } else {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
     }
+  }
+
+  uploadCanvasToTexture(texId, canvasEl) {
+    if (!canvasEl || texId < 0 || texId >= this.textures.length) return false;
+    const t = this.textures[texId];
+    if (!t) return false;
+    const cw = canvasEl.width | 0;
+    const ch = canvasEl.height | 0;
+    if (cw < 2 || ch < 2) return false;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, t.tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    if (t.w !== cw || t.h !== ch) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, canvasEl);
+      t.w = cw;
+      t.h = ch;
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, canvasEl);
+    }
+    return true;
   }
 
   static create(canvas) {
@@ -6553,7 +6640,7 @@ async function bootBrowserApp() {
   function connectPublicRelay(targetUrl, hostNodeIdHex, roomSlug) {
     closePublicRelay();
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      relayStatus.textContent = "Offline / Local P2P";
+      if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
       return;
     }
     const url = targetUrl || DEFAULT_PUBLIC_IROH_RELAYS[0];
@@ -6561,7 +6648,7 @@ async function bootBrowserApp() {
     if (relayUrlInput) relayUrlInput.value = url;
     wasm.relaySetUrl(url);
     try {
-      relayStatus.textContent = "Connecting…";
+      if (relayStatus) relayStatus.textContent = "Connecting…";
       const ws = new WebSocket(url, IROH_SUBPROTOCOLS);
       ws.binaryType = "arraybuffer";
       relayWs = ws;
@@ -6571,9 +6658,9 @@ async function bootBrowserApp() {
         opened = true;
         wasm.relaySetProtocol(ws.protocol || "iroh-relay-v3");
         flushRelayTxQueue();
-        relayStatus.textContent = `Live (${ws.protocol || "v3"})`;
+        if (relayStatus) relayStatus.textContent = `Live (${ws.protocol || "v3"})`;
         if (relayDot) relayDot.classList.add("live");
-        btnRelay.textContent = "Disconnect";
+        if (btnRelay) btnRelay.textContent = "Disconnect";
         relayKeepaliveTimer = setInterval(() => {
           if (relayWs === ws && ws.readyState === WebSocket.OPEN) {
             wasm.relayKeepalive();
@@ -6602,8 +6689,8 @@ async function bootBrowserApp() {
       ws.onerror = () => {
         if (relayWs !== ws) return;
         if (relayDot) relayDot.classList.remove("live");
-        relayStatus.textContent = "Offline / Local P2P";
-        btnRelay.textContent = "Reconnect";
+        if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
+        if (btnRelay) btnRelay.textContent = "Reconnect";
       };
       ws.onclose = () => {
         if (relayWs !== ws) return;
@@ -6614,12 +6701,12 @@ async function bootBrowserApp() {
           connectPublicRelay(DEFAULT_PUBLIC_IROH_RELAYS[relayFallbackIdx], hostNodeIdHex, roomSlug);
           return;
         }
-        relayStatus.textContent = "Offline / Local P2P";
-        btnRelay.textContent = "Reconnect";
+        if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
+        if (btnRelay) btnRelay.textContent = "Reconnect";
       };
     } catch (_err) {
-      relayStatus.textContent = "Offline / Local P2P";
-      btnRelay.textContent = "Reconnect";
+      if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
+      if (btnRelay) btnRelay.textContent = "Reconnect";
     }
   }
 
@@ -6853,7 +6940,127 @@ async function bootBrowserApp() {
     KeyE: KEY_ROT_RIGHT
   };
 
+  // =========================================================================
+  // All-Worldspace 3D UX Engine (3D Circular Radial Menu, 3D Curved Dash,
+  // 3D Niri-Tiled Script-Graph + Real 3D Glowing Bézier Ribbon Wires, 3D Chat)
+  // =========================================================================
+  const wsUi = new WorldspaceUiEngine({
+    wasm,
+    renderer,
+    canvas,
+    callbacks: {
+      selectTool: (id) => selectToolUi(id),
+      setGizmo: (mode) => setGizmoUi(mode),
+      spawnGadget: (kind) => {
+        if (wasm.spawnGadget(kind)) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          showToast("Spawned 3D gadget");
+        }
+      },
+      spawnProp: () => { pendingActions |= ACT_SPAWN_PROP; },
+      undo: () => {
+        if (wasm.builderUndo()) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          showToast("Undo");
+        }
+      },
+      redo: () => {
+        if (wasm.builderRedo()) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          showToast("Redo");
+        }
+      },
+      duplicateSlot: () => {
+        if (wasm.builderDuplicate()) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          showToast("Duplicated slot");
+        }
+      },
+      deleteSlot: () => {
+        if (wasm.builderDelete()) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          showToast("Deleted slot");
+        }
+      },
+      setBrushColor: (rgb) => {
+        wasm.brushSetStyle(rgb[0], rgb[1], rgb[2], 0.055, 1.25);
+        selectToolUi(4);
+        showToast("Updated 3D brush color");
+      },
+      applyShaderPreset: (name) => {
+        const src = wasm.shaderPresetSource(name);
+        if (src) {
+          const r = wasm.compileLiveShader(src);
+          if (r && r.ok && typeof renderer.setLiveMaterialShader === "function") {
+            renderer.setLiveMaterialShader(r.materialId, r.wgsl, r.glsl, !!r.hasAlpha).catch(() => {});
+            showToast(`Applied @gpu shader: ${name}`);
+          }
+        }
+      },
+      selectAvatar: (idx) => {
+        const keys = ["nova", "sol", "aria", "kai", "luna", "vex"];
+        applyPreset(keys[idx % keys.length] || "nova");
+      },
+      toggleCamera: () => { pendingActions |= ACT_TOGGLE_CAM; },
+      toggleMirror: () => { pendingActions |= ACT_TOGGLE_MIRROR; },
+      toggleBot: () => { pendingActions |= ACT_TOGGLE_BOT; },
+      toggleMic: () => {
+        if (typeof toggleMicrophone === "function") toggleMicrophone();
+        else showToast("Use browser mic permission to talk");
+      },
+      toggleScreenShare: () => {
+        if (typeof toggleScreenShare === "function") toggleScreenShare();
+        else showToast("Screen share toggled");
+      },
+      reconnectRelay: () => {
+        connectPublicRelay(activeRelayUrl, activeExplicitHostHex, activeRoomSlug);
+        showToast("Reconnecting to Public n0 Iroh Relay…");
+      },
+      copyInvite: () => {
+        const u = new URL(window.location.href);
+        u.searchParams.set("room", activeRoomSlug);
+        navigator.clipboard?.writeText(u.toString()).catch(() => {});
+        showToast(`Copied invite: ?room=${activeRoomSlug}`);
+      },
+      createWorld: (title, tmpl, vis) => {
+        const res = wasm.worldsCreate(title || "New Sanctuary", tmpl | 0, vis | 0, 1);
+        if (res && res.ok) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          showToast(`Created world: ${title}`);
+        }
+      },
+      joinWorld: (id) => {
+        if (id && wasm.worldsJoin(id)) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          showToast(`Joined world: ${id}`);
+        }
+      },
+      triggerAssetUpload: () => { if (fileInput) fileInput.click(); },
+    },
+  });
+
+  function syncWsUiBodyClass() {
+    const open = wsUi.hasAnyOpen();
+    document.body.classList.toggle("ws-ui-open", open);
+    if (open && document.pointerLockElement === canvas) {
+      try { document.exitPointerLock(); } catch {}
+    }
+  }
+
+  let rmbDownTime = 0;
+  let rmbDownX = 0;
+  let rmbDownY = 0;
+  let rmbDragging = false;
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
+
   window.addEventListener("keydown", (e) => {
+    // Route all keys through All-Worldspace 3D UX first!
+    if (wsUi.handleKeyDown(e)) {
+      syncWsUiBodyClass();
+      if (wsUi.focusedInput) heldKeys = 0;
+      return;
+    }
+
     // Tab toggles Resonite Dash
     if (e.code === "Tab") {
       e.preventDefault();
@@ -6970,6 +7177,29 @@ async function bootBrowserApp() {
 
   canvas.addEventListener("mousedown", (e) => {
     audio.ensureContext();
+    if (e.button === 2) {
+      rmbDownTime = performance.now();
+      rmbDownX = e.clientX;
+      rmbDownY = e.clientY;
+      rmbDragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      return;
+    }
+    if (wsUi.hasAnyOpen()) {
+      if (wsUi.handleMouseDown(e.clientX, e.clientY, e.button)) {
+        syncWsUiBodyClass();
+        return;
+      }
+      // Clicking empty 3D background while panels are open lets you orbit around them!
+      if (e.button === 0) {
+        dragging = true;
+        dragMoved = false;
+        lastX = e.clientX;
+        lastY = e.clientY;
+      }
+      return;
+    }
     if (dashOpen || quickChatOpen || scriptGraphOpen) return;
     canvas.focus();
     if (e.button === 0 && activeGizmoMode >= 0 && wasm.gizmoPointer(0, e.shiftKey)) {
@@ -6995,6 +7225,18 @@ async function bootBrowserApp() {
   });
 
   window.addEventListener("mouseup", (e) => {
+    if (e.button === 2 && rmbDragging) {
+      rmbDragging = false;
+      const dtMs = performance.now() - rmbDownTime;
+      const moved = Math.hypot(e.clientX - rmbDownX, e.clientY - rmbDownY);
+      // Short right-click tap summons/toggles the 3D Circular Radial Context Menu!
+      if (dtMs < 260 && moved < 8) {
+        wsUi.setRadialOpen(!wsUi.radialOpen);
+        syncWsUiBodyClass();
+      }
+      return;
+    }
+    if (wsUi.handleMouseUp()) return;
     if (e.button === 0) primaryMouseHeld = false;
     if (gizmoDragging) {
       wasm.gizmoPointer(2, e.shiftKey);
@@ -7006,7 +7248,7 @@ async function bootBrowserApp() {
       brushDrawing = false;
       return;
     }
-    if (!dashOpen && !quickChatOpen && dragging && !dragMoved && e.target === canvas && document.pointerLockElement !== canvas) {
+    if (!wsUi.hasAnyOpen() && !dashOpen && !quickChatOpen && dragging && !dragMoved && e.target === canvas && document.pointerLockElement !== canvas) {
       pendingActions |= ACT_THROW;
       if (canvas.requestPointerLock) {
         try { canvas.requestPointerLock(); } catch (_err) {}
@@ -7016,6 +7258,19 @@ async function bootBrowserApp() {
   });
 
   window.addEventListener("mousemove", (e) => {
+    if (rmbDragging) {
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      accumDx += dx * 1.35;
+      accumDy += dy * 1.35;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      return;
+    }
+    if (wsUi.hasAnyOpen() && !dragging) {
+      wsUi.handleMouseMove(e.clientX, e.clientY);
+      return;
+    }
     if (dashOpen || quickChatOpen) return;
     if (gizmoDragging) {
       accumDx += (e.movementX || 0) * 0.4;
@@ -7048,6 +7303,10 @@ async function bootBrowserApp() {
   });
 
   canvas.addEventListener("wheel", (e) => {
+    if (wsUi.handleWheel(e.deltaY)) {
+      e.preventDefault();
+      return;
+    }
     if (dashOpen || quickChatOpen) return;
     e.preventDefault();
     accumScroll += e.deltaY > 0 ? -1 : 1;
@@ -7169,6 +7428,8 @@ async function bootBrowserApp() {
     accumScroll = 0;
     pendingActions = 0;
 
+    wsUi.step(dt);
+
     const t0 = performance.now();
     currentEpoch = wasm.step(dt, effectiveKeys, dx, dy, wheel, acts);
     const stepMs = performance.now() - t0;
@@ -7262,8 +7523,15 @@ async function bootBrowserApp() {
           wasmMemMB: Number(((wasm.mem ? wasm.mem.buffer.byteLength : 0) / 1048576).toFixed(2)),
           dbStats: () => (typeof wasm.dbStats === "function" ? wasm.dbStats() : null),
           scriptGraph: () => (typeof wasm.scriptGraphJson === "function" ? wasm.scriptGraphJson() : null),
-          setScriptGraphOpen: (v) => setScriptGraphOpen(v),
-          reloadScriptGraph: () => reassembleAndReloadScriptGraph(),
+          wsUi: () => wsUi.getDebugSummary(),
+          setRadialOpen: (v, m) => { wsUi.setRadialOpen(v, m); syncWsUiBodyClass(); },
+          setDashOpen: (v, t) => { wsUi.setDashOpen(v, t); syncWsUiBodyClass(); },
+          setScriptGraphOpen: (v) => { wsUi.setGraphOpen(v); syncWsUiBodyClass(); },
+          setChatOpen: (v) => { wsUi.setChatOpen(v); syncWsUiBodyClass(); },
+          applyGraphPreset: (name) => wsUi.applyGraphPreset(name),
+          addGraphFnTile: () => wsUi.addNewGraphFnTile(),
+          reloadScriptGraph: () => wsUi.reloadGraphFromTiles(),
+          focusGraphTile: (id) => wsUi.focusGraphTile(id),
           sendChat: (txt) => (typeof wasm.chatSend === "function" ? wasm.chatSend(txt) : false),
         };
         if (scriptGraphOpen) {
