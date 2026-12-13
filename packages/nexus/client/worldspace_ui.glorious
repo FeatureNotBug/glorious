@@ -1,0 +1,4609 @@
+// =========================================================================
+// Unified All-Worldspace 3D UX Engine (`nexus_client::worldspace_ui`)
+//
+// 100% pure Glorious, zero `unsafe`, SINGLE SOURCE OF TRUTH shared identically
+// across Desktop (`nexus-desktop`, Wayland/Vulkan) and Web (`nexus-web`, WASM
+// + WebGPU/WebGL2).
+//
+// Renders all 4 holographic 3D Worldspace surfaces directly into the 16
+// `SceneDrawList` panel textures (`ws_panels[0..15]`) via `covey_ui::raster`
+// and drives real 3D glowing Bézier ribbon wires (`ws_wires_mesh_id`) and
+// live 3D Hand->Panel laser pointer beams:
+//   - Panel 0 (760x448): 3D Worldspace Curved Dash (6 tabs)
+//   - Panel 1 (420x420): 3D Glowing Circular Radial Menu + 6 Circular Submenus
+//   - Panel 2 (480x96):  3D Floating Quick-Chat Pill
+//   - Panel 3 (760x80):  3D Script-Graph Floating Action Bar
+//   - Panels 4..15 (480x360): 3D Niri-Tiled Script-Graph Tiles + Live Anchor
+// =========================================================================
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Vec4, Quat, Mat4, abs_f32, sqrt_f32, sin, cos, atan2, clamp_f32, max_f32,
+    min_f32, PI, TAU};
+use covey_ui::layout::{Rect, Color as UiColor, CornerRadius, BorderWidth};
+use covey_ui::raster::{Canvas, draw_builtin_text, pack_argb, blend_argb};
+use nexus_render::{Texture2D};
+use nexus_script::{ScriptGraph, ScriptTile, ScriptWire, parse_script_graph};
+
+pub const WS_PANEL_DASH: usize = 0usize;
+pub const WS_PANEL_RADIAL: usize = 1usize;
+pub const WS_PANEL_CHAT: usize = 2usize;
+pub const WS_PANEL_GRAPH_BAR: usize = 3usize;
+pub const WS_PANEL_GRAPH_FIRST: usize = 4usize;
+
+// Canonical evdev-compatible key codes (shared by Desktop Wayland & Web JS)
+pub const WS_KEY_ESCAPE: u16 = 1u16;
+pub const WS_KEY_BACKSPACE: u16 = 14u16;
+pub const WS_KEY_TAB: u16 = 15u16;
+pub const WS_KEY_ENTER: u16 = 28u16;
+pub const WS_KEY_GRAVE: u16 = 41u16;
+pub const WS_KEY_I: u16 = 23u16;
+pub const WS_KEY_K: u16 = 37u16;
+pub const WS_KEY_M: u16 = 50u16;
+pub const WS_KEY_HOME: u16 = 102u16;
+pub const WS_KEY_UP: u16 = 103u16;
+pub const WS_KEY_LEFT: u16 = 105u16;
+pub const WS_KEY_RIGHT: u16 = 106u16;
+pub const WS_KEY_END: u16 = 107u16;
+pub const WS_KEY_DOWN: u16 = 108u16;
+pub const WS_KEY_DELETE: u16 = 111u16;
+pub const WS_KEY_A: u16 = 30u16;
+pub const WS_KEY_C: u16 = 46u16;
+
+// Panel pixel dimensions (power/aligned friendly, crisp & < 1ms software raster)
+pub fn ws_panel_pixel_dims(idx: usize) -> (u32, u32) {
+    if(idx == WS_PANEL_DASH) { (760u32, 448u32) }
+    else if(idx == WS_PANEL_RADIAL) { (420u32, 420u32) }
+    else if(idx == WS_PANEL_CHAT) { (480u32, 96u32) }
+    else if(idx == WS_PANEL_GRAPH_BAR) { (760u32, 80u32) }
+    else { (480u32, 360u32) }
+}
+
+pub fn make_ws_panel_texture(idx: usize) -> Texture2D {
+    let (w, h) = ws_panel_pixel_dims(idx);
+    let n = (w as usize) * (h as usize) * 4usize;
+    let pixels = Vec::filled(n, 0u8);
+    Texture2D { width: w, height: h, pixels: pixels }
+}
+
+// Convert ARGB8888 Canvas into Texture2D RGBA8 in place (zero extra Vec alloc when sizes match).
+pub fn blit_canvas_to_texture(canvas: &Canvas, tex: &mut Texture2D) {
+    let w = canvas.width as u32;
+    let h = canvas.height as u32;
+    let total = canvas.width * canvas.height;
+    let needed = total * 4usize;
+    if(tex.width != w or { tex.height != h } or { tex.pixels.len() != needed }) {
+        tex.width = w;
+        tex.height = h;
+        tex.pixels = Vec::filled(needed, 0u8);
+    };
+    for(0usize..total) {
+        i => {
+            let argb = canvas.pixels[i];
+            let o = i * 4usize;
+            tex.pixels[o] = ((argb >> 16u32) & 255u32) as u8;
+            tex.pixels[o + 1usize] = ((argb >> 8u32) & 255u32) as u8;
+            tex.pixels[o + 2usize] = (argb & 255u32) as u8;
+            tex.pixels[o + 3usize] = ((argb >> 24u32) & 255u32) as u8;
+        }
+    };
+}
+
+// =========================================================================
+// Low-level Pure-Glorious 2D Primitives on `covey_ui::Canvas`
+// =========================================================================
+
+fn ui_rgba(r: u8, g: u8, b: u8, a: u8) -> UiColor { UiColor { r: r, g: g, b: b, a: a } }
+
+fn ui_draw_text(
+    c: &mut Canvas,
+    s: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    color: UiColor,
+    clip: Rect
+) {
+    let raw = s.as_bytes();
+    if(raw.len() == 0usize) { return((), @ui_draw_text) };
+    let mut buf: Vec<u8> = Vec::with_capacity(raw.len());
+    for(0usize..raw.len()) { i => Vec::push(&mut buf, raw[i]) };
+    draw_builtin_text(c, &buf, 0usize, buf.len(), x, y, size, color, clip)
+}
+
+fn ui_clear_transparent(c: &mut Canvas) {
+    let n = c.pixels.len();
+    for(0usize..n) { i => c.pixels[i] = 0u32 };
+}
+
+fn ui_text_width(s: &str, size: f32) -> f32 {
+    let n = s.as_bytes().len() as f32;
+    n * max_f32(4.0f32, size * 0.50f32)
+}
+
+fn ui_draw_text_clip(
+    c: &mut Canvas,
+    s: &str,
+    x: f32,
+    y: f32,
+    max_w: f32,
+    size: f32,
+    color: UiColor,
+    align: u8
+) {
+    let cw = c.width as f32;
+    let ch = c.height as f32;
+    let char_w = max_f32(4.0f32, size * 0.50f32);
+    let max_chars = max_f32(1.0f32, max_w / char_w) as usize;
+    let raw = s.as_bytes();
+    let mut out = String::with_capacity(raw.len());
+    if(raw.len() > max_chars and { max_chars > 2usize }) {
+        for(0usize..(max_chars - 1usize)) { i => out.push(raw[i] as char) };
+        out.push('.');
+    } else {
+        let lim = if(raw.len() < max_chars) { raw.len() } else { max_chars };
+        for(0usize..lim) { i => out.push(raw[i] as char) };
+    };
+    let tw = ui_text_width(out.as_str(), size);
+    let dx = if(align == 1u8) { x - tw * 0.5f32 }
+    else if(align == 2u8) { x - tw }
+    else { x };
+    let dy = y - size * 0.48f32;
+    let clip = Rect::new(0.0f32, 0.0f32, cw, ch);
+    ui_draw_text(c, out.as_str(), dx, dy, size, color, clip)
+}
+
+fn ui_fill_circle(c: &mut Canvas, cx: f32, cy: f32, radius: f32, col: UiColor) {
+    let x0 = max_f32(0.0f32, cx - radius - 1.5f32) as usize;
+    let y0 = max_f32(0.0f32, cy - radius - 1.5f32) as usize;
+    let x1 = min_f32(c.width as f32, cx + radius + 2.0f32) as usize;
+    let y1 = min_f32(c.height as f32, cy + radius + 2.0f32) as usize;
+    for(y0..y1) {
+        py => {
+            let dy = (py as f32) + 0.5f32 - cy;
+            for(x0..x1) {
+                px => {
+                    let dx = (px as f32) + 0.5f32 - cx;
+                    let d = sqrt_f32(dx * dx + dy * dy);
+                    if(d <= radius + 1.0f32) {
+                        let cov = clamp_f32(radius + 0.5f32 - d, 0.0f32, 1.0f32);
+                        let a = ((col.a as f32) * cov + 0.5f32) as u32;
+                        if(a > 0u32) {
+                            let idx = py * c.stride + px;
+                            c.pixels[idx] = blend_argb(c.pixels[idx], col, a);
+                        };
+                    };
+                }
+            };
+        }
+    };
+}
+
+fn ui_stroke_ring(c: &mut Canvas, cx: f32, cy: f32, radius: f32, half_t: f32, col: UiColor) {
+    let outer = radius + half_t + 1.5f32;
+    let x0 = max_f32(0.0f32, cx - outer) as usize;
+    let y0 = max_f32(0.0f32, cy - outer) as usize;
+    let x1 = min_f32(c.width as f32, cx + outer + 1.0f32) as usize;
+    let y1 = min_f32(c.height as f32, cy + outer + 1.0f32) as usize;
+    for(y0..y1) {
+        py => {
+            let dy = (py as f32) + 0.5f32 - cy;
+            for(x0..x1) {
+                px => {
+                    let dx = (px as f32) + 0.5f32 - cx;
+                    let d = sqrt_f32(dx * dx + dy * dy);
+                    let dist = abs_f32(d - radius);
+                    if(dist <= half_t + 1.0f32) {
+                        let cov = clamp_f32(half_t + 0.5f32 - dist, 0.0f32, 1.0f32);
+                        let a = ((col.a as f32) * cov + 0.5f32) as u32;
+                        if(a > 0u32) {
+                            let idx = py * c.stride + px;
+                            c.pixels[idx] = blend_argb(c.pixels[idx], col, a);
+                        };
+                    };
+                }
+            };
+        }
+    };
+}
+
+fn ui_draw_glass_bg(c: &mut Canvas, border: UiColor) {
+    ui_clear_transparent(c);
+    let w = c.width as f32;
+    let h = c.height as f32;
+    let full = Rect::new(0.0f32, 0.0f32, w, h);
+    let r = Rect::new(2.0f32, 2.0f32, w - 4.0f32, h - 4.0f32);
+    Canvas::fill_rounded_rect(
+        c,
+        r,
+        ui_rgba(9u8, 15u8, 27u8, 236u8),
+        CornerRadius::all(14.0f32),
+        full
+    );
+    Canvas::stroke_rounded_rect(
+        c,
+        r,
+        BorderWidth::all(2u16),
+        border,
+        CornerRadius::all(14.0f32),
+        full
+    );
+}
+
+fn ui_draw_cursor(c: &mut Canvas, has_uv: Bool, uv_x: f32, uv_y: f32) {
+    if(not(has_uv)) { return((), @ui_draw_cursor) };
+    let mx = uv_x * (c.width as f32);
+    let my = uv_y * (c.height as f32);
+    ui_fill_circle(c, mx, my, 5.5f32, ui_rgba(255u8, 255u8, 255u8, 240u8));
+    ui_fill_circle(c, mx, my, 3.8f32, ui_rgba(56u8, 189u8, 248u8, 255u8));
+}
+
+fn wrap_ang_diff(a: f32, b: f32) -> f32 {
+    let mut d = a - b;
+    while({ d > PI }) { d = d - TAU };
+    while({ d < 0.0f32 - PI }) { d = d + TAU };
+    d
+}
+
+// =========================================================================
+// Hit Regions, Actions & Panel Runtime State
+// =========================================================================
+
+pub struct WsHitRegion {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+    pub action: String,
+    pub is_drag: Bool
+}
+
+pub struct WsUiPanelRuntime {
+    pub idx: usize,
+    pub active: Bool,
+    pub dirty: Bool,
+    pub pos: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub normal: Vec3,
+    pub rot: Quat,
+    pub width: f32,
+    pub height: f32,
+    pub has_cursor: Bool,
+    pub cursor_u: f32,
+    pub cursor_v: f32,
+    pub hover_action: String,
+    pub hits: Vec<WsHitRegion>,
+    pub canvas: Canvas
+}
+
+pub struct WsGraphTileState {
+    pub panel_idx: usize,
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub col: i64,
+    pub visual_col: usize,
+    pub source: String,
+    pub cursor: usize,
+    pub floating: Bool,
+    pub pos: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub pulse_until: f32
+}
+
+pub struct WsRadialPetal {
+    pub label: String,
+    pub sub: String,
+    pub color: UiColor,
+    pub action: String
+}
+
+pub struct WsRayHit {
+    pub panel_idx: usize,
+    pub dist: f32,
+    pub world_pt: Vec3,
+    pub u: f32,
+    pub v: f32,
+    pub px: f32,
+    pub py: f32
+}
+
+pub struct WsIslandInfo {
+    pub id: String,
+    pub title: String,
+    pub lod: u8,
+    pub rows: usize,
+    pub merkle: String,
+    pub spawn_x: f32,
+    pub spawn_z: f32,
+    pub spawn_yaw: f32
+}
+
+pub struct WsSlotInfo {
+    pub id: u64,
+    pub name: String
+}
+
+pub struct WsDashSnapshot {
+    pub room: String,
+    pub fps: f32,
+    pub bodies: usize,
+    pub scripts: usize,
+    pub peers: usize,
+    pub tod_id: u32,
+    pub tool_id: u32,
+    pub gizmo_mode: i32,
+    pub first_person: Bool,
+    pub mirror: Bool,
+    pub relay_connected: Bool,
+    pub quality: u32,
+    pub db_tables: usize,
+    pub db_rows: usize,
+    pub db_move_nodes: usize,
+    pub db_merkle: String,
+    pub db_auth_events: usize,
+    pub db_auth_rejected: usize,
+    pub selected_slot_id: u64,
+    pub selected_slot_name: String,
+    pub selected_fuel: u32,
+    pub selected_error: String,
+    pub active_world: String,
+    pub islands: Vec<WsIslandInfo>,
+    pub slots: Vec<WsSlotInfo>,
+    pub chat_lines: Vec<String>
+}
+
+pub struct WsActionResult {
+    pub handled: Bool,
+    pub command: String,
+    pub arg_i: i64,
+    pub arg_s: String,
+    pub arg_f1: f32,
+    pub arg_f2: f32,
+    pub arg_f3: f32
+}
+
+impl WsActionResult {
+    pub fn none() -> WsActionResult {
+        WsActionResult {
+            handled: false,
+            command: String::new(),
+            arg_i: 0i64,
+            arg_s: String::new(),
+            arg_f1: 0.0f32,
+            arg_f2: 0.0f32,
+            arg_f3: 0.0f32
+        }
+    }
+
+    pub fn ok() -> WsActionResult {
+        WsActionResult {
+            handled: true,
+            command: String::new(),
+            arg_i: 0i64,
+            arg_s: String::new(),
+            arg_f1: 0.0f32,
+            arg_f2: 0.0f32,
+            arg_f3: 0.0f32
+        }
+    }
+
+    pub fn cmd(name: &str, arg_i: i64, arg_s: &str) -> WsActionResult {
+        WsActionResult {
+            handled: true,
+            command: String::from(name),
+            arg_i: arg_i,
+            arg_s: String::from(arg_s),
+            arg_f1: 0.0f32,
+            arg_f2: 0.0f32,
+            arg_f3: 0.0f32
+        }
+    }
+}
+
+pub struct WorldspaceUi {
+    pub panels: Vec<WsUiPanelRuntime>,
+    pub is_offline: Bool,
+    pub active_avatar_key: String,
+    pub sim_time: f32,
+    pub frame_tick: u64,
+
+    // Active surfaces
+    pub radial_open: Bool,
+    pub radial_menu: String,
+    pub radial_hover_idx: i32,
+    pub radial_hub_hover: Bool,
+    pub radial_context_label: String,
+
+    pub dash_open: Bool,
+    pub dash_tab: String,
+    pub dash_world_title: String,
+    pub dash_world_tmpl: u32,
+    pub dash_world_vis: u32,
+    pub dash_chat_draft: String,
+
+    pub chat_open: Bool,
+    pub chat_draft: String,
+
+    pub graph_open: Bool,
+    pub graph_origin_center: Vec3,
+    pub graph_origin_right: Vec3,
+    pub graph_origin_up: Vec3,
+    pub graph_origin_normal: Vec3,
+    pub graph_rail_offset: f32,
+    pub graph_rail_target: f32,
+    pub graph_tiles: Vec<WsGraphTileState>,
+    pub graph_wires: Vec<ScriptWire>,
+    pub graph_anchor_pos: Vec3,
+    pub graph_slot_id: u64,
+    pub graph_slot_name: String,
+    pub graph_fuel: u32,
+    pub graph_preset_idx: usize,
+    pub graph_status: String,
+    pub graph_status_err: Bool,
+    pub graph_helper_seq: u32,
+    pub graph_hi_src: String,
+    pub graph_hi_dst: String,
+    pub graph_hi_sym: String,
+    pub graph_wires_dirty: Bool,
+
+    // Focus: "" | "chat" | "dash_chat" | "world_title" | "tile"
+    pub focus_kind: String,
+    pub focus_tile_id: String,
+    pub focus_panel_idx: usize,
+
+    // 3D panel drag
+    pub dragging: Bool,
+    pub drag_panel_idx: usize,
+    pub drag_tile_idx: i32,
+    pub drag_plane_n: Vec3,
+    pub drag_plane_pt: Vec3,
+    pub drag_offset: Vec3,
+
+    pub hovered_panel: i32,
+    pub laser_active: Bool,
+    pub laser_hit: Vec3,
+    pub laser_color: Vec3,
+    pub panel_transforms_dirty: Bool,
+    pub host_actions: Vec<String>
+}
+
+fn script_preset_name(idx: usize) -> &'static str {
+    match(idx % 8usize) {
+        0usize => "MusicalSynthPad",
+        1usize => "AutoElevator",
+        2usize => "BasketballScoreboard",
+        3usize => "InteractiveLamp",
+        4usize => "RainbowBeacon",
+        5usize => "BouncePad",
+        6usize => "Spinner",
+        _ => "HoverBob"
+    }
+}
+
+fn shader_preset_name(idx: usize) -> &'static str {
+    match(idx % 5usize) {
+        0usize => "PortalVortex",
+        1usize => "HologramGrid",
+        2usize => "LavaCrystal",
+        3usize => "AuroraGlow",
+        _ => "IridescentGlass"
+    }
+}
+
+fn avatar_preset_info(idx: usize) -> (&'static str, &'static str, &'static str) {
+    match(idx % 4usize) {
+        0usize => ("vita.vrm", "Vita", "CC0 Humanoid VRM"),
+        1usize => ("shino.vrm", "Shino", "CC0 Humanoid VRM"),
+        2usize => ("kai.vrm", "Kai", "CC0 Humanoid VRM"),
+        _ => ("builtin", "Built-in", "Procedural Avatar")
+    }
+}
+
+fn brush_preset_info(idx: usize) -> (&'static str, UiColor, Vec3) {
+    match(idx % 6usize) {
+        0usize => ("Cyan", ui_rgba(71u8, 224u8, 255u8, 255u8), Vec3::new(0.28f32, 0.88f32, 1.0f32)),
+        1usize => ("Gold", ui_rgba(252u8, 211u8, 77u8, 255u8), Vec3::new(1.0f32, 0.83f32, 0.30f32)),
+        2usize =>
+            ("Rose", ui_rgba(251u8, 113u8, 133u8, 255u8), Vec3::new(0.98f32, 0.44f32, 0.52f32)),
+        3usize =>
+            ("Mint", ui_rgba(52u8, 211u8, 153u8, 255u8), Vec3::new(0.20f32, 0.83f32, 0.60f32)),
+        4usize =>
+            ("Violet", ui_rgba(167u8, 139u8, 250u8, 255u8), Vec3::new(0.65f32, 0.55f32, 0.98f32)),
+        _ => ("Snow", ui_rgba(248u8, 250u8, 252u8, 255u8), Vec3::new(0.97f32, 0.98f32, 0.99f32))
+    }
+}
+
+fn split_lines(src: &str) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let b = src.as_bytes();
+    let mut cur = String::new();
+    for(0usize..b.len()) {
+        i => {
+            if(b[i] == 10u8) {
+                Vec::push(&mut lines, cur);
+                cur = String::new();
+            } else if(b[i] != 13u8) {
+                cur.push(b[i] as char);
+            } else {};
+        }
+    };
+    Vec::push(&mut lines, cur);
+    lines
+}
+
+fn str_starts_with(s: &str, pref: &str) -> Bool {
+    let sb = s.as_bytes();
+    let pb = pref.as_bytes();
+    if(sb.len() < pb.len()) { return(false, @str_starts_with) };
+    for(0usize..pb.len()) {
+        i => { if(sb[i] != pb[i]) { return(false, @str_starts_with) }; }
+    };
+    true
+}
+
+fn trim_left(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while({ i < b.len() and { b[i] == 32u8 or { b[i] == 9u8 } } }) { i = i + 1usize };
+    let mut out = String::with_capacity(b.len() - i);
+    for(i..b.len()) { k => out.push(b[k] as char) };
+    out
+}
+
+fn slice_bytes_str(s: &str, start: usize, end: usize) -> String {
+    let b = s.as_bytes();
+    let st = if(start < b.len()) { start } else { b.len() };
+    let en = if(end < b.len()) { end } else { b.len() };
+    if(en <= st) { return(String::new(), @slice_bytes_str) };
+    let mut out = String::with_capacity(en - st);
+    for(st..en) { i => out.push(b[i] as char) };
+    out
+}
+
+fn parse_trailing_usize(s: &str, prefix_len: usize) -> usize {
+    let b = s.as_bytes();
+    let mut v = 0usize;
+    for(prefix_len..b.len()) {
+        i => {
+            let c = b[i];
+            if(c >= 48u8 and { c <= 57u8 }) {
+                v = v * 10usize + ((c - 48u8) as usize);
+            };
+        }
+    };
+    v
+}
+
+fn fmt_f2(v: f32) -> String {
+    let neg = v < 0.0f32;
+    let av = if(neg) { 0.0f32 - v } else { v };
+    let scaled = (av * 100.0f32 + 0.5f32) as i64;
+    let whole = scaled / 100i64;
+    let frac = scaled % 100i64;
+    let mut s = if(neg) { String::from("-") } else { String::new() };
+    s.push_str(whole.to_string().as_str());
+    s.push('.');
+    if(frac < 10i64) { s.push('0') };
+    s.push_str(frac.to_string().as_str());
+    s
+}
+
+fn spawn_facing_pose(
+    cam_eye: Vec3,
+    cam_fwd: Vec3,
+    char_pos: Vec3,
+    dist: f32,
+    y_off: f32,
+    pitch_tilt: f32
+) -> (Vec3, Vec3, Vec3, Vec3) {
+    let flat_fwd = Vec3::new(cam_fwd.x, 0.0f32, cam_fwd.z).normalize_or(Vec3::FORWARD);
+    let right = flat_fwd.cross(Vec3::UP).normalize_or(Vec3::X);
+    let normal = (flat_fwd.scale(-1.0f32) + Vec3::new(0.0f32, pitch_tilt, 0.0f32)).normalize_or(
+        Vec3::Z
+    );
+    let up = normal.cross(right).normalize_or(Vec3::UP);
+    let mut pos = cam_eye + cam_fwd.normalize_or(Vec3::FORWARD).scale(dist)
+        + Vec3::new(0.0f32, y_off, 0.0f32);
+    if(pos.y < char_pos.y + 0.85f32) { pos.y = char_pos.y + 0.85f32 };
+    (pos, right, up, normal)
+}
+
+fn screen_to_world_ray(vp: Mat4, cam_eye: Vec3, cam_fwd: Vec3, nx: f32, ny: f32) -> (Vec3, Vec3) {
+    let ndc_x = nx * 2.0f32 - 1.0f32;
+    let ndc_y = 1.0f32 - ny * 2.0f32;
+    match(vp.inverse()) {
+        None => (cam_eye, cam_fwd.normalize_or(Vec3::FORWARD)),
+        Some(inv) => {
+            let n4 = inv.mul_vec4(Vec4::new(ndc_x, ndc_y, 0.0f32, 1.0f32));
+            let f4 = inv.mul_vec4(Vec4::new(ndc_x, ndc_y, 1.0f32, 1.0f32));
+            let nw = if(abs_f32(n4.w) > 0.000001f32) { 1.0f32 / n4.w } else { 1.0f32 };
+            let fw = if(abs_f32(f4.w) > 0.000001f32) { 1.0f32 / f4.w } else { 1.0f32 };
+            let p_near = Vec3::new(n4.x * nw, n4.y * nw, n4.z * nw);
+            let p_far = Vec3::new(f4.x * fw, f4.y * fw, f4.z * fw);
+            (cam_eye, (p_far - p_near).normalize_or(cam_fwd))
+        }
+    }
+}
+
+fn build_radial_petals(menu: &str, ctx_label: &str) -> (String, String, Vec<WsRadialPetal>) {
+    let mut items: Vec<WsRadialPetal> = Vec::with_capacity(8);
+    if(menu == "context") {
+        let t = if(ctx_label.as_bytes().len() > 0usize) {
+            slice_bytes_str(ctx_label, 0usize, 12usize)
+        } else {
+            String::from("OBJECT")
+        };
+        Vec::push(&mut items, WsRadialPetal {
+            label: String::from("Script"), sub: String::from("3D Graph"),
+            color: ui_rgba(52u8, 211u8, 153u8, 255u8), action: String::from("open_graph")
+        });
+        Vec::push(&mut items, WsRadialPetal {
+            label: String::from("Inspect"), sub: String::from("3D Dash"),
+            color: ui_rgba(56u8, 189u8, 248u8, 255u8), action: String::from("open_dash:inspector")
+        });
+        Vec::push(&mut items, WsRadialPetal {
+            label: String::from("Move"), sub: String::from("Gizmo G"),
+            color: ui_rgba(248u8, 113u8, 113u8, 255u8), action: String::from("gizmo:0")
+        });
+        Vec::push(&mut items, WsRadialPetal {
+            label: String::from("Rotate"), sub: String::from("Gizmo R"),
+            color: ui_rgba(74u8, 222u8, 128u8, 255u8), action: String::from("gizmo:1")
+        });
+        Vec::push(&mut items, WsRadialPetal {
+            label: String::from("Duplicate"), sub: String::from("Clone"),
+            color: ui_rgba(167u8, 139u8, 250u8, 255u8), action: String::from("dup_slot")
+        });
+        Vec::push(&mut items, WsRadialPetal {
+            label: String::from("Delete"), sub: String::from("Remove"),
+            color: ui_rgba(251u8, 113u8, 133u8, 255u8), action: String::from("del_slot")
+        });
+        Vec::push(&mut items, WsRadialPetal {
+            label: String::from("Wire"), sub: String::from("Signal"),
+            color: ui_rgba(34u8, 211u8, 238u8, 255u8), action: String::from("tool:5")
+        });
+        Vec::push(&mut items, WsRadialPetal {
+            label: String::from("Main"), sub: String::from("Root >"),
+            color: ui_rgba(148u8, 163u8, 184u8, 255u8), action: String::from("sub:root")
+        });
+        return((t, String::from("Context Ring"), items), @build_radial_petals)
+    };
+    if(menu == "tools") {
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Grab"),
+                sub: String::from("Key 1"),
+                color: ui_rgba(226u8, 232u8, 240u8, 255u8),
+                action: String::from("tool:0")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Inspect"),
+                sub: String::from("Key 2"),
+                color: ui_rgba(56u8, 189u8, 248u8, 255u8),
+                action: String::from("tool:1")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Toolgun"),
+                sub: String::from("Key 3"),
+                color: ui_rgba(74u8, 222u8, 128u8, 255u8),
+                action: String::from("tool:2")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Glue"),
+                sub: String::from("Key 4"),
+                color: ui_rgba(192u8, 132u8, 252u8, 255u8),
+                action: String::from("tool:3")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("3D Draw"),
+                sub: String::from("Key 5"),
+                color: ui_rgba(245u8, 158u8, 11u8, 255u8),
+                action: String::from("tool:4")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Wire"),
+                sub: String::from("Key 6"),
+                color: ui_rgba(34u8, 211u8, 238u8, 255u8),
+                action: String::from("tool:5")
+            }
+        );
+        return((String::from("TOOLS"), String::from("Pick 3D Tool"), items), @build_radial_petals)
+    };
+    if(menu == "create") {
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Button"),
+                sub: String::from("Gadget"),
+                color: ui_rgba(56u8, 189u8, 248u8, 255u8),
+                action: String::from("gadget:0")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Slider"),
+                sub: String::from("Gadget"),
+                color: ui_rgba(34u8, 211u8, 238u8, 255u8),
+                action: String::from("gadget:1")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Door"),
+                sub: String::from("Gadget"),
+                color: ui_rgba(251u8, 191u8, 36u8, 255u8),
+                action: String::from("gadget:2")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("JumpPad"),
+                sub: String::from("Gadget"),
+                color: ui_rgba(52u8, 211u8, 153u8, 255u8),
+                action: String::from("gadget:3")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("NeonSign"),
+                sub: String::from("Gadget"),
+                color: ui_rgba(244u8, 114u8, 182u8, 255u8),
+                action: String::from("gadget:4")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("SynthPad"),
+                sub: String::from("Audio"),
+                color: ui_rgba(167u8, 139u8, 250u8, 255u8),
+                action: String::from("gadget:5")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Prop"),
+                sub: String::from("Physics"),
+                color: ui_rgba(251u8, 146u8, 60u8, 255u8),
+                action: String::from("spawn_prop")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Upload"),
+                sub: String::from(".vrm/.glb"),
+                color: ui_rgba(248u8, 250u8, 252u8, 255u8),
+                action: String::from("host:upload_asset")
+            }
+        );
+        return((String::from("CREATE"), String::from("Spawn in 3D"), items), @build_radial_petals)
+    };
+    if(menu == "gizmo") {
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Move"),
+                sub: String::from("Key G"),
+                color: ui_rgba(248u8, 113u8, 113u8, 255u8),
+                action: String::from("gizmo:0")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Rotate"),
+                sub: String::from("Key R"),
+                color: ui_rgba(74u8, 222u8, 128u8, 255u8),
+                action: String::from("gizmo:1")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Scale"),
+                sub: String::from("Key X"),
+                color: ui_rgba(96u8, 165u8, 250u8, 255u8),
+                action: String::from("gizmo:2")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Undo"),
+                sub: String::from("Ctrl+Z"),
+                color: ui_rgba(251u8, 191u8, 36u8, 255u8),
+                action: String::from("undo")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Redo"),
+                sub: String::from("Ctrl+Y"),
+                color: ui_rgba(251u8, 191u8, 36u8, 255u8),
+                action: String::from("redo")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Clone"),
+                sub: String::from("Dup"),
+                color: ui_rgba(167u8, 139u8, 250u8, 255u8),
+                action: String::from("dup_slot")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Delete"),
+                sub: String::from("Slot"),
+                color: ui_rgba(251u8, 113u8, 133u8, 255u8),
+                action: String::from("del_slot")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Off"),
+                sub: String::from("Hide"),
+                color: ui_rgba(148u8, 163u8, 184u8, 255u8),
+                action: String::from("gizmo:-1")
+            }
+        );
+        return((String::from("GIZMOS"), String::from("Transform"), items), @build_radial_petals)
+    };
+    if(menu == "emotes") {
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Wave"),
+                sub: String::from("Key 7"),
+                color: ui_rgba(244u8, 114u8, 182u8, 255u8),
+                action: String::from("emote:1")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Dance"),
+                sub: String::from("Key 8"),
+                color: ui_rgba(167u8, 139u8, 250u8, 255u8),
+                action: String::from("emote:2")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Sit"),
+                sub: String::from("Key 9"),
+                color: ui_rgba(56u8, 189u8, 248u8, 255u8),
+                action: String::from("emote:3")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Stop"),
+                sub: String::from("Key 0"),
+                color: ui_rgba(148u8, 163u8, 184u8, 255u8),
+                action: String::from("emote:0")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("1P / 3P"),
+                sub: String::from("Camera"),
+                color: ui_rgba(251u8, 191u8, 36u8, 255u8),
+                action: String::from("toggle_cam")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Mirror"),
+                sub: String::from("Toggle"),
+                color: ui_rgba(52u8, 211u8, 153u8, 255u8),
+                action: String::from("toggle_mirror")
+            }
+        );
+        return((String::from("EMOTES"), String::from("Avatar"), items), @build_radial_petals)
+    };
+    if(menu == "world") {
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Golden"),
+                sub: String::from("Sunset"),
+                color: ui_rgba(251u8, 191u8, 36u8, 255u8),
+                action: String::from("tod:0")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Day"),
+                sub: String::from("Clear"),
+                color: ui_rgba(56u8, 189u8, 248u8, 255u8),
+                action: String::from("tod:1")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Night"),
+                sub: String::from("Stars"),
+                color: ui_rgba(167u8, 139u8, 250u8, 255u8),
+                action: String::from("tod:2")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Invite"),
+                sub: String::from("Copy"),
+                color: ui_rgba(52u8, 211u8, 153u8, 255u8),
+                action: String::from("host:copy_invite")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Worlds"),
+                sub: String::from("Dash"),
+                color: ui_rgba(96u8, 165u8, 250u8, 255u8),
+                action: String::from("open_dash:worlds")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Settings"),
+                sub: String::from("Dash"),
+                color: ui_rgba(148u8, 163u8, 184u8, 255u8),
+                action: String::from("open_dash:settings")
+            }
+        );
+        return((String::from("WORLD"), String::from("Sky & Room"), items), @build_radial_petals)
+    };
+    if(menu == "social") {
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("3D Chat"),
+                sub: String::from("Enter"),
+                color: ui_rgba(56u8, 189u8, 248u8, 255u8),
+                action: String::from("open_chat")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Mic"),
+                sub: String::from("Voice"),
+                color: ui_rgba(52u8, 211u8, 153u8, 255u8),
+                action: String::from("host:toggle_mic")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Screen"),
+                sub: String::from("Cinema"),
+                color: ui_rgba(251u8, 191u8, 36u8, 255u8),
+                action: String::from("host:toggle_screen")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Bot"),
+                sub: String::from("Toggle"),
+                color: ui_rgba(167u8, 139u8, 250u8, 255u8),
+                action: String::from("toggle_bot")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("People"),
+                sub: String::from("Dash"),
+                color: ui_rgba(244u8, 114u8, 182u8, 255u8),
+                action: String::from("open_dash:people")
+            }
+        );
+        Vec::push(
+            &mut items,
+            WsRadialPetal {
+                label: String::from("Inspect"),
+                sub: String::from("Dash"),
+                color: ui_rgba(45u8, 212u8, 191u8, 255u8),
+                action: String::from("open_dash:inspector")
+            }
+        );
+        return((String::from("SOCIAL"), String::from("Room & Voice"), items), @build_radial_petals)
+    };
+    // Root 8-wedge ring
+    Vec::push(
+        &mut items,
+        WsRadialPetal {
+            label: String::from("Tools >"),
+            sub: String::from("Grab/Draw"),
+            color: ui_rgba(56u8, 189u8, 248u8, 255u8),
+            action: String::from("sub:tools")
+        }
+    );
+    Vec::push(
+        &mut items,
+        WsRadialPetal {
+            label: String::from("Create >"),
+            sub: String::from("Gadgets"),
+            color: ui_rgba(251u8, 191u8, 36u8, 255u8),
+            action: String::from("sub:create")
+        }
+    );
+    Vec::push(
+        &mut items,
+        WsRadialPetal {
+            label: String::from("Gizmos >"),
+            sub: String::from("Transform"),
+            color: ui_rgba(167u8, 139u8, 250u8, 255u8),
+            action: String::from("sub:gizmo")
+        }
+    );
+    Vec::push(
+        &mut items,
+        WsRadialPetal {
+            label: String::from("3D Dash"),
+            sub: String::from("Tab"),
+            color: ui_rgba(45u8, 212u8, 191u8, 255u8),
+            action: String::from("open_dash:worlds")
+        }
+    );
+    Vec::push(
+        &mut items,
+        WsRadialPetal {
+            label: String::from("Scripts"),
+            sub: String::from("Key K"),
+            color: ui_rgba(52u8, 211u8, 153u8, 255u8),
+            action: String::from("open_graph")
+        }
+    );
+    Vec::push(
+        &mut items,
+        WsRadialPetal {
+            label: String::from("Emotes >"),
+            sub: String::from("Avatar"),
+            color: ui_rgba(244u8, 114u8, 182u8, 255u8),
+            action: String::from("sub:emotes")
+        }
+    );
+    Vec::push(
+        &mut items,
+        WsRadialPetal {
+            label: String::from("World >"),
+            sub: String::from("Sky/Time"),
+            color: ui_rgba(96u8, 165u8, 250u8, 255u8),
+            action: String::from("sub:world")
+        }
+    );
+    Vec::push(
+        &mut items,
+        WsRadialPetal {
+            label: String::from("Social >"),
+            sub: String::from("Chat/Mic"),
+            color: ui_rgba(251u8, 146u8, 60u8, 255u8),
+            action: String::from("sub:social")
+        }
+    );
+    (String::from("NEXUS"), String::from("Radial Menu"), items)
+}
+
+impl WorldspaceUi {
+    pub fn new() -> WorldspaceUi {
+        let mut panels: Vec<WsUiPanelRuntime> = Vec::with_capacity(16);
+        for(0usize..16usize) {
+            i => {
+                let (pw, ph) = ws_panel_pixel_dims(i);
+                Vec::push(&mut panels, WsUiPanelRuntime {
+                    idx: i,
+                    active: false,
+                    dirty: false,
+                    pos: Vec3::new(0.0f32, 1.6f32, 0.0f32),
+                    right: Vec3::X,
+                    up: Vec3::UP,
+                    normal: Vec3::Z,
+                    rot: Quat::IDENTITY,
+                    width: 1.0f32,
+                    height: 1.0f32,
+                    has_cursor: false,
+                    cursor_u: 0.5f32,
+                    cursor_v: 0.5f32,
+                    hover_action: String::new(),
+                    hits: Vec::with_capacity(24),
+                    canvas: Canvas::new(pw as usize, ph as usize)
+                });
+            }
+        };
+        WorldspaceUi {
+            panels: panels,
+            is_offline: false,
+            active_avatar_key: String::from("vita.vrm"),
+            sim_time: 0.0f32,
+            frame_tick: 0u64,
+            radial_open: false,
+            radial_menu: String::from("root"),
+            radial_hover_idx: -1i32,
+            radial_hub_hover: false,
+            radial_context_label: String::new(),
+            dash_open: false,
+            dash_tab: String::from("worlds"),
+            dash_world_title: String::from("Sunset Observatory"),
+            dash_world_tmpl: 0u32,
+            dash_world_vis: 0u32,
+            dash_chat_draft: String::new(),
+            chat_open: false,
+            chat_draft: String::new(),
+            graph_open: false,
+            graph_origin_center: Vec3::ZERO,
+            graph_origin_right: Vec3::X,
+            graph_origin_up: Vec3::UP,
+            graph_origin_normal: Vec3::Z,
+            graph_rail_offset: 0.0f32,
+            graph_rail_target: 0.0f32,
+            graph_tiles: Vec::new(),
+            graph_wires: Vec::new(),
+            graph_anchor_pos: Vec3::ZERO,
+            graph_slot_id: 0u64,
+            graph_slot_name: String::from("Slot"),
+            graph_fuel: 0u32,
+            graph_preset_idx: 0usize,
+            graph_status: String::from("Ready - Click any 3D tile to edit, Ctrl+Enter to reload"),
+            graph_status_err: false,
+            graph_helper_seq: 1u32,
+            graph_hi_src: String::new(),
+            graph_hi_dst: String::new(),
+            graph_hi_sym: String::new(),
+            graph_wires_dirty: false,
+            focus_kind: String::new(),
+            focus_tile_id: String::new(),
+            focus_panel_idx: 0usize,
+            dragging: false,
+            drag_panel_idx: 0usize,
+            drag_tile_idx: -1i32,
+            drag_plane_n: Vec3::Z,
+            drag_plane_pt: Vec3::ZERO,
+            drag_offset: Vec3::ZERO,
+            hovered_panel: -1i32,
+            laser_active: false,
+            laser_hit: Vec3::ZERO,
+            laser_color: Vec3::new(0.22f32, 0.78f32, 1.0f32),
+            panel_transforms_dirty: false,
+            host_actions: Vec::new()
+        }
+    }
+
+    pub fn has_any_open(self: &Self) -> Bool {
+        self.radial_open or { self.dash_open } or { self.graph_open } or { self.chat_open }
+    }
+
+    pub fn is_text_focused(self: &Self) -> Bool {
+        self.focus_kind.as_bytes().len() > 0usize
+    }
+
+    pub fn push_host_action(self: &mut Self, act: &str) {
+        Vec::push(&mut self.host_actions, String::from(act));
+    }
+
+    pub fn take_host_action(self: &mut Self) -> String {
+        if(self.host_actions.len() == 0usize) { return(String::new(), @take_host_action) };
+        Vec::remove(&mut self.host_actions, 0usize) else { _ => String::new() }
+    }
+
+    pub fn set_panel_transform(
+        self: &mut Self,
+        idx: usize,
+        active: Bool,
+        pos: Vec3,
+        right: Vec3,
+        up: Vec3,
+        width: f32,
+        height: f32
+    ) {
+        if(idx >= self.panels.len()) { return((), @set_panel_transform) };
+        let r = right.normalize_or(Vec3::X);
+        let u = up.normalize_or(Vec3::UP);
+        let n = r.cross(u).normalize_or(Vec3::Z);
+        let u_ortho = n.cross(r).normalize_or(Vec3::UP);
+        let q = Quat::from_basis(r, u_ortho, n);
+        self.panels[idx].active = active;
+        self.panels[idx].pos = pos;
+        self.panels[idx].right = r;
+        self.panels[idx].up = u_ortho;
+        self.panels[idx].normal = n;
+        self.panels[idx].rot = q;
+        self.panels[idx].width = width;
+        self.panels[idx].height = height;
+        self.panel_transforms_dirty = true;
+    }
+
+    pub fn hide_panel(self: &mut Self, idx: usize) {
+        if(idx >= self.panels.len()) { return((), @hide_panel) };
+        if(not(self.panels[idx].active)) { return((), @hide_panel) };
+        self.panels[idx].active = false;
+        self.panels[idx].has_cursor = false;
+        self.panels[idx].hover_action = String::new();
+        self.panel_transforms_dirty = true;
+        if(not(self.has_any_open())) {
+            self.hovered_panel = -1i32;
+            self.laser_active = false;
+        };
+    }
+
+    pub fn clear_focus(self: &mut Self) {
+        let prev_kind = String::from(self.focus_kind.as_str());
+        let prev_tid = String::from(self.focus_tile_id.as_str());
+        self.focus_kind = String::new();
+        self.focus_tile_id = String::new();
+        if(prev_kind.as_str() == "tile") {
+            self.redraw_tile_by_id(prev_tid.as_str());
+            if(self.graph_open) { self.graph_wires_dirty = true };
+        };
+    }
+
+    pub fn set_focus(self: &mut Self, kind: &str, tile_id: &str, panel_idx: usize) {
+        let prev_kind = String::from(self.focus_kind.as_str());
+        let prev_tid = String::from(self.focus_tile_id.as_str());
+        self.focus_kind = String::from(kind);
+        self.focus_tile_id = String::from(tile_id);
+        self.focus_panel_idx = panel_idx;
+        if(prev_kind.as_str() == "tile" and { prev_tid.as_str() != tile_id }) {
+            self.redraw_tile_by_id(prev_tid.as_str());
+        };
+        if(self.graph_open and { prev_kind.as_str() == "tile" or { kind == "tile" } }) {
+            self.graph_wires_dirty = true;
+        };
+    }
+
+    // ---- Surface Toggles ----
+
+    pub fn set_radial_open(
+        self: &mut Self,
+        open: Bool,
+        menu_override: &str,
+        hover_label: &str,
+        cam_eye: Vec3,
+        cam_fwd: Vec3,
+        char_pos: Vec3
+    ) {
+        self.radial_open = open;
+        if(not(open)) {
+            self.hide_panel(WS_PANEL_RADIAL);
+            self.radial_hover_idx = -1i32;
+            self.radial_hub_hover = false;
+            return((), @set_radial_open)
+        };
+        if(menu_override.as_bytes().len() > 0usize) {
+            self.radial_menu = String::from(menu_override);
+        } else if(hover_label.as_bytes().len() > 0usize) {
+            self.radial_context_label = String::from(hover_label);
+            self.radial_menu = String::from("context");
+        } else {
+            self.radial_context_label = String::new();
+            self.radial_menu = String::from("root");
+        };
+        self.radial_hover_idx = -1i32;
+        self.radial_hub_hover = false;
+        let (pos, r, u, _) = spawn_facing_pose(
+            cam_eye,
+            cam_fwd,
+            char_pos,
+            1.12f32,
+            0.04f32,
+            0.04f32
+        );
+        self.set_panel_transform(WS_PANEL_RADIAL, true, pos, r, u, 0.88f32, 0.88f32);
+        self.redraw_radial();
+    }
+
+    pub fn set_dash_open(
+        self: &mut Self,
+        open: Bool,
+        tab_opt: &str,
+        cam_eye: Vec3,
+        cam_fwd: Vec3,
+        char_pos: Vec3,
+        snap: &WsDashSnapshot
+    ) {
+        self.dash_open = open;
+        if(not(open)) {
+            self.hide_panel(WS_PANEL_DASH);
+            if(self.focus_panel_idx == WS_PANEL_DASH) { self.clear_focus() };
+            return((), @set_dash_open)
+        };
+        if(tab_opt.as_bytes().len() > 0usize) { self.dash_tab = String::from(tab_opt) };
+        if(self.radial_open) { self.radial_open = false; self.hide_panel(WS_PANEL_RADIAL) };
+        if(self.graph_open) { self.close_graph_internal() };
+        if(self.chat_open) {
+            self.chat_open = false;
+            self.hide_panel(WS_PANEL_CHAT);
+            if(self.focus_kind.as_str() == "chat") { self.clear_focus() };
+        };
+        let (pos, r, u, _) = spawn_facing_pose(
+            cam_eye,
+            cam_fwd,
+            char_pos,
+            1.52f32,
+            0.08f32,
+            0.06f32
+        );
+        self.set_panel_transform(WS_PANEL_DASH, true, pos, r, u, 1.88f32, 1.12f32);
+        self.redraw_dash(snap);
+    }
+
+    pub fn set_chat_open(
+        self: &mut Self,
+        open: Bool,
+        cam_eye: Vec3,
+        cam_fwd: Vec3,
+        char_pos: Vec3
+    ) {
+        self.chat_open = open;
+        if(not(open)) {
+            self.hide_panel(WS_PANEL_CHAT);
+            if(self.focus_kind.as_str() == "chat") { self.clear_focus() };
+            return((), @set_chat_open)
+        };
+        if(self.radial_open) { self.radial_open = false; self.hide_panel(WS_PANEL_RADIAL) };
+        let (pos, r, u, _) = spawn_facing_pose(
+            cam_eye,
+            cam_fwd,
+            char_pos,
+            1.38f32,
+            -0.26f32,
+            0.14f32
+        );
+        self.set_panel_transform(WS_PANEL_CHAT, true, pos, r, u, 1.18f32, 0.22f32);
+        self.set_focus("chat", "", WS_PANEL_CHAT);
+        self.redraw_chat();
+    }
+
+    pub fn close_graph_internal(self: &mut Self) {
+        self.graph_open = false;
+        self.hide_panel(WS_PANEL_GRAPH_BAR);
+        for(WS_PANEL_GRAPH_FIRST..16usize) { i => self.hide_panel(i) };
+        self.graph_wires_dirty = true;
+        if(self.focus_kind.as_str() == "tile") { self.clear_focus() };
+    }
+
+    pub fn open_graph(
+        self: &mut Self,
+        cam_eye: Vec3,
+        cam_fwd: Vec3,
+        char_pos: Vec3,
+        slot_id: u64,
+        slot_name: &str,
+        src: &str,
+        anchor: Vec3,
+        fuel: u32,
+        err: &str,
+        db_tables: usize,
+        db_rows: usize,
+        db_merkle: &str
+    ) {
+        if(self.radial_open) { self.radial_open = false; self.hide_panel(WS_PANEL_RADIAL) };
+        if(self.dash_open) {
+            self.dash_open = false;
+            self.hide_panel(WS_PANEL_DASH);
+            if(self.focus_panel_idx == WS_PANEL_DASH) { self.clear_focus() };
+        };
+        if(self.chat_open) {
+            self.chat_open = false;
+            self.hide_panel(WS_PANEL_CHAT);
+            if(self.focus_kind.as_str() == "chat") { self.clear_focus() };
+        };
+        self.graph_open = true;
+        let (pos, r, u, n) = spawn_facing_pose(
+            cam_eye,
+            cam_fwd,
+            char_pos,
+            1.74f32,
+            0.08f32,
+            0.05f32
+        );
+        self.graph_origin_center = pos;
+        self.graph_origin_right = r;
+        self.graph_origin_up = u;
+        self.graph_origin_normal = n;
+        self.graph_rail_offset = 0.0f32;
+        self.graph_rail_target = 0.0f32;
+        self.rebuild_graph(
+            true,
+            slot_id,
+            slot_name,
+            src,
+            anchor,
+            fuel,
+            err,
+            db_tables,
+            db_rows,
+            db_merkle
+        );
+    }
+
+    pub fn rebuild_graph(
+        self: &mut Self,
+        reset_float: Bool,
+        slot_id: u64,
+        slot_name: &str,
+        src: &str,
+        anchor: Vec3,
+        fuel: u32,
+        err: &str,
+        db_tables: usize,
+        db_rows: usize,
+        db_merkle: &str
+    ) {
+        self.graph_slot_id = slot_id;
+        self.graph_slot_name = String::from(slot_name);
+        self.graph_anchor_pos = anchor;
+        self.graph_fuel = fuel;
+
+        let mut prev_float_ids: Vec<String> = Vec::new();
+        let mut prev_float_pos: Vec<Vec3> = Vec::new();
+        let mut prev_float_r: Vec<Vec3> = Vec::new();
+        let mut prev_float_u: Vec<Vec3> = Vec::new();
+        if(not(reset_float)) {
+            for(0usize..self.graph_tiles.len()) {
+                i => {
+                    if(self.graph_tiles[i].floating) {
+                        Vec::push(
+                            &mut prev_float_ids,
+                            String::from(self.graph_tiles[i].id.as_str())
+                        );
+                        Vec::push(&mut prev_float_pos, self.graph_tiles[i].pos);
+                        Vec::push(&mut prev_float_r, self.graph_tiles[i].right);
+                        Vec::push(&mut prev_float_u, self.graph_tiles[i].up);
+                    };
+                }
+            };
+        };
+
+        let parsed: ScriptGraph = parse_script_graph(src);
+        self.graph_wires = parsed.wires;
+        self.graph_tiles = Vec::with_capacity(12);
+
+        // Panel 4 = Live 3D Object / NexusDb Anchor Tile
+        let mut wf = false;
+        let mut wp = Vec3::ZERO;
+        let mut wr = Vec3::X;
+        let mut wu = Vec3::UP;
+        for(0usize..prev_float_ids.len()) {
+            fi => {
+                if(prev_float_ids[fi].as_str() == "tile_world") {
+                    wf = true;
+                    wp = prev_float_pos[fi];
+                    wr = prev_float_r[fi];
+                    wu = prev_float_u[fi];
+                };
+            }
+        };
+        let world_summary = String::from("Slot #") + (slot_id as i64).to_string().as_str()
+            + "\nPos (" + fmt_f2(anchor.x).as_str() + ", " + fmt_f2(anchor.y).as_str() + ", "
+            + fmt_f2(anchor.z).as_str() + ")" + "\nNexusDb "
+            + (db_tables as i64).to_string().as_str() + "t / "
+            + (db_rows as i64).to_string().as_str() + "r" + "\nMerkle "
+            + slice_bytes_str(db_merkle, 0usize, 14usize).as_str() + "\nVM Fuel "
+            + (fuel as i64).to_string().as_str() + " ops/tick";
+        Vec::push(&mut self.graph_tiles, WsGraphTileState {
+            panel_idx: WS_PANEL_GRAPH_FIRST,
+            id: String::from("tile_world"),
+            name: String::from(slot_name),
+            kind: String::from("world"),
+            col: 0i64,
+            visual_col: 0usize,
+            source: world_summary,
+            cursor: 0usize,
+            floating: wf,
+            pos: wp,
+            right: wr,
+            up: wu,
+            pulse_until: 0.0f32
+        });
+
+        let mut next_panel = WS_PANEL_GRAPH_FIRST + 1usize;
+        let tile_cnt = parsed.tiles.len();
+        for(0usize..tile_cnt) {
+            ti => {
+                if(next_panel < 16usize) {
+                    let rt = &parsed.tiles[ti];
+                    let mut fl = false;
+                    let mut fp = Vec3::ZERO;
+                    let mut fr = Vec3::X;
+                    let mut fu = Vec3::UP;
+                    for(0usize..prev_float_ids.len()) {
+                        fi => {
+                            if(prev_float_ids[fi].as_str() == rt.id.as_str()) {
+                                fl = true;
+                                fp = prev_float_pos[fi];
+                                fr = prev_float_r[fi];
+                                fu = prev_float_u[fi];
+                            };
+                        }
+                    };
+                    let src_len = rt.source.as_bytes().len();
+                    Vec::push(&mut self.graph_tiles, WsGraphTileState {
+                        panel_idx: next_panel,
+                        id: String::from(rt.id.as_str()),
+                        name: String::from(rt.name.as_str()),
+                        kind: String::from(rt.kind.as_str()),
+                        col: rt.column,
+                        visual_col: 0usize,
+                        source: String::from(rt.source.as_str()),
+                        cursor: src_len,
+                        floating: fl,
+                        pos: fp,
+                        right: fr,
+                        up: fu,
+                        pulse_until: 0.0f32
+                    });
+                    next_panel = next_panel + 1usize;
+                };
+            }
+        };
+        for(next_panel..16usize) { i => self.hide_panel(i) };
+
+        if(self.focus_kind.as_str() == "tile") {
+            let mut found = false;
+            for(0usize..self.graph_tiles.len()) {
+                i => {
+                    if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
+                        found = true;
+                    };
+                }
+            };
+            if(not(found)) { self.clear_focus() };
+        };
+
+        if(err.as_bytes().len() > 0usize) {
+            self.graph_status = String::from(err);
+            self.graph_status_err = true;
+        } else {
+            self.graph_status = (tile_cnt as i64).to_string() + " 3D tiles | "
+                + (self.graph_wires.len() as i64).to_string().as_str() + " 3D wires | Fuel "
+                + (fuel as i64).to_string().as_str();
+            self.graph_status_err = false;
+        };
+
+        self.layout_graph_3d();
+        self.redraw_graph_topbar();
+        for(0usize..self.graph_tiles.len()) { i => self.redraw_graph_tile_idx(i) };
+    }
+
+    // True cylindrical arc layout (arcR=2.65m > camDist=1.74m) + auto-split max 2 rows/col!
+    pub fn layout_graph_3d(self: &mut Self) {
+        if(not(self.graph_open)) { return((), @layout_graph_3d) };
+        let center = self.graph_origin_center;
+        let right = self.graph_origin_right;
+        let up = self.graph_origin_up;
+        let normal = self.graph_origin_normal;
+
+        // Floating 3D Top Bar cleanly above Niri rail
+        let top_pos = center + up.scale(0.96f32) + normal.scale(0.08f32);
+        self.set_panel_transform(WS_PANEL_GRAPH_BAR, true, top_pos, right, up, 2.18f32, 0.22f32);
+
+        // Find unique sorted column keys (small N <= 12)
+        let mut col_keys: Vec<i64> = Vec::new();
+        for(0usize..self.graph_tiles.len()) {
+            i => {
+                let c = self.graph_tiles[i].col;
+                let mut seen = false;
+                for(0usize..col_keys.len()) {
+                    k => { if(col_keys[k] == c) { seen = true }; }
+                };
+                if(not(seen)) { Vec::push(&mut col_keys, c) };
+            }
+        };
+        // Insertion sort col_keys
+        for(1usize..col_keys.len()) {
+            i => {
+                let mut j = i;
+                while({ j > 0usize and { col_keys[j - 1usize] > col_keys[j] } }) {
+                    let tmp = col_keys[j - 1usize];
+                    col_keys[j - 1usize] = col_keys[j];
+                    col_keys[j] = tmp;
+                    j = j - 1usize;
+                };
+            }
+        };
+
+        // Group into visual columns of max 2 tiles each
+        let mut vcol_tiles: Vec<Vec<usize>> = Vec::new();
+        for(0usize..col_keys.len()) {
+            ki => {
+                let ck = col_keys[ki];
+                let mut bucket: Vec<usize> = Vec::new();
+                for(0usize..self.graph_tiles.len()) {
+                    ti => {
+                        if(self.graph_tiles[ti].col == ck) { Vec::push(&mut bucket, ti) };
+                    }
+                };
+                let mut bi = 0usize;
+                while({ bi < bucket.len() }) {
+                    let mut chunk: Vec<usize> = Vec::with_capacity(2);
+                    let vc_idx = vcol_tiles.len();
+                    Vec::push(&mut chunk, bucket[bi]);
+                    self.graph_tiles[bucket[bi]].visual_col = vc_idx;
+                    if(bi + 1usize < bucket.len()) {
+                        Vec::push(&mut chunk, bucket[bi + 1usize]);
+                        self.graph_tiles[bucket[bi + 1usize]].visual_col = vc_idx;
+                    };
+                    Vec::push(&mut vcol_tiles, chunk);
+                    bi = bi + 2usize;
+                };
+            }
+        };
+
+        let col_step = 0.96f32;
+        let tile_w = 0.84f32;
+        let tile_h = 0.62f32;
+        let arc_r = 2.65f32;
+        let mid_col = if(vcol_tiles.len() > 1usize) {
+            ((vcol_tiles.len() - 1usize) as f32) * 0.5f32
+        } else { 0.0f32 };
+
+        for(0usize..vcol_tiles.len()) {
+            ci => {
+                let arc_s = ((ci as f32) - mid_col) * col_step - self.graph_rail_offset;
+                let theta = clamp_f32(arc_s / arc_r, -1.25f32, 1.25f32);
+                let c_cos = cos(theta);
+                let c_sin = sin(theta);
+                let col_x = arc_r * c_sin;
+                let curve_z = arc_r * (1.0f32 - c_cos);
+                let t_right = (right.scale(c_cos) + normal.scale(c_sin)).normalize_or(right);
+                let t_norm = (normal.scale(c_cos) - right.scale(c_sin)).normalize_or(normal);
+                let t_up = t_norm.cross(t_right).normalize_or(up);
+
+                let list = &vcol_tiles[ci];
+                let cnt = list.len();
+                for(0usize..cnt) {
+                    ri => {
+                        let ti = list[ri];
+                        let p_idx = self.graph_tiles[ti].panel_idx;
+                        if(self.graph_tiles[ti].floating) {
+                            let fp = self.graph_tiles[ti].pos;
+                            let fr = self.graph_tiles[ti].right;
+                            let fu = self.graph_tiles[ti].up;
+                            self.set_panel_transform(p_idx, true, fp, fr, fu, tile_w, tile_h);
+                        } else {
+                            let y_off = if(cnt == 1usize) { 0.0f32 }
+                            else if(ri == 0usize) { 0.34f32 }
+                            else { -0.34f32 };
+                            let pos = center + right.scale(col_x) + up.scale(y_off)
+                                + normal.scale(curve_z);
+                            self.graph_tiles[ti].pos = pos;
+                            self.graph_tiles[ti].right = t_right;
+                            self.graph_tiles[ti].up = t_up;
+                            self.set_panel_transform(
+                                p_idx,
+                                true,
+                                pos,
+                                t_right,
+                                t_up,
+                                tile_w,
+                                tile_h
+                            );
+                        };
+                    }
+                };
+            }
+        };
+        self.graph_wires_dirty = true;
+    }
+
+    pub fn add_new_fn_tile(self: &mut Self) -> Bool {
+        if(self.graph_tiles.len() >= 12usize) { return(false, @add_new_fn_tile) };
+        let mut free_idx = 0usize;
+        for(5usize..16usize) {
+            cand => {
+                if(free_idx == 0usize) {
+                    let mut used = false;
+                    for(0usize..self.graph_tiles.len()) {
+                        ti => {
+                            if(self.graph_tiles[ti].panel_idx == cand) { used = true };
+                        }
+                    };
+                    if(not(used)) { free_idx = cand };
+                };
+            }
+        };
+        if(free_idx == 0usize) { return(false, @add_new_fn_tile) };
+        let seq = self.graph_helper_seq;
+        self.graph_helper_seq = self.graph_helper_seq + 1u32;
+        let fn_name = String::from("helper_") + (seq as i64).to_string().as_str();
+        let src = String::from("fn ") + fn_name.as_str()
+            + "(t: f32) -> f32 {\n    return sin(t * 2.0) * 0.5 + 0.5;\n}";
+        let tid = String::from("tile_") + fn_name.as_str();
+        let slen = src.as_bytes().len();
+        Vec::push(&mut self.graph_tiles, WsGraphTileState {
+            panel_idx: free_idx,
+            id: String::from(tid.as_str()),
+            name: String::from(fn_name.as_str()),
+            kind: String::from("fn"),
+            col: 2i64,
+            visual_col: 0usize,
+            source: src,
+            cursor: slen,
+            floating: false,
+            pos: Vec3::ZERO,
+            right: Vec3::X,
+            up: Vec3::UP,
+            pulse_until: self.sim_time + 0.9f32
+        });
+        self.graph_status = String::from("Added 3D tile ") + fn_name.as_str()
+            + "() - Ctrl+Enter to reload";
+        self.graph_status_err = false;
+        self.set_focus("tile", tid.as_str(), free_idx);
+        self.layout_graph_3d();
+        self.redraw_graph_topbar();
+        let last_i = self.graph_tiles.len() - 1usize;
+        self.redraw_graph_tile_idx(last_i);
+        true
+    }
+
+    pub fn combined_graph_source(self: &Self) -> String {
+        // Order: state(0) -> type(1) -> entry(2) -> fn(3)
+        let mut out = String::with_capacity(1024);
+        for(0u32..4u32) {
+            rank => {
+                for(0usize..self.graph_tiles.len()) {
+                    i => {
+                        let k = self.graph_tiles[i].kind.as_str();
+                        let r = if(k == "state") { 0u32 }
+                        else if(k == "type") { 1u32 }
+                        else if(k == "entry") { 2u32 }
+                        else if(k == "world") { 99u32 }
+                        else { 3u32 };
+                        if(r == rank and { self.graph_tiles[i].source.as_bytes().len() > 0usize }) {
+                            if(out.as_bytes().len() > 0usize) { out.push_str("\n\n") };
+                            out.push_str(self.graph_tiles[i].source.as_str());
+                        };
+                    }
+                };
+            }
+        };
+        out.push('\n');
+        out
+    }
+
+    pub fn focus_graph_tile(self: &mut Self, tile_id: &str) {
+        let mut max_vc = 0usize;
+        let mut found_i: i32 = -1i32;
+        for(0usize..self.graph_tiles.len()) {
+            i => {
+                if(self.graph_tiles[i].visual_col > max_vc) {
+                    max_vc = self.graph_tiles[i].visual_col
+                };
+                if(self.graph_tiles[i].id.as_str() == tile_id) { found_i = i as i32 };
+            }
+        };
+        if(found_i < 0i32) { return((), @focus_graph_tile) };
+        let fi = found_i as usize;
+        self.graph_tiles[fi].pulse_until = self.sim_time + 0.95f32;
+        let mid_col = (max_vc as f32) * 0.5f32;
+        self.graph_rail_target = ((self.graph_tiles[fi].visual_col as f32) - mid_col) * 0.96f32;
+        if(self.graph_tiles[fi].kind.as_str() != "world") {
+            let p_idx = self.graph_tiles[fi].panel_idx;
+            let tid = String::from(self.graph_tiles[fi].id.as_str());
+            self.set_focus("tile", tid.as_str(), p_idx);
+        };
+        self.redraw_graph_tile_idx(fi);
+    }
+
+    // ---- Painting Helpers ----
+
+    fn add_btn(
+        self: &mut Self,
+        panel_idx: usize,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        label: &str,
+        action: &str,
+        style: u8,
+        font_sz: f32
+    ) {
+        let is_hov = self.panels[panel_idx].hover_action.as_str() == action;
+        // style: 0=normal, 1=accent(cyan), 2=active(emerald), 3=danger(red)
+        let fill = if(style == 1u8) {
+            if(is_hov) { ui_rgba(56u8, 189u8, 248u8, 128u8) } else {
+                ui_rgba(56u8, 189u8, 248u8, 72u8)
+            }
+        } else if(style == 2u8) {
+            if(is_hov) { ui_rgba(52u8, 211u8, 153u8, 115u8) } else {
+                ui_rgba(52u8, 211u8, 153u8, 68u8)
+            }
+        } else if(style == 3u8) {
+            if(is_hov) { ui_rgba(239u8, 68u8, 68u8, 120u8) } else {
+                ui_rgba(239u8, 68u8, 68u8, 62u8)
+            }
+        } else {
+            if(is_hov) { ui_rgba(51u8, 65u8, 85u8, 220u8) } else {
+                ui_rgba(18u8, 28u8, 48u8, 200u8)
+            }
+        };
+        let border = if(style == 1u8) {
+            if(is_hov) { ui_rgba(125u8, 211u8, 252u8, 255u8) } else {
+                ui_rgba(56u8, 189u8, 248u8, 185u8)
+            }
+        } else if(style == 2u8) {
+            ui_rgba(52u8, 211u8, 153u8, 240u8)
+        } else if(style == 3u8) {
+            ui_rgba(248u8, 113u8, 113u8, 200u8)
+        } else {
+            if(is_hov) { ui_rgba(148u8, 163u8, 184u8, 195u8) } else {
+                ui_rgba(148u8, 163u8, 184u8, 85u8)
+            }
+        };
+        let txt_col = if(style == 1u8 or { style == 2u8 }) {
+            ui_rgba(248u8, 250u8, 252u8, 255u8)
+        } else {
+            ui_rgba(226u8, 232u8, 240u8, 255u8)
+        };
+        let cw = self.panels[panel_idx].canvas.width as f32;
+        let ch = self.panels[panel_idx].canvas.height as f32;
+        let clip = Rect::new(0.0f32, 0.0f32, cw, ch);
+        let r = Rect::new(x, y, w, h);
+        Canvas::fill_rounded_rect(
+            &mut self.panels[panel_idx].canvas,
+            r,
+            fill,
+            CornerRadius::all(7.0f32),
+            clip
+        );
+        Canvas::stroke_rounded_rect(
+            &mut self.panels[panel_idx].canvas,
+            r,
+            BorderWidth::all(1u16),
+            border,
+            CornerRadius::all(7.0f32),
+            clip
+        );
+        ui_draw_text_clip(
+            &mut self.panels[panel_idx].canvas,
+            label,
+            x + w * 0.5f32,
+            y + h * 0.5f32,
+            w - 8.0f32,
+            font_sz,
+            txt_col,
+            1u8
+        );
+        Vec::push(&mut self.panels[panel_idx].hits, WsHitRegion {
+            x: x, y: y, w: w, h: h, action: String::from(action), is_drag: false
+        });
+    }
+
+    // ---- 1. Paint 3D Circular Radial Context Menu (Panel 1) ----
+    pub fn redraw_radial(self: &mut Self) {
+        if(not(self.panels[WS_PANEL_RADIAL].active)) { return((), @redraw_radial) };
+        let (title, sub, items) = build_radial_petals(
+            self.radial_menu.as_str(),
+            self.radial_context_label.as_str()
+        );
+        let n = items.len();
+        if(n == 0usize) { return((), @redraw_radial) };
+        let c = &mut self.panels[WS_PANEL_RADIAL].canvas;
+        ui_clear_transparent(c);
+
+        let w = c.width as f32;
+        let h = c.height as f32;
+        let cx = w * 0.5f32;
+        let cy = h * 0.5f32;
+        let r_inner = 72.0f32;
+        let r_outer = 186.0f32;
+        let step = TAU / (n as f32);
+        let gap = 0.055f32;
+
+        // Outer holographic ring
+        ui_stroke_ring(c, cx, cy, r_outer + 9.0f32, 2.0f32, ui_rgba(56u8, 189u8, 248u8, 75u8));
+
+        // Single-pass SDF rasterization for all N circular petals (super fast!)
+        let max_r = r_outer + 12.0f32;
+        let x0 = max_f32(0.0f32, cx - max_r) as usize;
+        let y0 = max_f32(0.0f32, cy - max_r) as usize;
+        let x1 = min_f32(w, cx + max_r + 1.0f32) as usize;
+        let y1 = min_f32(h, cy + max_r + 1.0f32) as usize;
+        for(y0..y1) {
+            py => {
+                let dy = (py as f32) + 0.5f32 - cy;
+                for(x0..x1) {
+                    px => {
+                        let dx = (px as f32) + 0.5f32 - cx;
+                        let dist = sqrt_f32(dx * dx + dy * dy);
+                        if(dist >= r_inner - 1.5f32 and { dist <= max_r }) {
+                            let mut ang = atan2(dy, dx) + PI * 0.5f32;
+                            if(ang < 0.0f32) { ang = ang + TAU };
+                            let fidx = ((ang + step * 0.5f32) / step) as usize % n;
+                            let a_mid = -PI * 0.5f32 + (fidx as f32) * step;
+                            let ad = abs_f32(wrap_ang_diff(atan2(dy, dx), a_mid));
+                            let half_s = step * 0.5f32 - gap;
+                            if(ad <= half_s) {
+                                let is_hov = (fidx as i32) == self.radial_hover_idx;
+                                let ri = r_inner + (if(is_hov) { 3.0f32 } else { 0.0f32 });
+                                let ro = r_outer + (if(is_hov) { 9.0f32 } else { 0.0f32 });
+                                if(dist >= ri and { dist <= ro }) {
+                                    let idx = py * c.stride + px;
+                                    let col = if(dist >= ro - 6.0f32) {
+                                        let pc = items[fidx].color;
+                                        ui_rgba(
+                                            pc.r,
+                                            pc.g,
+                                            pc.b,
+                                            if(is_hov) { 255u8 } else { 180u8 }
+                                        )
+                                    } else if(dist <= ri + 2.5f32 or { ad >= half_s - 0.018f32 }) {
+                                        if(is_hov) { items[fidx].color }
+                                        else { ui_rgba(148u8, 163u8, 184u8, 110u8) }
+                                    } else if(is_hov) {
+                                        ui_rgba(22u8, 42u8, 72u8, 242u8)
+                                    } else {
+                                        ui_rgba(11u8, 18u8, 32u8, 224u8)
+                                    };
+                                    c.pixels[idx] = pack_argb(col);
+                                };
+                            };
+                        };
+                    }
+                };
+            }
+        };
+
+        // Petal labels
+        for(0usize..n) {
+            i => {
+                let a_mid = -PI * 0.5f32 + (i as f32) * step;
+                let is_hov = (i as i32) == self.radial_hover_idx;
+                let rm = (r_inner + r_outer) * 0.5f32 + (if(is_hov) { 4.0f32 } else { 0.0f32 });
+                let lx = cx + cos(a_mid) * rm;
+                let ly = cy + sin(a_mid) * rm;
+                let lbl_col = if(is_hov) { ui_rgba(255u8, 255u8, 255u8, 255u8) } else {
+                    ui_rgba(241u8, 245u8, 249u8, 255u8)
+                };
+                ui_draw_text_clip(
+                    c,
+                    items[i].label.as_str(),
+                    lx,
+                    ly - 7.0f32,
+                    92.0f32,
+                    13.0f32,
+                    lbl_col,
+                    1u8
+                );
+                ui_draw_text_clip(
+                    c,
+                    items[i].sub.as_str(),
+                    lx,
+                    ly + 10.0f32,
+                    86.0f32,
+                    10.0f32,
+                    items[i].color,
+                    1u8
+                );
+            }
+        };
+
+        // Center hub
+        let hub_bg = if(self.radial_hub_hover) { ui_rgba(30u8, 41u8, 59u8, 245u8) } else {
+            ui_rgba(8u8, 13u8, 24u8, 240u8)
+        };
+        let hub_ring = if(self.radial_hub_hover) { ui_rgba(125u8, 211u8, 252u8, 255u8) } else {
+            ui_rgba(56u8, 189u8, 248u8, 165u8)
+        };
+        ui_fill_circle(c, cx, cy, r_inner - 7.0f32, hub_bg);
+        ui_stroke_ring(c, cx, cy, r_inner - 7.0f32, 2.0f32, hub_ring);
+        let hub_top = if(self.radial_menu.as_str() == "root") { title.as_str() } else { "< BACK" };
+        let hub_bot = if(self.radial_menu.as_str() == "root") { sub.as_str() }
+        else { title.as_str() };
+        ui_draw_text_clip(
+            c,
+            hub_top,
+            cx,
+            cy - 8.0f32,
+            108.0f32,
+            14.0f32,
+            ui_rgba(248u8, 250u8, 252u8, 255u8),
+            1u8
+        );
+        ui_draw_text_clip(
+            c,
+            hub_bot,
+            cx,
+            cy + 10.0f32,
+            108.0f32,
+            10.0f32,
+            ui_rgba(125u8, 211u8, 252u8, 255u8),
+            1u8
+        );
+
+        let hu = self.panels[WS_PANEL_RADIAL].has_cursor;
+        let cu = self.panels[WS_PANEL_RADIAL].cursor_u;
+        let cv = self.panels[WS_PANEL_RADIAL].cursor_v;
+        ui_draw_cursor(&mut self.panels[WS_PANEL_RADIAL].canvas, hu, cu, cv);
+        self.panels[WS_PANEL_RADIAL].dirty = true;
+    }
+
+    // ---- 2. Paint 3D Worldspace Curved Dash (Panel 0: 760x448) ----
+    pub fn redraw_dash(self: &mut Self, snap: &WsDashSnapshot) {
+        if(not(self.panels[WS_PANEL_DASH].active)) { return((), @redraw_dash) };
+        Vec::clear(&mut self.panels[WS_PANEL_DASH].hits);
+        let w = self.panels[WS_PANEL_DASH].canvas.width as f32;
+        let h = self.panels[WS_PANEL_DASH].canvas.height as f32;
+        let clip = Rect::new(0.0f32, 0.0f32, w, h);
+
+        ui_draw_glass_bg(
+            &mut self.panels[WS_PANEL_DASH].canvas,
+            ui_rgba(56u8, 189u8, 248u8, 175u8)
+        );
+
+        // Top draggable header bar
+        let hdr = Rect::new(10.0f32, 10.0f32, w - 20.0f32, 40.0f32);
+        Canvas::fill_rounded_rect(
+            &mut self.panels[WS_PANEL_DASH].canvas,
+            hdr,
+            ui_rgba(15u8, 23u8, 42u8, 225u8),
+            CornerRadius::all(9.0f32),
+            clip
+        );
+        ui_draw_text_clip(
+            &mut self.panels[WS_PANEL_DASH].canvas,
+            "NEXUS 3D DASH",
+            20.0f32,
+            30.0f32,
+            140.0f32,
+            14.0f32,
+            ui_rgba(125u8, 211u8, 252u8, 255u8),
+            0u8
+        );
+        Vec::push(&mut self.panels[WS_PANEL_DASH].hits, WsHitRegion {
+            x: 10.0f32,
+            y: 10.0f32,
+            w: 145.0f32,
+            h: 40.0f32,
+            action: String::from("drag_dash"),
+            is_drag: true
+        });
+
+        let tab_ids = ["worlds", "inventory", "inspector", "avatar", "people", "settings"];
+        let tab_lbls = ["Worlds", "Inventory", "Inspector", "Avatar", "People", "Settings"];
+        for(0usize..6usize) {
+            ti => {
+                let tx = 158.0f32 + (ti as f32) * 72.0f32;
+                let st = if(self.dash_tab.as_str() == tab_ids[ti]) { 1u8 } else { 0u8 };
+                let act = String::from("dash_tab:") + tab_ids[ti];
+                self.add_btn(
+                    WS_PANEL_DASH,
+                    tx,
+                    16.0f32,
+                    68.0f32,
+                    28.0f32,
+                    tab_lbls[ti],
+                    act.as_str(),
+                    st,
+                    11.0f32
+                );
+            }
+        };
+        self.add_btn(
+            WS_PANEL_DASH,
+            w - 140.0f32,
+            16.0f32,
+            96.0f32,
+            28.0f32,
+            "Script Graph",
+            "open_graph",
+            2u8,
+            11.0f32
+        );
+        self.add_btn(
+            WS_PANEL_DASH,
+            w - 40.0f32,
+            16.0f32,
+            28.0f32,
+            28.0f32,
+            "X",
+            "close_dash",
+            3u8,
+            12.0f32
+        );
+
+        let bx = 14.0f32;
+        let by = 58.0f32;
+        let bw = w - 28.0f32;
+        let blink = ((self.sim_time * 2.0f32) as i64) % 2i64 == 0i64;
+
+        if(self.dash_tab.as_str() == "worlds") {
+            let card = Rect::new(bx, by, bw, 94.0f32);
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                card,
+                ui_rgba(15u8, 23u8, 42u8, 170u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "CREATE WORLDSPACE INSTANCE",
+                bx + 12.0f32,
+                by + 16.0f32,
+                260.0f32,
+                10.0f32,
+                ui_rgba(148u8, 163u8, 184u8, 255u8),
+                0u8
+            );
+            let rm_lbl = String::from("Active Room: ?room=") + snap.room.as_str();
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                rm_lbl.as_str(),
+                bx + bw - 12.0f32,
+                by + 16.0f32,
+                260.0f32,
+                10.0f32,
+                ui_rgba(252u8, 211u8, 77u8, 255u8),
+                2u8
+            );
+
+            // Title input box
+            let foc = self.focus_kind.as_str() == "world_title";
+            let ib = Rect::new(bx + 12.0f32, by + 29.0f32, 240.0f32, 28.0f32);
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                ib,
+                ui_rgba(6u8, 10u8, 18u8, 235u8),
+                CornerRadius::all(6.0f32),
+                clip
+            );
+            Canvas::stroke_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                ib,
+                BorderWidth::all(1u16),
+                if(foc) { ui_rgba(56u8, 189u8, 248u8, 255u8) } else {
+                    ui_rgba(148u8, 163u8, 184u8, 100u8)
+                },
+                CornerRadius::all(6.0f32),
+                clip
+            );
+            let title_show = if(foc and { blink }) {
+                String::from(self.dash_world_title.as_str()) + "|"
+            } else { String::from(self.dash_world_title.as_str()) };
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                title_show.as_str(),
+                bx + 20.0f32,
+                by + 43.0f32,
+                224.0f32,
+                12.0f32,
+                ui_rgba(248u8, 250u8, 252u8, 255u8),
+                0u8
+            );
+            Vec::push(
+                &mut self.panels[WS_PANEL_DASH].hits,
+                WsHitRegion {
+                    x: bx + 12.0f32,
+                    y: by + 29.0f32,
+                    w: 240.0f32,
+                    h: 28.0f32,
+                    action: String::from("focus:world_title"),
+                    is_drag: false
+                }
+            );
+
+            let tmpls = ["Meadow", "Sky Isles", "Studio", "Zen", "Grid"];
+            let vis = ["Public", "Unlisted", "Private"];
+            let t_lbl = String::from("Tmpl: ") + tmpls[(self.dash_world_tmpl as usize) % 5usize];
+            let v_lbl = String::from("Vis: ") + vis[(self.dash_world_vis as usize) % 3usize];
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 260.0f32,
+                by + 29.0f32,
+                134.0f32,
+                28.0f32,
+                t_lbl.as_str(),
+                "cycle_tmpl",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 400.0f32,
+                by + 29.0f32,
+                110.0f32,
+                28.0f32,
+                v_lbl.as_str(),
+                "cycle_vis",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 516.0f32,
+                by + 29.0f32,
+                bw - 528.0f32,
+                28.0f32,
+                "+ Create World",
+                "create_world",
+                1u8,
+                11.0f32
+            );
+
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "Sky:",
+                bx + 12.0f32,
+                by + 76.0f32,
+                42.0f32,
+                11.0f32,
+                ui_rgba(203u8, 213u8, 225u8, 255u8),
+                0u8
+            );
+            let tods = ["Golden Hour", "Daylight", "Twilight"];
+            for(0usize..3usize) {
+                i => {
+                    let act = String::from("tod:") + (i as i64).to_string().as_str();
+                    let st = if(snap.tod_id == (i as u32)) { 2u8 } else { 0u8 };
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + 54.0f32 + (i as f32) * 102.0f32,
+                        by + 63.0f32,
+                        96.0f32,
+                        24.0f32,
+                        tods[i],
+                        act.as_str(),
+                        st,
+                        10.0f32
+                    );
+                }
+            };
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + bw - 148.0f32,
+                by + 63.0f32,
+                136.0f32,
+                24.0f32,
+                "Copy Invite Link",
+                "host:copy_invite",
+                1u8,
+                10.0f32
+            );
+
+            // Bottom columns: Mounted Islands (left) + NexusDb Stats (right)
+            let cy = by + 104.0f32;
+            let ch = h - cy - 42.0f32;
+            let col_w = (bw - 12.0f32) * 0.5f32;
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(bx, cy, col_w, ch),
+                ui_rgba(15u8, 23u8, 42u8, 155u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "MOUNTED ARCHIPELAGO (NEXUSDB)",
+                bx + 12.0f32,
+                cy + 16.0f32,
+                col_w - 24.0f32,
+                10.0f32,
+                ui_rgba(125u8, 211u8, 252u8, 255u8),
+                0u8
+            );
+            let n_isl = if(snap.islands.len() < 4usize) { snap.islands.len() } else { 4usize };
+            for(0usize..n_isl) {
+                i => {
+                    let isl = &snap.islands[i];
+                    let ry = cy + 32.0f32 + (i as f32) * 44.0f32;
+                    let row_bg = if(snap.active_world.as_str() == isl.id.as_str()) {
+                        ui_rgba(16u8, 185u8, 129u8, 70u8)
+                    } else { ui_rgba(30u8, 41u8, 59u8, 145u8) };
+                    Canvas::fill_rounded_rect(
+                        &mut self.panels[WS_PANEL_DASH].canvas,
+                        Rect::new(bx + 10.0f32, ry, col_w - 20.0f32, 36.0f32),
+                        row_bg,
+                        CornerRadius::all(6.0f32),
+                        clip
+                    );
+                    ui_draw_text_clip(
+                        &mut self.panels[WS_PANEL_DASH].canvas,
+                        isl.title.as_str(),
+                        bx + 18.0f32,
+                        ry + 12.0f32,
+                        col_w - 94.0f32,
+                        12.0f32,
+                        ui_rgba(241u8, 245u8, 249u8, 255u8),
+                        0u8
+                    );
+                    let meta = String::from("LOD ") + (isl.lod as i64).to_string().as_str() + " | "
+                        + (isl.rows as i64).to_string().as_str() + " rows [" + isl.merkle.as_str()
+                        + "]";
+                    ui_draw_text_clip(
+                        &mut self.panels[WS_PANEL_DASH].canvas,
+                        meta.as_str(),
+                        bx + 18.0f32,
+                        ry + 26.0f32,
+                        col_w - 94.0f32,
+                        9.0f32,
+                        ui_rgba(110u8, 231u8, 183u8, 255u8),
+                        0u8
+                    );
+                    let act = String::from("fly_island:") + (i as i64).to_string().as_str();
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + col_w - 72.0f32,
+                        ry + 5.0f32,
+                        56.0f32,
+                        26.0f32,
+                        "Fly To",
+                        act.as_str(),
+                        1u8,
+                        10.0f32
+                    );
+                }
+            };
+
+            let rx = bx + col_w + 12.0f32;
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(rx, cy, col_w, ch),
+                ui_rgba(15u8, 23u8, 42u8, 155u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "NEXUSDB & PERSISTENT STATE",
+                rx + 12.0f32,
+                cy + 16.0f32,
+                col_w - 24.0f32,
+                10.0f32,
+                ui_rgba(110u8, 231u8, 183u8, 255u8),
+                0u8
+            );
+            let relay_lbl = if(snap.relay_connected) { "Connected (n0 Iroh)" }
+            else if(self.is_offline) { "Offline / Local P2P" }
+            else { "Connecting..." };
+            let keys = [
+                "Tables / Rows",
+                "MoveTree",
+                "BLAKE3 Merkle",
+                "WorldAuthDag",
+                "Relay Status"
+            ];
+            let vals = [
+                (snap.db_tables as i64).to_string() + "t / "
+                    + (snap.db_rows as i64).to_string().as_str() + "r",
+                (snap.db_move_nodes as i64).to_string() + " slots",
+                slice_bytes_str(snap.db_merkle.as_str(), 0usize, 14usize),
+                (snap.db_auth_events as i64).to_string() + " ok / "
+                    + (snap.db_auth_rejected as i64).to_string().as_str() + " blk",
+                String::from(relay_lbl)
+            ];
+            for(0usize..5usize) {
+                i => {
+                    let ry = cy + 40.0f32 + (i as f32) * 32.0f32;
+                    ui_draw_text_clip(
+                        &mut self.panels[WS_PANEL_DASH].canvas,
+                        keys[i],
+                        rx + 12.0f32,
+                        ry,
+                        130.0f32,
+                        11.0f32,
+                        ui_rgba(148u8, 163u8, 184u8, 255u8),
+                        0u8
+                    );
+                    ui_draw_text_clip(
+                        &mut self.panels[WS_PANEL_DASH].canvas,
+                        vals[i].as_str(),
+                        rx + col_w - 12.0f32,
+                        ry,
+                        col_w - 150.0f32,
+                        11.0f32,
+                        ui_rgba(110u8, 231u8, 183u8, 255u8),
+                        2u8
+                    );
+                }
+            };
+        } else if(self.dash_tab.as_str() == "inventory") {
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "ACTIVE TOOLS (1-6)",
+                bx,
+                by + 10.0f32,
+                240.0f32,
+                10.0f32,
+                ui_rgba(125u8, 211u8, 252u8, 255u8),
+                0u8
+            );
+            let tnames = ["1 Grab", "2 Inspect", "3 Toolgun", "4 Glue", "5 3D Draw", "6 Wire"];
+            let tw = (bw - 30.0f32) / 6.0f32;
+            for(0usize..6usize) {
+                i => {
+                    let act = String::from("tool:") + (i as i64).to_string().as_str();
+                    let st = if(snap.tool_id == (i as u32)) { 2u8 } else { 0u8 };
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + (i as f32) * (tw + 6.0f32),
+                        by + 24.0f32,
+                        tw,
+                        34.0f32,
+                        tnames[i],
+                        act.as_str(),
+                        st,
+                        11.0f32
+                    );
+                }
+            };
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "SPAWN INTERACTIVE GADGETS",
+                bx,
+                by + 76.0f32,
+                280.0f32,
+                10.0f32,
+                ui_rgba(252u8, 211u8, 77u8, 255u8),
+                0u8
+            );
+            let gnames = [
+                "+ Button",
+                "+ Slider",
+                "+ Door",
+                "+ JumpPad",
+                "+ NeonSign",
+                "+ SynthPad"
+            ];
+            for(0usize..6usize) {
+                i => {
+                    let act = String::from("gadget:") + (i as i64).to_string().as_str();
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + (i as f32) * (tw + 6.0f32),
+                        by + 90.0f32,
+                        tw,
+                        36.0f32,
+                        gnames[i],
+                        act.as_str(),
+                        1u8,
+                        11.0f32
+                    );
+                }
+            };
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "3D RIBBON BRUSH & PROPS",
+                bx,
+                by + 144.0f32,
+                280.0f32,
+                10.0f32,
+                ui_rgba(249u8, 168u8, 212u8, 255u8),
+                0u8
+            );
+            for(0usize..6usize) {
+                i => {
+                    let (cn, _, _) = brush_preset_info(i);
+                    let act = String::from("brush:") + (i as i64).to_string().as_str();
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + (i as f32) * 82.0f32,
+                        by + 158.0f32,
+                        76.0f32,
+                        32.0f32,
+                        cn,
+                        act.as_str(),
+                        0u8,
+                        11.0f32
+                    );
+                }
+            };
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 498.0f32,
+                by + 158.0f32,
+                bw - 498.0f32,
+                32.0f32,
+                "+ Spawn Physics Prop (P)",
+                "spawn_prop",
+                1u8,
+                11.0f32
+            );
+
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(bx, by + 208.0f32, bw, 74.0f32),
+                ui_rgba(15u8, 23u8, 42u8, 165u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "IMPORT .VRM AVATAR, .GLB PROP, OR .PNG POSTER",
+                bx + 14.0f32,
+                by + 230.0f32,
+                460.0f32,
+                11.0f32,
+                ui_rgba(226u8, 232u8, 240u8, 255u8),
+                0u8
+            );
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "Drop files into the 3D window or click Import:",
+                bx + 14.0f32,
+                by + 254.0f32,
+                460.0f32,
+                11.0f32,
+                ui_rgba(148u8, 163u8, 184u8, 255u8),
+                0u8
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + bw - 160.0f32,
+                by + 226.0f32,
+                146.0f32,
+                38.0f32,
+                "Import Asset...",
+                "host:upload_asset",
+                1u8,
+                11.0f32
+            );
+        } else if(self.dash_tab.as_str() == "inspector") {
+            self.add_btn(WS_PANEL_DASH, bx, by, 38.0f32, 32.0f32, "<", "slot_prev", 0u8, 13.0f32);
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(bx + 44.0f32, by, 286.0f32, 32.0f32),
+                ui_rgba(6u8, 10u8, 18u8, 230u8),
+                CornerRadius::all(6.0f32),
+                clip
+            );
+            let sl_txt = String::from(snap.selected_slot_name.as_str()) + " (#"
+                + (snap.selected_slot_id as i64).to_string().as_str() + ") Fuel "
+                + (snap.selected_fuel as i64).to_string().as_str();
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                sl_txt.as_str(),
+                bx + 54.0f32,
+                by + 16.0f32,
+                266.0f32,
+                11.0f32,
+                ui_rgba(125u8, 211u8, 252u8, 255u8),
+                0u8
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 336.0f32,
+                by,
+                38.0f32,
+                32.0f32,
+                ">",
+                "slot_next",
+                0u8,
+                13.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 382.0f32,
+                by,
+                76.0f32,
+                32.0f32,
+                "Undo",
+                "undo",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 464.0f32,
+                by,
+                76.0f32,
+                32.0f32,
+                "Redo",
+                "redo",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 546.0f32,
+                by,
+                90.0f32,
+                32.0f32,
+                "Duplicate",
+                "dup_slot",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 642.0f32,
+                by,
+                bw - 642.0f32,
+                32.0f32,
+                "Delete",
+                "del_slot",
+                3u8,
+                11.0f32
+            );
+
+            let glbls = ["Gizmo Off", "Move (G)", "Rotate (R)", "Scale (X)"];
+            let gvals = [-1i32, 0i32, 1i32, 2i32];
+            for(0usize..4usize) {
+                i => {
+                    let act = String::from("gizmo:") + (gvals[i] as i64).to_string().as_str();
+                    let st = if(snap.gizmo_mode == gvals[i]) { 2u8 } else { 0u8 };
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + (i as f32) * 102.0f32,
+                        by + 44.0f32,
+                        96.0f32,
+                        30.0f32,
+                        glbls[i],
+                        act.as_str(),
+                        st,
+                        11.0f32
+                    );
+                }
+            };
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 414.0f32,
+                by + 44.0f32,
+                bw - 414.0f32,
+                30.0f32,
+                "Open 3D Script Graph (K)",
+                "open_graph",
+                1u8,
+                11.0f32
+            );
+
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "QUICK SCRIPT PRESETS (OPENS 3D GRAPH)",
+                bx,
+                by + 94.0f32,
+                380.0f32,
+                10.0f32,
+                ui_rgba(110u8, 231u8, 183u8, 255u8),
+                0u8
+            );
+            let qsp = ["MusicalSynthPad", "AutoElevator", "InteractiveLamp", "RainbowBeacon"];
+            let qsw = (bw - 18.0f32) * 0.25f32;
+            for(0usize..4usize) {
+                i => {
+                    let act = String::from("script_preset:") + qsp[i];
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + (i as f32) * (qsw + 6.0f32),
+                        by + 110.0f32,
+                        qsw,
+                        34.0f32,
+                        qsp[i],
+                        act.as_str(),
+                        if(i == 0usize) { 2u8 } else { 0u8 },
+                        11.0f32
+                    );
+                }
+            };
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "LIVE @GPU SHADER PRESETS",
+                bx,
+                by + 166.0f32,
+                320.0f32,
+                10.0f32,
+                ui_rgba(167u8, 139u8, 250u8, 255u8),
+                0u8
+            );
+            let shw = (bw - 24.0f32) / 5.0f32;
+            for(0usize..5usize) {
+                i => {
+                    let sp = shader_preset_name(i);
+                    let act = String::from("shader_preset:") + sp;
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + (i as f32) * (shw + 6.0f32),
+                        by + 182.0f32,
+                        shw,
+                        34.0f32,
+                        sp,
+                        act.as_str(),
+                        0u8,
+                        10.0f32
+                    );
+                }
+            };
+        } else if(self.dash_tab.as_str() == "avatar") {
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "CC0 VRM AVATAR WARDROBE",
+                bx,
+                by + 10.0f32,
+                320.0f32,
+                10.0f32,
+                ui_rgba(249u8, 168u8, 212u8, 255u8),
+                0u8
+            );
+            let cw2 = (bw - 14.0f32) * 0.5f32;
+            for(0usize..4usize) {
+                i => {
+                    let (akey, aname, asub) = avatar_preset_info(i);
+                    let col = i % 2usize;
+                    let row = i / 2usize;
+                    let ax = bx + (col as f32) * (cw2 + 14.0f32);
+                    let ay = by + 26.0f32 + (row as f32) * 60.0f32;
+                    let is_cur = self.active_avatar_key.as_str() == akey;
+                    let lbl = String::from(aname) + " - " + asub;
+                    let act = String::from("avatar:") + (i as i64).to_string().as_str();
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        ax,
+                        ay,
+                        cw2,
+                        50.0f32,
+                        lbl.as_str(),
+                        act.as_str(),
+                        if(is_cur) { 1u8 } else { 0u8 },
+                        13.0f32
+                    );
+                }
+            };
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "EMOTES & CAMERA",
+                bx,
+                by + 162.0f32,
+                240.0f32,
+                10.0f32,
+                ui_rgba(125u8, 211u8, 252u8, 255u8),
+                0u8
+            );
+            let ew = (bw - 30.0f32) / 6.0f32;
+            let cam_l = if(snap.first_person) { "Camera: 1P" } else { "Camera: 3P" };
+            let mir_l = if(snap.mirror) { "Mirror: ON" } else { "Mirror: OFF" };
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 0.0f32 * (ew + 6.0f32),
+                by + 178.0f32,
+                ew,
+                38.0f32,
+                "Wave (7)",
+                "emote:1",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 1.0f32 * (ew + 6.0f32),
+                by + 178.0f32,
+                ew,
+                38.0f32,
+                "Dance (8)",
+                "emote:2",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 2.0f32 * (ew + 6.0f32),
+                by + 178.0f32,
+                ew,
+                38.0f32,
+                "Sit (9)",
+                "emote:3",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 3.0f32 * (ew + 6.0f32),
+                by + 178.0f32,
+                ew,
+                38.0f32,
+                "Stop (0)",
+                "emote:0",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 4.0f32 * (ew + 6.0f32),
+                by + 178.0f32,
+                ew,
+                38.0f32,
+                cam_l,
+                "toggle_cam",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 5.0f32 * (ew + 6.0f32),
+                by + 178.0f32,
+                ew,
+                38.0f32,
+                mir_l,
+                "toggle_mirror",
+                if(snap.mirror) { 2u8 } else { 0u8 },
+                11.0f32
+            );
+        } else if(self.dash_tab.as_str() == "people") {
+            let col_w = (bw - 12.0f32) * 0.36f32;
+            let ch = h - by - 42.0f32;
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(bx, by, col_w, ch),
+                ui_rgba(15u8, 23u8, 42u8, 155u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            let on_lbl = String::from("ONLINE IN ROOM (") + (snap.peers as i64).to_string().as_str()
+                + ")";
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                on_lbl.as_str(),
+                bx + 12.0f32,
+                by + 16.0f32,
+                col_w - 24.0f32,
+                10.0f32,
+                ui_rgba(125u8, 211u8, 252u8, 255u8),
+                0u8
+            );
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "You (Owner) + Local Bot",
+                bx + 12.0f32,
+                by + 44.0f32,
+                col_w - 24.0f32,
+                11.0f32,
+                ui_rgba(226u8, 232u8, 240u8, 255u8),
+                0u8
+            );
+
+            let rx = bx + col_w + 12.0f32;
+            let rw = bw - col_w - 12.0f32;
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(rx, by, rw, ch),
+                ui_rgba(15u8, 23u8, 42u8, 155u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "ROOM CHAT (CLICK INPUT TO TYPE IN 3D)",
+                rx + 12.0f32,
+                by + 16.0f32,
+                rw - 24.0f32,
+                10.0f32,
+                ui_rgba(110u8, 231u8, 183u8, 255u8),
+                0u8
+            );
+            let start_m = if(snap.chat_lines.len() > 8usize) { snap.chat_lines.len() - 8usize }
+            else { 0usize };
+            for(start_m..snap.chat_lines.len()) {
+                mi => {
+                    let row = mi - start_m;
+                    ui_draw_text_clip(
+                        &mut self.panels[WS_PANEL_DASH].canvas,
+                        snap.chat_lines[mi].as_str(),
+                        rx + 12.0f32,
+                        by + 40.0f32 + (row as f32) * 24.0f32,
+                        rw - 24.0f32,
+                        11.0f32,
+                        ui_rgba(226u8, 232u8, 240u8, 255u8),
+                        0u8
+                    );
+                }
+            };
+            let iy = by + ch - 40.0f32;
+            let foc = self.focus_kind.as_str() == "dash_chat";
+            let ib = Rect::new(rx + 10.0f32, iy, rw - 92.0f32, 30.0f32);
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                ib,
+                ui_rgba(6u8, 10u8, 18u8, 235u8),
+                CornerRadius::all(6.0f32),
+                clip
+            );
+            Canvas::stroke_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                ib,
+                BorderWidth::all(1u16),
+                if(foc) { ui_rgba(56u8, 189u8, 248u8, 255u8) } else {
+                    ui_rgba(148u8, 163u8, 184u8, 100u8)
+                },
+                CornerRadius::all(6.0f32),
+                clip
+            );
+            let show = if(self.dash_chat_draft.as_bytes().len() > 0usize) {
+                if(foc and { blink }) { String::from(self.dash_chat_draft.as_str()) + "|" } else {
+                    String::from(self.dash_chat_draft.as_str())
+                }
+            } else if(foc) {
+                if(blink) { String::from("|") } else { String::new() }
+            } else {
+                String::from("Say something to the room...")
+            };
+            let scol = if(self.dash_chat_draft.as_bytes().len() > 0usize) {
+                ui_rgba(248u8, 250u8, 252u8, 255u8)
+            } else { ui_rgba(100u8, 116u8, 139u8, 255u8) };
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                show.as_str(),
+                rx + 18.0f32,
+                iy + 15.0f32,
+                rw - 108.0f32,
+                11.0f32,
+                scol,
+                0u8
+            );
+            Vec::push(
+                &mut self.panels[WS_PANEL_DASH].hits,
+                WsHitRegion {
+                    x: rx + 10.0f32,
+                    y: iy,
+                    w: rw - 92.0f32,
+                    h: 30.0f32,
+                    action: String::from("focus:dash_chat"),
+                    is_drag: false
+                }
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                rx + rw - 74.0f32,
+                iy,
+                64.0f32,
+                30.0f32,
+                "Send",
+                "send_dash_chat",
+                1u8,
+                11.0f32
+            );
+        } else {
+            // Settings tab
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "GRAPHICS QUALITY & MEDIA",
+                bx,
+                by + 10.0f32,
+                300.0f32,
+                10.0f32,
+                ui_rgba(125u8, 211u8, 252u8, 255u8),
+                0u8
+            );
+            let ql = ["Low", "Medium", "High"];
+            for(0usize..3usize) {
+                i => {
+                    let act = String::from("quality:") + (i as i64).to_string().as_str();
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + (i as f32) * 112.0f32,
+                        by + 26.0f32,
+                        104.0f32,
+                        32.0f32,
+                        ql[i],
+                        act.as_str(),
+                        if(snap.quality == (i as u32)) { 2u8 } else { 0u8 },
+                        11.0f32
+                    );
+                }
+            };
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 344.0f32,
+                by + 26.0f32,
+                118.0f32,
+                32.0f32,
+                "Toggle Mic",
+                "host:toggle_mic",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 468.0f32,
+                by + 26.0f32,
+                122.0f32,
+                32.0f32,
+                "Share Screen",
+                "host:toggle_screen",
+                0u8,
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 596.0f32,
+                by + 26.0f32,
+                bw - 596.0f32,
+                32.0f32,
+                "Reconnect",
+                "host:reconnect_relay",
+                1u8,
+                11.0f32
+            );
+
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(bx, by + 74.0f32, bw, 200.0f32),
+                ui_rgba(15u8, 23u8, 42u8, 155u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "WORLDSPACE CONTROLS (DESKTOP + WEB UNIFIED)",
+                bx + 14.0f32,
+                by + 94.0f32,
+                460.0f32,
+                11.0f32,
+                ui_rgba(252u8, 211u8, 77u8, 255u8),
+                0u8
+            );
+            let clines = [
+                "Right-Click Tap / ~  ->  3D Circular Radial Context Menu",
+                "Tab                  ->  3D Worldspace Curved Dash (drag title to move!)",
+                "K                    ->  3D Niri-Tiled Script-Graph + 3D Bezier Wires",
+                "Enter                ->  3D Floating Worldspace Quick Chat",
+                "WASD / Space / C / F ->  Move / Jump / Crouch / Sit | 1-6 Tools | G/R/X"
+            ];
+            for(0usize..5usize) {
+                i =>
+                    ui_draw_text_clip(
+                        &mut self.panels[WS_PANEL_DASH].canvas,
+                        clines[i],
+                        bx + 14.0f32,
+                        by + 120.0f32 + (i as f32) * 24.0f32,
+                        bw - 28.0f32,
+                        11.0f32,
+                        ui_rgba(203u8, 213u8, 225u8, 255u8),
+                        0u8
+                    )
+            };
+            let live = String::from("LIVE: ") + ((snap.fps + 0.5f32) as i64).to_string().as_str()
+                + " FPS | Bodies " + (snap.bodies as i64).to_string().as_str() + " | Scripts "
+                + (snap.scripts as i64).to_string().as_str() + " | Peers "
+                + (snap.peers as i64).to_string().as_str() + " | NexusDb "
+                + (snap.db_tables as i64).to_string().as_str() + "t/"
+                + (snap.db_rows as i64).to_string().as_str() + "r";
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                live.as_str(),
+                bx + 14.0f32,
+                by + 252.0f32,
+                bw - 28.0f32,
+                11.0f32,
+                ui_rgba(110u8, 231u8, 183u8, 255u8),
+                0u8
+            );
+        };
+
+        // Footer strip (clean single separators)
+        let f_rel = if(snap.relay_connected) { "Relay Live" }
+        else if(self.is_offline) { "Offline / Local P2P" }
+        else { "Relay Connecting" };
+        let footer = String::from("?room=") + snap.room.as_str() + "  |  "
+            + ((snap.fps + 0.5f32) as i64).to_string().as_str() + " FPS  |  " + f_rel
+            + "  |  Drag top-left title to move Dash in 3D";
+        ui_draw_text_clip(
+            &mut self.panels[WS_PANEL_DASH].canvas,
+            footer.as_str(),
+            16.0f32,
+            h - 18.0f32,
+            w - 32.0f32,
+            10.0f32,
+            ui_rgba(148u8, 163u8, 184u8, 255u8),
+            0u8
+        );
+
+        let hu = self.panels[WS_PANEL_DASH].has_cursor;
+        let cu = self.panels[WS_PANEL_DASH].cursor_u;
+        let cv = self.panels[WS_PANEL_DASH].cursor_v;
+        ui_draw_cursor(&mut self.panels[WS_PANEL_DASH].canvas, hu, cu, cv);
+        self.panels[WS_PANEL_DASH].dirty = true;
+    }
+
+    // ---- 3. Paint 3D Quick-Chat Pill (Panel 2: 480x96) ----
+    pub fn redraw_chat(self: &mut Self) {
+        if(not(self.panels[WS_PANEL_CHAT].active)) { return((), @redraw_chat) };
+        Vec::clear(&mut self.panels[WS_PANEL_CHAT].hits);
+        let w = self.panels[WS_PANEL_CHAT].canvas.width as f32;
+        let h = self.panels[WS_PANEL_CHAT].canvas.height as f32;
+        let clip = Rect::new(0.0f32, 0.0f32, w, h);
+        ui_draw_glass_bg(
+            &mut self.panels[WS_PANEL_CHAT].canvas,
+            ui_rgba(52u8, 211u8, 153u8, 185u8)
+        );
+        ui_draw_text_clip(
+            &mut self.panels[WS_PANEL_CHAT].canvas,
+            "3D ROOM CHAT",
+            14.0f32,
+            20.0f32,
+            160.0f32,
+            11.0f32,
+            ui_rgba(110u8, 231u8, 183u8, 255u8),
+            0u8
+        );
+        ui_draw_text_clip(
+            &mut self.panels[WS_PANEL_CHAT].canvas,
+            "Enter to send | Esc to close",
+            w - 14.0f32,
+            20.0f32,
+            240.0f32,
+            10.0f32,
+            ui_rgba(148u8, 163u8, 184u8, 255u8),
+            2u8
+        );
+
+        let ib = Rect::new(14.0f32, 36.0f32, w - 96.0f32, 44.0f32);
+        Canvas::fill_rounded_rect(
+            &mut self.panels[WS_PANEL_CHAT].canvas,
+            ib,
+            ui_rgba(6u8, 10u8, 18u8, 238u8),
+            CornerRadius::all(8.0f32),
+            clip
+        );
+        Canvas::stroke_rounded_rect(
+            &mut self.panels[WS_PANEL_CHAT].canvas,
+            ib,
+            BorderWidth::all(2u16),
+            ui_rgba(56u8, 189u8, 248u8, 255u8),
+            CornerRadius::all(8.0f32),
+            clip
+        );
+        let blink = ((self.sim_time * 2.0f32) as i64) % 2i64 == 0i64;
+        let show = if(self.chat_draft.as_bytes().len() > 0usize) {
+            if(blink) { String::from(self.chat_draft.as_str()) + "|" } else {
+                String::from(self.chat_draft.as_str())
+            }
+        } else {
+            String::from("Say something in worldspace...")
+        };
+        let col = if(self.chat_draft.as_bytes().len() > 0usize) {
+            ui_rgba(255u8, 255u8, 255u8, 255u8)
+        } else { ui_rgba(100u8, 116u8, 139u8, 255u8) };
+        ui_draw_text_clip(
+            &mut self.panels[WS_PANEL_CHAT].canvas,
+            show.as_str(),
+            24.0f32,
+            58.0f32,
+            w - 116.0f32,
+            14.0f32,
+            col,
+            0u8
+        );
+        self.add_btn(
+            WS_PANEL_CHAT,
+            w - 74.0f32,
+            36.0f32,
+            60.0f32,
+            44.0f32,
+            "Send",
+            "send_chat",
+            1u8,
+            13.0f32
+        );
+
+        let hu = self.panels[WS_PANEL_CHAT].has_cursor;
+        let cu = self.panels[WS_PANEL_CHAT].cursor_u;
+        let cv = self.panels[WS_PANEL_CHAT].cursor_v;
+        ui_draw_cursor(&mut self.panels[WS_PANEL_CHAT].canvas, hu, cu, cv);
+        self.panels[WS_PANEL_CHAT].dirty = true;
+    }
+
+    // ---- 4. Paint 3D Script-Graph Top Bar (Panel 3: 760x80) ----
+    pub fn redraw_graph_topbar(self: &mut Self) {
+        if(not(self.panels[WS_PANEL_GRAPH_BAR].active)) { return((), @redraw_graph_topbar) };
+        Vec::clear(&mut self.panels[WS_PANEL_GRAPH_BAR].hits);
+        let w = self.panels[WS_PANEL_GRAPH_BAR].canvas.width as f32;
+        ui_draw_glass_bg(
+            &mut self.panels[WS_PANEL_GRAPH_BAR].canvas,
+            ui_rgba(56u8, 189u8, 248u8, 185u8)
+        );
+
+        ui_draw_text_clip(
+            &mut self.panels[WS_PANEL_GRAPH_BAR].canvas,
+            "3D SCRIPT GRAPH",
+            14.0f32,
+            20.0f32,
+            150.0f32,
+            12.0f32,
+            ui_rgba(125u8, 211u8, 252u8, 255u8),
+            0u8
+        );
+        let st_col = if(self.graph_status_err) { ui_rgba(252u8, 165u8, 165u8, 255u8) } else {
+            ui_rgba(110u8, 231u8, 183u8, 255u8)
+        };
+        let st_copy = String::from(self.graph_status.as_str());
+        ui_draw_text_clip(
+            &mut self.panels[WS_PANEL_GRAPH_BAR].canvas,
+            st_copy.as_str(),
+            164.0f32,
+            20.0f32,
+            370.0f32,
+            11.0f32,
+            st_col,
+            0u8
+        );
+        ui_draw_text_clip(
+            &mut self.panels[WS_PANEL_GRAPH_BAR].canvas,
+            "Cyan=Call | Amber=State | Green=Obj",
+            w - 14.0f32,
+            20.0f32,
+            220.0f32,
+            9.0f32,
+            ui_rgba(148u8, 163u8, 184u8, 255u8),
+            2u8
+        );
+
+        let y = 38.0f32;
+        let sl_name = String::from(self.graph_slot_name.as_str());
+        let p_lbl = String::from("Preset: ") + script_preset_name(self.graph_preset_idx);
+        self.add_btn(
+            WS_PANEL_GRAPH_BAR,
+            14.0f32,
+            y,
+            30.0f32,
+            30.0f32,
+            "<",
+            "sg_prev_slot",
+            0u8,
+            12.0f32
+        );
+        self.add_btn(
+            WS_PANEL_GRAPH_BAR,
+            48.0f32,
+            y,
+            124.0f32,
+            30.0f32,
+            sl_name.as_str(),
+            "sg_next_slot",
+            0u8,
+            11.0f32
+        );
+        self.add_btn(
+            WS_PANEL_GRAPH_BAR,
+            176.0f32,
+            y,
+            30.0f32,
+            30.0f32,
+            ">",
+            "sg_next_slot",
+            0u8,
+            12.0f32
+        );
+        self.add_btn(
+            WS_PANEL_GRAPH_BAR,
+            212.0f32,
+            y,
+            152.0f32,
+            30.0f32,
+            p_lbl.as_str(),
+            "sg_preset",
+            0u8,
+            10.0f32
+        );
+        self.add_btn(
+            WS_PANEL_GRAPH_BAR,
+            370.0f32,
+            y,
+            96.0f32,
+            30.0f32,
+            "+ New fn",
+            "sg_new_fn",
+            0u8,
+            11.0f32
+        );
+        self.add_btn(
+            WS_PANEL_GRAPH_BAR,
+            472.0f32,
+            y,
+            78.0f32,
+            30.0f32,
+            "Retile",
+            "sg_retile",
+            0u8,
+            11.0f32
+        );
+        self.add_btn(
+            WS_PANEL_GRAPH_BAR,
+            556.0f32,
+            y,
+            152.0f32,
+            30.0f32,
+            "Hot-Reload (Ctrl+Ret)",
+            "sg_reload",
+            1u8,
+            10.0f32
+        );
+        self.add_btn(
+            WS_PANEL_GRAPH_BAR,
+            w - 42.0f32,
+            y,
+            30.0f32,
+            30.0f32,
+            "X",
+            "sg_close",
+            3u8,
+            12.0f32
+        );
+
+        let hu = self.panels[WS_PANEL_GRAPH_BAR].has_cursor;
+        let cu = self.panels[WS_PANEL_GRAPH_BAR].cursor_u;
+        let cv = self.panels[WS_PANEL_GRAPH_BAR].cursor_v;
+        ui_draw_cursor(&mut self.panels[WS_PANEL_GRAPH_BAR].canvas, hu, cu, cv);
+        self.panels[WS_PANEL_GRAPH_BAR].dirty = true;
+    }
+
+    pub fn redraw_tile_by_id(self: &mut Self, tile_id: &str) {
+        for(0usize..self.graph_tiles.len()) {
+            i => {
+                if(self.graph_tiles[i].id.as_str() == tile_id) {
+                    self.redraw_graph_tile_idx(i);
+                    return((), @redraw_tile_by_id)
+                };
+            }
+        };
+    }
+
+    // ---- 5. Paint 3D Script-Graph Code / Anchor Tile (Panels 4..15: 480x360) ----
+    pub fn redraw_graph_tile_idx(self: &mut Self, ti: usize) {
+        if(ti >= self.graph_tiles.len()) { return((), @redraw_graph_tile_idx) };
+        let p_idx = self.graph_tiles[ti].panel_idx;
+        if(p_idx >= self.panels.len() or { not(self.panels[p_idx].active) }) {
+            return((), @redraw_graph_tile_idx)
+        };
+        Vec::clear(&mut self.panels[p_idx].hits);
+        let w = self.panels[p_idx].canvas.width as f32;
+        let h = self.panels[p_idx].canvas.height as f32;
+        let clip = Rect::new(0.0f32, 0.0f32, w, h);
+
+        let tid = String::from(self.graph_tiles[ti].id.as_str());
+        let tname = String::from(self.graph_tiles[ti].name.as_str());
+        let tkind = String::from(self.graph_tiles[ti].kind.as_str());
+        let tsrc = String::from(self.graph_tiles[ti].source.as_str());
+        let tcur = self.graph_tiles[ti].cursor;
+        let tflt = self.graph_tiles[ti].floating;
+        let is_foc = self.focus_kind.as_str() == "tile"
+            and { self.focus_tile_id.as_str() == tid.as_str() };
+        let is_pulsing = self.graph_tiles[ti].pulse_until > self.sim_time;
+
+        let border = if(is_foc or { is_pulsing }) {
+            ui_rgba(56u8, 189u8, 248u8, 255u8)
+        } else if(tkind.as_str() == "world") {
+            ui_rgba(52u8, 211u8, 153u8, 200u8)
+        } else if(tkind.as_str() == "state") {
+            ui_rgba(251u8, 191u8, 36u8, 185u8)
+        } else if(tkind.as_str() == "entry") {
+            ui_rgba(56u8, 189u8, 248u8, 185u8)
+        } else {
+            ui_rgba(167u8, 139u8, 250u8, 185u8)
+        };
+        ui_draw_glass_bg(&mut self.panels[p_idx].canvas, border);
+
+        // Header bar (draggable to float in 3D!)
+        Canvas::fill_rounded_rect(
+            &mut self.panels[p_idx].canvas,
+            Rect::new(8.0f32, 8.0f32, w - 16.0f32, 34.0f32),
+            ui_rgba(255u8, 255u8, 255u8, 18u8),
+            CornerRadius::all(8.0f32),
+            clip
+        );
+        let bcol = if(tkind.as_str() == "world") { ui_rgba(52u8, 211u8, 153u8, 255u8) }
+        else if(tkind.as_str() == "state") { ui_rgba(251u8, 191u8, 36u8, 255u8) }
+        else if(tkind.as_str() == "entry") { ui_rgba(56u8, 189u8, 248u8, 255u8) }
+        else { ui_rgba(167u8, 139u8, 250u8, 255u8) };
+        let btxt = if(tkind.as_str() == "world") { "3D OBJ" }
+        else if(tkind.as_str() == "state") { "STATE" }
+        else if(tkind.as_str() == "entry") { "ENTRY" }
+        else { "FN" };
+        Canvas::fill_rounded_rect(
+            &mut self.panels[p_idx].canvas,
+            Rect::new(14.0f32, 14.0f32, 52.0f32, 22.0f32),
+            ui_rgba(15u8, 23u8, 42u8, 235u8),
+            CornerRadius::all(5.0f32),
+            clip
+        );
+        Canvas::stroke_rounded_rect(
+            &mut self.panels[p_idx].canvas,
+            Rect::new(14.0f32, 14.0f32, 52.0f32, 22.0f32),
+            BorderWidth::all(1u16),
+            bcol,
+            CornerRadius::all(5.0f32),
+            clip
+        );
+        ui_draw_text_clip(
+            &mut self.panels[p_idx].canvas,
+            btxt,
+            40.0f32,
+            25.0f32,
+            48.0f32,
+            10.0f32,
+            bcol,
+            1u8
+        );
+        ui_draw_text_clip(
+            &mut self.panels[p_idx].canvas,
+            tname.as_str(),
+            74.0f32,
+            25.0f32,
+            w - (if(is_foc) { 210.0f32 } else { 145.0f32 }),
+            13.0f32,
+            ui_rgba(248u8, 250u8, 252u8, 255u8),
+            0u8
+        );
+
+        if(is_foc) {
+            Canvas::fill_rounded_rect(
+                &mut self.panels[p_idx].canvas,
+                Rect::new(w - 132.0f32, 14.0f32, 62.0f32, 22.0f32),
+                ui_rgba(56u8, 189u8, 248u8, 72u8),
+                CornerRadius::all(5.0f32),
+                clip
+            );
+            Canvas::stroke_rounded_rect(
+                &mut self.panels[p_idx].canvas,
+                Rect::new(w - 132.0f32, 14.0f32, 62.0f32, 22.0f32),
+                BorderWidth::all(1u16),
+                ui_rgba(56u8, 189u8, 248u8, 255u8),
+                CornerRadius::all(5.0f32),
+                clip
+            );
+            ui_draw_text_clip(
+                &mut self.panels[p_idx].canvas,
+                "EDITING",
+                w - 101.0f32,
+                25.0f32,
+                58.0f32,
+                10.0f32,
+                ui_rgba(125u8, 211u8, 252u8, 255u8),
+                1u8
+            );
+        };
+
+        let drag_act = String::from("drag_tile:") + (ti as i64).to_string().as_str();
+        Vec::push(
+            &mut self.panels[p_idx].hits,
+            WsHitRegion {
+                x: 8.0f32,
+                y: 8.0f32,
+                w: w - 80.0f32,
+                h: 34.0f32,
+                action: drag_act,
+                is_drag: true
+            }
+        );
+        let flt_act = String::from("toggle_float:") + (ti as i64).to_string().as_str();
+        self.add_btn(
+            p_idx,
+            w - 66.0f32,
+            13.0f32,
+            54.0f32,
+            24.0f32,
+            if(tflt) { "Tile" } else { "Float" },
+            flt_act.as_str(),
+            if(tflt) { 2u8 } else { 0u8 },
+            10.0f32
+        );
+
+        if(tkind.as_str() == "world") {
+            let lines = split_lines(tsrc.as_str());
+            for(0usize..lines.len()) {
+                li => {
+                    let ry = 60.0f32 + (li as f32) * 44.0f32;
+                    Canvas::fill_rounded_rect(
+                        &mut self.panels[p_idx].canvas,
+                        Rect::new(14.0f32, ry - 12.0f32, w - 28.0f32, 32.0f32),
+                        ui_rgba(15u8, 23u8, 42u8, 150u8),
+                        CornerRadius::all(6.0f32),
+                        clip
+                    );
+                    ui_draw_text_clip(
+                        &mut self.panels[p_idx].canvas,
+                        lines[li].as_str(),
+                        24.0f32,
+                        ry + 4.0f32,
+                        w - 48.0f32,
+                        12.0f32,
+                        ui_rgba(110u8, 231u8, 183u8, 255u8),
+                        0u8
+                    );
+                }
+            };
+            ui_draw_text_clip(
+                &mut self.panels[p_idx].canvas,
+                "Live emerald 3D ribbon tethered to scene object",
+                16.0f32,
+                h - 20.0f32,
+                w - 32.0f32,
+                10.0f32,
+                ui_rgba(52u8, 211u8, 153u8, 255u8),
+                0u8
+            );
+        } else {
+            // Code editor box
+            let cx = 10.0f32;
+            let cy = 48.0f32;
+            let cw = w - 20.0f32;
+            let ch = h - 92.0f32;
+            let code_rect = Rect::new(cx, cy, cw, ch);
+            Canvas::fill_rounded_rect(
+                &mut self.panels[p_idx].canvas,
+                code_rect,
+                ui_rgba(4u8, 8u8, 16u8, 235u8),
+                CornerRadius::all(7.0f32),
+                clip
+            );
+            Canvas::stroke_rounded_rect(
+                &mut self.panels[p_idx].canvas,
+                code_rect,
+                BorderWidth::all(1u16),
+                if(is_foc) { ui_rgba(56u8, 189u8, 248u8, 255u8) } else {
+                    ui_rgba(148u8, 163u8, 184u8, 60u8)
+                },
+                CornerRadius::all(7.0f32),
+                clip
+            );
+
+            let lines = split_lines(tsrc.as_str());
+            let lh = 19.0f32;
+            let max_vis = max_f32(1.0f32, (ch - 10.0f32) / lh) as usize;
+            let mut caret_line = 0usize;
+            let mut caret_col = 0usize;
+            if(is_foc) {
+                let raw = tsrc.as_bytes();
+                let lim = if(tcur < raw.len()) { tcur } else { raw.len() };
+                for(0usize..lim) {
+                    bi => {
+                        if(raw[bi] == 10u8) { caret_line = caret_line + 1usize; caret_col = 0usize }
+                        else { caret_col = caret_col + 1usize }
+                    }
+                };
+            };
+            let start_line = if(caret_line + 2usize > max_vis and { lines.len() > max_vis }) {
+                let want = caret_line + 2usize - max_vis;
+                let cap = lines.len() - max_vis;
+                if(want < cap) { want } else { cap }
+            } else { 0usize };
+            let fsz = 12.0f32;
+            let char_w = max_f32(4.0f32, fsz * 0.50f32);
+            let vis_cols = max_f32(18.0f32, (cw - 44.0f32) / char_w) as usize;
+            let h_scroll = if(is_foc and { caret_col + 3usize > vis_cols }) {
+                caret_col + 3usize - vis_cols
+            } else { 0usize };
+            let blink = ((self.sim_time * 2.0f32) as i64) % 2i64 == 0i64;
+
+            for(0usize..max_vis) {
+                vi => {
+                    let li = start_line + vi;
+                    if(li < lines.len()) {
+                        let ly = cy + 14.0f32 + (vi as f32) * lh;
+                        if(is_foc and { li == caret_line }) {
+                            Canvas::fill_rounded_rect(
+                                &mut self.panels[p_idx].canvas,
+                                Rect::new(cx + 3.0f32, ly - 9.0f32, cw - 6.0f32, lh),
+                                ui_rgba(56u8, 189u8, 248u8, 36u8),
+                                CornerRadius::all(3.0f32),
+                                code_rect
+                            );
+                        };
+                        let lnum = ((li + 1usize) as i64).to_string();
+                        ui_draw_text_clip(
+                            &mut self.panels[p_idx].canvas,
+                            lnum.as_str(),
+                            cx + 26.0f32,
+                            ly,
+                            24.0f32,
+                            10.0f32,
+                            ui_rgba(100u8, 116u8, 139u8, 210u8),
+                            2u8
+                        );
+                        let tr = trim_left(lines[li].as_str());
+                        let col = if(str_starts_with(tr.as_str(), "//")) {
+                            ui_rgba(100u8, 116u8, 139u8, 255u8)
+                        }
+                        else if(str_starts_with(tr.as_str(), "fn ")
+                            or { str_starts_with(tr.as_str(), "pub fn ") }) {
+                            ui_rgba(125u8, 211u8, 252u8, 255u8)
+                        }
+                        else if(str_starts_with(tr.as_str(), "let ")) {
+                            ui_rgba(252u8, 211u8, 77u8, 255u8)
+                        }
+                        else { ui_rgba(241u8, 245u8, 249u8, 255u8) };
+                        let vis_ln = slice_bytes_str(
+                            lines[li].as_str(),
+                            h_scroll,
+                            h_scroll + vis_cols
+                        );
+                        ui_draw_text(
+                            &mut self.panels[p_idx].canvas,
+                            vis_ln.as_str(),
+                            cx + 34.0f32,
+                            ly - fsz * 0.48f32,
+                            fsz,
+                            col,
+                            code_rect
+                        );
+                        if(is_foc and { li == caret_line } and { blink }) {
+                            let cpx = cx + 34.0f32 + ((caret_col - h_scroll) as f32) * char_w;
+                            Canvas::fill_rounded_rect(
+                                &mut self.panels[p_idx].canvas,
+                                Rect::new(cpx, ly - 8.0f32, 2.5f32, 16.0f32),
+                                ui_rgba(56u8, 189u8, 248u8, 255u8),
+                                CornerRadius::all(1.0f32),
+                                code_rect
+                            );
+                        };
+                    };
+                }
+            };
+            let code_act = String::from("focus_tile:") + (ti as i64).to_string().as_str();
+            Vec::push(
+                &mut self.panels[p_idx].hits,
+                WsHitRegion { x: cx, y: cy, w: cw, h: ch, action: code_act, is_drag: false }
+            );
+
+            // Bottom Go-To-Definition Wire Chips
+            let mut chip_x = 10.0f32;
+            let chip_y = h - 36.0f32;
+            let mut chip_cnt = 0usize;
+            for(0usize..self.graph_wires.len()) {
+                wi => {
+                    if(chip_cnt < 5usize
+                        and { self.graph_wires[wi].src_tile.as_str() == tid.as_str() }) {
+                        let wk = String::from(self.graph_wires[wi].kind.as_str());
+                        let wsym = String::from(self.graph_wires[wi].symbol.as_str());
+                        let pref = if(wk.as_str() == "call") { "-> " }
+                        else if(wk.as_str() == "state") { "* " } else { "! " };
+                        let lbl = String::from(pref) + wsym.as_str();
+                        let chip_w = clamp_f32(
+                            (lbl.as_bytes().len() as f32) * 7.2f32 + 16.0f32,
+                            62.0f32,
+                            130.0f32
+                        );
+                        if(chip_x + chip_w <= w - 10.0f32) {
+                            let st = if(wk.as_str() == "call") { 1u8 }
+                            else if(wk.as_str() == "world") { 2u8 } else { 0u8 };
+                            let act = String::from("wire_chip:") + (wi as i64).to_string().as_str();
+                            self.add_btn(
+                                p_idx,
+                                chip_x,
+                                chip_y,
+                                chip_w,
+                                26.0f32,
+                                lbl.as_str(),
+                                act.as_str(),
+                                st,
+                                10.0f32
+                            );
+                            chip_x = chip_x + chip_w + 6.0f32;
+                            chip_cnt = chip_cnt + 1usize;
+                        };
+                    };
+                }
+            };
+            if(chip_cnt == 0usize) {
+                let hint = if(is_foc) { "Editing 3D tile - Ctrl+Enter to reload | Esc to exit" }
+                else { "Click code to edit in 3D | Drag header to Float" };
+                ui_draw_text_clip(
+                    &mut self.panels[p_idx].canvas,
+                    hint,
+                    14.0f32,
+                    chip_y + 13.0f32,
+                    w - 28.0f32,
+                    10.0f32,
+                    ui_rgba(148u8, 163u8, 184u8, 255u8),
+                    0u8
+                );
+            };
+        };
+
+        let hu = self.panels[p_idx].has_cursor;
+        let cu = self.panels[p_idx].cursor_u;
+        let cv = self.panels[p_idx].cursor_v;
+        ui_draw_cursor(&mut self.panels[p_idx].canvas, hu, cu, cv);
+        self.panels[p_idx].dirty = true;
+    }
+
+    // ---- 3D Raycast & Pointer Handling ----
+
+    pub fn raycast_panels(
+        self: &Self,
+        vp: Mat4,
+        cam_eye: Vec3,
+        cam_fwd: Vec3,
+        nx: f32,
+        ny: f32
+    ) -> Option<WsRayHit> {
+        let (ro, rd) = screen_to_world_ray(vp, cam_eye, cam_fwd, nx, ny);
+        let mut has_best = false;
+        let mut best_t = 999.0f32;
+        let mut best = WsRayHit {
+            panel_idx: 0usize,
+            dist: 0.0f32,
+            world_pt: Vec3::ZERO,
+            u: 0.0f32,
+            v: 0.0f32,
+            px: 0.0f32,
+            py: 0.0f32
+        };
+        for(0usize..self.panels.len()) {
+            i => {
+                let p = &self.panels[i];
+                if(p.active) {
+                    let denom = rd.dot(p.normal);
+                    if(abs_f32(denom) > 0.00001f32) {
+                        let t = (p.pos - ro).dot(p.normal) / denom;
+                        if(t > 0.05f32 and { t < 18.0f32 }
+                            and { not(has_best) or { t < best_t } }) {
+                            let hit = ro + rd.scale(t);
+                            let rel = hit - p.pos;
+                            let lx = rel.dot(p.right);
+                            let ly = rel.dot(p.up);
+                            let u = lx / p.width + 0.5f32;
+                            let v = 0.5f32 - ly / p.height;
+                            if(u >= 0.0f32 and { u <= 1.0f32 } and { v >= 0.0f32 }
+                                and { v <= 1.0f32 }) {
+                                has_best = true;
+                                best_t = t;
+                                best = WsRayHit {
+                                    panel_idx: i,
+                                    dist: t,
+                                    world_pt: hit,
+                                    u: u,
+                                    v: v,
+                                    px: u * (p.canvas.width as f32),
+                                    py: v * (p.canvas.height as f32)
+                                };
+                            };
+                        };
+                    };
+                };
+            }
+        };
+        if(has_best) { Some(best) } else { None }
+    }
+
+    pub fn on_pointer_move(
+        self: &mut Self,
+        vp: Mat4,
+        cam_eye: Vec3,
+        cam_fwd: Vec3,
+        nx: f32,
+        ny: f32,
+        snap: &WsDashSnapshot
+    ) -> Bool {
+        if(self.dragging) {
+            let (ro, rd) = screen_to_world_ray(vp, cam_eye, cam_fwd, nx, ny);
+            let denom = rd.dot(self.drag_plane_n);
+            if(abs_f32(denom) > 0.00001f32) {
+                let t = (self.drag_plane_pt - ro).dot(self.drag_plane_n) / denom;
+                if(t > 0.25f32 and { t < 12.0f32 }) {
+                    let pt = ro + rd.scale(t) + self.drag_offset;
+                    let pi = self.drag_panel_idx;
+                    let r = self.panels[pi].right;
+                    let u = self.panels[pi].up;
+                    let pw = self.panels[pi].width;
+                    let ph = self.panels[pi].height;
+                    self.set_panel_transform(pi, true, pt, r, u, pw, ph);
+                    if(self.drag_tile_idx >= 0i32
+                        and { (self.drag_tile_idx as usize) < self.graph_tiles.len() }) {
+                        let ti = self.drag_tile_idx as usize;
+                        self.graph_tiles[ti].pos = pt;
+                        self.graph_tiles[ti].right = r;
+                        self.graph_tiles[ti].up = u;
+                        self.graph_wires_dirty = true;
+                    };
+                };
+            };
+            return(true, @on_pointer_move)
+        };
+        if(not(self.has_any_open())) {
+            self.laser_active = false;
+            return(false, @on_pointer_move)
+        };
+
+        let hit_opt = self.raycast_panels(vp, cam_eye, cam_fwd, nx, ny);
+        let prev = self.hovered_panel;
+        match(hit_opt) {
+            None => {
+                if(prev >= 0i32) {
+                    let pi = prev as usize;
+                    self.panels[pi].has_cursor = false;
+                    self.panels[pi].hover_action = String::new();
+                    self.redraw_panel_idx(pi, snap);
+                };
+                self.hovered_panel = -1i32;
+                self.laser_active = false;
+                false
+            },
+            Some(hit) => {
+                if(prev >= 0i32 and { prev != (hit.panel_idx as i32) }) {
+                    let old_i = prev as usize;
+                    self.panels[old_i].has_cursor = false;
+                    self.panels[old_i].hover_action = String::new();
+                    self.redraw_panel_idx(old_i, snap);
+                };
+                let pi = hit.panel_idx;
+                self.hovered_panel = pi as i32;
+                self.laser_active = true;
+                self.laser_hit = hit.world_pt;
+                self.laser_color = if(pi >= WS_PANEL_GRAPH_BAR) {
+                    Vec3::new(0.22f32, 0.92f32, 0.70f32)
+                } else { Vec3::new(0.22f32, 0.78f32, 1.0f32) };
+                self.panels[pi].has_cursor = true;
+                self.panels[pi].cursor_u = hit.u;
+                self.panels[pi].cursor_v = hit.v;
+
+                if(pi == WS_PANEL_RADIAL) {
+                    let dx = hit.px - (self.panels[pi].canvas.width as f32) * 0.5f32;
+                    let dy = hit.py - (self.panels[pi].canvas.height as f32) * 0.5f32;
+                    let d = sqrt_f32(dx * dx + dy * dy);
+                    let (_, _, items) = build_radial_petals(
+                        self.radial_menu.as_str(),
+                        self.radial_context_label.as_str()
+                    );
+                    let n = items.len();
+                    if(d <= 68.0f32) {
+                        self.radial_hub_hover = true;
+                        self.radial_hover_idx = -1i32;
+                    } else if(d >= 72.0f32 and { d <= 200.0f32 } and { n > 0usize }) {
+                        self.radial_hub_hover = false;
+                        let step = TAU / (n as f32);
+                        let mut ang = atan2(dy, dx) + PI * 0.5f32;
+                        if(ang < 0.0f32) { ang = ang + TAU };
+                        self.radial_hover_idx = (((ang + step * 0.5f32) / step) as usize
+                            % n) as i32;
+                    } else {
+                        self.radial_hub_hover = false;
+                        self.radial_hover_idx = -1i32;
+                    };
+                    self.redraw_radial();
+                    return(true, @on_pointer_move)
+                };
+
+                let mut hov = String::new();
+                let hlen = self.panels[pi].hits.len();
+                let mut hi = hlen;
+                while({ hi > 0usize }) {
+                    hi = hi - 1usize;
+                    let r = &self.panels[pi].hits[hi];
+                    if(hit.px >= r.x and { hit.px <= r.x + r.w } and { hit.py >= r.y }
+                        and { hit.py <= r.y + r.h }) {
+                        hov = String::from(r.action.as_str());
+                        hi = 0usize;
+                    };
+                };
+                self.panels[pi].hover_action = hov;
+                self.redraw_panel_idx(pi, snap);
+                true
+            }
+        }
+    }
+
+    pub fn on_pointer_down(
+        self: &mut Self,
+        vp: Mat4,
+        cam_eye: Vec3,
+        cam_fwd: Vec3,
+        nx: f32,
+        ny: f32,
+        button: u32,
+        snap: &WsDashSnapshot
+    ) -> WsActionResult {
+        if(button != 0u32 or { not(self.has_any_open()) }) {
+            return(WsActionResult::none(), @on_pointer_down)
+        };
+        match(self.raycast_panels(vp, cam_eye, cam_fwd, nx, ny)) {
+            None => {
+                if(self.radial_open) {
+                    self.radial_open = false;
+                    self.hide_panel(WS_PANEL_RADIAL);
+                    return(WsActionResult::ok(), @on_pointer_down)
+                };
+                if(self.is_text_focused()) {
+                    self.clear_focus();
+                    self.redraw_all_active(snap);
+                };
+                WsActionResult::none()
+            },
+            Some(hit) => {
+                let pi = hit.panel_idx;
+                self.panels[pi].has_cursor = true;
+                self.panels[pi].cursor_u = hit.u;
+                self.panels[pi].cursor_v = hit.v;
+                if(pi == WS_PANEL_RADIAL) {
+                    let dx = hit.px - (self.panels[pi].canvas.width as f32) * 0.5f32;
+                    let dy = hit.py - (self.panels[pi].canvas.height as f32) * 0.5f32;
+                    let d = sqrt_f32(dx * dx + dy * dy);
+                    if(d <= 68.0f32) {
+                        if(self.radial_menu.as_str() == "root") {
+                            self.radial_open = false;
+                            self.hide_panel(WS_PANEL_RADIAL);
+                        } else {
+                            self.radial_menu = String::from("root");
+                            self.radial_hover_idx = -1i32;
+                            self.redraw_radial();
+                        };
+                        return(WsActionResult::ok(), @on_pointer_down)
+                    };
+                    let (_, _, items) = build_radial_petals(
+                        self.radial_menu.as_str(),
+                        self.radial_context_label.as_str()
+                    );
+                    let n = items.len();
+                    if(d >= 72.0f32 and { d <= 200.0f32 } and { n > 0usize }) {
+                        let step = TAU / (n as f32);
+                        let mut ang = atan2(dy, dx) + PI * 0.5f32;
+                        if(ang < 0.0f32) { ang = ang + TAU };
+                        let idx = ((ang + step * 0.5f32) / step) as usize % n;
+                        let act = String::from(items[idx].action.as_str());
+                        if(str_starts_with(act.as_str(), "sub:")) {
+                            self.radial_menu = slice_bytes_str(
+                                act.as_str(),
+                                4usize,
+                                act.as_bytes().len()
+                            );
+                            self.radial_hover_idx = -1i32;
+                            self.redraw_radial();
+                            return(WsActionResult::ok(), @on_pointer_down)
+                        };
+                        self.radial_open = false;
+                        self.hide_panel(WS_PANEL_RADIAL);
+                        return(self.dispatch_hit_action(act.as_str(), hit, snap), @on_pointer_down)
+                    };
+                    return(WsActionResult::ok(), @on_pointer_down)
+                };
+
+                let hlen = self.panels[pi].hits.len();
+                let mut hi = hlen;
+                while({ hi > 0usize }) {
+                    hi = hi - 1usize;
+                    let r = &self.panels[pi].hits[hi];
+                    if(hit.px >= r.x and { hit.px <= r.x + r.w } and { hit.py >= r.y }
+                        and { hit.py <= r.y + r.h }) {
+                        let act = String::from(r.action.as_str());
+                        let is_d = r.is_drag;
+                        if(is_d) {
+                            self.dragging = true;
+                            self.drag_panel_idx = pi;
+                            self.drag_tile_idx = -1i32;
+                            self.drag_plane_n = self.panels[pi].normal;
+                            self.drag_plane_pt = self.panels[pi].pos;
+                            self.drag_offset = self.panels[pi].pos - hit.world_pt;
+                            if(str_starts_with(act.as_str(), "drag_tile:")) {
+                                let ti = parse_trailing_usize(act.as_str(), 10usize);
+                                if(ti < self.graph_tiles.len()) {
+                                    self.drag_tile_idx = ti as i32;
+                                    self.graph_tiles[ti].floating = true;
+                                    self.redraw_graph_tile_idx(ti);
+                                };
+                            };
+                            return(WsActionResult::ok(), @on_pointer_down)
+                        };
+                        return(self.dispatch_hit_action(act.as_str(), hit, snap), @on_pointer_down)
+                    };
+                };
+                WsActionResult::ok()
+            }
+        }
+    }
+
+    pub fn on_pointer_up(self: &mut Self) -> Bool {
+        if(self.dragging) {
+            self.dragging = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn on_wheel(self: &mut Self, delta_y: f32) -> Bool {
+        if(not(self.graph_open)) { return(false, @on_wheel) };
+        let dir = if(delta_y > 0.0f32) { 1.0f32 }
+        else if(delta_y < 0.0f32) { -1.0f32 } else { 0.0f32 };
+        self.graph_rail_target = clamp_f32(self.graph_rail_target + dir * 0.44f32, -3.2f32, 3.2f32);
+        true
+    }
+
+    fn dispatch_hit_action(
+        self: &mut Self,
+        act: &str,
+        hit: WsRayHit,
+        snap: &WsDashSnapshot
+    ) -> WsActionResult {
+        if(act == "close_dash") {
+            self.dash_open = false;
+            self.hide_panel(WS_PANEL_DASH);
+            if(self.focus_panel_idx == WS_PANEL_DASH) { self.clear_focus() };
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(act == "sg_close") {
+            self.close_graph_internal();
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "dash_tab:")) {
+            self.dash_tab = slice_bytes_str(act, 9usize, act.as_bytes().len());
+            self.redraw_dash(snap);
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "open_dash:")) {
+            let tab = slice_bytes_str(act, 10usize, act.as_bytes().len());
+            return(WsActionResult::cmd("open_dash", 0i64, tab.as_str()), @dispatch_hit_action)
+        };
+        if(act == "open_graph") {
+            return(WsActionResult::cmd("open_graph", 0i64, ""), @dispatch_hit_action)
+        };
+        if(act == "open_chat") {
+            return(WsActionResult::cmd("open_chat", 0i64, ""), @dispatch_hit_action)
+        };
+        if(act == "cycle_tmpl") {
+            self.dash_world_tmpl = (self.dash_world_tmpl + 1u32) % 5u32;
+            self.redraw_dash(snap);
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(act == "cycle_vis") {
+            self.dash_world_vis = (self.dash_world_vis + 1u32) % 3u32;
+            self.redraw_dash(snap);
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(act == "focus:world_title") {
+            self.set_focus("world_title", "", WS_PANEL_DASH);
+            self.redraw_dash(snap);
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(act == "focus:dash_chat") {
+            self.set_focus("dash_chat", "", WS_PANEL_DASH);
+            self.redraw_dash(snap);
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(act == "send_chat") {
+            let msg = String::from(self.chat_draft.as_str());
+            self.chat_draft = String::new();
+            self.chat_open = false;
+            self.hide_panel(WS_PANEL_CHAT);
+            self.clear_focus();
+            return(WsActionResult::cmd("send_chat", 0i64, msg.as_str()), @dispatch_hit_action)
+        };
+        if(act == "send_dash_chat") {
+            let msg = String::from(self.dash_chat_draft.as_str());
+            self.dash_chat_draft = String::new();
+            return(WsActionResult::cmd("send_chat", 1i64, msg.as_str()), @dispatch_hit_action)
+        };
+        if(act == "sg_new_fn") {
+            let _ = self.add_new_fn_tile();
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(act == "sg_retile") {
+            for(0usize..self.graph_tiles.len()) { i => self.graph_tiles[i].floating = false };
+            self.graph_rail_target = 0.0f32;
+            self.layout_graph_3d();
+            for(0usize..self.graph_tiles.len()) { i => self.redraw_graph_tile_idx(i) };
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(act == "sg_reload") {
+            let src = self.combined_graph_source();
+            return(WsActionResult::cmd("reload_script", 0i64, src.as_str()), @dispatch_hit_action)
+        };
+        if(act == "sg_preset") {
+            let pname = script_preset_name(self.graph_preset_idx);
+            self.graph_preset_idx = (self.graph_preset_idx + 1usize) % 8usize;
+            return(WsActionResult::cmd("apply_preset", 0i64, pname), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "toggle_float:")) {
+            let ti = parse_trailing_usize(act, 13usize);
+            if(ti < self.graph_tiles.len()) {
+                let nf = not(self.graph_tiles[ti].floating);
+                self.graph_tiles[ti].floating = nf;
+                if(nf) {
+                    let p_idx = self.graph_tiles[ti].panel_idx;
+                    self.graph_tiles[ti].pos = self.panels[p_idx].pos
+                        + self.panels[p_idx].normal.scale(0.22f32);
+                    self.graph_tiles[ti].right = self.panels[p_idx].right;
+                    self.graph_tiles[ti].up = self.panels[p_idx].up;
+                };
+                self.layout_graph_3d();
+                self.redraw_graph_tile_idx(ti);
+            };
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "focus_tile:")) {
+            let ti = parse_trailing_usize(act, 11usize);
+            if(ti < self.graph_tiles.len()) {
+                let p_idx = self.graph_tiles[ti].panel_idx;
+                let tid = String::from(self.graph_tiles[ti].id.as_str());
+                self.set_focus("tile", tid.as_str(), p_idx);
+                // Place caret at clicked line/col
+                let lines = split_lines(self.graph_tiles[ti].source.as_str());
+                let rel_y = max_f32(0.0f32, hit.py - 54.0f32);
+                let mut click_l = (rel_y / 19.0f32) as usize;
+                if(click_l >= lines.len()) {
+                    click_l = if(lines.len() > 0usize) { lines.len() - 1usize } else { 0usize }
+                };
+                let rel_x = max_f32(0.0f32, hit.px - 44.0f32);
+                let mut click_c = (rel_x / max_f32(4.0f32, 12.0f32 * 0.50f32) + 0.5f32) as usize;
+                let ll = lines[click_l].as_bytes().len();
+                if(click_c > ll) { click_c = ll };
+                let mut off = 0usize;
+                for(0usize..click_l) { k => off = off + lines[k].as_bytes().len() + 1usize };
+                self.graph_tiles[ti].cursor = off + click_c;
+                self.redraw_graph_tile_idx(ti);
+            };
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "wire_chip:")) {
+            let wi = parse_trailing_usize(act, 10usize);
+            if(wi < self.graph_wires.len()) {
+                self.graph_hi_src = String::from(self.graph_wires[wi].src_tile.as_str());
+                self.graph_hi_dst = String::from(self.graph_wires[wi].dst_tile.as_str());
+                self.graph_hi_sym = String::from(self.graph_wires[wi].symbol.as_str());
+                let dst = String::from(self.graph_wires[wi].dst_tile.as_str());
+                self.graph_wires_dirty = true;
+                self.focus_graph_tile(dst.as_str());
+            };
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "avatar:")) {
+            let idx = parse_trailing_usize(act, 7usize);
+            let (akey, _, _) = avatar_preset_info(idx);
+            self.active_avatar_key = String::from(akey);
+            self.redraw_dash(snap);
+            return(WsActionResult::cmd("select_avatar", idx as i64, akey), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "host:")) {
+            let hcmd = slice_bytes_str(act, 5usize, act.as_bytes().len());
+            self.push_host_action(hcmd.as_str());
+            return(WsActionResult::ok(), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "fly_island:")) {
+            let idx = parse_trailing_usize(act, 11usize);
+            self.dash_open = false;
+            self.hide_panel(WS_PANEL_DASH);
+            return(WsActionResult::cmd("fly_island", idx as i64, ""), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "tool:")) {
+            return(
+                WsActionResult::cmd("tool", parse_trailing_usize(act, 5usize) as i64, ""),
+                @dispatch_hit_action
+            )
+        };
+        if(str_starts_with(act, "gadget:")) {
+            return(
+                WsActionResult::cmd("gadget", parse_trailing_usize(act, 7usize) as i64, ""),
+                @dispatch_hit_action
+            )
+        };
+        if(str_starts_with(act, "brush:")) {
+            return(
+                WsActionResult::cmd("brush", parse_trailing_usize(act, 6usize) as i64, ""),
+                @dispatch_hit_action
+            )
+        };
+        if(str_starts_with(act, "gizmo:")) {
+            let g = if(act == "gizmo:-1") { -1i64 } else {
+                parse_trailing_usize(act, 6usize) as i64
+            };
+            return(WsActionResult::cmd("gizmo", g, ""), @dispatch_hit_action)
+        };
+        if(str_starts_with(act, "emote:")) {
+            return(
+                WsActionResult::cmd("emote", parse_trailing_usize(act, 6usize) as i64, ""),
+                @dispatch_hit_action
+            )
+        };
+        if(str_starts_with(act, "tod:")) {
+            return(
+                WsActionResult::cmd("tod", parse_trailing_usize(act, 4usize) as i64, ""),
+                @dispatch_hit_action
+            )
+        };
+        if(str_starts_with(act, "quality:")) {
+            return(
+                WsActionResult::cmd("quality", parse_trailing_usize(act, 8usize) as i64, ""),
+                @dispatch_hit_action
+            )
+        };
+        if(str_starts_with(act, "script_preset:")) {
+            let sp = slice_bytes_str(act, 14usize, act.as_bytes().len());
+            return(
+                WsActionResult::cmd("script_preset_open", 0i64, sp.as_str()),
+                @dispatch_hit_action
+            )
+        };
+        if(str_starts_with(act, "shader_preset:")) {
+            let sp = slice_bytes_str(act, 14usize, act.as_bytes().len());
+            return(WsActionResult::cmd("shader_preset", 0i64, sp.as_str()), @dispatch_hit_action)
+        };
+        WsActionResult::cmd(act, 0i64, "")
+    }
+
+    // ---- Keyboard & Text Input ----
+
+    pub fn insert_text(self: &mut Self, txt: &str, snap: &WsDashSnapshot) {
+        if(not(self.is_text_focused()) or { txt.as_bytes().len() == 0usize }) {
+            return((), @insert_text)
+        };
+        if(self.focus_kind.as_str() == "chat") {
+            let b = txt.as_bytes();
+            for(0usize..b.len()) {
+                i =>
+                    {
+                        if(b[i] != 10u8 and { b[i] != 13u8 }) {
+                            self.chat_draft.push(b[i] as char)
+                        };
+                    }
+            };
+            self.redraw_chat();
+        } else if(self.focus_kind.as_str() == "dash_chat") {
+            let b = txt.as_bytes();
+            for(0usize..b.len()) {
+                i => {
+                    if(b[i] != 10u8 and { b[i] != 13u8 }) {
+                        self.dash_chat_draft.push(b[i] as char);
+                    };
+                }
+            };
+            self.redraw_dash(snap);
+        } else if(self.focus_kind.as_str() == "world_title") {
+            let b = txt.as_bytes();
+            for(0usize..b.len()) {
+                i => {
+                    if(b[i] != 10u8 and { b[i] != 13u8 }) {
+                        self.dash_world_title.push(b[i] as char);
+                    };
+                }
+            };
+            self.redraw_dash(snap);
+        } else if(self.focus_kind.as_str() == "tile") {
+            for(0usize..self.graph_tiles.len()) {
+                i => {
+                    if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
+                        let slen = self.graph_tiles[i].source.as_bytes().len();
+                        let c = if(self.graph_tiles[i].cursor < slen) { self.graph_tiles[i].cursor }
+                        else { slen };
+                        let pre = slice_bytes_str(self.graph_tiles[i].source.as_str(), 0usize, c);
+                        let post = slice_bytes_str(self.graph_tiles[i].source.as_str(), c, slen);
+                        self.graph_tiles[i].source = pre + txt + post.as_str();
+                        self.graph_tiles[i].cursor = c + txt.as_bytes().len();
+                        self.redraw_graph_tile_idx(i);
+                        return((), @insert_text)
+                    };
+                }
+            };
+        } else {};
+    }
+
+    pub fn on_key_down(
+        self: &mut Self,
+        code: u16,
+        ch: u32,
+        ctrl: Bool,
+        snap: &WsDashSnapshot
+    ) -> WsActionResult {
+        if(code == WS_KEY_ESCAPE) {
+            if(self.radial_open) {
+                self.radial_open = false;
+                self.hide_panel(WS_PANEL_RADIAL);
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            if(self.chat_open) {
+                self.chat_open = false;
+                self.hide_panel(WS_PANEL_CHAT);
+                if(self.focus_kind.as_str() == "chat") { self.clear_focus() };
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            if(self.is_text_focused()) {
+                self.clear_focus();
+                self.redraw_all_active(snap);
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            if(self.graph_open) {
+                self.close_graph_internal();
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            if(self.dash_open) {
+                self.dash_open = false;
+                self.hide_panel(WS_PANEL_DASH);
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            return(WsActionResult::none(), @on_key_down)
+        };
+
+        if(ctrl and { code == WS_KEY_ENTER } and { self.graph_open }) {
+            let src = self.combined_graph_source();
+            return(WsActionResult::cmd("reload_script", 0i64, src.as_str()), @on_key_down)
+        };
+
+        if(self.is_text_focused()) {
+            if(code == WS_KEY_ENTER) {
+                if(self.focus_kind.as_str() == "chat") {
+                    let msg = String::from(self.chat_draft.as_str());
+                    self.chat_draft = String::new();
+                    self.chat_open = false;
+                    self.hide_panel(WS_PANEL_CHAT);
+                    self.clear_focus();
+                    return(WsActionResult::cmd("send_chat", 0i64, msg.as_str()), @on_key_down)
+                } else if(self.focus_kind.as_str() == "dash_chat") {
+                    let msg = String::from(self.dash_chat_draft.as_str());
+                    self.dash_chat_draft = String::new();
+                    return(WsActionResult::cmd("send_chat", 1i64, msg.as_str()), @on_key_down)
+                } else if(self.focus_kind.as_str() == "world_title") {
+                    self.clear_focus();
+                    self.redraw_dash(snap);
+                    return(WsActionResult::ok(), @on_key_down)
+                } else if(self.focus_kind.as_str() == "tile") {
+                    self.insert_text("\n", snap);
+                    return(WsActionResult::ok(), @on_key_down)
+                } else {};
+            };
+            if(code == WS_KEY_BACKSPACE) {
+                if(self.focus_kind.as_str() == "chat") {
+                    let n = self.chat_draft.as_bytes().len();
+                    if(n > 0usize) {
+                        self.chat_draft = slice_bytes_str(
+                            self.chat_draft.as_str(),
+                            0usize,
+                            n - 1usize
+                        );
+                        self.redraw_chat()
+                    };
+                } else if(self.focus_kind.as_str() == "dash_chat") {
+                    let n = self.dash_chat_draft.as_bytes().len();
+                    if(n > 0usize) {
+                        self.dash_chat_draft = slice_bytes_str(
+                            self.dash_chat_draft.as_str(),
+                            0usize,
+                            n - 1usize
+                        );
+                        self.redraw_dash(snap)
+                    };
+                } else if(self.focus_kind.as_str() == "world_title") {
+                    let n = self.dash_world_title.as_bytes().len();
+                    if(n > 0usize) {
+                        self.dash_world_title = slice_bytes_str(
+                            self.dash_world_title.as_str(),
+                            0usize,
+                            n - 1usize
+                        );
+                        self.redraw_dash(snap)
+                    };
+                } else if(self.focus_kind.as_str() == "tile") {
+                    for(0usize..self.graph_tiles.len()) {
+                        i => {
+                            if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
+                                let c = self.graph_tiles[i].cursor;
+                                let slen = self.graph_tiles[i].source.as_bytes().len();
+                                if(c > 0usize and { c <= slen }) {
+                                    let pre = slice_bytes_str(
+                                        self.graph_tiles[i].source.as_str(),
+                                        0usize,
+                                        c - 1usize
+                                    );
+                                    let post = slice_bytes_str(
+                                        self.graph_tiles[i].source.as_str(),
+                                        c,
+                                        slen
+                                    );
+                                    self.graph_tiles[i].source = pre + post.as_str();
+                                    self.graph_tiles[i].cursor = c - 1usize;
+                                    self.redraw_graph_tile_idx(i);
+                                };
+                            };
+                        }
+                    };
+                } else {};
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            if(code == WS_KEY_DELETE and { self.focus_kind.as_str() == "tile" }) {
+                for(0usize..self.graph_tiles.len()) {
+                    i => {
+                        if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
+                            let c = self.graph_tiles[i].cursor;
+                            let slen = self.graph_tiles[i].source.as_bytes().len();
+                            if(c < slen) {
+                                let pre = slice_bytes_str(
+                                    self.graph_tiles[i].source.as_str(),
+                                    0usize,
+                                    c
+                                );
+                                let post = slice_bytes_str(
+                                    self.graph_tiles[i].source.as_str(),
+                                    c + 1usize,
+                                    slen
+                                );
+                                self.graph_tiles[i].source = pre + post.as_str();
+                                self.redraw_graph_tile_idx(i);
+                            };
+                        };
+                    }
+                };
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            if(code == WS_KEY_TAB and { self.focus_kind.as_str() == "tile" }) {
+                self.insert_text("    ", snap);
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            if(self.focus_kind.as_str() == "tile" and {
+                code == WS_KEY_LEFT or { code == WS_KEY_RIGHT } or { code == WS_KEY_UP }
+                    or { code == WS_KEY_DOWN } or { code == WS_KEY_HOME } or { code == WS_KEY_END }
+            }) {
+                self.move_tile_caret(code);
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            if(not(ctrl) and { ch >= 32u32 } and { ch < 127u32 }) {
+                let mut s = String::with_capacity(1);
+                s.push((ch as u8) as char);
+                self.insert_text(s.as_str(), snap);
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            return(WsActionResult::ok(), @on_key_down)
+        };
+
+        // Global 3D Worldspace UX Hotkeys
+        if(code == WS_KEY_TAB) {
+            return(WsActionResult::cmd("toggle_dash", 0i64, ""), @on_key_down)
+        };
+        if(code == WS_KEY_GRAVE) {
+            return(WsActionResult::cmd("toggle_radial", 0i64, ""), @on_key_down)
+        };
+        if(code == WS_KEY_K) {
+            return(WsActionResult::cmd("toggle_graph", 0i64, ""), @on_key_down)
+        };
+        if(code == WS_KEY_ENTER) {
+            return(WsActionResult::cmd("toggle_chat", 0i64, ""), @on_key_down)
+        };
+        if(code == WS_KEY_I) {
+            return(WsActionResult::cmd("open_dash", 0i64, "inspector"), @on_key_down)
+        };
+        if(code == WS_KEY_M) {
+            return(WsActionResult::cmd("open_dash", 0i64, "worlds"), @on_key_down)
+        };
+        WsActionResult::none()
+    }
+
+    fn move_tile_caret(self: &mut Self, code: u16) {
+        for(0usize..self.graph_tiles.len()) {
+            i => {
+                if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
+                    let slen = self.graph_tiles[i].source.as_bytes().len();
+                    if(code == WS_KEY_LEFT) {
+                        if(self.graph_tiles[i].cursor > 0usize) {
+                            self.graph_tiles[i].cursor = self.graph_tiles[i].cursor - 1usize
+                        };
+                    } else if(code == WS_KEY_RIGHT) {
+                        if(self.graph_tiles[i].cursor < slen) {
+                            self.graph_tiles[i].cursor = self.graph_tiles[i].cursor + 1usize
+                        };
+                    } else {
+                        let lines = split_lines(self.graph_tiles[i].source.as_str());
+                        let raw = self.graph_tiles[i].source.as_bytes();
+                        let lim = if(self.graph_tiles[i].cursor < slen) {
+                            self.graph_tiles[i].cursor
+                        }
+                        else { slen };
+                        let mut cl = 0usize;
+                        let mut cc = 0usize;
+                        for(0usize..lim) {
+                            bi =>
+                                if(raw[bi] == 10u8) { cl = cl + 1usize; cc = 0usize }
+                                else { cc = cc + 1usize }
+                        };
+                        let mut tl = cl;
+                        let mut tc = cc;
+                        if(code == WS_KEY_HOME) { tc = 0usize }
+                        else if(code == WS_KEY_END) { tc = lines[cl].as_bytes().len() }
+                        else if(code == WS_KEY_UP and { cl > 0usize }) {
+                            tl = cl - 1usize;
+                            let nlen = lines[tl].as_bytes().len();
+                            if(tc > nlen) { tc = nlen };
+                        } else if(code == WS_KEY_DOWN and { cl + 1usize < lines.len() }) {
+                            tl = cl + 1usize;
+                            let nlen = lines[tl].as_bytes().len();
+                            if(tc > nlen) { tc = nlen };
+                        } else {};
+                        let mut off = 0usize;
+                        for(0usize..tl) { k => off = off + lines[k].as_bytes().len() + 1usize };
+                        self.graph_tiles[i].cursor = off + tc;
+                    };
+                    self.redraw_graph_tile_idx(i);
+                    return((), @move_tile_caret)
+                };
+            }
+        };
+    }
+
+    pub fn redraw_panel_idx(self: &mut Self, idx: usize, snap: &WsDashSnapshot) {
+        if(idx == WS_PANEL_DASH) { self.redraw_dash(snap) }
+        else if(idx == WS_PANEL_RADIAL) { self.redraw_radial() }
+        else if(idx == WS_PANEL_CHAT) { self.redraw_chat() }
+        else if(idx == WS_PANEL_GRAPH_BAR) { self.redraw_graph_topbar() }
+        else {
+            for(0usize..self.graph_tiles.len()) {
+                i => { if(self.graph_tiles[i].panel_idx == idx) { self.redraw_graph_tile_idx(i) }; }
+            };
+        };
+    }
+
+    pub fn redraw_all_active(self: &mut Self, snap: &WsDashSnapshot) {
+        if(self.dash_open) { self.redraw_dash(snap) };
+        if(self.radial_open) { self.redraw_radial() };
+        if(self.chat_open) { self.redraw_chat() };
+        if(self.graph_open) {
+            self.redraw_graph_topbar();
+            for(0usize..self.graph_tiles.len()) { i => self.redraw_graph_tile_idx(i) };
+        };
+    }
+
+    pub fn step(self: &mut Self, dt: f32, snap: &WsDashSnapshot) {
+        self.sim_time = self.sim_time + dt;
+        self.frame_tick = self.frame_tick + 1u64;
+        if(self.graph_open
+            and { abs_f32(self.graph_rail_target - self.graph_rail_offset) > 0.002f32 }) {
+            let k = min_f32(1.0f32, dt * 11.0f32);
+            self.graph_rail_offset = self.graph_rail_offset
+                + (self.graph_rail_target - self.graph_rail_offset) * k;
+            self.layout_graph_3d();
+        };
+        if(self.frame_tick % 24u64 == 0u64) {
+            if(self.dash_open) { self.redraw_dash(snap) };
+            if(self.chat_open) { self.redraw_chat() };
+            if(self.graph_open and { self.focus_kind.as_str() == "tile" }) {
+                let ft = String::from(self.focus_tile_id.as_str());
+                self.redraw_tile_by_id(ft.as_str());
+            };
+        };
+    }
+
+    pub fn summary_json(self: &Self) -> String {
+        let mut active_cnt = 0usize;
+        for(0usize..self.panels.len()) {
+            i => { if(self.panels[i].active) { active_cnt = active_cnt + 1usize }; }
+        };
+        let mut flt_cnt = 0usize;
+        for(0usize..self.graph_tiles.len()) {
+            i => { if(self.graph_tiles[i].floating) { flt_cnt = flt_cnt + 1usize }; }
+        };
+        String::from("{\"allWorldspace\":true,\"unifiedGlorious\":true,\"radialOpen\":")
+            + (if(self.radial_open) { "true" } else { "false" }) + ",\"radialMenuId\":\""
+            + self.radial_menu.as_str() + "\",\"dashOpen\":"
+            + (if(self.dash_open) { "true" } else { "false" }) + ",\"dashTab\":\""
+            + self.dash_tab.as_str() + "\",\"graphOpen\":"
+            + (if(self.graph_open) { "true" } else { "false" }) + ",\"chatOpen\":"
+            + (if(self.chat_open) { "true" } else { "false" }) + ",\"textFocused\":"
+            + (if(self.is_text_focused()) { "true" } else { "false" }) + ",\"activePanels\":"
+            + (active_cnt as i64).to_string().as_str() + ",\"graphTiles\":"
+            + (self.graph_tiles.len() as i64).to_string().as_str() + ",\"graphWires\":"
+            + (self.graph_wires.len() as i64).to_string().as_str() + ",\"floatingTiles\":"
+            + (flt_cnt as i64).to_string().as_str() + "}"
+    }
+}

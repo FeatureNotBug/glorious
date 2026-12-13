@@ -8,8 +8,6 @@
 //   - Zero per-frame GL/GPU resource creation (`bufferSubData`/`texSubImage2D`/`writeBuffer`/
 //     `writeTexture` ONLY — all shadow/mirror/bloom FBOs & textures are allocated once!).
 
-import { WorldspaceUiEngine } from "./worldspace_ui.js";
-
 const textDecoder = new TextDecoder("utf-8");
 const textEncoder = new TextEncoder();
 
@@ -863,6 +861,64 @@ export class NexusWasmHost {
 
   wsWiresCommit() {
     if (typeof this.ex.nexus_ws_wires_commit === "function") this.ex.nexus_ws_wires_commit();
+  }
+
+  // Unified Pure-Glorious All-Worldspace 3D UX (shared identically with Desktop!)
+  wsUiPointerMove(nx, ny) {
+    return typeof this.ex.nexus_ws_ui_pointer_move === "function"
+      ? this.ex.nexus_ws_ui_pointer_move(nx, ny) !== 0 : false;
+  }
+  wsUiPointerDown(nx, ny, btn) {
+    return typeof this.ex.nexus_ws_ui_pointer_down === "function"
+      ? this.ex.nexus_ws_ui_pointer_down(nx, ny, btn | 0) !== 0 : false;
+  }
+  wsUiPointerUp() {
+    return typeof this.ex.nexus_ws_ui_pointer_up === "function"
+      ? this.ex.nexus_ws_ui_pointer_up() !== 0 : false;
+  }
+  wsUiWheel(dy) {
+    return typeof this.ex.nexus_ws_ui_wheel === "function"
+      ? this.ex.nexus_ws_ui_wheel(dy) !== 0 : false;
+  }
+  wsUiKeyDown(code, ch, ctrl) {
+    return typeof this.ex.nexus_ws_ui_key_down === "function"
+      ? this.ex.nexus_ws_ui_key_down(code | 0, ch | 0, ctrl ? 1 : 0) !== 0 : false;
+  }
+  wsUiInsertText(txt) {
+    if (typeof this.ex.nexus_ws_ui_insert_text === "function" && txt) {
+      this.withUtf8(txt, (p, len) => this.ex.nexus_ws_ui_insert_text(p, len));
+    }
+  }
+  wsUiSetOpen(kind, open, sub = "") {
+    if (typeof this.ex.nexus_ws_ui_set_open !== "function") return;
+    if (sub) this.withUtf8(sub, (p, len) => this.ex.nexus_ws_ui_set_open(kind | 0, open ? 1 : 0, p, len));
+    else this.ex.nexus_ws_ui_set_open(kind | 0, open ? 1 : 0, 0, 0);
+  }
+  wsUiHasAnyOpen() {
+    return typeof this.ex.nexus_ws_ui_has_any_open === "function"
+      ? this.ex.nexus_ws_ui_has_any_open() !== 0 : false;
+  }
+  wsUiIsTextFocused() {
+    return typeof this.ex.nexus_ws_ui_is_text_focused === "function"
+      ? this.ex.nexus_ws_ui_is_text_focused() !== 0 : false;
+  }
+  wsUiSetOffline(off) {
+    if (typeof this.ex.nexus_ws_ui_set_offline === "function") this.ex.nexus_ws_ui_set_offline(off ? 1 : 0);
+  }
+  wsUiSetAvatarKey(key) {
+    if (typeof this.ex.nexus_ws_ui_set_avatar_key === "function" && key) {
+      this.withUtf8(key, (p, len) => this.ex.nexus_ws_ui_set_avatar_key(p, len));
+    }
+  }
+  wsUiSummaryJson() {
+    if (typeof this.ex.nexus_ws_ui_summary_json !== "function") return null;
+    const n = this.ex.nexus_ws_ui_summary_json();
+    return n > 0 ? this.readOutJson() : null;
+  }
+  wsUiTakeHostAction() {
+    if (typeof this.ex.nexus_ws_ui_take_host_action !== "function") return "";
+    const n = this.ex.nexus_ws_ui_take_host_action();
+    return n > 0 ? this.readOutString() : "";
   }
 
   cameraPoseJson() {
@@ -7057,55 +7113,37 @@ async function bootBrowserApp() {
   });
 
   // =========================================================================
-  // All-Worldspace 3D UX Engine (3D Circular Radial Menu, 3D Curved Dash,
-  // 3D Niri-Tiled Script-Graph + Real 3D Glowing Bézier Ribbon Wires, 3D Chat)
   // =========================================================================
-  const wsUi = new WorldspaceUiEngine({
-    wasm,
-    renderer,
-    canvas,
-    isOffline: urlParams.get("offline") === "1",
-    initialAvatarKey: profile.avatar || "vita.vrm",
-    callbacks: {
-      selectTool: (id) => selectToolUi(id),
-      setGizmo: (mode) => setGizmoUi(mode),
-      spawnGadget: (kind) => {
-        if (wasm.spawnGadget(kind)) {
-          currentEpoch = wasm.ex.nexus_asset_epoch();
-          showToast("Spawned 3D gadget");
-        }
-      },
-      spawnProp: () => { pendingActions |= ACT_SPAWN_PROP; },
-      undo: () => {
-        if (wasm.builderUndo()) {
-          currentEpoch = wasm.ex.nexus_asset_epoch();
-          showToast("Undo");
-        }
-      },
-      redo: () => {
-        if (wasm.builderRedo()) {
-          currentEpoch = wasm.ex.nexus_asset_epoch();
-          showToast("Redo");
-        }
-      },
-      duplicateSlot: () => {
-        if (wasm.builderDuplicate()) {
-          currentEpoch = wasm.ex.nexus_asset_epoch();
-          showToast("Duplicated slot");
-        }
-      },
-      deleteSlot: () => {
-        if (wasm.builderDelete()) {
-          currentEpoch = wasm.ex.nexus_asset_epoch();
-          showToast("Deleted slot");
-        }
-      },
-      setBrushColor: (rgb) => {
-        wasm.brushSetStyle(rgb[0], rgb[1], rgb[2], 0.055, 1.25);
-        selectToolUi(4);
-        showToast("Updated 3D brush color");
-      },
-      applyShaderPreset: (name) => {
+  // Thin Web I/O Shim -> Unified Pure-Glorious All-Worldspace 3D UX Engine
+  // (100% shared with native Desktop `nexus-desktop` in `worldspace_ui.glorious`!)
+  // =========================================================================
+  wasm.wsUiSetOffline(urlParams.get("offline") === "1");
+  wasm.wsUiSetAvatarKey(profile.avatar || "vita.vrm");
+
+  const DOM_CODE_TO_EVDEV = {
+    Escape: 1, Backspace: 14, Tab: 15, Enter: 28, Backquote: 41,
+    KeyI: 23, KeyK: 37, KeyM: 50, KeyA: 30, KeyC: 46,
+    Home: 102, ArrowUp: 103, ArrowLeft: 105, ArrowRight: 106, End: 107, ArrowDown: 108, Delete: 111,
+  };
+
+  function normPtr(clientX, clientY) {
+    const r = canvas.getBoundingClientRect();
+    return [
+      (clientX - r.left) / Math.max(1, r.width),
+      (clientY - r.top) / Math.max(1, r.height),
+    ];
+  }
+
+  function drainWsUiHostActions() {
+    for (let k = 0; k < 8; k++) {
+      const act = wasm.wsUiTakeHostAction();
+      if (!act) break;
+      if (act.startsWith("toast:")) {
+        showToast(act.slice(6));
+      } else if (act.startsWith("avatar:")) {
+        applyPreset(act.slice(7));
+      } else if (act.startsWith("shader:")) {
+        const name = act.slice(7);
         const src = wasm.shaderPresetSource(name);
         if (src) {
           const r = wasm.compileLiveShader(src);
@@ -7114,49 +7152,78 @@ async function bootBrowserApp() {
             showToast(`Applied @gpu shader: ${name}`);
           }
         }
-      },
-      selectAvatar: (idx) => {
-        const keys = ["vita.vrm", "shino.vrm", "kai.vrm", "builtin"];
-        applyPreset(keys[idx % keys.length] || "vita.vrm");
-      },
-      toggleCamera: () => { pendingActions |= ACT_TOGGLE_CAM; },
-      toggleMirror: () => { pendingActions |= ACT_TOGGLE_MIRROR; },
-      toggleBot: () => { pendingActions |= ACT_TOGGLE_BOT; },
-      toggleMic: () => {
-        if (typeof toggleMicrophone === "function") toggleMicrophone();
-        else showToast("Use browser mic permission to talk");
-      },
-      toggleScreenShare: () => {
-        if (typeof toggleScreenShare === "function") toggleScreenShare();
-        else showToast("Screen share toggled");
-      },
-      reconnectRelay: () => {
-        connectPublicRelay(activeRelayUrl, activeExplicitHostHex, activeRoomSlug);
-        showToast("Reconnecting to Public n0 Iroh Relay…");
-      },
-      copyInvite: () => {
+      } else if (act === "copy_invite") {
         const u = new URL(window.location.href);
         u.searchParams.set("room", activeRoomSlug);
         navigator.clipboard?.writeText(u.toString()).catch(() => {});
         showToast(`Copied invite: ?room=${activeRoomSlug}`);
-      },
-      createWorld: (title, tmpl, vis) => {
-        const res = wasm.worldsCreate(title || "New Sanctuary", tmpl | 0, vis | 0, 1);
-        if (res && res.ok) {
-          currentEpoch = wasm.ex.nexus_asset_epoch();
-          showToast(`Created world: ${title}`);
-        }
-      },
-      joinWorld: (id) => {
-        if (id && wasm.worldsJoin(id)) {
-          currentEpoch = wasm.ex.nexus_asset_epoch();
-          showToast(`Joined world: ${id}`);
-        }
-      },
-      triggerAssetUpload: () => { if (fileInput) fileInput.click(); },
-      saveWorldSnapshot: () => { saveNexusDbSnapshot(false); },
-    },
+      } else if (act === "upload_asset") {
+        if (fileInput) fileInput.click();
+      } else if (act === "toggle_mic") {
+        if (typeof toggleMicrophone === "function") toggleMicrophone();
+        else showToast("Use browser mic permission to talk");
+      } else if (act === "toggle_screen") {
+        if (typeof toggleScreenShare === "function") toggleScreenShare();
+        else showToast("Screen share toggled");
+      } else if (act === "reconnect_relay") {
+        connectPublicRelay(activeRelayUrl, activeExplicitHostHex, activeRoomSlug);
+        showToast("Reconnecting to Public n0 Iroh Relay…");
+      } else if (act === "save_snapshot") {
+        saveNexusDbSnapshot(false);
+      }
+      currentEpoch = wasm.ex.nexus_asset_epoch();
+    }
+  }
+
+  window.addEventListener("paste", (e) => {
+    if (!wasm.wsUiIsTextFocused()) return;
+    const txt = (e.clipboardData || window.clipboardData)?.getData("text") || "";
+    if (txt) {
+      e.preventDefault();
+      wasm.wsUiInsertText(txt);
+    }
   });
+
+  const wsUi = {
+    get radialOpen() { const s = wasm.wsUiSummaryJson(); return !!(s && s.radialOpen); },
+    get focusedInput() { return wasm.wsUiIsTextFocused(); },
+    hasAnyOpen: () => wasm.wsUiHasAnyOpen(),
+    setActiveAvatarKey: (key) => wasm.wsUiSetAvatarKey(key),
+    setRadialOpen: (v, m) => { wasm.wsUiSetOpen(1, !!v, m || ""); drainWsUiHostActions(); },
+    setDashOpen: (v, t) => { wasm.wsUiSetOpen(0, !!v, t || ""); drainWsUiHostActions(); },
+    setChatOpen: (v) => { wasm.wsUiSetOpen(2, !!v, ""); drainWsUiHostActions(); },
+    setGraphOpen: (v) => { wasm.wsUiSetOpen(3, !!v, ""); drainWsUiHostActions(); },
+    handleMouseMove: (cx, cy) => {
+      const [nx, ny] = normPtr(cx, cy);
+      return wasm.wsUiPointerMove(nx, ny);
+    },
+    handleMouseDown: (cx, cy, btn) => {
+      const [nx, ny] = normPtr(cx, cy);
+      const hit = wasm.wsUiPointerDown(nx, ny, btn | 0);
+      if (hit) drainWsUiHostActions();
+      return hit;
+    },
+    handleMouseUp: () => wasm.wsUiPointerUp(),
+    handleWheel: (dy) => wasm.wsUiWheel(dy),
+    handleKeyDown: (e) => {
+      const evCode = DOM_CODE_TO_EVDEV[e.code] || 0;
+      const ch = (!e.ctrlKey && !e.metaKey && !e.altKey && e.key && e.key.length === 1) ? e.key.charCodeAt(0) : 0;
+      if (e.repeat && !wasm.wsUiIsTextFocused()) return false;
+      if (evCode === 0 && ch === 0 && !wasm.wsUiIsTextFocused()) return false;
+      const handled = wasm.wsUiKeyDown(evCode, ch, !!(e.ctrlKey || e.metaKey));
+      if (handled) {
+        e.preventDefault();
+        drainWsUiHostActions();
+      }
+      return handled;
+    },
+    step: () => { drainWsUiHostActions(); },
+    getDebugSummary: () => wasm.wsUiSummaryJson() || {},
+    applyGraphPreset: (name) => { wasm.applyScriptPreset(name); wasm.wsUiSetOpen(3, true, ""); },
+    addNewGraphFnTile: () => {},
+    reloadGraphFromTiles: () => {},
+    focusGraphTile: () => {},
+  };
 
   function syncWsUiBodyClass() {
     const open = wsUi.hasAnyOpen();
