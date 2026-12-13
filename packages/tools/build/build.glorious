@@ -329,10 +329,64 @@ fn fetch_with(
     }
 }
 
+fn is_library_dir(d: &str) -> Bool / {FileList} {
+    d.len() > 0 and { fsx::is_file(paths::join(d, "std/host.glorious").as_str()) }
+}
+
+fn find_library_up(start: &str) -> Option<String> / {FileList} {
+    if(start.len() == 0) { @find_library_up(None) };
+    let mut cur = paths::normalize(start);
+    for(0..24) {
+        _ =>
+            let cand = paths::join(cur.as_str(), "library");
+            if(is_library_dir(cand.as_str())) { @find_library_up(Some(cand)) };
+            let up = paths::parent(cur.as_str());
+            if(up.as_str() == cur.as_str()) { @find_library_up(None) };
+            cur = up
+    };
+    None
+}
+
+// Resolve `library/` for a workspace/manifest build:
+//   1. Explicit `GLORIOUS_LIBRARY` env var (normalized against `cwd`).
+//   2. Ancestors of the manifest directory `root` (worktree-local `library/` FIRST!).
+//   3. Ancestors of `cwd`.
+//   4. Ancestors of the compiler binary path.
+fn resolve_library_dir(root: &str, cwd: &str) -> Option<String> / {FileList, ProcessEnvironment} {
+    if(variable("GLORIOUS_LIBRARY")) {
+        v => @resolve_library_dir(Some(paths::join(cwd, v.as_str())))
+    };
+    if(find_library_up(root)) { found => @resolve_library_dir(Some(found)) };
+    if(find_library_up(cwd)) { found => @resolve_library_dir(Some(found)) };
+    let c = compiler();
+    if(c.as_str().contains("/") or { c.as_str().contains("\\") }) {
+        let c_abs = paths::join(cwd, c.as_str());
+        if(find_library_up(paths::parent(c_abs.as_str()).as_str())) {
+            found => @resolve_library_dir(Some(found))
+        };
+    };
+    None
+}
+
+fn library_fingerprint(lib: &Option<String>) -> String / {FileRead} {
+    match(lib) {
+        None => String::new(),
+        Some(d) =>
+            let host_p = paths::join(d.as_str(), "std/host.glorious");
+            let len_s = match(fsx::read(host_p.as_str())) {
+                Ok(t) => t.len().to_string(),
+                Err(_) => text("0")
+            };
+            d.clone() + "#" + len_s.as_str()
+    }
+}
+
 // What every command but `new` and `clean` starts with: the packages found
 // (those named in `update`, or all where `update_all`, chosen again rather
 // than as locked), the lock file brought up to date.
-struct Prepared { pkgs: Vec<Package>, lock: String, target: String, fetch: Fetch }
+struct Prepared {
+    pkgs: Vec<Package>, lock: String, target: String, fetch: Fetch, library: Option<String>
+}
 
 fn prepare(
     root: &str,
@@ -389,7 +443,8 @@ fn prepare(
         Some(d) => paths::join(cwd, d.as_str()),
         None => paths::join(root, "target")
     };
-    Ok(Prepared { pkgs: pkgs, lock: new_lock, target: target, fetch: f })
+    let library = resolve_library_dir(root, cwd);
+    Ok(Prepared { pkgs: pkgs, lock: new_lock, target: target, fetch: f, library: library })
 }
 
 fn root_of<'a>(p: &'a Prepared) -> &'a Package { let pkgs = &p.pkgs; &pkgs[pkgs.len() - 1] }
@@ -468,12 +523,13 @@ fn effective_profile(r: &Package, release: Bool) -> BuildProfile {
 fn profile_stamp(
     prof: &BuildProfile,
     release: Bool,
-    tgt: &Option<String>
-) -> String / {ProcessEnvironment} {
+    tgt: &Option<String>,
+    library: &Option<String>
+) -> String / {FileRead, ProcessEnvironment} {
     let pick = fn(env_k: &str, cfg: &Option<String>) -> String {
         variable(env_k) else { match(cfg) { Some(v) => v.clone(), None => String::new() } }
     };
-    let lib_s = variable("GLORIOUS_LIBRARY") else { String::new() };
+    let lib_s = library_fingerprint(library);
     let rt_s = variable("GLORIOUS_RT") else { String::new() };
     let tgt_s = match(tgt) { Some(t) => t.as_str(), None => "host" };
     text("profile ") + (if(release) { "release" } else { "dev" }) + " target=" + tgt_s + " lto="
@@ -491,9 +547,9 @@ fn build_stamp_text(
     release: Bool,
     tgt: &Option<String>,
     native_fp: &str
-) -> String / {FileList, ProcessEnvironment} {
+) -> String / {FileRead, FileList, ProcessEnvironment} {
     let mut stamp_text = text("compiler ") + compiler().as_str() + "\n"
-        + profile_stamp(prof, release, tgt).as_str();
+        + profile_stamp(prof, release, tgt, &p.library).as_str();
     if(native_fp.len() > 0) {
         stamp_text.push_str("native ");
         stamp_text.push_str(native_fp);
@@ -511,21 +567,17 @@ fn build_stamp_text(
     stamp_text
 }
 
-// The compiler run on a program laid out: `Ok` where it says nothing is
-// wrong; what it says, of the packages' own files, written either way.
-// Passes profile, cache, and native link flags directly via CLI (never POSIX `env`).
-fn compile_target(
+fn build_compile_args(
     layout: &Layout,
     how: &str,
     out: &str,
-    root_name: &str,
     prof: &BuildProfile,
     tgt: &Option<String>,
     shared: Bool,
     cache_dir: &str,
+    library: &Option<String>,
     native_plan: &NativeLinkPlan
-) -> Result<(), String> / {Console, FileList, Process, ProcessEnvironment} {
-    let c = compiler();
+) -> Vec<String> / {ProcessEnvironment} {
     let is_wasm = match(tgt) { Some(t) => target_is_wasm(t.as_str()), None => false };
     let is_android = match(tgt) { Some(t) => target_is_android(t.as_str()), None => false };
     let mut a: Vec<String> = Vec::new();
@@ -533,12 +585,14 @@ fn compile_target(
         a.push(text("wasm"));
         a.push(layout.main.clone());
         a.push(text("-o"));
-        a.push(text(out))
+        a.push(text(out));
+        if(library.as_ref()) { l => a.push(text("--library")); a.push(l.clone()) };
     } else if(how == "native") {
         a.push(text("native"));
         a.push(layout.main.clone());
         a.push(text("-o"));
         a.push(text(out));
+        if(library.as_ref()) { l => a.push(text("--library")); a.push(l.clone()) };
         if(variable("GLORIOUS_OPT").is_none()) {
             if(prof.opt.as_ref()) { v => a.push(text("--opt")); a.push(v.clone()) };
         };
@@ -575,11 +629,162 @@ fn compile_target(
         }
     } else {
         a.push(text(how)); a.push(layout.main.clone()); a.push(text(out));
+        if(library.as_ref()) { l => a.push(text("--library")); a.push(l.clone()) };
         if(cache_dir.len() > 0 and { variable("GLORIOUS_CACHE_DIR").is_none() }) {
             a.push(text("--cache-dir"));
             a.push(text(cache_dir))
         };
     };
+    a
+}
+
+// Run multiple compiler invocations concurrently on POSIX (zero shell interpolation, zero `unsafe`).
+// Falls back cleanly to sequential execution on Windows or if any argument contains a newline.
+fn compile_batch_par(
+    layouts: &Vec<Layout>,
+    arg_lists: &Vec<Vec<String>>,
+    root_name: &str,
+    target_dir: &str
+) -> Result<(), String> / {Console, FileRead, FileWrite, FileList, FileChange, Process,
+    ProcessEnvironment} {
+    let n = arg_lists.len();
+    if(n == 0) { @compile_batch_par(Ok(())) };
+    let c = compiler();
+    let mut can_par = n > 1 and { not(is_windows_host()) };
+    if(can_par) {
+        for(0..n) {
+            j =>
+                for(0..arg_lists[j].len()) {
+                    ai => if(arg_lists[j][ai].as_str().contains("\n")) { can_par = false };
+                }
+        }
+    };
+    if(not(can_par)) {
+        for(0..n) {
+            j =>
+                let done = run_process(c.clone(), arg_lists[j].clone(), Vec::new()) else {
+                    e =>
+                        @compile_batch_par(Err(text("could not run the compiler ")
+                            + tick(c.as_str()).as_str() + ": " + fsx::why(e).as_str()))
+                };
+                let err_text = bytes_text(done.stderr);
+                let said = bytes_text(done.stdout) + err_text.as_str();
+                if(done.code == 127i32 and { said.len() == 0 }) {
+                    @compile_batch_par(Err(text("could not run the compiler ")
+                        + tick(c.as_str()).as_str() + ": set GLORIOUS to its path"))
+                };
+                let mapped = map_errors(said.as_str(), &layouts[j]);
+                if(mapped.len() > 0) {
+                    write_stderr(String::into_bytes(if(mapped.as_str().ends_with("\n")) { mapped }
+                    else { mapped + "\n" }));
+                    ()
+                };
+                if(done.code != 0i32) {
+                    @compile_batch_par(Err(text("could not compile ") + tick(root_name).as_str()))
+                };
+        };
+        @compile_batch_par(Ok(()))
+    };
+    let tmp = paths::join(target_dir, ".par-jobs");
+    let _ = fsx::remove_tree(tmp.as_str());
+    match(fsx::make_dirs(tmp.as_str())) { Ok(_) => (), Err(e) => @compile_batch_par(Err(e)) };
+    for(0..n) {
+        j =>
+            let mut body = String::new();
+            for(0..arg_lists[j].len()) {
+                ai =>
+                    body.push_str(arg_lists[j][ai].as_str());
+                    body.push_str("\n")
+            };
+            let af = paths::join(
+                tmp.as_str(),
+                (text("job_") + j.to_string().as_str() + ".args").as_str()
+            );
+            match(fsx::write_if_changed(af.as_str(), body.as_str())) {
+                Ok(_) => (),
+                Err(e) =>
+                    let _ = fsx::remove_tree(tmp.as_str());
+                    @compile_batch_par(Err(e))
+            }
+    };
+    let script = text("cc=\"$1\"; d=\"$2\"; n=\"$3\"; pids=\"\"; j=0; ")
+        + "while [ \"$j\" -lt \"$n\" ]; do ("
+        + "set --; while IFS= read -r arg; do set -- \"$@\" \"$arg\"; done < \"$d/job_$j.args\"; "
+        + "\"$cc\" \"$@\" > \"$d/job_$j.log\" 2>&1; printf '%d\\n' \"$?\" > \"$d/job_$j.rc\""
+        + ") & pids=\"$pids $!\"; j=$((j + 1)); done; "
+        + "for p in $pids; do wait \"$p\" || true; done";
+    let sh_args = Vec::from_array([
+        text("-c"),
+        script,
+        text("_"),
+        c.clone(),
+        tmp.clone(),
+        n.to_string()
+    ]);
+    let _ = run_process(text("sh"), sh_args, Vec::new());
+    let mut first_err: Option<String> = None;
+    for(0..n) {
+        j =>
+            let lf = paths::join(
+                tmp.as_str(),
+                (text("job_") + j.to_string().as_str() + ".log").as_str()
+            );
+            let rf = paths::join(
+                tmp.as_str(),
+                (text("job_") + j.to_string().as_str() + ".rc").as_str()
+            );
+            let said = fsx::read(lf.as_str()) else { String::new() };
+            let rc_s = fsx::read(rf.as_str()) else { text("1") };
+            let code_ok = rc_s.as_str().trim() == "0";
+            let is_127 = rc_s.as_str().trim() == "127";
+            if(is_127 and { said.len() == 0 }) {
+                if(first_err.is_none()) {
+                    first_err = Some(text("could not run the compiler ") + tick(c.as_str()).as_str()
+                        + ": set GLORIOUS to its path")
+                };
+            } else {
+                let mapped = map_errors(said.as_str(), &layouts[j]);
+                if(mapped.len() > 0) {
+                    write_stderr(String::into_bytes(if(mapped.as_str().ends_with("\n")) { mapped }
+                    else { mapped + "\n" }));
+                    ()
+                };
+                if(not(code_ok) and { first_err.is_none() }) {
+                    first_err = Some(text("could not compile ") + tick(root_name).as_str())
+                };
+            }
+    };
+    let _ = fsx::remove_tree(tmp.as_str());
+    match(first_err) { Some(e) => Err(e), None => Ok(()) }
+}
+
+// The compiler run on a program laid out: `Ok` where it says nothing is
+// wrong; what it says, of the packages' own files, written either way.
+// Passes profile, cache, and native link flags directly via CLI (never POSIX `env`).
+fn compile_target(
+    layout: &Layout,
+    how: &str,
+    out: &str,
+    root_name: &str,
+    prof: &BuildProfile,
+    tgt: &Option<String>,
+    shared: Bool,
+    cache_dir: &str,
+    library: &Option<String>,
+    native_plan: &NativeLinkPlan
+) -> Result<(), String> / {Console, FileList, Process, ProcessEnvironment} {
+    let c = compiler();
+    let a = build_compile_args(
+        layout,
+        how,
+        out,
+        prof,
+        tgt,
+        shared,
+        cache_dir,
+        library,
+        native_plan
+    );
     let done = run_process(c.clone(), a, Vec::new()) else {
         e =>
             @compile_target(Err(text("could not run the compiler ") + tick(c.as_str()).as_str()
@@ -609,9 +814,10 @@ fn compile(
     root_name: &str,
     prof: &BuildProfile,
     cache_dir: &str,
+    library: &Option<String>,
     native_plan: &NativeLinkPlan
 ) -> Result<(), String> / {Console, FileList, Process, ProcessEnvironment} {
-    compile_target(layout, how, out, root_name, prof, &None, false, cache_dir, native_plan)
+    compile_target(layout, how, out, root_name, prof, &None, false, cache_dir, library, native_plan)
 }
 
 fn compiling(p: &Prepared, word: &str, cwd: &str) / {Console} {
@@ -665,6 +871,9 @@ fn check(root: &str, cwd: &str, o: &Options) -> Result<(), String> / {Console, F
     } else {
         compiling(&p, "Checking", cwd);
         let cache_dir = paths::join(p.target.as_str(), ".glorious-cache");
+        let mut layouts: Vec<Layout> = Vec::with_capacity(stale.len());
+        let mut arg_lists: Vec<Vec<String>> = Vec::with_capacity(stale.len());
+        let mut st_files: Vec<String> = Vec::with_capacity(stale.len());
         for(0..stale.len()) {
             j =>
                 let idx = stale[j];
@@ -679,20 +888,31 @@ fn check(root: &str, cwd: &str, o: &Options) -> Result<(), String> / {Console, F
                     Ok(_) => (),
                     Err(e) => @check(Err(e))
                 };
-                match(compile(
+                let args = build_compile_args(
                     &layout,
                     "build",
                     out.as_str(),
-                    r.name.as_str(),
                     &prof,
+                    &None,
+                    false,
                     cache_dir.as_str(),
+                    &p.library,
                     &empty_nat
-                )) { Ok(_) => (), Err(e) => @check(Err(e)) };
-                let st_file = paths::join(
+                );
+                layouts.push(layout);
+                arg_lists.push(args);
+                st_files.push(paths::join(
                     p.target.as_str(),
                     (text("check/") + name.as_str() + ".stamp").as_str()
-                );
-                match(fsx::write_if_changed(st_file.as_str(), stamp_text.as_str())) {
+                ))
+        };
+        match(compile_batch_par(&layouts, &arg_lists, r.name.as_str(), p.target.as_str())) {
+            Ok(_) => (),
+            Err(e) => @check(Err(e))
+        };
+        for(0..st_files.len()) {
+            j =>
+                match(fsx::write_if_changed(st_files[j].as_str(), stamp_text.as_str())) {
                     Ok(_) => (),
                     Err(e) => @check(Err(e))
                 }
@@ -783,23 +1003,37 @@ fn build(root: &str, cwd: &str, o: &Options) -> Result<Vec<String>, String> / {C
         compiling(&p, "Compiling", cwd);
         match(fsx::make_dirs(bin.as_str())) { Ok(_) => (), Err(e) => @build(Err(e)) };
         let cache_dir = paths::join(p.target.as_str(), ".glorious-cache");
+        let mut layouts: Vec<Layout> = Vec::with_capacity(stale.len());
+        let mut arg_lists: Vec<Vec<String>> = Vec::with_capacity(stale.len());
+        let mut stale_exes: Vec<String> = Vec::with_capacity(stale.len());
         for(0..stale.len()) {
             j =>
                 let u = unit_of(r, stale[j]);
                 let art_name = target_artifact_name(u.name.as_str(), &o.target);
                 let exe = paths::join(bin.as_str(), art_name.as_str());
                 let layout = layout_of(&p, Some(u), cwd) else { e => @build(Err(e)) };
-                match(compile_target(
+                let args = build_compile_args(
                     &layout,
                     "native",
                     exe.as_str(),
-                    r.name.as_str(),
                     &prof,
                     &o.target,
                     false,
                     cache_dir.as_str(),
+                    &p.library,
                     &native_plan
-                )) { Ok(_) => (), Err(e) => @build(Err(e)) };
+                );
+                layouts.push(layout);
+                arg_lists.push(args);
+                stale_exes.push(exe)
+        };
+        match(compile_batch_par(&layouts, &arg_lists, r.name.as_str(), p.target.as_str())) {
+            Ok(_) => (),
+            Err(e) => @build(Err(e))
+        };
+        for(0..stale_exes.len()) {
+            j =>
+                let exe = &stale_exes[j];
                 // (The LLVM IR/bitcode `glorious native` may leave beside the program.)
                 match(fsx::remove_tree((exe.clone() + ".ll").as_str())) {
                     Ok(_) => (),
@@ -1428,6 +1662,11 @@ fn test_pkg(root: &str, cwd: &str, o: &Options) -> Result<(), String> / {Console
         status("Fresh", (describe(r, cwd) + " tests").as_str())
     } else {
         compiling(&p, "Compiling", cwd);
+        let cache_dir = paths::join(p.target.as_str(), ".glorious-cache");
+        let mut layouts: Vec<Layout> = Vec::with_capacity(stale.len());
+        let mut arg_lists: Vec<Vec<String>> = Vec::with_capacity(stale.len());
+        let mut exes: Vec<String> = Vec::with_capacity(stale.len());
+        let mut stamps: Vec<String> = Vec::with_capacity(stale.len());
         for(0..stale.len()) {
             j =>
                 let gi = stale[j];
@@ -1454,25 +1693,40 @@ fn test_pkg(root: &str, cwd: &str, o: &Options) -> Result<(), String> / {Console
                     let u = &r.tests[g.unit_kind as usize];
                     lay_out(&p.pkgs, Some(u), src_dir.as_str(), cwd) else { e => @test_pkg(Err(e)) }
                 };
-                let cache_dir = paths::join(p.target.as_str(), ".glorious-cache");
-                match(compile(
+                let args = build_compile_args(
                     &layout,
                     "native",
                     exe.as_str(),
-                    r.name.as_str(),
                     &prof,
+                    &None,
+                    false,
                     cache_dir.as_str(),
+                    &p.library,
                     &native_plan
-                )) { Ok(_) => (), Err(e) => @test_pkg(Err(e)) };
-                match(fsx::remove_tree((exe.clone() + ".ll").as_str())) {
+                );
+                layouts.push(layout);
+                arg_lists.push(args);
+                exes.push(exe);
+                stamps.push(g_stamp)
+        };
+        match(compile_batch_par(&layouts, &arg_lists, r.name.as_str(), p.target.as_str())) {
+            Ok(_) => (),
+            Err(e) => @test_pkg(Err(e))
+        };
+        for(0..exes.len()) {
+            j =>
+                match(fsx::remove_tree((exes[j].clone() + ".ll").as_str())) {
                     Ok(_) => (),
                     Err(e) => @test_pkg(Err(e))
                 };
-                match(fsx::remove_tree((exe.clone() + ".bc").as_str())) {
+                match(fsx::remove_tree((exes[j].clone() + ".bc").as_str())) {
                     Ok(_) => (),
                     Err(e) => @test_pkg(Err(e))
                 };
-                match(fsx::write_if_changed((exe.clone() + ".stamp").as_str(), g_stamp.as_str())) {
+                match(fsx::write_if_changed(
+                    (exes[j].clone() + ".stamp").as_str(),
+                    stamps[j].as_str()
+                )) {
                     Ok(_) => (),
                     Err(e) => @test_pkg(Err(e))
                 }
@@ -1739,6 +1993,7 @@ fn bench_pkg(root: &str, cwd: &str, o: &Options) -> Result<(), String> / {Consol
                     r.name.as_str(),
                     &prof,
                     cache_dir.as_str(),
+                    &p.library,
                     &native_plan
                 )) { Ok(_) => (), Err(e) => @bench_pkg(Err(e)) };
                 match(fsx::remove_tree((exe.clone() + ".ll").as_str())) {
@@ -2664,6 +2919,7 @@ fn android_build_with_cfg(
                 &tgt_opt,
                 true,
                 cache_dir.as_str(),
+                &p.library,
                 &native_plan
             )) {
                 Ok(_) => (),

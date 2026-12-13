@@ -225,10 +225,14 @@ fi
 rm -f "$tmp/glorious2-stage1.bc"
 echo "[bootstrap 3/5] done in $(fmt_dur "$(($(now_s) - t_step))")"
 
-# ---- Step 4: Stage 2 optimized glorious2 (parallel LLVM shards) ----
+# ---- Step 4: Stage 2 optimized glorious2 (parallel LLVM shards + ThinLTO when lld is present) ----
 t_step=$(now_s)
+s2_lto=""
+if command -v ld.lld >/dev/null 2>&1 || command -v lld >/dev/null 2>&1; then
+    s2_lto="thin"
+fi
 echo "[bootstrap 4/5] building Stage 2 optimized glorious2 via Stage 1 glorious2..."
-GLORIOUS_LIBRARY="$lib_dir" GLORIOUS_RT="$rt_out" GLORIOUS_JOBS="$jobs" \
+GLORIOUS_LIBRARY="$lib_dir" GLORIOUS_RT="$rt_out" GLORIOUS_JOBS="$jobs" GLORIOUS_LTO="$s2_lto" \
     "$tmp/glorious2-stage1" native "$root/compiler/glorious2.glorious" \
     -o "$tmp/glorious2-stage2" --library "$lib_dir" --no-cache --stats
 mv -f "$tmp/glorious2-stage2" "$out_dir/glorious2"
@@ -237,7 +241,7 @@ echo "[bootstrap 4/5] done in $(fmt_dur "$(($(now_s) - t_step))")"
 # ---- Step 5: Stage 2 optimized gloriousc + Stage 1 == Stage 2 Core IR fixed point ----
 t_step=$(now_s)
 echo "[bootstrap 5/5] building Stage 2 optimized gloriousc and verifying Stage 1 == Stage 2 Core IR fixed point..."
-GLORIOUS_LIBRARY="$lib_dir" GLORIOUS_RT="$rt_out" GLORIOUS_JOBS="$jobs" \
+GLORIOUS_LIBRARY="$lib_dir" GLORIOUS_RT="$rt_out" GLORIOUS_JOBS="$jobs" GLORIOUS_LTO="$s2_lto" \
     "$out_dir/glorious2" native "$root/compiler/gloriousc.glorious" \
     -o "$tmp/gloriousc-stage2" --library "$lib_dir" --no-cache --stats
 "$tmp/glorious2-stage1" core "$root/compiler/gloriousc.glorious" \

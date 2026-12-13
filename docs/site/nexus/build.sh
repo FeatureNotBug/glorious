@@ -34,8 +34,9 @@ if [ ! -f "$RAW_WASM" ]; then
 fi
 
 OUT_WASM="$SCRIPT_DIR/nexus_web.wasm"
+WASM_OPT_LEVEL="${WASM_OPT_LEVEL:--O1}"
 if [ -n "$WASM_OPT" ] && [ -x "$WASM_OPT" ]; then
-  nice -n 19 ionice -c 3 "$WASM_OPT" -O2 "$RAW_WASM" -o "$OUT_WASM"
+  nice -n 19 ionice -c 3 "$WASM_OPT" "$WASM_OPT_LEVEL" "$RAW_WASM" -o "$OUT_WASM"
 else
   cp "$RAW_WASM" "$OUT_WASM"
 fi

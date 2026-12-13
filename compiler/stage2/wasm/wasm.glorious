@@ -7,6 +7,7 @@ pub mod bindgen;
 
 pub use bindgen::{emit_js_glue, emit_ts_dts, encode_bindgen_metadata};
 
+use std::intrinsics::{os_available_parallelism, par_join};
 use std::vec::{Vec};
 use std::hash::{HashMap};
 use crate::stage2::core::{Program, Span, EXP_C};
@@ -33,7 +34,7 @@ use enc::{VAL_VOID, VAL_I32, VAL_I64, VAL_F32, VAL_F64, BLOCK_VOID, OP_UNREACHAB
     OP_F32_CONVERT_I32_S, OP_F32_CONVERT_I32_U, OP_F32_CONVERT_I64_S, OP_F32_CONVERT_I64_U,
     OP_F32_DEMOTE_F64, OP_F64_CONVERT_I32_S, OP_F64_CONVERT_I32_U, OP_F64_CONVERT_I64_S,
     OP_F64_CONVERT_I64_U, OP_F64_PROMOTE_F32, OP_I32_REINTERPRET_F32, OP_I64_REINTERPRET_F64,
-    OP_F32_REINTERPRET_I32, OP_F64_REINTERPRET_I64, TypePool, new_type_pool, intern_sig,
+    OP_F32_REINTERPRET_I32, OP_F64_REINTERPRET_I64, TypePool, new_type_pool, intern_sig, lookup_sig,
     encode_type_section, finish_fn_body, wasm_valtype, emit_zero_val, emit_coerce_vt, push_u8,
     push_u32_leb, push_op_u32, push_mem, push_mem_off, local_get, local_set, local_tee, global_get,
     global_set, i32_const, i32_const_bits, i64_const, f32_const_bits, f64_const_bits, call_fn,
@@ -970,7 +971,7 @@ fn emit_store_typed(out: &mut Vec<u8>, vt: STy, sz: usize) {
 }
 
 fn emit_wasm_inst(
-    out: &mut Vec<u8>, sp: &SProg, f: &SFn, ctx: &WasmModCtx, rt: &WasmRt, pool: &mut TypePool,
+    out: &mut Vec<u8>, sp: &SProg, f: &SFn, ctx: &WasmModCtx, rt: &WasmRt, pool: &TypePool,
     local_of: &Vec<u32>,
     slot_of: &Vec<u32>,
     buf_off: &Vec<u32>,
@@ -1377,7 +1378,7 @@ fn emit_wasm_inst(
                     local_get(out, local_of[av])
             };
             let ret_vt = if(inst.res != SNO) { wasm_valtype(inst.ty) } else { VAL_VOID };
-            let sig_idx = intern_sig(pool, &ptys, ret_vt);
+            let sig_idx = lookup_sig(pool, &ptys, ret_vt);
             emit_get_i32(out, f, local_of, fp);
             call_indirect(out, sig_idx);
             emit_store_ret(out, dst, inst.res, inst.ty, ret_vt, false),
@@ -1477,7 +1478,7 @@ fn emit_wasm_fn_body(
     f: &SFn,
     ctx: &WasmModCtx,
     rt: &WasmRt,
-    pool: &mut TypePool
+    pool: &TypePool
 ) -> Vec<u8> / {WasmErr} {
     let (nv, np) = (f.val_tys.len(), f.params.len());
     let (mut local_of, mut is_param, mut next_loc, mut extra_tys) = (
@@ -3484,6 +3485,151 @@ fn emit_wasm_mut_i32_global(sub: &mut BinWriter, init: i32) {
     BinWriter::u8(sub, OP_END)
 }
 
+fn preintern_call_ind_sigs(sp: &SProg, pool: &mut TypePool) {
+    let mut ptys: Vec<u8> = Vec::new();
+    for(0..sp.fns.len()) {
+        fi =>
+            let f = &sp.fns[fi];
+            for(0..f.blocks.len()) {
+                bi =>
+                    let blk = &f.blocks[bi];
+                    for(0..blk.insts.len()) {
+                        k =>
+                            let inst = f.insts[blk.insts[k]];
+                            if(not(inst.dead)) {
+                                match(inst.op) {
+                                    SOp::CallInd(_, asp) =>
+                                        Vec::truncate(&mut ptys, 0);
+                                        for(0..asp.len) {
+                                            ai =>
+                                                let av = f.args[asp.start + ai];
+                                                Vec::push(&mut ptys, wasm_valtype(f.val_tys[av]))
+                                        };
+                                        let ret_vt = if(inst.res != SNO) {
+                                            wasm_valtype(inst.ty)
+                                        } else { VAL_VOID };
+                                        let _ = intern_sig(pool, &ptys, ret_vt); (),
+                                    _ => ()
+                                }
+                            };
+                    }
+            }
+    }
+}
+
+fn emit_wasm_fn_range(
+    sp: &SProg,
+    ctx: &WasmModCtx,
+    rt: &WasmRt,
+    pool: &TypePool,
+    lo: usize,
+    hi: usize,
+    depth: usize
+) -> Result<Vec<Vec<u8>>, String> {
+    let cnt = hi - lo;
+    if(depth == 0 or { cnt <= 64 }) {
+        let (mut err, mut out): (String, Vec<Vec<u8>>) = (String::new(), Vec::with_capacity(cnt));
+        handle {
+            for(lo..hi) {
+                i => Vec::push(&mut out, emit_wasm_fn_body(sp, &sp.fns[i], ctx, rt, pool))
+            }
+        }() { _ => (), fail_wasm(msg) => err = msg };
+        if(not(err.is_empty())) { Err(err) } else { Ok(out) }
+    } else {
+        let mid = lo + cnt / 2;
+        let mut ra: Result<Vec<Vec<u8>>, String> = Ok(Vec::new());
+        let mut rb: Result<Vec<Vec<u8>>, String> = Ok(Vec::new());
+        // SAFETY: `sp`, `ctx`, `rt`, and `pool` are read-only across disjoint slices;
+        // `ra` and `rb` are disjoint outputs joined before returning.
+        unsafe {
+            par_join(
+                fn() -> i64 { ra = emit_wasm_fn_range(sp, ctx, rt, pool, lo, mid, depth - 1); 0 },
+                fn() -> i64 { rb = emit_wasm_fn_range(sp, ctx, rt, pool, mid, hi, depth - 1); 0 }
+            )
+        };
+        let mut a = ra else { e => return(Err(e), @emit_wasm_fn_range) };
+        let b = rb else { e => return(Err(e), @emit_wasm_fn_range) };
+        Vec::append(&mut a, b);
+        Ok(a)
+    }
+}
+
+fn compact_live_sprog(sp: &mut SProg) {
+    let nf = sp.fns.len();
+    if(nf < 16) { return((), @compact_live_sprog) };
+    let mut keep = Vec::filled(nf, false);
+    let mut dead_cnt = 0usize;
+    for(0..nf) {
+        fi =>
+            let f = &sp.fns[fi];
+            if(f.blocks.len() > 0 or { sp.has_main and { fi == sp.main_fn } }
+                or { f.export_kind == EXP_C } or { f.is_pub }) {
+                keep[fi] = true
+            } else { dead_cnt = dead_cnt + 1 }
+    };
+    if(dead_cnt == 0) { return((), @compact_live_sprog) };
+    // Preserve any function still referenced by a live Call or FnAddr.
+    for(0..nf) {
+        fi =>
+            if(keep[fi]) {
+                let f = &sp.fns[fi];
+                for(0..f.blocks.len()) {
+                    bi =>
+                        let blk = &f.blocks[bi];
+                        for(0..blk.insts.len()) {
+                            k =>
+                                let inst = f.insts[blk.insts[k]];
+                                if(not(inst.dead)) {
+                                    match(inst.op) {
+                                        SOp::Call(cid, _) => if(cid < nf) { keep[cid] = true };,
+                                        SOp::FnAddr(cid) => if(cid < nf) { keep[cid] = true };,
+                                        _ => ()
+                                    }
+                                };
+                        }
+                }
+            };
+    };
+    let mut remap = Vec::filled(nf, 0usize);
+    let mut new_nf = 0usize;
+    for(0..nf) {
+        fi =>
+            if(keep[fi]) { remap[fi] = new_nf; new_nf = new_nf + 1 };
+    };
+    if(new_nf == nf) { return((), @compact_live_sprog) };
+    let old_fns = replace(&mut sp.fns, Vec::new());
+    let mut new_fns: Vec<SFn> = Vec::with_capacity(new_nf);
+    let mut idx = 0usize;
+    let mut old_rev = old_fns;
+    Vec::reverse(&mut old_rev);
+    while({ old_rev.len() > 0 }) {
+        if(Vec::pop(&mut old_rev)) {
+            mut f =>
+                if(keep[idx]) {
+                    f.id = remap[idx];
+                    for(0..f.insts.len()) {
+                        ii =>
+                            if(not(f.insts[ii].dead)) {
+                                match(f.insts[ii].op) {
+                                    SOp::Call(cid, asp) =>
+                                        if(cid < nf) {
+                                            f.insts[ii].op = SOp::Call(remap[cid], asp)
+                                        };,
+                                    SOp::FnAddr(cid) =>
+                                        if(cid < nf) { f.insts[ii].op = SOp::FnAddr(remap[cid]) };,
+                                    _ => ()
+                                }
+                            };
+                    };
+                    Vec::push(&mut new_fns, f)
+                };
+                idx = idx + 1
+        };
+    };
+    sp.fns = new_fns;
+    if(sp.has_main and { sp.main_fn < nf }) { sp.main_fn = remap[sp.main_fn] };
+}
+
 pub fn emit_wasm_sprog_ex(sp: &SProg, lib_mode: Bool) -> Result<Vec<u8>, String> {
     if(uses_fibers(sp)) { return(emit_wasm_vm_sprog(sp, lib_mode), @emit_wasm_sprog_ex) };
     let nf = sp.fns.len();
@@ -3509,14 +3655,13 @@ pub fn emit_wasm_sprog_ex(sp: &SProg, lib_mode: Bool) -> Result<Vec<u8>, String>
             Vec::push(&mut fn_type_idxs, intern_sig(&mut pool, &ptys, wasm_valtype(f.ret_ty)))
     };
 
-    // Emit all SProg function bodies (may intern additional `CallInd` signatures in `pool`)
-    let (mut err, mut bodies): (String, Vec<Vec<u8>>) = (String::new(), Vec::with_capacity(nf));
-    handle {
-        for(0..nf) {
-            i => Vec::push(&mut bodies, emit_wasm_fn_body(sp, &sp.fns[i], &ctx, &rt, &mut pool))
-        }
-    }() { _ => (), fail_wasm(msg) => err = msg };
-    if(not(err.is_empty())) { return(Err(err), @emit_wasm_sprog_ex) };
+    // Pre-intern all `CallInd` signatures so body emission is read-only on `pool` & parallelizable!
+    preintern_call_ind_sigs(sp, &mut pool);
+    let par_depth = if(nf >= 128 and { os_available_parallelism() > 1i64 }) { 4usize }
+    else { 0usize };
+    let bodies = emit_wasm_fn_range(sp, &ctx, &rt, &pool, 0, nf, par_depth) else {
+        msg => return(Err(msg), @emit_wasm_sprog_ex)
+    };
 
     // Assemble canonical WebAssembly 1.0 binary using linear `BinWriter` + `LenPatchLeb` sections
     let mut w = BinWriter::from_vec(Vec::from_array([0u8, 97u8, 115u8, 109u8, 1u8, 0u8, 0u8, 0u8]));
@@ -3668,8 +3813,9 @@ pub fn emit_wasm_module(
     ctors: &Vec<String>,
     lib_mode: Bool
 ) -> Result<Vec<u8>, String> {
-    let sp = build_ssa_full(p, ctors, lib_mode, false, true) else {
+    let mut sp = build_ssa_full(p, ctors, lib_mode, false, true) else {
         e => return(Err(e), @emit_wasm_module)
     };
+    compact_live_sprog(&mut sp);
     emit_wasm_sprog_ex(&sp, lib_mode)
 }
