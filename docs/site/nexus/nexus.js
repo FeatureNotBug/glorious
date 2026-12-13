@@ -3165,12 +3165,32 @@ class WebGl2Renderer {
         gl.bindVertexArray(null);
         for (let d = 0; d < dirtyMeshCnt; d++) {
           const mid = ex.nexus_dirty_mesh_id(d);
-          if (mid >= 0 && mid < this.meshes.length && this.meshes[mid]) {
-            const m = this.meshes[mid];
+          if (mid >= 0 && mid < this.meshes.length) {
             const vbData = wasm.viewU8(ex.nexus_mesh_vb_ptr(mid), ex.nexus_mesh_vb_len(mid));
             const ibData = wasm.viewU8(ex.nexus_mesh_ib_ptr(mid), ex.nexus_mesh_ib_len(mid));
             const indexCount = ex.nexus_mesh_index_count(mid);
-            if (vbData.byteLength === 0 || ibData.byteLength === 0 || indexCount === 0) continue;
+            let m = this.meshes[mid];
+            if (vbData.byteLength === 0 || ibData.byteLength === 0 || indexCount === 0) {
+              if (m) m.indexCount = 0;
+              continue;
+            }
+            if (!m) {
+              const vao = gl.createVertexArray();
+              const vb = gl.createBuffer();
+              const ib = gl.createBuffer();
+              gl.bindVertexArray(vao);
+              gl.bindBuffer(gl.ARRAY_BUFFER, vb); gl.bufferData(gl.ARRAY_BUFFER, vbData, gl.DYNAMIC_DRAW);
+              gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, ibData, gl.DYNAMIC_DRAW);
+              gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 72, 0);
+              gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 72, 12);
+              gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 72, 24);
+              gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.FLOAT, false, 72, 32);
+              gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_SHORT, 72, 48);
+              gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 4, gl.FLOAT, false, 72, 56);
+              gl.bindVertexArray(null);
+              this.meshes[mid] = { vao, vb, ib, vbCap: vbData.byteLength, ibCap: ibData.byteLength, indexCount };
+              continue;
+            }
             gl.bindBuffer(gl.ARRAY_BUFFER, m.vb);
             if (vbData.byteLength <= m.vbCap) {
               gl.bufferSubData(gl.ARRAY_BUFFER, 0, vbData);
@@ -6304,7 +6324,9 @@ async function bootBrowserApp() {
     wasm.setTool(id);
     toolBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.tool) === id));
     const colors = ["#ffffff", "#38bdf8", "#4ade80", "#c084fc", "#f59e0b", "#22d3ee"];
+    const names = ["Grab", "Inspect", "Toolgun", "Glue", "3D Draw", "Wire"];
     if (crosshairEl) crosshairEl.style.background = colors[id] || "#ffffff";
+    if (names[id]) showToast(`Tool: ${names[id]}`);
   }
   toolBtns.forEach((b) => b.addEventListener("click", () => selectToolUi(Number(b.dataset.tool))));
   emoteBtns.forEach((b) => b.addEventListener("click", () => {
@@ -6839,9 +6861,15 @@ async function bootBrowserApp() {
   async function applyPreset(key) {
     profile.avatar = key;
     saveProfileToStorage(profile);
+    if (typeof wsUi !== "undefined") wsUi.setActiveAvatarKey(key);
     if (key === "builtin") {
       const ep = wasm.loadLocalVrm(null);
-      if (ep > 0) { currentEpoch = ep; if (statusDot) statusDot.className = "menu-avatar-dot"; showToast("Equipped Built-in VRM 1.0"); }
+      if (ep > 0) {
+        currentEpoch = ep;
+        if (statusDot) statusDot.className = "menu-avatar-dot";
+        showToast("Equipped Built-in VRM 1.0");
+        if (typeof wsUi !== "undefined") wsUi.setActiveAvatarKey("builtin");
+      }
       return;
     }
     if (hudAvatarLabel) hudAvatarLabel.textContent = "Loading…";
@@ -6860,6 +6888,7 @@ async function bootBrowserApp() {
         wasm.setAvatarPresetId(pid);
         if (statusDot) statusDot.className = "menu-avatar-dot";
         showToast(`Equipped ${key.replace(/\.vrm$/i, "")}`);
+        if (typeof wsUi !== "undefined") wsUi.setActiveAvatarKey(key);
       } else {
         if (statusDot) statusDot.className = "menu-avatar-dot err";
         showToast(`Failed to parse ${key}`);
@@ -7035,6 +7064,8 @@ async function bootBrowserApp() {
     wasm,
     renderer,
     canvas,
+    isOffline: urlParams.get("offline") === "1",
+    initialAvatarKey: profile.avatar || "vita.vrm",
     callbacks: {
       selectTool: (id) => selectToolUi(id),
       setGizmo: (mode) => setGizmoUi(mode),
@@ -7085,8 +7116,8 @@ async function bootBrowserApp() {
         }
       },
       selectAvatar: (idx) => {
-        const keys = ["nova", "sol", "aria", "kai", "luna", "vex"];
-        applyPreset(keys[idx % keys.length] || "nova");
+        const keys = ["vita.vrm", "shino.vrm", "kai.vrm", "builtin"];
+        applyPreset(keys[idx % keys.length] || "vita.vrm");
       },
       toggleCamera: () => { pendingActions |= ACT_TOGGLE_CAM; },
       toggleMirror: () => { pendingActions |= ACT_TOGGLE_MIRROR; },
@@ -7198,7 +7229,7 @@ async function bootBrowserApp() {
       }
     }
 
-    if (inputFocused || quickChatOpen || dashOpen) return;
+    if (inputFocused || quickChatOpen || dashOpen || wsUi.hasAnyOpen()) return;
 
     // K toggles Spatial Tiling Script-Graph Workspace
     if (e.code === "KeyK" && !e.repeat) {
@@ -7317,8 +7348,8 @@ async function bootBrowserApp() {
       rmbDragging = false;
       const dtMs = performance.now() - rmbDownTime;
       const moved = Math.hypot(e.clientX - rmbDownX, e.clientY - rmbDownY);
-      // Short right-click tap summons/toggles the 3D Circular Radial Context Menu!
-      if (dtMs < 260 && moved < 8) {
+      // Right-click tap (any non-drag click) summons/toggles the 3D Circular Radial Context Menu!
+      if (moved < 8 && dtMs < 1500) {
         wsUi.setRadialOpen(!wsUi.radialOpen);
         syncWsUiBodyClass();
       }
@@ -7505,12 +7536,14 @@ async function bootBrowserApp() {
 
     audio.sampleIntoWasm(wasm);
 
+    const wsOpen = wsUi.hasAnyOpen();
     const inputBlocked = dashOpen || quickChatOpen || isTextInputFocused();
+    const moveBlocked = inputBlocked || wsOpen;
     const dx = inputBlocked ? 0 : accumDx;
     const dy = inputBlocked ? 0 : accumDy;
-    const wheel = inputBlocked ? 0 : accumScroll;
+    const wheel = moveBlocked ? 0 : accumScroll;
     const acts = inputBlocked ? 0 : pendingActions;
-    const effectiveKeys = inputBlocked ? 0 : (heldKeys | (primaryMouseHeld ? KEY_PRIMARY_HELD : 0));
+    const effectiveKeys = moveBlocked ? 0 : (heldKeys | (primaryMouseHeld ? KEY_PRIMARY_HELD : 0));
     accumDx = 0;
     accumDy = 0;
     accumScroll = 0;
@@ -7654,8 +7687,8 @@ async function bootBrowserApp() {
         todBtns.forEach((tb) => tb.classList.toggle("active", Number(tb.dataset.tod) === hud.todId));
         toolBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.tool) === hud.toolId));
 
-        // Minimal Hover HUD & Throw Charge Ring (only when Dash is closed)
-        if (!dashOpen) {
+        // Minimal Hover HUD & Throw Charge Ring (hidden whenever any 3D Worldspace UI is open)
+        if (!dashOpen && !wsUi.hasAnyOpen()) {
           let hLabel = hud.hoverLabel || "";
           let hHint = hud.hoverHint || "";
           if (!hLabel && typeof wasm.ex.nexus_hover_json === "function") {
@@ -7683,6 +7716,9 @@ async function bootBrowserApp() {
               reticleChargeEl.style.opacity = "0";
             }
           }
+        } else {
+          if (hoverHudEl) hoverHudEl.classList.remove("show");
+          if (reticleChargeEl) reticleChargeEl.style.opacity = "0";
         }
 
         if (dashOpen && activeDashTab === "settings" && assetProgressBox) {

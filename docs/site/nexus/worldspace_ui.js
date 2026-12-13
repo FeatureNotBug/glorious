@@ -189,12 +189,10 @@ const SHADER_PRESETS = [
 ];
 
 const AVATAR_PRESETS = [
-  { id: 0, name: "Nova", sub: "Cyber Jacket" },
-  { id: 1, name: "Sol", sub: "Warm Hood" },
-  { id: 2, name: "Aria", sub: "Emerald Sage" },
-  { id: 3, name: "Kai", sub: "Cobalt Tech" },
-  { id: 4, name: "Luna", sub: "Violet Mystic" },
-  { id: 5, name: "Vex", sub: "Crimson Punk" },
+  { id: 0, key: "vita.vrm", name: "Vita", sub: "CC0 Humanoid VRM" },
+  { id: 1, key: "shino.vrm", name: "Shino", sub: "CC0 Humanoid VRM" },
+  { id: 2, key: "kai.vrm", name: "Kai", sub: "CC0 Humanoid VRM" },
+  { id: 3, key: "builtin", name: "Built-in", sub: "Procedural Avatar" },
 ];
 
 const BRUSH_COLORS = [
@@ -211,14 +209,16 @@ export class WorldspaceUiEngine {
     this.wasm = opts.wasm;
     this.renderer = opts.renderer;
     this.canvas = opts.canvas;
+    this.isOffline = !!opts.isOffline;
+    this.activeAvatarKey = opts.initialAvatarKey || "vita.vrm";
     this.callbacks = opts.callbacks || {};
 
     // 16 reusable 3D worldspace panels backed by WASM SceneDrawList slots 0..15
     this.panels = [];
     for (let i = 0; i < 16; i++) {
       const c = document.createElement("canvas");
-      c.width = i === 0 ? 1120 : i === 1 ? 680 : i === 2 ? 760 : i === 3 ? 1120 : 620;
-      c.height = i === 0 ? 700 : i === 1 ? 680 : i === 2 ? 140 : i === 3 ? 116 : 520;
+      c.width = i === 0 ? 1240 : i === 1 ? 680 : i === 2 ? 760 : i === 3 ? 1240 : 820;
+      c.height = i === 0 ? 720 : i === 1 ? 680 : i === 2 ? 140 : i === 3 ? 124 : 620;
       this.panels.push({
         idx: i,
         texId: this.wasm.wsPanelTexId(i),
@@ -304,6 +304,11 @@ export class WorldspaceUiEngine {
     return this.radialOpen || this.dashOpen || this.graphOpen || this.chatOpen;
   }
 
+  setActiveAvatarKey(key) {
+    this.activeAvatarKey = key || "vita.vrm";
+    if (this.dashOpen && this.dashTab === "avatar") this.redrawDash();
+  }
+
   // ---- Camera Pose + Exact Screen-to-World Ray ----
   getCameraBasis() {
     const p = this.wasm.cameraPoseJson();
@@ -377,6 +382,10 @@ export class WorldspaceUiEngine {
     panel.cursorUV = null;
     panel.hoverRegion = null;
     this.wasm.wsPanelSet(panel.idx, 0, 0, 0, 0, 0, 0, 0, 1, panel.width, panel.height);
+    if (!this.hasAnyOpen()) {
+      this.hoveredPanel = null;
+      this.wasm.setLocalLaser?.(0, 0, 0, 0, 0, 0, 0);
+    }
   }
 
   // Spawn a flat upright panel facing the camera at `dist` meters along camera forward
@@ -553,8 +562,8 @@ export class WorldspaceUiEngine {
     this.radialMenuId = this.radialMenus[chosen] ? chosen : "root";
     this.radialHoverIdx = -1;
     this.radialHubHover = false;
-    const pose = this.spawnFacingPose(1.22, -0.02, 0.04);
-    this.setPanelTransform(p, true, pose.pos, pose.right, pose.up, 0.90, 0.90);
+    const pose = this.spawnFacingPose(1.12, 0.04, 0.04);
+    this.setPanelTransform(p, true, pose.pos, pose.right, pose.up, 0.88, 0.88);
     this.wasm.playUiTone(540, 0.05);
     this.redrawRadial();
   }
@@ -729,15 +738,15 @@ export class WorldspaceUiEngine {
     const p = this.panels[0];
     if (!this.dashOpen) {
       this.hidePanel(p);
-      if (this.focusedInput && this.focusedInput.panelIdx === 0) this.focusedInput = null;
+      if (this.focusedInput && this.focusedInput.panelIdx === 0) this.setFocus(null);
       return;
     }
     if (tabName) this.dashTab = tabName;
     if (this.radialOpen) this.setRadialOpen(false);
     if (this.graphOpen) this.setGraphOpen(false);
     if (this.chatOpen) this.setChatOpen(false);
-    const pose = this.spawnFacingPose(1.78, 0.02, 0.06);
-    this.setPanelTransform(p, true, pose.pos, pose.right, pose.up, 1.92, 1.20);
+    const pose = this.spawnFacingPose(1.52, 0.08, 0.06);
+    this.setPanelTransform(p, true, pose.pos, pose.right, pose.up, 1.88, 1.12);
     this.wasm.playUiTone(520, 0.05);
     this.redrawDash();
   }
@@ -814,23 +823,23 @@ export class WorldspaceUiEngine {
       { id: "people", label: "People" },
       { id: "settings", label: "Settings" },
     ];
-    let tx = 250;
+    let tx = 246;
     for (const tb of tabs) {
-      this.addBtn(p, tx, 23, 112, 44, tb.label, {
+      this.addBtn(p, tx, 23, 106, 44, tb.label, {
         id: `tab_${tb.id}`,
         accent: this.dashTab === tb.id,
         onClick: () => { this.dashTab = tb.id; this.redrawDash(); },
       });
-      tx += 118;
+      tx += 112;
     }
 
-    // Quick Script Graph & Close buttons
-    this.addBtn(p, w - 196, 23, 126, 44, "Script Graph", {
+    // Quick Script Graph & Close buttons (well clear of the 6 tabs)
+    this.addBtn(p, w - 224, 23, 150, 44, "Script Graph", {
       id: "dash_open_sg",
       active: true,
       onClick: () => { this.setDashOpen(false); this.setGraphOpen(true); },
     });
-    this.addBtn(p, w - 62, 23, 40, 44, "✕", {
+    this.addBtn(p, w - 64, 23, 44, 44, "✕", {
       id: "dash_close",
       danger: true,
       onClick: () => this.setDashOpen(false),
@@ -930,7 +939,10 @@ export class WorldspaceUiEngine {
             id: `fly_w_${idx}`,
             accent: true,
             onClick: () => {
-              this.wasm.teleport(Number(wl.x || 0), 2.5, Number(wl.z || 0) + 10, 0, 0, 0);
+              const sx = Number.isFinite(Number(wl.spawnX)) ? Number(wl.spawnX) : Number(wl.x || 0);
+              const sz = Number.isFinite(Number(wl.spawnZ)) ? Number(wl.spawnZ) : Number(wl.z || 0) + 9.5;
+              const syaw = Number.isFinite(Number(wl.spawnYaw)) ? Number(wl.spawnYaw) : 0;
+              this.wasm.teleport(sx, -999.0, sz, syaw, -0.08, syaw);
               this.setDashOpen(false);
             },
           });
@@ -945,12 +957,17 @@ export class WorldspaceUiEngine {
       ctx.strokeStyle = "rgba(148, 163, 184, 0.2)";
       ctx.stroke();
       drawClipText(ctx, "NEXUSDB & PERSISTENT WORLD STATE", rx + 18, cy + 26, 360, "700 13px ui-monospace,monospace", "#6ee7b7");
+      const relayLabel = hud.relayConnected
+        ? "Connected (n0 Public Iroh)"
+        : this.isOffline
+          ? "Offline / Local P2P"
+          : "Connecting…";
       const stats = [
         ["Tables / Rows", `${db.tables || 0} tables • ${db.rows || 0} rows`],
         ["MoveTree Nodes", `${db.move_nodes || 0} hierarchy slots`],
         ["BLAKE3 Merkle", String(db.merkle || "00000000").slice(0, 16)],
         ["WorldAuthDag", `${db.auth_events || 0} signed • ${db.auth_rejected || 0} blocked`],
-        ["Relay Status", hud.relayConnected ? "Connected (n0 Public Iroh)" : "Connecting…"],
+        ["Relay Status", relayLabel],
       ];
       stats.forEach(([k, val], idx) => {
         const ry = cy + 56 + idx * 44;
@@ -960,7 +977,7 @@ export class WorldspaceUiEngine {
     } else if (this.dashTab === "inventory") {
       // Tools
       drawClipText(ctx, "ACTIVE TOOLS (1–6)", bx, by + 16, 300, "700 13px ui-monospace,monospace", "#7dd3fc");
-      const tNames = ["1 · Grab", "2 · Inspect", "3 · Toolgun", "4 · Glue", "B · 3D Draw", "6 · Wire"];
+      const tNames = ["1 · Grab", "2 · Inspect", "3 · Toolgun", "4 · Glue", "5 · 3D Draw (B)", "6 · Wire"];
       for (let i = 0; i < 6; i++) {
         this.addBtn(p, bx + i * 178, by + 34, 168, 48, tNames[i], {
           id: `inv_tool_${i}`,
@@ -1118,16 +1135,22 @@ export class WorldspaceUiEngine {
       });
     } else if (this.dashTab === "avatar") {
       drawClipText(ctx, "CC0 VRM AVATAR WARDROBE", bx, by + 16, 400, "700 13px ui-monospace,monospace", "#f9a8d4");
+      const cardW = (bw - 20) * 0.5;
       AVATAR_PRESETS.forEach((av, idx) => {
-        const col = idx % 3;
-        const row = Math.floor(idx / 3);
-        const ax = bx + col * 362;
+        const col = idx % 2;
+        const row = Math.floor(idx / 2);
+        const ax = bx + col * (cardW + 20);
         const ay = by + 38 + row * 94;
-        this.addBtn(p, ax, ay, 348, 80, `${av.name}  —  ${av.sub}`, {
+        const isCur = this.activeAvatarKey === av.key;
+        this.addBtn(p, ax, ay, cardW, 80, `${av.name}  —  ${av.sub}`, {
           id: `av_p_${av.id}`,
-          accent: (hud.vrmName || "").toLowerCase().includes(av.name.toLowerCase()),
-          font: "700 17px system-ui,sans-serif",
-          onClick: () => { cb.selectAvatar?.(av.id); this.redrawDash(); },
+          accent: isCur,
+          font: "700 18px system-ui,sans-serif",
+          onClick: () => {
+            this.activeAvatarKey = av.key;
+            cb.selectAvatar?.(av.id);
+            this.redrawDash();
+          },
         });
       });
 
@@ -1228,11 +1251,11 @@ export class WorldspaceUiEngine {
       ctx.stroke();
       drawClipText(ctx, "WORLDSPACE FLATSCREEN & VR CONTROLS", bx + 20, by + 136, 520, "700 14px ui-monospace,monospace", "#fcd34d");
       const lines = [
-        "Right-Click Tap / F  →  3D Circular Radial Context Menu (Tools, Create, Gizmos, Emotes, World, Social)",
+        "Right-Click Tap / ~  →  3D Circular Radial Context Menu (Tools, Create, Gizmos, Emotes, World, Social)",
         "Tab                  →  Summon / Dismiss 3D Worldspace Curved Dash (drag top bar to reposition in 3D!)",
         "K                    →  3D Niri-Tiled Script-Graph Workspace + Live 3D Bézier Ribbon Wires",
         "Enter                →  3D Floating Worldspace Quick Chat",
-        "WASD / Space / C     →  Walk / Jump / Crouch   •   Right-Drag: Look   •   1-6: Tools   •   G/R/X: Gizmos",
+        "WASD / Space / C / F →  Walk / Jump / Crouch / Sit  •  Right-Drag: Look  •  1-6: Tools  •  G/R/X: Gizmos",
       ];
       lines.forEach((ln, idx) => {
         drawClipText(ctx, ln, bx + 20, by + 174 + idx * 34, bw - 40, "500 15px ui-monospace,monospace", "#cbd5e1");
@@ -1249,9 +1272,14 @@ export class WorldspaceUiEngine {
     }
 
     // Footer status strip
+    const footerRelay = hud.relayConnected
+      ? "Relay Live"
+      : this.isOffline
+        ? "Offline / Local P2P"
+        : "Relay Connecting";
     drawClipText(
       ctx,
-      `?room=${hud.room || "lobby"}  •  ${Math.round(hud.fps || 0)} FPS  •  ${hud.relayConnected ? "● Relay Live" : "○ Relay Connecting"}  •  Drag top-left title to move Dash in 3D`,
+      `?room=${hud.room || "lobby"}  •  ${Math.round(hud.fps || 0)} FPS  •  ${footerRelay}  •  Drag top-left title to move Dash in 3D`,
       26,
       h - 32,
       w - 52,
@@ -1282,7 +1310,7 @@ export class WorldspaceUiEngine {
     const p = this.panels[2];
     if (!this.chatOpen) {
       this.hidePanel(p);
-      if (this.focusedInput && this.focusedInput.kind === "chat") this.focusedInput = null;
+      if (this.focusedInput && this.focusedInput.kind === "chat") this.setFocus(null);
       return;
     }
     if (this.radialOpen) this.setRadialOpen(false);
@@ -1337,14 +1365,14 @@ export class WorldspaceUiEngine {
       for (let i = 4; i < 16; i++) this.hidePanel(this.panels[i]);
       this.wasm.wsWiresClear();
       this.wasm.wsWiresCommit();
-      if (this.focusedInput && this.focusedInput.kind === "tile") this.focusedInput = null;
+      if (this.focusedInput && this.focusedInput.kind === "tile") this.setFocus(null);
       return;
     }
     if (this.radialOpen) this.setRadialOpen(false);
     if (this.dashOpen) this.setDashOpen(false);
     if (this.chatOpen) this.setChatOpen(false);
 
-    const pose = this.spawnFacingPose(2.05, 0.06, 0.05);
+    const pose = this.spawnFacingPose(1.74, 0.08, 0.05);
     this.graphOrigin = { center: pose.pos, right: pose.right, up: pose.up, normal: pose.normal };
     this.graphRailOffset = 0;
     this.graphRailTarget = 0;
@@ -1407,6 +1435,11 @@ export class WorldspaceUiEngine {
     // Hide unused tile slots
     for (let i = nextPanel; i < 16; i++) this.hidePanel(this.panels[i]);
 
+    if (this.focusedInput && this.focusedInput.kind === "tile") {
+      const stillExists = this.graphTiles.some((t) => t.id === this.focusedInput.tileId);
+      if (!stillExists) this.setFocus(null);
+    }
+
     if (data.error) {
       this.graphStatus = data.error;
       this.graphStatusErr = true;
@@ -1424,32 +1457,42 @@ export class WorldspaceUiEngine {
     if (!this.graphOpen || !this.graphOrigin) return;
     const { center, right, up, normal } = this.graphOrigin;
 
-    // Panel 3: Floating 3D Top Bar above the Niri rail
-    const topPos = vAdd(center, vScale(up, 0.94));
-    this.setPanelTransform(this.panels[3], true, topPos, right, up, 2.24, 0.24);
+    // Panel 3: Floating 3D Top Bar cleanly above the Niri rail (never overlapped by curved tiles!)
+    const topPos = vAdd(vAdd(center, vScale(up, 0.96)), vScale(normal, 0.08));
+    this.setPanelTransform(this.panels[3], true, topPos, right, up, 2.18, 0.22);
 
-    // Group non-floating tiles into Niri columns (0..maxCol)
-    const cols = new Map();
-    let maxCol = 0;
+    // Group tiles into Niri columns, auto-splitting any column with >2 tiles into adjacent
+    // side-by-side rail columns so tiles NEVER overlap the Top Bar or clip off the bottom!
+    const rawCols = new Map();
     for (const t of this.graphTiles) {
-      maxCol = Math.max(maxCol, t.col);
-      if (!cols.has(t.col)) cols.set(t.col, []);
-      cols.get(t.col).push(t);
+      if (!rawCols.has(t.col)) rawCols.set(t.col, []);
+      rawCols.get(t.col).push(t);
+    }
+    const sortedKeys = Array.from(rawCols.keys()).sort((a, b) => a - b);
+    const visualCols = [];
+    for (const k of sortedKeys) {
+      const list = rawCols.get(k);
+      for (let i = 0; i < list.length; i += 2) {
+        const chunk = list.slice(i, i + 2);
+        const vIdx = visualCols.length;
+        for (const t of chunk) t.visualCol = vIdx;
+        visualCols.push(chunk);
+      }
     }
 
-    const colStep = 0.88;
-    const rowStep = 0.68;
-    const tileW = 0.78;
+    const colStep = 0.96;
+    const tileW = 0.84;
     const tileH = 0.62;
-    const midCol = maxCol * 0.5;
+    const arcR = 2.65; // True cylinder radius > camera dist (1.74m) => ZERO overlap at any column count!
+    const midCol = Math.max(0, visualCols.length - 1) * 0.5;
 
-    for (const [cIdx, list] of cols.entries()) {
-      const colX = (cIdx - midCol) * colStep - this.graphRailOffset;
-      // Gentle ergonomic curved amphitheater wrap in 3D space!
-      const curveAngle = Math.max(-0.55, Math.min(0.55, colX * 0.22));
-      const cCos = Math.cos(curveAngle);
-      const cSin = Math.sin(curveAngle);
-      const curveZ = (1 - cCos) * 1.15;
+    visualCols.forEach((list, cIdx) => {
+      const arcS = (cIdx - midCol) * colStep - this.graphRailOffset;
+      const theta = Math.max(-1.25, Math.min(1.25, arcS / arcR));
+      const cCos = Math.cos(theta);
+      const cSin = Math.sin(theta);
+      const colX = arcR * cSin;
+      const curveZ = arcR * (1 - cCos);
       const tRight = vNorm(vAdd(vScale(right, cCos), vScale(normal, cSin)), right);
       const tNorm = vNorm(vSub(vScale(normal, cCos), vScale(right, cSin)), normal);
       const tUp = vNorm(vCross(tNorm, tRight), up);
@@ -1460,7 +1503,8 @@ export class WorldspaceUiEngine {
           this.setPanelTransform(p, true, t.pos, t.right, t.up, tileW, tileH);
           return;
         }
-        const yOff = (0.5 - rIdx) * rowStep + (list.length === 1 ? 0.0 : 0.26);
+        // Max 2 tiles vertically: top edge <= +0.65 (0.20m clear gap below Top Bar bottom +0.85)
+        const yOff = list.length === 1 ? 0.0 : (rIdx === 0 ? 0.34 : -0.34);
         const pos = vAdd(
           vAdd(vAdd(center, vScale(right, colX)), vScale(up, yOff)),
           vScale(normal, curveZ)
@@ -1470,7 +1514,7 @@ export class WorldspaceUiEngine {
         t.up = tUp;
         this.setPanelTransform(p, true, pos, tRight, tUp, tileW, tileH);
       });
-    }
+    });
 
     if (rebuildWires) this.rebuild3DWires();
   }
@@ -1494,11 +1538,16 @@ export class WorldspaceUiEngine {
         c1[0], c1[1], c1[2],
         c2[0], c2[1], c2[2],
         objPos[0], objPos[1], objPos[2],
-        0.20, 0.92, 0.65, 0.95, 0.011
+        0.20, 0.94, 0.66, 0.88, 0.010
       );
     }
 
-    // 2. Semantic 3D Bézier Ribbon Wires between 3D Code Panels!
+    // 2. Semantic 3D Bézier Ribbon Wires weaving cleanly BEHIND the curved 3D Code Panels!
+    const focusedTileId = this.focusedInput && this.focusedInput.kind === "tile" ? this.focusedInput.tileId : null;
+    const hoveredTileObj = this.hoveredPanel && this.hoveredPanel.idx >= 4
+      ? this.graphTiles.find((x) => x.panelIdx === this.hoveredPanel.idx)
+      : null;
+    const activeTileId = focusedTileId || (hoveredTileObj ? hoveredTileObj.id : null);
     const pairIdx = new Map();
     for (const w of this.graphWires) {
       const sp = byId.get(w.srcTile);
@@ -1510,19 +1559,27 @@ export class WorldspaceUiEngine {
 
       const relX = vDot(vSub(dp.pos, sp.pos), sp.right);
       const goRight = relX >= 0;
-      const yPortSrc = sp.height * 0.25 - idx * 0.075;
-      const yPortDst = dp.height * 0.28 - idx * 0.065;
+      const yPortSrc = sp.height * 0.24 - idx * 0.072;
+      const yPortDst = dp.height * 0.26 - idx * 0.062;
+      // Anchor slightly behind the panel edge (-0.015 along normal) so wires plug into the rear bus
       const p0 = vAdd(
-        vAdd(sp.pos, vScale(sp.right, (goRight ? 0.5 : -0.5) * sp.width)),
-        vScale(sp.up, yPortSrc)
+        vAdd(
+          vAdd(sp.pos, vScale(sp.right, (goRight ? 0.5 : -0.5) * sp.width)),
+          vScale(sp.up, yPortSrc)
+        ),
+        vScale(sp.normal, -0.015)
       );
       const p1 = vAdd(
-        vAdd(dp.pos, vScale(dp.right, (goRight ? -0.5 : 0.5) * dp.width)),
-        vScale(dp.up, yPortDst)
+        vAdd(
+          vAdd(dp.pos, vScale(dp.right, (goRight ? -0.5 : 0.5) * dp.width)),
+          vScale(dp.up, yPortDst)
+        ),
+        vScale(dp.normal, -0.015)
       );
       const dist = Math.max(0.25, vLen(vSub(p1, p0)));
-      const bow = Math.min(0.45, dist * 0.42);
-      const zLift = (w.kind === "call" ? 0.09 : w.kind === "state" ? -0.10 : -0.14) + idx * 0.025;
+      const bow = Math.min(0.42, dist * 0.38);
+      // Sweep cleanly BEHIND intermediate columns (-normal) so ribbons never obstruct code!
+      const zLift = -0.14 - Math.min(0.42, dist * 0.14) - idx * 0.022;
       const c1 = vAdd(
         vAdd(p0, vScale(sp.right, goRight ? bow : -bow)),
         vScale(sp.normal, zLift)
@@ -1536,12 +1593,14 @@ export class WorldspaceUiEngine {
         this.graphHighlightWire.srcTile === w.srcTile &&
         this.graphHighlightWire.dstTile === w.dstTile &&
         this.graphHighlightWire.symbol === w.symbol;
-      const hw = isHi ? 0.015 : 0.0085;
+      const isActive = activeTileId && (w.srcTile === activeTileId || w.dstTile === activeTileId);
+      const hw = isHi ? 0.014 : isActive ? 0.0095 : 0.0052;
+      const alpha = isHi ? 1.0 : isActive ? 0.92 : 0.52;
       const col = w.kind === "call"
-        ? [0.22, 0.78, 1.0, isHi ? 1.0 : 0.88]
+        ? [0.22, 0.84, 1.0, alpha]
         : w.kind === "state"
-          ? [1.0, 0.76, 0.22, isHi ? 1.0 : 0.84]
-          : [0.20, 0.88, 0.62, isHi ? 1.0 : 0.86];
+          ? [1.0, 0.78, 0.24, alpha]
+          : [0.20, 0.94, 0.66, alpha];
 
       this.wasm.wsWiresAdd(
         p0[0], p0[1], p0[2],
@@ -1728,9 +1787,9 @@ export class WorldspaceUiEngine {
     const tile = this.graphTiles.find((t) => t.id === tileId);
     if (!tile) return;
     tile.pulseUntil = performance.now() + 950;
-    const maxCol = this.graphTiles.reduce((m, t) => Math.max(m, t.col), 0);
-    const midCol = maxCol * 0.5;
-    this.graphRailTarget = (tile.col - midCol) * 0.88;
+    const maxVCol = this.graphTiles.reduce((m, t) => Math.max(m, t.visualCol || 0), 0);
+    const midCol = maxVCol * 0.5;
+    this.graphRailTarget = ((tile.visualCol || 0) - midCol) * 0.96;
     if (tile.kind !== "world") {
       this.setFocus({ kind: "tile", tileId: tile.id, panelIdx: tile.panelIdx });
     }
@@ -1771,8 +1830,17 @@ export class WorldspaceUiEngine {
     ctx.strokeStyle = badgeColor;
     ctx.lineWidth = 1.6;
     ctx.stroke();
-    drawClipText(ctx, badgeTxt, 62, 38, 74, "800 13px ui-monospace,monospace", badgeColor, "center");
-    drawClipText(ctx, tile.name, 114, 38, w - 230, "700 18px ui-monospace,monospace", "#f8fafc");
+    drawClipText(ctx, badgeTxt, 62, 38, 74, "800 14px ui-monospace,monospace", badgeColor, "center");
+    drawClipText(ctx, tile.name, 114, 38, w - (isFocused ? 330 : 230), "700 20px ui-monospace,monospace", "#f8fafc");
+    if (isFocused) {
+      roundRectPath(ctx, w - 206, 23, 92, 30, 8);
+      ctx.fillStyle = "rgba(56, 189, 248, 0.25)";
+      ctx.fill();
+      ctx.strokeStyle = "#38bdf8";
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+      drawClipText(ctx, "EDITING", w - 160, 38, 84, "800 13px ui-monospace,monospace", "#7dd3fc", "center");
+    }
 
     // Drag header region to float in 3D space!
     p.hitRegions.push({
@@ -1781,6 +1849,7 @@ export class WorldspaceUiEngine {
       onDragStart: (hit) => {
         tile.floating = true;
         this.beginPanelDrag(p, hit, tile);
+        this.redrawGraphTile(tile);
       },
     });
 
@@ -1834,7 +1903,7 @@ export class WorldspaceUiEngine {
       ctx.stroke();
 
       const lines = tile.source.split("\n");
-      const lh = 24;
+      const lh = 28;
       const maxVis = Math.floor((codeH - 18) / lh);
       // Compute caret line/col
       let caretLine = 0, caretCol = 0;
@@ -1849,17 +1918,26 @@ export class WorldspaceUiEngine {
       ctx.beginPath();
       ctx.rect(codeX + 6, codeY + 6, codeW - 12, codeH - 12);
       ctx.clip();
-      ctx.font = "500 16px ui-monospace,SFMono-Regular,Menlo,monospace";
+      ctx.font = "500 20px ui-monospace,SFMono-Regular,Menlo,monospace";
       ctx.textBaseline = "middle";
       const charW = ctx.measureText("M").width;
+      const textStartX = codeX + 54;
+      const visCols = Math.max(20, Math.floor((codeW - 68) / Math.max(8, charW)));
+      const hScrollCols = isFocused && caretCol > visCols - 3 ? caretCol - visCols + 3 : 0;
       for (let i = 0; i < maxVis && startLine + i < lines.length; i++) {
         const li = startLine + i;
-        const ly = codeY + 20 + i * lh;
+        const ly = codeY + 22 + i * lh;
+        // Subtle active line highlight
+        if (isFocused && li === caretLine) {
+          ctx.fillStyle = "rgba(56, 189, 248, 0.12)";
+          ctx.fillRect(codeX + 6, ly - lh * 0.5, codeW - 12, lh);
+        }
         // Line number
-        ctx.fillStyle = "rgba(100, 116, 139, 0.72)";
+        ctx.fillStyle = "rgba(100, 116, 139, 0.8)";
         ctx.fillText(String(li + 1).padStart(2, " "), codeX + 12, ly);
         const ln = lines[li];
-        // Simple crisp syntax coloring
+        const visLn = hScrollCols > 0 ? ln.slice(hScrollCols) : ln;
+        // Crisp syntax coloring
         const trimmed = ln.trimStart();
         ctx.fillStyle = trimmed.startsWith("//")
           ? "#64748b"
@@ -1867,13 +1945,13 @@ export class WorldspaceUiEngine {
             ? "#7dd3fc"
             : trimmed.startsWith("let ")
               ? "#fcd34d"
-              : "#e2e8f0";
-        ctx.fillText(ln, codeX + 46, ly);
+              : "#f1f5f9";
+        ctx.fillText(visLn, textStartX, ly);
 
         if (isFocused && li === caretLine && Math.floor(performance.now() / 500) % 2 === 0) {
-          const cx = codeX + 46 + caretCol * charW;
+          const cx = textStartX + (caretCol - hScrollCols) * charW;
           ctx.fillStyle = "#38bdf8";
-          ctx.fillRect(cx, ly - 10, 2.5, 20);
+          ctx.fillRect(cx, ly - 12, 3, 24);
         }
       }
       ctx.restore();
@@ -1886,8 +1964,8 @@ export class WorldspaceUiEngine {
           // Place cursor at clicked line/col!
           const relY = Math.max(0, hit.py - (codeY + 10));
           const clickLine = Math.max(0, Math.min(lines.length - 1, startLine + Math.floor(relY / lh)));
-          const relX = Math.max(0, hit.px - (codeX + 46));
-          const clickCol = Math.max(0, Math.min(lines[clickLine].length, Math.round(relX / Math.max(6, charW))));
+          const relX = Math.max(0, hit.px - textStartX);
+          const clickCol = Math.max(0, Math.min(lines[clickLine].length, hScrollCols + Math.round(relX / Math.max(8, charW))));
           let off = 0;
           for (let k = 0; k < clickLine; k++) off += lines[k].length + 1;
           tile.cursor = off + clickCol;
@@ -1896,30 +1974,30 @@ export class WorldspaceUiEngine {
       });
 
       // Clickable Go-To-Definition Wire Chips along bottom footer!
-      const outWires = this.graphWires.filter((x) => x.srcTile === tile.id).slice(0, 5);
+      const outWires = this.graphWires.filter((x) => x.srcTile === tile.id).slice(0, 6);
       let cx = 16;
-      const cy = h - 54;
+      const cy = h - 56;
       if (outWires.length === 0) {
-        drawClipText(ctx, isFocused ? "Editing 3D tile — Ctrl+Enter to hot-reload" : "Click code to edit in 3D • Drag header to Float", 20, cy + 18, w - 40, "500 13px ui-monospace,monospace", "#64748b");
+        drawClipText(ctx, isFocused ? "Editing 3D tile — Ctrl+Enter to hot-reload • Esc to exit" : "Click code to edit in 3D • Drag header to Float", 20, cy + 19, w - 40, "600 15px ui-monospace,monospace", "#94a3b8");
       } else {
         for (const wire of outWires) {
           const icon = wire.kind === "call" ? "→" : wire.kind === "state" ? "◆" : "⚡";
           const lbl = `${icon} ${wire.symbol}`;
-          const cw = Math.min(165, Math.max(84, lbl.length * 9 + 22));
+          const cw = Math.min(200, Math.max(96, lbl.length * 10.5 + 26));
           if (cx + cw > w - 14) break;
           const chipCol = wire.kind === "call" ? "#7dd3fc" : wire.kind === "state" ? "#fcd34d" : "#6ee7b7";
-          this.addBtn(p, cx, cy, cw, 36, lbl, {
+          this.addBtn(p, cx, cy, cw, 38, lbl, {
             id: `chip_${wire.srcTile}_${wire.dstTile}_${wire.symbol}`,
             color: chipCol,
-            font: "700 13px ui-monospace,monospace",
-            radius: 18,
+            font: "700 15px ui-monospace,monospace",
+            radius: 19,
             onClick: () => {
               this.graphHighlightWire = wire;
               this.rebuild3DWires();
               this.focusGraphTile(wire.dstTile);
             },
           });
-          cx += cw + 8;
+          cx += cw + 10;
         }
       }
     }
@@ -1950,13 +2028,22 @@ export class WorldspaceUiEngine {
   }
 
   setFocus(f) {
+    const prev = this.focusedInput;
     this.focusedInput = f;
+    if (prev && prev.kind === "tile" && (!f || f.kind !== "tile" || f.tileId !== prev.tileId)) {
+      const pt = this.graphTiles.find((x) => x.id === prev.tileId);
+      if (pt) this.redrawGraphTile(pt);
+    }
+    if (this.graphOpen && ((prev && prev.kind === "tile") || (f && f.kind === "tile"))) {
+      this.rebuild3DWires();
+    }
     if (this.imeEl) {
       if (f) {
         this.imeEl.value = "";
         try { this.imeEl.focus({ preventScroll: true }); } catch {}
       } else {
         try { this.imeEl.blur(); } catch {}
+        try { this.canvas?.focus?.({ preventScroll: true }); } catch {}
       }
     }
   }
@@ -2052,11 +2139,49 @@ export class WorldspaceUiEngine {
         this.insertTextAtFocus("    ");
         return true;
       }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "c" && f.kind === "tile") {
+        const t = this.graphTiles.find((x) => x.id === f.tileId);
+        if (t) navigator.clipboard?.writeText(t.source).catch(() => {});
+        return true;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "a" && f.kind === "tile") {
+        e.preventDefault();
+        const t = this.graphTiles.find((x) => x.id === f.tileId);
+        if (t) { t.cursor = t.source.length; this.redrawGraphTile(t); }
+        return true;
+      }
       if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && f.kind === "tile") {
         e.preventDefault();
         const t = this.graphTiles.find((x) => x.id === f.tileId);
         if (t) {
           t.cursor = Math.max(0, Math.min(t.source.length, t.cursor + (e.key === "ArrowRight" ? 1 : -1)));
+          this.redrawGraphTile(t);
+        }
+        return true;
+      }
+      if ((e.key === "ArrowUp" || e.key === "ArrowDown" || e.key === "Home" || e.key === "End") && f.kind === "tile") {
+        e.preventDefault();
+        const t = this.graphTiles.find((x) => x.id === f.tileId);
+        if (t) {
+          const lines = t.source.split("\n");
+          const before = t.source.slice(0, Math.max(0, Math.min(t.cursor, t.source.length)));
+          const bl = before.split("\n");
+          const curLine = bl.length - 1;
+          const curCol = bl[bl.length - 1].length;
+          let targetLine = curLine;
+          let targetCol = curCol;
+          if (e.key === "Home") { targetCol = 0; }
+          else if (e.key === "End") { targetCol = lines[curLine].length; }
+          else if (e.key === "ArrowUp" && curLine > 0) {
+            targetLine = curLine - 1;
+            targetCol = Math.min(curCol, lines[targetLine].length);
+          } else if (e.key === "ArrowDown" && curLine + 1 < lines.length) {
+            targetLine = curLine + 1;
+            targetCol = Math.min(curCol, lines[targetLine].length);
+          }
+          let off = 0;
+          for (let k = 0; k < targetLine; k++) off += lines[k].length + 1;
+          t.cursor = off + targetCol;
           this.redrawGraphTile(t);
         }
         return true;
@@ -2075,7 +2200,7 @@ export class WorldspaceUiEngine {
       this.setDashOpen(!this.dashOpen);
       return true;
     }
-    if (e.code === "KeyF" && !e.repeat) {
+    if (e.code === "Backquote" && !e.repeat) {
       e.preventDefault();
       this.setRadialOpen(!this.radialOpen);
       return true;
