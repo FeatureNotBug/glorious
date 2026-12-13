@@ -70,6 +70,7 @@ use super::hud::{HudTelemetry, draw_hud_overlay};
 use super::archipelago_bridge::{ArchipelagoBridge};
 use super::social_bridge::{SocialBridge, role_label};
 use super::builder_bridge::{BuilderBridge, gadget_display_name, gadget_color};
+use super::db_bridge::{NexusDbBridge, NX_MSG_DB_DELTA, NX_MSG_DB_MOVE, NX_MSG_DB_MERKLE};
 use super::world_life::{WorldLife};
 
 // Bit 10 of `Material.material_flags`: skip in 1st-person main pass only (still drawn in shadow & mirror).
@@ -1573,6 +1574,8 @@ pub struct NexusApp {
     pub archipelago: ArchipelagoBridge,
     pub social: SocialBridge,
     pub builder: BuilderBridge,
+    pub nexus_db: NexusDbBridge,
+    pub nexus_db_synced_props: usize,
     pub quality_level: u32
 }
 
@@ -2355,6 +2358,9 @@ impl NexusApp {
             }
         };
 
+        let init_peer_id = peer_id_from_node(&public_relay.node_id);
+        let init_pubkey = vec_to_bytes32(&public_relay.node_id);
+        let nexus_db = NexusDbBridge::new(init_peer_id, init_pubkey);
         let mut app = NexusApp {
             width: w,
             height: h,
@@ -2509,14 +2515,59 @@ impl NexusApp {
             archipelago: archipelago,
             social: social,
             builder: builder,
+            nexus_db: nexus_db,
+            nexus_db_synced_props: 0usize,
             quality_level: 2u32
         };
         app.hud.vrm_name = vrm_name;
         app.hud.vrm_tris = vrm_tris;
         app.hud.vrm_springs = vrm_springs;
+        app.bootstrap_nexus_db();
 
         for(0..handshake_steps) { _ => app.pump_net(16i64) };
         app
+    }
+
+    fn bootstrap_nexus_db(self: &mut Self) {
+        for(0usize..self.datamodel.slots.len()) {
+            i => {
+                let sl = &self.datamodel.slots[i];
+                let p_opt = match(sl.parent) { Some(pid) => Some(pid.raw), None => None };
+                self.nexus_db.register_slot(
+                    sl.id.raw,
+                    p_opt,
+                    sl.name.as_str(),
+                    sl.local_pos,
+                    sl.local_rot,
+                    sl.local_scale,
+                    sl.active
+                );
+            }
+        };
+        self.sync_new_props_to_db();
+        let _ = self.nexus_db.db.tree.propagate_transforms();
+    }
+
+    fn sync_new_props_to_db(self: &mut Self) {
+        while({ self.nexus_db_synced_props < self.props.len() }) {
+            let pi = self.nexus_db_synced_props;
+            self.nexus_db_synced_props = pi + 1usize;
+            let prop_id = self.props[pi].prop_id;
+            let slot_raw = self.props[pi].slot_id.raw;
+            let bi = self.props[pi].body_idx;
+            let (pos, rot, vel) = if(bi < self.phys.bodies.len()) {
+                let b = self.phys.bodies[bi];
+                (b.transform.translation, b.transform.rotation, b.linear_velocity)
+            } else {
+                (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO)
+            };
+            self.nexus_db.register_prop_body(prop_id, slot_raw, pi, pos, rot, vel);
+        };
+    }
+
+    pub fn nexus_db_stats_json(self: &mut Self) -> String {
+        self.sync_new_props_to_db();
+        self.nexus_db.stats_json()
     }
 
     pub fn resize(self: &mut Self, width: u32, height: u32) {
@@ -2703,6 +2754,9 @@ impl NexusApp {
             vec_to_bytes32(&self.public_relay.node_id),
             self.social.profile.root_pubkey
         );
+        let lpid_db = self.local_peer_id();
+        let lpk_db = vec_to_bytes32(&self.public_relay.node_id);
+        self.nexus_db.set_local_peer(lpid_db, lpk_db);
         // Apply a small deterministic spawn offset on the open plaza on initial boot so two
         // tabs opening simultaneously never overlap inside each other and immediately see each other!
         if(self.frame_count <= 2u64) {
@@ -2746,6 +2800,11 @@ impl NexusApp {
     }
 
     pub fn find_prop_by_id(self: &Self, prop_id: u64) -> Option<usize> {
+        if(self.nexus_db.find_prop_idx(prop_id)) {
+            idx => if(idx < self.props.len() and { self.props[idx].prop_id == prop_id }) {
+                return(Some(idx), @find_prop_by_id)
+            };
+        };
         for(0usize..self.props.len()) {
             i => if(self.props[i].prop_id == prop_id) { return(Some(i), @find_prop_by_id) };
         };
@@ -2753,6 +2812,11 @@ impl NexusApp {
     }
 
     fn find_prop_by_slot(self: &Self, slot_id: u64) -> Option<usize> {
+        if(self.nexus_db.find_prop_idx_by_slot(slot_id)) {
+            idx => if(idx < self.props.len() and { self.props[idx].slot_id.raw == slot_id }) {
+                return(Some(idx), @find_prop_by_slot)
+            };
+        };
         for(0usize..self.props.len()) {
             i => if(self.props[i].slot_id.raw == slot_id) {
                 return(Some(i), @find_prop_by_slot)
@@ -2852,6 +2916,7 @@ impl NexusApp {
                 self.props[pi].held_by_peer = me;
                 self.props[pi].remote_has_target = false;
                 self.props[pi].settle_timer = 0.0f32;
+                let _ = self.nexus_db.on_local_grab(self.props[pi].prop_id);
                 self.broadcast_prop_state(pi)
         };
     }
@@ -3176,6 +3241,10 @@ impl NexusApp {
                 let rpkt = NexusApp::make_world_op_ribbon_stroke(&self.brush.strokes[ri]);
                 let _ = self.public_relay.send_packet(dst_node_id, &rpkt);
         };
+        // 6. NexusDb 1-RTT 64-bucket BLAKE3 Merkle anti-entropy digest!
+        self.sync_new_props_to_db();
+        let mpkt = self.nexus_db.encode_merkle_packet();
+        let _ = self.public_relay.send_packet(dst_node_id, &mpkt);
     }
 
     fn apply_remote_prop_record(self: &mut Self, sender_id: u64, buf: &Vec<u8>, off: usize) {
@@ -3219,6 +3288,9 @@ impl NexusApp {
         self.props[pi].held_by_peer = in_held;
         self.props[pi].settle_timer = 0.0f32;
         self.props[pi].remote_last_rx_s = self.sim_time;
+        // Atomic Predicted zero-pop reconciliation in NexusDb (absorbs delta into smooth visual_err!).
+        self.sync_new_props_to_db();
+        let _ = self.nexus_db.reconcile_remote_body(prop_id, sender_id, in_seq, pos, rot, vel);
 
         let mut b = self.phys.bodies[bi];
         if(in_held != 0u64 and { in_held != me }) {
@@ -3824,6 +3896,14 @@ impl NexusApp {
             };
             self.archipelago.on_neighbor_pose(src_id, Vec3::new(px, py, pz), now_ms);
             let _ = self.social.ensure_peer(&mut self.scene, src_id, "");
+            let p_voice_rx = self.social.peer_voice_level(src_id);
+            self.nexus_db.push_remote_avatar_sample(
+                peer_id_from_node(src_id),
+                now_ms,
+                Vec3::new(px, py, pz),
+                yaw,
+                p_voice_rx
+            );
         } else if(msg_type == NX_MSG_PROP_STATE) {
             let sender_id = peer_id_from_node(src_id);
             self.apply_remote_prop_record(sender_id, payload, 3usize)
@@ -3921,6 +4001,24 @@ impl NexusApp {
                         nexus_social::role_from_rank(arg)
                     );
                 };
+            };
+        } else if(msg_type == NX_MSG_DB_DELTA) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                let src_pk = vec_to_bytes32(src_id);
+                let _ = self.nexus_db.decode_and_apply_delta_packet(&src_pk, payload);
+            };
+        } else if(msg_type == NX_MSG_DB_MOVE) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                let _ = self.nexus_db.decode_and_apply_move_packet(payload);
+            };
+        } else if(msg_type == NX_MSG_DB_MERKLE) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                self.sync_new_props_to_db();
+                let reply_pkts = self.nexus_db.handle_remote_merkle_packet(payload);
+                for(0usize..reply_pkts.len()) {
+                    ri => let _ = self.public_relay.send_packet(src_id, &reply_pkts[ri]);
+                };
+                if(reply_pkts.len() > 0usize) { self.drain_public_relay_tx() };
             };
         } else {};
     }
@@ -6376,8 +6474,32 @@ impl NexusApp {
         };
         self.builder.primary_was_held = input.primary_held;
 
-        // 4. Step 3D Rigid-Body Physics + Joints
+        // 4. Step 3D Rigid-Body Physics + Joints & Unified NexusDb Predicted/Drive/MoveTree Pass
         self.phys.step(dt);
+        self.sync_new_props_to_db();
+        let me_db = self.local_peer_id();
+        for(0usize..self.props.len()) {
+            pi => {
+                if(self.props[pi].owner_peer == me_db
+                    and { self.props[pi].body_idx < self.phys.bodies.len() }) {
+                    let b = self.phys.bodies[self.props[pi].body_idx];
+                    self.nexus_db.record_local_body_state(
+                        self.props[pi].prop_id,
+                        b.transform.translation,
+                        b.transform.rotation,
+                        b.linear_velocity
+                    );
+                };
+            }
+        };
+        let settled_db_deltas = self.nexus_db.step_frame(dt);
+        if(settled_db_deltas.len() > 0usize and { self.public_relay.is_connected() }
+            and { self.gossip.peer_count() > 0usize }) {
+            let dpkt_list = NexusDbBridge::encode_delta_packets(&settled_db_deltas);
+            for(0usize..dpkt_list.len()) {
+                di => self.broadcast_to_gossip_peers(&dpkt_list[di]);
+            };
+        };
 
         // 5. Update spring-arm camera rig against static WorldBvh
         self.camera_pose = self.camera.update(self.character.position, dt, &self.phys.statics);
@@ -6537,7 +6659,7 @@ impl NexusApp {
                     space_slug: clone(&self.room.slug),
                     title: String::from("Sanctuary: ") + self.room.slug.as_str(),
                     peer_count: (1usize + self.gossip.peer_count()) as u32,
-                    merkle_root: zero_bytes32(),
+                    merkle_root: self.nexus_db.db.world_merkle_root(),
                     relay_url: clone(&self.public_relay_url),
                     is_public: true,
                     last_seen_ms: now_ms,
@@ -6981,11 +7103,18 @@ impl NexusApp {
 
         // Stage 3A: Render REAL Live Animated Humanoid VRM Avatars for Remote Public Relay Peers!
         let interp_a = clamp_f32(dt * 12.0f32, 0.0f32, 1.0f32);
+        let render_ms_av = (self.sim_time * 1000.0f32) as u64;
         let lp_count = self.live_peers.len();
         for(0usize..lp_count) {
             lpi =>
                 if(self.sim_time - self.live_peers[lpi].last_seen_s < LIVE_PEER_TIMEOUT_S) {
-                    let target_p = self.live_peers[lpi].pos;
+                    let lpid = peer_id_from_node(&self.live_peers[lpi].node_id);
+                    let target_p = match(
+                        self.nexus_db.sample_remote_avatar_visual(lpid, render_ms_av)
+                    ) {
+                        Some(pair) => pair.0,
+                        None => self.live_peers[lpi].pos
+                    };
                     let cur_p = self.live_peers[lpi].render_pos;
                     let next_p = cur_p + (target_p - cur_p).scale(interp_a);
                     let dyaw = angle_diff(
@@ -7077,16 +7206,16 @@ impl NexusApp {
         };
 
         // Dynamic Physics Props + Tier 1 Signed Props + Dropped GLB Props
+        // Rendered with NexusDb Predicted decaying `visual_err` for zero teleport pops!
         for(0..self.props.len()) {
             i =>
                 let pv = &self.props[i];
                 if(pv.body_idx < self.phys.bodies.len()) {
                     let b = self.phys.bodies[pv.body_idx];
-                    let model = Mat4::from_trs(
-                        b.transform.translation,
-                        b.transform.rotation,
-                        Vec3::ONE
-                    );
+                    let (verr_p, verr_r) = self.nexus_db.body_visual_error(pv.prop_id);
+                    let draw_pos = b.transform.translation + verr_p;
+                    let draw_rot = (verr_r * b.transform.rotation).normalize();
+                    let model = Mat4::from_trs(draw_pos, draw_rot, Vec3::ONE);
                     SceneDrawList::draw_mesh(
                         &mut self.scene,
                         pv.mesh_id,
@@ -7932,6 +8061,10 @@ impl NexusApp {
         match(self.builder.reparent(&mut self.datamodel, child_raw, parent_raw)) {
             Some(ops) => {
                 self.broadcast_dm_ops(&ops);
+                let np_opt = if(parent_raw > 0u64) { Some(parent_raw) } else { None };
+                let mop = self.nexus_db.reparent_slot_local(child_raw, np_opt);
+                let mpkt = NexusDbBridge::encode_move_packet(&mop);
+                self.broadcast_to_gossip_peers(&mpkt);
                 self.status_msg = String::from("Reparented slot #")
                     + (child_raw as i64).to_string().as_str();
                 true

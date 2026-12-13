@@ -1,0 +1,622 @@
+// `nexus_client::db_bridge` — Unified `NexusDb` World State, O(1) Prop/Slot/Peer Indexes,
+// Atomic `Predicted` Zero-Pop Physics Reconciliation, 4-Sample `Interpolated` Avatar Motion,
+// Kleppmann `MoveTree` Cycle-Free Reparenting, and 1-RTT 64-Bucket BLAKE3 Merkle Anti-Entropy.
+// Pure Glorious, zero `unsafe`, Native + WASM.
+
+use std::intrinsics::{int_and, int_or, int_shl, int_shr};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat};
+use nexus_db::{NexusDb, U64Map, RefId, TableId, LamportStamp, FieldVal, CellDelta, MoveOp,
+    ReconcileOutcome, table_id_from_name, register_builtin_schemas, encode_field_val,
+    decode_field_val, clone_cell_delta};
+use nexus_db::schema::{push_u16, push_u32, push_u64, read_u16, read_u32, read_u64};
+
+// Wire message tags on the shared Nexus ['N','X', msg_type, ...] framing (< 1150B safe MTU).
+pub const NX_MSG_DB_DELTA: u8 = 10u8;
+pub const NX_MSG_DB_MOVE: u8 = 11u8;
+pub const NX_MSG_DB_MERKLE: u8 = 12u8;
+
+// Built-in column indices matching `nexus_db::schema_*`.
+pub const COL_SLOT_NAME: u16 = 0u16;
+pub const COL_SLOT_ACTIVE: u16 = 1u16;
+pub const COL_SLOT_PERSISTENT: u16 = 2u16;
+
+pub const COL_BODY_POS: u16 = 0u16;
+pub const COL_BODY_ROT: u16 = 1u16;
+pub const COL_BODY_VEL: u16 = 2u16;
+
+pub const COL_AVATAR_POS: u16 = 0u16;
+pub const COL_AVATAR_ROT: u16 = 1u16;
+pub const COL_AVATAR_VOICE_RMS: u16 = 2u16;
+
+pub struct NexusDbBridge {
+    pub db: NexusDb,
+    pub slots_tid: TableId,
+    pub lights_tid: TableId,
+    pub bodies_tid: TableId,
+    pub avatars_tid: TableId,
+    pub prop_to_idx: U64Map,
+    pub slot_to_prop: U64Map,
+    pub reconcile_fast_paths: u64,
+    pub reconcile_smooth: u64,
+    pub reconcile_owner_steals: u64,
+    pub settled_crdt_total: u64,
+    pub deltas_rx_applied: u64,
+    pub moves_rx_applied: u64,
+    pub merkle_sync_requests: u64,
+    pub merkle_matches: u64,
+    pub merkle_mismatches: u64,
+    pub local_peer_tag: u32
+}
+
+fn peer_tag_from_id(peer_id: u64) -> u32 {
+    let t = int_and(peer_id, 16777215u64) as u32;
+    if(t == 0u32) { 1u32 } else { t }
+}
+
+fn hex_nibble(n: u8) -> char {
+    if(n < 10u8) { (48u8 + n) as char } else { (87u8 + n) as char }
+}
+
+fn hash_to_hex_prefix(h: &[u8; 32], bytes: usize) -> String {
+    let n = if(bytes > 32usize) { 32usize } else { bytes };
+    let mut s = String::with_capacity(n * 2usize);
+    for(0usize..n) {
+        i => {
+            let b = h[i];
+            s.push(hex_nibble((int_shr(b as u64, 4u64) as u8)));
+            s.push(hex_nibble((int_and(b as u64, 15u64) as u8)));
+        }
+    };
+    s
+}
+
+fn hash32_eq(a: &[u8; 32], b: &[u8; 32]) -> Bool {
+    for(0usize..32usize) {
+        i => if(a[i] != b[i]) { return(false, @hash32_eq) };
+    };
+    true
+}
+
+impl NexusDbBridge {
+    pub fn new(local_peer_id: u64, local_pubkey: [u8; 32]) -> NexusDbBridge {
+        let tag = peer_tag_from_id(local_peer_id);
+        let mut db = NexusDb::new(tag, local_pubkey);
+        register_builtin_schemas(&mut db);
+        let slots_tid = table_id_from_name(&String::from("Slots"));
+        let lights_tid = table_id_from_name(&String::from("PointLight"));
+        let bodies_tid = table_id_from_name(&String::from("DynamicBody"));
+        let avatars_tid = table_id_from_name(&String::from("AvatarPose"));
+        NexusDbBridge {
+            db: db,
+            slots_tid: slots_tid,
+            lights_tid: lights_tid,
+            bodies_tid: bodies_tid,
+            avatars_tid: avatars_tid,
+            prop_to_idx: U64Map::new(),
+            slot_to_prop: U64Map::new(),
+            reconcile_fast_paths: 0u64,
+            reconcile_smooth: 0u64,
+            reconcile_owner_steals: 0u64,
+            settled_crdt_total: 0u64,
+            deltas_rx_applied: 0u64,
+            moves_rx_applied: 0u64,
+            merkle_sync_requests: 0u64,
+            merkle_matches: 0u64,
+            merkle_mismatches: 0u64,
+            local_peer_tag: tag
+        }
+    }
+
+    pub fn set_local_peer(self: &mut Self, local_peer_id: u64, local_pubkey: [u8; 32]) {
+        let tag = peer_tag_from_id(local_peer_id);
+        self.local_peer_tag = tag;
+        self.db.local_peer = tag;
+        self.db.local_pubkey = local_pubkey;
+    }
+
+    // O(1) lookup replacing the old O(N) linear scan in `NexusApp::find_prop_by_id`.
+    pub fn find_prop_idx(self: &Self, prop_id: u64) -> Option<usize> {
+        self.prop_to_idx.get(prop_id)
+    }
+
+    pub fn find_prop_idx_by_slot(self: &Self, slot_id: u64) -> Option<usize> {
+        self.slot_to_prop.get(slot_id)
+    }
+
+    pub fn register_slot(
+        self: &mut Self,
+        slot_id: u64,
+        parent_slot: Option<u64>,
+        name: &str,
+        pos: Vec3,
+        rot: Quat,
+        scale: Vec3,
+        active: Bool
+    ) {
+        let sref = RefId::new(slot_id);
+        let genesis = LamportStamp::new(1u64, 0u32);
+        if(self.db.table_index(self.slots_tid)) {
+            ti => {
+                let tbl = &mut self.db.tables[ti];
+                let _ = tbl.insert_row(sref, 0u32, LamportStamp::zero(), 0u64);
+                let _ = tbl.set_cell_lww(
+                    sref,
+                    COL_SLOT_NAME,
+                    FieldVal::String(String::from(name)),
+                    genesis,
+                    0u64
+                );
+                let _ = tbl.set_cell_lww(
+                    sref,
+                    COL_SLOT_ACTIVE,
+                    FieldVal::Bool(active),
+                    genesis,
+                    0u64
+                );
+            }
+        };
+        let _ = self.db.tree.ensure_node(sref);
+        if(parent_slot) {
+            pid => {
+                let op = MoveOp {
+                    stamp: LamportStamp::new(1u64, 0u32),
+                    child: sref,
+                    new_parent: Some(RefId::new(pid))
+                };
+                let _ = self.db.tree.apply_move(op);
+            }
+        };
+        self.db.tree.set_local_transform(sref, pos, rot, scale);
+        self.db.tree.set_local_active(sref, active);
+    }
+
+    // Cycle-free Kleppmann Move-Tree reparent + wire op for P2P broadcast.
+    pub fn reparent_slot_local(
+        self: &mut Self,
+        child_slot: u64,
+        new_parent: Option<u64>
+    ) -> MoveOp {
+        let st = self.db.next_stamp();
+        let np = match(new_parent) { Some(p) => Some(RefId::new(p)), None => None };
+        let op = MoveOp { stamp: st, child: RefId::new(child_slot), new_parent: np };
+        let _ = self.db.tree.apply_move(op);
+        op
+    }
+
+    pub fn register_prop_body(
+        self: &mut Self,
+        prop_id: u64,
+        slot_id: u64,
+        prop_idx: usize,
+        pos: Vec3,
+        rot: Quat,
+        vel: Vec3
+    ) {
+        let _ = self.prop_to_idx.insert(prop_id, prop_idx);
+        let _ = self.slot_to_prop.insert(slot_id, prop_idx);
+        let pref = RefId::new(prop_id);
+        let genesis = LamportStamp::new(1u64, 0u32);
+        let ti = self.db.table_index(self.bodies_tid) else { return((), @register_prop_body) };
+        let tbl = &mut self.db.tables[ti];
+        let r = tbl.insert_row(pref, 0u32, LamportStamp::zero(), 0u64);
+        let _ = tbl.set_cell_lww(pref, COL_BODY_POS, FieldVal::Vec3(pos), genesis, 0u64);
+        let _ = tbl.set_cell_lww(pref, COL_BODY_ROT, FieldVal::Quat(rot), genesis, 0u64);
+        let vcol = &mut tbl.cols[COL_BODY_VEL as usize];
+        vcol.set_vec3(r, vel);
+        tbl.predict[r].confirmed_pos = pos;
+        tbl.predict[r].confirmed_rot = rot;
+        tbl.predict[r].confirmed_vel = vel;
+        tbl.predict[r].settled = true;
+    }
+
+    pub fn on_local_grab(self: &mut Self, prop_id: u64) -> Option<u32> {
+        let ti = self.db.table_index(self.bodies_tid) else { return(None, @on_local_grab) };
+        let me = self.local_peer_tag;
+        let tbl = &mut self.db.tables[ti];
+        tbl.claim_predicted_owner(RefId::new(prop_id), me)
+    }
+
+    pub fn record_local_body_state(
+        self: &mut Self,
+        prop_id: u64,
+        pos: Vec3,
+        rot: Quat,
+        vel: Vec3
+    ) {
+        let ti = self.db.table_index(self.bodies_tid) else {
+            return((), @record_local_body_state)
+        };
+        let tick = self.db.tick;
+        let tbl = &mut self.db.tables[ti];
+        if(tbl.row_of(RefId::new(prop_id))) {
+            r => {
+                let pcol = &mut tbl.cols[COL_BODY_POS as usize];
+                pcol.set_vec3(r, pos);
+                pcol.dirty_tick[r] = tick;
+                let rcol = &mut tbl.cols[COL_BODY_ROT as usize];
+                rcol.set_quat(r, rot);
+                let vcol = &mut tbl.cols[COL_BODY_VEL as usize];
+                vcol.set_vec3(r, vel);
+                tbl.predict[r].predicted_tick = tick;
+                tbl.predict[r].record_history(tick, pos, rot, vel);
+            }
+        };
+    }
+
+    // Atomic Predicted reconciliation for an incoming remote prop packet.
+    // Returns `(outcome, smooth_visual_pos, smooth_visual_rot)` with zero teleport pop.
+    pub fn reconcile_remote_body(
+        self: &mut Self,
+        prop_id: u64,
+        sender_peer_id: u64,
+        owner_seq: u32,
+        pos: Vec3,
+        rot: Quat,
+        vel: Vec3
+    ) -> (ReconcileOutcome, Vec3, Quat) {
+        let ti = self.db.table_index(self.bodies_tid) else {
+            return((ReconcileOutcome::IgnoredStale, pos, rot), @reconcile_remote_body)
+        };
+        let pref = RefId::new(prop_id);
+        let tick = self.db.tick;
+        let sender_tag = peer_tag_from_id(sender_peer_id);
+        let tbl = &mut self.db.tables[ti];
+        let outcome = tbl.reconcile_confirmed(
+            pref,
+            tick,
+            sender_tag,
+            owner_seq,
+            pos,
+            rot,
+            vel,
+            0.05f32
+        );
+        match(outcome) {
+            ReconcileOutcome::FastPathMatch => {
+                self.reconcile_fast_paths = self.reconcile_fast_paths + 1u64;
+            },
+            ReconcileOutcome::ReconciledSmooth => {
+                self.reconcile_smooth = self.reconcile_smooth + 1u64;
+            },
+            ReconcileOutcome::OwnershipChanged => {
+                self.reconcile_owner_steals = self.reconcile_owner_steals + 1u64;
+            },
+            ReconcileOutcome::IgnoredStale => {}
+        };
+        let vpos = match(tbl.get_visual(pref, COL_BODY_POS, 0u64)) {
+            Some(FieldVal::Vec3(p)) => p,
+            _ => pos
+        };
+        let vrot = match(tbl.get_visual(pref, COL_BODY_ROT, 0u64)) {
+            Some(FieldVal::Quat(q)) => q,
+            _ => rot
+        };
+        (outcome, vpos, vrot)
+    }
+
+    // Read smoothly-decaying visual reconciliation offset for a rendered prop.
+    pub fn body_visual_error(self: &Self, prop_id: u64) -> (Vec3, Quat) {
+        let ti = self.db.table_index(self.bodies_tid) else {
+            return((Vec3::ZERO, Quat::IDENTITY), @body_visual_error)
+        };
+        let tbl = &self.db.tables[ti];
+        match(tbl.row_of(RefId::new(prop_id))) {
+            Some(r) => (tbl.predict[r].visual_err_pos, tbl.predict[r].visual_err_rot),
+            None => (Vec3::ZERO, Quat::IDENTITY)
+        }
+    }
+
+    // Feed 4-sample `InterpRing` for a remote peer avatar.
+    pub fn push_remote_avatar_sample(
+        self: &mut Self,
+        peer_id: u64,
+        ts_ms: u64,
+        pos: Vec3,
+        yaw: f32,
+        voice_rms: f32
+    ) {
+        let aref = RefId::new(peer_id);
+        let _ = self.db.insert_row(self.avatars_tid, aref);
+        let ti = self.db.table_index(self.avatars_tid) else {
+            return((), @push_remote_avatar_sample)
+        };
+        let tick = self.db.tick;
+        let q = Quat::from_axis_angle(Vec3::Y, yaw);
+        let tbl = &mut self.db.tables[ti];
+        let _ = tbl.push_interp_sample(aref, COL_AVATAR_POS, ts_ms, FieldVal::Vec3(pos), tick);
+        let _ = tbl.push_interp_sample(aref, COL_AVATAR_ROT, ts_ms, FieldVal::Quat(q), tick);
+        let _ = tbl.push_interp_sample(
+            aref,
+            COL_AVATAR_VOICE_RMS,
+            ts_ms,
+            FieldVal::F32(voice_rms),
+            tick
+        );
+    }
+
+    // Sample smooth interpolated avatar pose at `(render_ms - 80ms)` from the 4-sample ring.
+    pub fn sample_remote_avatar_visual(
+        self: &Self,
+        peer_id: u64,
+        render_ms: u64
+    ) -> Option<(Vec3, Quat)> {
+        let ti = self.db.table_index(self.avatars_tid) else {
+            return(None, @sample_remote_avatar_visual)
+        };
+        let aref = RefId::new(peer_id);
+        let tbl = &self.db.tables[ti];
+        let p = match(tbl.get_visual(aref, COL_AVATAR_POS, render_ms)) {
+            Some(FieldVal::Vec3(v)) => v,
+            _ => return(None, @sample_remote_avatar_visual)
+        };
+        let r = match(tbl.get_visual(aref, COL_AVATAR_ROT, render_ms)) {
+            Some(FieldVal::Quat(q)) => q,
+            _ => Quat::IDENTITY
+        };
+        Some((p, r))
+    }
+
+    // Step NexusDb once per frame (decays visual_err, runs FieldDrives, propagates dirty
+    // MoveTree transforms, and returns newly settled CRDT checkpoint deltas).
+    pub fn step_frame(self: &mut Self, dt: f32) -> Vec<CellDelta> {
+        let settled = self.db.step_frame(dt);
+        self.settled_crdt_total = self.settled_crdt_total + (settled.len() as u64);
+        let _ = self.db.drain_triggers();
+        settled
+    }
+
+    // =========================================================================
+    // Compact Wire Codecs (< 1150B Safe MTU) for P2P Replication Over Public Relay
+    // =========================================================================
+
+    pub fn encode_move_packet(op: &MoveOp) -> Vec<u8> {
+        let mut pkt: Vec<u8> = Vec::with_capacity(32);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_DB_MOVE);
+        push_u64(&mut pkt, op.stamp.clock);
+        push_u32(&mut pkt, op.stamp.peer_tag);
+        push_u64(&mut pkt, op.child.raw);
+        match(op.new_parent) {
+            Some(p) => {
+                Vec::push(&mut pkt, 1u8);
+                push_u64(&mut pkt, p.raw);
+            },
+            None => Vec::push(&mut pkt, 0u8)
+        };
+        pkt
+    }
+
+    pub fn decode_and_apply_move_packet(self: &mut Self, pkt: &Vec<u8>) -> Option<MoveOp> {
+        if(pkt.len() < 24usize or { pkt[2] != NX_MSG_DB_MOVE }) {
+            return(None, @decode_and_apply_move_packet)
+        };
+        let mut pos = 3usize;
+        let clk = read_u64(pkt, &mut pos) else { return(None, @decode_and_apply_move_packet) };
+        let peer = read_u32(pkt, &mut pos) else { return(None, @decode_and_apply_move_packet) };
+        let child_raw = read_u64(pkt, &mut pos) else {
+            return(None, @decode_and_apply_move_packet)
+        };
+        if(pos >= pkt.len()) { return(None, @decode_and_apply_move_packet) };
+        let has_p = pkt[pos];
+        pos = pos + 1usize;
+        let np = if(has_p != 0u8) {
+            let pr = read_u64(pkt, &mut pos) else { return(None, @decode_and_apply_move_packet) };
+            Some(RefId::new(pr))
+        } else {
+            None
+        };
+        self.db.observe_clock(clk);
+        let op = MoveOp {
+            stamp: LamportStamp::new(clk, peer),
+            child: RefId::new(child_raw),
+            new_parent: np
+        };
+        if(self.db.tree.apply_move(op)) {
+            self.moves_rx_applied = self.moves_rx_applied + 1u64;
+            Some(op)
+        } else {
+            None
+        }
+    }
+
+    // Encode CRDT deltas into safe <1080B packets for public Iroh relay datagrams.
+    pub fn encode_delta_packets(deltas: &Vec<CellDelta>) -> Vec<Vec<u8>> {
+        let mut pkts: Vec<Vec<u8>> = Vec::new();
+        if(deltas.len() == 0usize) { return(pkts, @encode_delta_packets) };
+        let mut cur: Vec<u8> = Vec::with_capacity(256);
+        let mut count = 0u16;
+        Vec::push(&mut cur, 78u8);
+        Vec::push(&mut cur, 88u8);
+        Vec::push(&mut cur, NX_MSG_DB_DELTA);
+        Vec::push(&mut cur, 0u8);
+        Vec::push(&mut cur, 0u8);
+        for(0usize..deltas.len()) {
+            i => {
+                let d = &deltas[i];
+                let mut rec: Vec<u8> = Vec::with_capacity(64);
+                push_u64(&mut rec, d.table_id.raw);
+                push_u64(&mut rec, d.row_ref.raw);
+                push_u16(&mut rec, d.col_idx);
+                push_u64(&mut rec, d.stamp.clock);
+                push_u32(&mut rec, d.stamp.peer_tag);
+                encode_field_val(&mut rec, &d.val);
+                if(cur.len() + rec.len() > 1060usize and { count > 0u16 }) {
+                    cur[3] = int_and(count as u64, 255u64) as u8;
+                    cur[4] = int_and(int_shr(count as u64, 8u64), 255u64) as u8;
+                    Vec::push(&mut pkts, cur);
+                    cur = Vec::with_capacity(256);
+                    Vec::push(&mut cur, 78u8);
+                    Vec::push(&mut cur, 88u8);
+                    Vec::push(&mut cur, NX_MSG_DB_DELTA);
+                    Vec::push(&mut cur, 0u8);
+                    Vec::push(&mut cur, 0u8);
+                    count = 0u16;
+                };
+                if(cur.len() + rec.len() <= 1080usize) {
+                    for(0usize..rec.len()) { k => Vec::push(&mut cur, rec[k]); };
+                    count = count + 1u16;
+                };
+            }
+        };
+        if(count > 0u16) {
+            cur[3] = int_and(count as u64, 255u64) as u8;
+            cur[4] = int_and(int_shr(count as u64, 8u64), 255u64) as u8;
+            Vec::push(&mut pkts, cur);
+        };
+        pkts
+    }
+
+    pub fn decode_and_apply_delta_packet(
+        self: &mut Self,
+        sender_pk: &[u8; 32],
+        pkt: &Vec<u8>
+    ) -> Vec<CellDelta> {
+        let mut accepted: Vec<CellDelta> = Vec::new();
+        if(pkt.len() < 5usize or { pkt[2] != NX_MSG_DB_DELTA }) {
+            return(accepted, @decode_and_apply_delta_packet)
+        };
+        let mut pos = 3usize;
+        let count = read_u16(pkt, &mut pos) else {
+            return(accepted, @decode_and_apply_delta_packet)
+        };
+        let mut incoming: Vec<CellDelta> = Vec::with_capacity(count as usize);
+        for(0usize..(count as usize)) {
+            _ => {
+                let tid = read_u64(pkt, &mut pos) else { break(()) };
+                let rref = read_u64(pkt, &mut pos) else { break(()) };
+                let col = read_u16(pkt, &mut pos) else { break(()) };
+                let clk = read_u64(pkt, &mut pos) else { break(()) };
+                let peer = read_u32(pkt, &mut pos) else { break(()) };
+                let val = decode_field_val(pkt, &mut pos) else { break(()) };
+                Vec::push(&mut incoming, CellDelta {
+                    table_id: TableId::new(tid),
+                    row_ref: RefId::new(rref),
+                    col_idx: col,
+                    stamp: LamportStamp::new(clk, peer),
+                    val: val
+                });
+            }
+        };
+        let applied = self.db.apply_crdt_deltas(sender_pk, &incoming);
+        if(applied > 0usize) {
+            self.deltas_rx_applied = self.deltas_rx_applied + (applied as u64);
+            for(0usize..incoming.len()) {
+                i => {
+                    let cd = clone_cell_delta(&incoming[i]);
+                    Vec::push(&mut accepted, cd);
+                }
+            };
+        };
+        accepted
+    }
+
+    // 1-RTT Merkle anti-entropy packet:
+    // ['N','X', 12, world_root(32B), num_tables(u8), (table_id(u64), table_root(32B))...]
+    pub fn encode_merkle_packet(self: &mut Self) -> Vec<u8> {
+        let wroot = self.db.world_merkle_root();
+        let n = self.db.tables.len();
+        let cap_n = if(n > 16usize) { 16usize } else { n };
+        let mut pkt: Vec<u8> = Vec::with_capacity(36usize + cap_n * 40usize);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_DB_MERKLE);
+        for(0usize..32usize) { i => Vec::push(&mut pkt, wroot[i]); };
+        Vec::push(&mut pkt, cap_n as u8);
+        for(0usize..cap_n) {
+            ti => {
+                let tid = self.db.tables[ti].schema.id.raw;
+                let troot = self.db.tables[ti].merkle_root();
+                push_u64(&mut pkt, tid);
+                for(0usize..32usize) { i => Vec::push(&mut pkt, troot[i]); };
+            }
+        };
+        pkt
+    }
+
+    // Compare incoming peer Merkle summary against our local tables:
+    // - If world root matches -> returns empty Vec (0 bytes of catch-up needed!).
+    // - Otherwise -> exports CRDT deltas ONLY for mismatched tables!
+    pub fn handle_remote_merkle_packet(self: &mut Self, pkt: &Vec<u8>) -> Vec<Vec<u8>> {
+        if(pkt.len() < 36usize or { pkt[2] != NX_MSG_DB_MERKLE }) {
+            return(Vec::new(), @handle_remote_merkle_packet)
+        };
+        self.merkle_sync_requests = self.merkle_sync_requests + 1u64;
+        let mut peer_world = [0u8; 32];
+        for(0usize..32usize) { i => peer_world[i] = pkt[3usize + i]; };
+        let my_world = self.db.world_merkle_root();
+        if(hash32_eq(&my_world, &peer_world)) {
+            self.merkle_matches = self.merkle_matches + 1u64;
+            return(Vec::new(), @handle_remote_merkle_packet)
+        };
+        self.merkle_mismatches = self.merkle_mismatches + 1u64;
+        let tcount = pkt[35] as usize;
+        let mut pos = 36usize;
+        let mut deltas: Vec<CellDelta> = Vec::new();
+        for(0usize..tcount) {
+            _ => {
+                if(pos + 40usize > pkt.len()) { break(()) };
+                let tid_raw = read_u64(pkt, &mut pos) else { break(()) };
+                let mut proot = [0u8; 32];
+                for(0usize..32usize) { i => proot[i] = pkt[pos + i]; };
+                pos = pos + 32usize;
+                if(self.db.table_index(TableId::new(tid_raw))) {
+                    ti => {
+                        let my_troot = self.db.tables[ti].merkle_root();
+                        if(not(hash32_eq(&my_troot, &proot))) {
+                            let td = self.db.tables[ti].export_crdt_deltas();
+                            for(0usize..td.len()) {
+                                k => {
+                                    let cd = clone_cell_delta(&td[k]);
+                                    Vec::push(&mut deltas, cd);
+                                }
+                            };
+                        };
+                    }
+                };
+            }
+        };
+        NexusDbBridge::encode_delta_packets(&deltas)
+    }
+
+    pub fn stats_json(self: &mut Self) -> String {
+        let root = self.db.world_merkle_root();
+        let hex = hash_to_hex_prefix(&root, 8usize);
+        let mut total_rows = 0usize;
+        for(0usize..self.db.tables.len()) {
+            i => total_rows = total_rows + self.db.tables[i].len();
+        };
+        let mut s = String::with_capacity(256);
+        s.push_str("{\"tables\":");
+        s.push_str(self.db.tables.len().to_string().as_str());
+        s.push_str(",\"rows\":");
+        s.push_str(total_rows.to_string().as_str());
+        s.push_str(",\"move_nodes\":");
+        s.push_str(self.db.tree.len().to_string().as_str());
+        s.push_str(",\"dirty_propagated\":");
+        s.push_str(self.db.tree.last_propagated_count.to_string().as_str());
+        s.push_str(",\"merkle\":\"");
+        s.push_str(hex.as_str());
+        s.push_str("\",\"fast_path\":");
+        s.push_str(self.reconcile_fast_paths.to_string().as_str());
+        s.push_str(",\"smooth_reconcile\":");
+        s.push_str(self.reconcile_smooth.to_string().as_str());
+        s.push_str(",\"owner_steals\":");
+        s.push_str(self.reconcile_owner_steals.to_string().as_str());
+        s.push_str(",\"settled_crdt\":");
+        s.push_str(self.settled_crdt_total.to_string().as_str());
+        s.push_str(",\"deltas_rx\":");
+        s.push_str(self.deltas_rx_applied.to_string().as_str());
+        s.push_str(",\"moves_rx\":");
+        s.push_str(self.moves_rx_applied.to_string().as_str());
+        s.push_str(",\"merkle_matches\":");
+        s.push_str(self.merkle_matches.to_string().as_str());
+        s.push_str(",\"merkle_mismatches\":");
+        s.push_str(self.merkle_mismatches.to_string().as_str());
+        s.push_str(",\"auth_events\":");
+        s.push_str(self.db.auth.events.len().to_string().as_str());
+        s.push('}');
+        s
+    }
+}

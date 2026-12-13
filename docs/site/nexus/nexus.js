@@ -828,6 +828,12 @@ export class NexusWasmHost {
     return n > 0 ? this.readOutJson() : null;
   }
 
+  dbStats() {
+    if (typeof this.ex.nexus_db_stats_json !== "function") return null;
+    const n = this.ex.nexus_db_stats_json();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
   // Settings
   setQuality(level) {
     if (typeof this.ex.nexus_set_quality === "function") {
@@ -6673,6 +6679,8 @@ async function bootBrowserApp() {
           room: activeRoomSlug,
           nodeId: String(hud.nodeId || ""),
           hoverLabel: String(hud.hoverLabel || ""),
+          wasmMemMB: Number(((wasm.mem ? wasm.mem.buffer.byteLength : 0) / 1048576).toFixed(2)),
+          dbStats: () => (typeof wasm.dbStats === "function" ? wasm.dbStats() : null),
           sendChat: (txt) => (typeof wasm.chatSend === "function" ? wasm.chatSend(txt) : false),
         };
         if (btnCopyRoom) btnCopyRoom.textContent = `?room=${activeRoomSlug}`;
