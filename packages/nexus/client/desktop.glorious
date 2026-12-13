@@ -12,12 +12,16 @@
 //   --dump-ppm <out.ppm>    Write final rendered frame as binary P6 PPM image
 
 use std::vec::{Vec};
-use std::host::{run_host, args, read_file, write_file, println, eprintln, exit, Console, FileRead,
-    FileWrite, Process, ProcessEnvironment};
+use std::time::{Duration};
+use std::host::{run_host, args, read_file, write_file, println, eprintln, exit, monotonic, sleep,
+    Console, FileRead, FileWrite, Process, ProcessEnvironment, Clock, Sleep};
 use covey_window::{Window, Framebuffer, FrameTicket, WindowWorld, WindowLoop, Flow, KeyCode,
     MouseButton, Keys, WaylandConn, with_wayland_backend, catch_window_err};
 use nexus_client::{NexusApp, InputState, VulkanRenderer, VulkanRendererConfig, VulkanRenderBackend,
     is_gpu_skipped};
+
+mod mcp_server;
+use mcp_server::{DesktopMcpServer, DEFAULT_MCP_PORT};
 
 struct CliOpts {
     vrm_path: String,
@@ -27,6 +31,9 @@ struct CliOpts {
     relay_url: String,
     headless_frames: u32,
     dump_ppm: String,
+    mcp_enabled: Bool,
+    mcp_port: u16,
+    mcp_serve_ms: u32,
     show_help: Bool
 }
 
@@ -52,6 +59,9 @@ fn parse_cli(argv: &Vec<String>) -> CliOpts {
         relay_url: String::from("wss://use1-1.relay.n0.iroh.link/relay"),
         headless_frames: 0u32,
         dump_ppm: String::new(),
+        mcp_enabled: true,
+        mcp_port: DEFAULT_MCP_PORT,
+        mcp_serve_ms: 0u32,
         show_help: false
     };
     let mut i = 1usize;
@@ -81,6 +91,14 @@ fn parse_cli(argv: &Vec<String>) -> CliOpts {
         } else if(a == "--dump-ppm" and { i + 1 < n }) {
             i = i + 1;
             opts.dump_ppm = clone(&argv[i])
+        } else if(a == "--no-mcp") {
+            opts.mcp_enabled = false
+        } else if(a == "--mcp-port" and { i + 1 < n }) {
+            i = i + 1;
+            opts.mcp_port = parse_u32_str(argv[i].as_str(), DEFAULT_MCP_PORT as u32) as u16
+        } else if(a == "--mcp-serve-ms" and { i + 1 < n }) {
+            i = i + 1;
+            opts.mcp_serve_ms = parse_u32_str(argv[i].as_str(), 0u32)
         } else {};
         i = i + 1
     };
@@ -145,8 +163,15 @@ fn init_avatars(app: &mut NexusApp, opts: &CliOpts) -> usize / FileRead + Consol
     preset_idx
 }
 
-fn run_headless(app: &mut NexusApp, opts: &CliOpts) / Console + FileWrite + Process {
-    let frames = if(opts.headless_frames == 0u32) { 5u32 } else { opts.headless_frames };
+fn run_headless(app: &mut NexusApp, opts: &CliOpts, mcp: &mut DesktopMcpServer) / Console
+    + FileWrite + Process + Clock + Sleep {
+    let frames = if(opts.headless_frames > 0u32) {
+        opts.headless_frames
+    } else if(opts.dump_ppm.len() > 0) {
+        5u32
+    } else {
+        0u32
+    };
     let mut inp = InputState::idle();
     for(0u32..frames) {
         fi =>
@@ -158,7 +183,16 @@ fn run_headless(app: &mut NexusApp, opts: &CliOpts) / Console + FileWrite + Proc
                 app.step_and_render(&inp, 1.0f32 / 60.0f32)
             } else {
                 app.step_scene(&inp, 1.0f32 / 60.0f32)
-            }
+            };
+            mcp.poll(app)
+    };
+    if(opts.mcp_serve_ms > 0u32) {
+        let t0 = monotonic();
+        let dur_ns = (opts.mcp_serve_ms as i64) * 1000000i64;
+        while({ monotonic() - t0 < dur_ns }) {
+            mcp.poll(app);
+            sleep(Duration::from_millis(5u64))
+        };
     };
     println(
         "nexus-desktop headless: " + (frames as i64).to_string().as_str()
@@ -185,8 +219,12 @@ fn run_headless(app: &mut NexusApp, opts: &CliOpts) / Console + FileWrite + Proc
     };
 }
 
-fn run_wayland_desktop(app: &mut NexusApp, opts: &CliOpts, mut preset_idx: usize) / Console
-    + FileRead + Process {
+fn run_wayland_desktop(
+    app: &mut NexusApp,
+    opts: &CliOpts,
+    mut preset_idx: usize,
+    mcp: &mut DesktopMcpServer
+) / Console + FileRead + Process {
     let conn_res = catch_window_err(fn() { WaylandConn::connect() });
     let mut conn = conn_res else {
         e =>
@@ -366,6 +404,9 @@ fn run_wayland_desktop(app: &mut NexusApp, opts: &CliOpts, mut preset_idx: usize
                             };
                     };
 
+                    // Poll always-on loopback MCP server (< 1us when idle).
+                    mcp.poll(app);
+
                     let mut used_vk = false;
                     if(vk_renderer.backend == VulkanRenderBackend::NativeVulkan) {
                         app.step_scene(&inp, dt);
@@ -427,10 +468,16 @@ fn main() {
         let mut app = NexusApp::new(opts.width, opts.height);
         app.set_room_slug(opts.room_slug.as_str());
         let preset_idx = init_avatars(&mut app, &opts);
-        if(opts.headless_frames > 0u32 or { opts.dump_ppm.len() > 0 }) {
-            run_headless(&mut app, &opts)
+        let mut mcp = if(opts.mcp_enabled) {
+            DesktopMcpServer::start(opts.mcp_port, opts.room_slug.as_str())
         } else {
-            run_wayland_desktop(&mut app, &opts, preset_idx)
+            DesktopMcpServer::disabled()
+        };
+        if(opts.headless_frames > 0u32 or { opts.dump_ppm.len() > 0 }
+            or { opts.mcp_serve_ms > 0u32 }) {
+            run_headless(&mut app, &opts, &mut mcp)
+        } else {
+            run_wayland_desktop(&mut app, &opts, preset_idx, &mut mcp)
         }
     })
 }
