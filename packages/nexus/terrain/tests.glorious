@@ -1,0 +1,375 @@
+// Comprehensive verification suite for `nexus_terrain` + `nexus_physics` infinite world:
+// 1. Deterministic heightfield & sanctuary basin plateau (`r <= 26m` flat, smooth `26m -> 58m`).
+// 2. Bit-for-bit equality between `nexus_terrain` and `nexus_physics::TerrainFloor`.
+// 3. Smooth normals & full biome coverage across the infinite world.
+// 4. Exact seam continuity (`|h_left - h_right| < 1e-5`) and world-space UVs across chunk borders.
+// 5. Horizon ring (`12` tiles out to `> 400m` in every direction) & `900m` snapped water plane.
+// 6. Grounded deterministic procedural props & shared prop meshes.
+// 7. 1,500-frame continuous walking test (`x = 0 -> 1,500m`, 50+ chunks) proving solid collision at
+//    `(0,0)`, `(500,300)`, `(-2000,4500)`, `(10000,-10000)`, O(1) flat memory/draw count, and
+//    strict per-frame rebuild budgeting (`<= 2` chunks/frame).
+
+use std::vec::{Vec};
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+use covey_math::{Vec3, abs_f32, sqrt_f32};
+use nexus_terrain::{DEFAULT_TERRAIN_SEED, SANCTUARY_FLAT_RADIUS, SANCTUARY_ELEVATION, WATER_LEVEL,
+    CHUNK_SIZE, NEAR_CHUNK_COUNT, NEAR_QUADS_PER_SIDE, HORIZON_RING_COUNT, WATER_PLANE_SIZE,
+    MAX_PROPS_PER_CHUNK, TerrainBiome, PropKind, sample_terrain_height, sample_terrain_normal,
+    sample_biome, generate_chunk_props, build_all_prop_meshes, TerrainStreamer};
+use nexus_physics::{PhysicsWorld, TerrainFloor, CharacterController, CharacterInput, raycast_world};
+
+const DT: f32 = 0.016666668f32;
+
+fn check(cond: Bool, label: &str) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label);
+        exit(1);
+    };
+}
+
+fn check_near(got: f32, want: f32, eps: f32, label: &str) / Console + Process {
+    if(abs_f32(got - want) > eps) {
+        eprintln("FAIL: " + label);
+        exit(1);
+    };
+}
+
+fn test_heightfield_and_sanctuary() / Console + Process {
+    // 1. Inside sanctuary radius (`r <= 26m`): flat `-0.05m` with upward normal.
+    let sanc_pts = [
+        (0.0f32, 0.0f32),
+        (10.0f32, -8.0f32),
+        (-18.0f32, 15.0f32),
+        (25.9f32, 0.0f32),
+        (0.0f32, -25.9f32)
+    ];
+    for(0usize..5usize) {
+        i =>
+            let (x, z) = sanc_pts[i];
+            let h = sample_terrain_height(x, z);
+            check_near(h, SANCTUARY_ELEVATION, 0.00001f32, "sanctuary plateau flat at -0.05m");
+            check(sample_biome(x, z) == TerrainBiome::SanctuaryMeadow, "sanctuary biome");
+    };
+    let n0 = sample_terrain_normal(0.0f32, 0.0f32);
+    check(n0.approx_eq(Vec3::UP, 0.0001f32), "sanctuary center normal is UP");
+
+    // 2. Smooth cubic Hermite transition across `26m -> 58m` (no abrupt jumps).
+    let mut prev_h = sample_terrain_height(25.5f32, 0.0f32);
+    for(0usize..65usize) {
+        k =>
+            let x = 26.0f32 + (k as f32) * 0.5f32;
+            let h = sample_terrain_height(x, 0.0f32);
+            check(abs_f32(h - prev_h) < 0.6f32, "smooth sanctuary transition slope");
+            prev_h = h;
+    };
+
+    // 3. Deterministic everywhere from `(-1e6, -1e6)` to `(+1e6, +1e6)` and matches `TerrainFloor` bit-for-bit.
+    let tf = TerrainFloor::default_world();
+    let far_pts = [
+        (0.0f32, 0.0f32),
+        (45.5f32, -31.2f32),
+        (500.0f32, 300.0f32),
+        (-2000.0f32, 4500.0f32),
+        (10000.0f32, -10000.0f32),
+        (-999500.0f32, -999500.0f32),
+        (999500.0f32, 999500.0f32)
+    ];
+    for(0usize..7usize) {
+        i =>
+            let (x, z) = far_pts[i];
+            let h1 = sample_terrain_height(x, z);
+            let h2 = sample_terrain_height(x, z);
+            let hp = tf.sample_height(x, z);
+            check(h1 == h2, "heightfield deterministic");
+            check(h1 == hp, "nexus_terrain matches nexus_physics::TerrainFloor bit-for-bit");
+            check(
+                h1 > -20.0f32 and { h1 < 80.0f32 },
+                "height finite and bounded at extreme coords"
+            );
+            let n = sample_terrain_normal(x, z);
+            let np = tf.sample_normal(x, z);
+            check(n.approx_eq(np, 0.00001f32), "terrain normal matches physics normal");
+            check(n.y > 0.15f32, "terrain normal points upward");
+            check_near(n.length(), 1.0f32, 0.001f32, "terrain normal unit length");
+    };
+
+    // 4. Biome variety across the infinite world (hills, sand, shallows, ridges, peaks).
+    let mut saw_meadow = false;
+    let mut saw_hills = false;
+    let mut saw_sand = false;
+    let mut saw_ridge = false;
+    let mut saw_shallows = false;
+    let mut saw_peak = false;
+    for(0usize..40usize) {
+        ix =>
+            for(0usize..40usize) {
+                iz =>
+                    let wx = -1200.0f32 + (ix as f32) * 63.0f32;
+                    let wz = -1200.0f32 + (iz as f32) * 63.0f32;
+                    let b = sample_biome(wx, wz);
+                    if(b == TerrainBiome::SanctuaryMeadow) { saw_meadow = true; };
+                    if(b == TerrainBiome::EmeraldHills) { saw_hills = true; };
+                    if(b == TerrainBiome::CoastalSand) { saw_sand = true; };
+                    if(b == TerrainBiome::LimestoneRidge) { saw_ridge = true; };
+                    if(b == TerrainBiome::Shallows) { saw_shallows = true; };
+                    if(b == TerrainBiome::AlpinePeak) { saw_peak = true; };
+            };
+    };
+    if(sample_biome(0.0f32, 0.0f32) == TerrainBiome::SanctuaryMeadow) { saw_meadow = true; };
+    check(saw_meadow, "SanctuaryMeadow biome exists");
+    check(saw_hills, "EmeraldHills biome exists");
+    check(saw_sand, "CoastalSand biome exists");
+    check(saw_ridge, "LimestoneRidge biome exists");
+    check(saw_shallows, "Shallows biome exists");
+    check(saw_peak, "AlpinePeak biome exists");
+    println("ok: heightfield, sanctuary basin, bit-exact physics sync, and all 6 biomes");
+}
+
+fn test_chunk_seams_horizon_and_water() / Console + Process {
+    let mut st = TerrainStreamer::default_world();
+    let warm = st.warm_all(120.0f32, -85.0f32);
+    check(warm.active_near_chunks == NEAR_CHUNK_COUNT, "49 near chunks warmed");
+    check(warm.active_horizon_tiles == HORIZON_RING_COUNT, "12 horizon tiles warmed");
+    check(warm.pending_dirty == 0usize, "zero pending dirty after warm_all");
+
+    let row = NEAR_QUADS_PER_SIDE + 1usize;
+
+    // Verify EXACT seam continuity across east-west chunk boundary `(cx, cz)` <-> `(cx + 1, cz)`.
+    let cx = st.center_cx;
+    let cz = st.center_cz;
+    let left_idx = st.find_near_slot(cx, cz) else { 999usize };
+    let right_idx = st.find_near_slot(cx + 1i32, cz) else { 999usize };
+    let south_idx = st.find_near_slot(cx, cz + 1i32) else { 999usize };
+    check(
+        left_idx < NEAR_CHUNK_COUNT and { right_idx < NEAR_CHUNK_COUNT },
+        "adjacent X chunks loaded"
+    );
+    check(south_idx < NEAR_CHUNK_COUNT, "adjacent Z chunk loaded");
+
+    for(0usize..row) {
+        gz =>
+            let vl = st.near_slots[left_idx].mesh.vertices[gz * row + NEAR_QUADS_PER_SIDE];
+            let vr = st.near_slots[right_idx].mesh.vertices[gz * row];
+            check(abs_f32(vl.pos.x - vr.pos.x) < 0.00001f32, "X seam world X matches");
+            check(abs_f32(vl.pos.z - vr.pos.z) < 0.00001f32, "X seam world Z matches");
+            check(abs_f32(vl.pos.y - vr.pos.y) < 0.00001f32, "X seam height continuity < 1e-5");
+            check(abs_f32(vl.uv.x - vr.uv.x) < 0.00001f32, "X seam UV.x seamless");
+            check(abs_f32(vl.uv.y - vr.uv.y) < 0.00001f32, "X seam UV.y seamless");
+    };
+
+    for(0usize..row) {
+        gx =>
+            let vn = st.near_slots[left_idx].mesh.vertices[NEAR_QUADS_PER_SIDE * row + gx];
+            let vs = st.near_slots[south_idx].mesh.vertices[gx];
+            check(abs_f32(vn.pos.x - vs.pos.x) < 0.00001f32, "Z seam world X matches");
+            check(abs_f32(vn.pos.z - vs.pos.z) < 0.00001f32, "Z seam world Z matches");
+            check(abs_f32(vn.pos.y - vs.pos.y) < 0.00001f32, "Z seam height continuity < 1e-5");
+            check(abs_f32(vn.uv.x - vs.uv.x) < 0.00001f32, "Z seam UV.x seamless");
+            check(abs_f32(vn.uv.y - vs.uv.y) < 0.00001f32, "Z seam UV.y seamless");
+    };
+
+    // Verify 1-vertex skirt vertices exist on every chunk mesh (`row * row + 4 * row` vertices).
+    let expected_near_verts = row * row + 4usize * row;
+    check(
+        Vec::len(&st.near_slots[left_idx].mesh.vertices) == expected_near_verts,
+        "near chunk includes 4-edge perimeter skirt"
+    );
+
+    // Verify 12 horizon tiles reach > 400m from player in all 4 directions.
+    let mut min_hx = 1000000.0f32;
+    let mut max_hx = -1000000.0f32;
+    let mut min_hz = 1000000.0f32;
+    let mut max_hz = -1000000.0f32;
+    for(0usize..HORIZON_RING_COUNT) {
+        k =>
+            let t = &st.horizon_slots[k];
+            if(t.min_x < min_hx) { min_hx = t.min_x; };
+            if(t.max_x > max_hx) { max_hx = t.max_x; };
+            if(t.min_z < min_hz) { min_hz = t.min_z; };
+            if(t.max_z > max_hz) { max_hz = t.max_z; };
+    };
+    check(120.0f32 - min_hx > 400.0f32, "horizon covers > 400m West");
+    check(max_hx - 120.0f32 > 400.0f32, "horizon covers > 400m East");
+    check(-85.0f32 - min_hz > 400.0f32, "horizon covers > 400m North");
+    check(max_hz - (-85.0f32) > 400.0f32, "horizon covers > 400m South");
+
+    // Verify water plane is 900m x 900m and follows snapped to wave grid.
+    check_near(st.water_plane.size, WATER_PLANE_SIZE, 0.001f32, "water plane 900m");
+    check(abs_f32(st.water_plane.center_x - 120.0f32) <= 4.01f32, "water plane follows player X");
+    check(abs_f32(st.water_plane.center_z - (-85.0f32)) <= 4.01f32, "water plane follows player Z");
+    println("ok: chunk seams (< 1e-5), skirts, > 400m horizon ring, and 900m water plane");
+}
+
+fn test_procedural_props() / Console + Process {
+    // 1. Central sanctuary chunk `(0, 0)` has zero props inside `r <= 28m`.
+    let p0 = generate_chunk_props(0i32, 0i32, CHUNK_SIZE, DEFAULT_TERRAIN_SEED);
+    for(0usize..Vec::len(&p0)) {
+        i =>
+            let r = sqrt_f32(p0[i].pos.x * p0[i].pos.x + p0[i].pos.z * p0[i].pos.z);
+            check(r > SANCTUARY_FLAT_RADIUS + 2.0f32, "props excluded from central sanctuary");
+    };
+
+    // 2. Scan outer chunks: deterministic, grounded, no underwater/cliff trees, all kinds appear.
+    let mut saw_tree = false;
+    let mut saw_rock = false;
+    let mut saw_lantern = false;
+    let mut saw_pavilion = false;
+    for(0usize..8usize) {
+        ix =>
+            for(0usize..8usize) {
+                iz =>
+                    let cx = 2i32 + (ix as i32);
+                    let cz = -4i32 + (iz as i32);
+                    let props = generate_chunk_props(cx, cz, CHUNK_SIZE, DEFAULT_TERRAIN_SEED);
+                    let props_again = generate_chunk_props(
+                        cx,
+                        cz,
+                        CHUNK_SIZE,
+                        DEFAULT_TERRAIN_SEED
+                    );
+                    check(Vec::len(&props) == Vec::len(&props_again), "props deterministic count");
+                    check(Vec::len(&props) <= MAX_PROPS_PER_CHUNK, "props bounded per chunk");
+                    for(0usize..Vec::len(&props)) {
+                        k =>
+                            let p = props[k];
+                            let h = sample_terrain_height(p.pos.x, p.pos.z);
+                            let n = sample_terrain_normal(p.pos.x, p.pos.z);
+                            check_near(p.pos.y, h, 0.00001f32, "prop grounded on terrain");
+                            if(p.kind == PropKind::TreePine or { p.kind == PropKind::TreeCanopy }) {
+                                saw_tree = true;
+                                check(h > WATER_LEVEL + 0.5f32, "tree not underwater");
+                                check(n.y >= 0.80f32, "tree not on steep cliff");
+                            };
+                            if(p.kind == PropKind::Boulder
+                                or { p.kind == PropKind::LimestoneMonolith }) {
+                                saw_rock = true;
+                            };
+                            if(p.kind == PropKind::WaysideLantern) { saw_lantern = true; };
+                            if(p.kind == PropKind::DockingPavilion) { saw_pavilion = true; };
+                    };
+            };
+    };
+    check(saw_tree, "procedural tree groves generated");
+    check(saw_rock, "procedural boulders/monoliths generated");
+    check(saw_lantern, "procedural wayside lanterns generated");
+    check(saw_pavilion, "procedural Space docking pavilions generated");
+
+    let meshes = build_all_prop_meshes();
+    check(Vec::len(&meshes) == 6usize, "all 6 shared prop meshes built");
+    for(0usize..6usize) {
+        i =>
+            check(Vec::len(&meshes[i].vertices) > 0usize, "prop mesh has vertices");
+            check(Vec::len(&meshes[i].indices) >= 12usize, "prop mesh has triangles");
+    };
+    println("ok: deterministic grounded procedural props + shared meshes");
+}
+
+fn verify_solid_ground_at(phys: &mut PhysicsWorld, x: f32, z: f32, label: &str) / Console
+    + Process {
+    let h = sample_terrain_height(x, z);
+    let mut cc = CharacterController::new(Vec3::new(x, h + 1.5f32, z));
+    for(0usize..90usize) {
+        _f => cc.update(CharacterInput::idle(), DT, phys);
+    };
+    check(cc.grounded, label);
+    check(cc.position.y >= h - 0.15f32 and { cc.position.y <= h + 1.2f32 }, label);
+
+    // Also verify Toolgun/Inspector raycast hits the terrain right underneath `(x, z)`.
+    let hit = raycast_world(phys, Vec3::new(x, h + 12.0f32, z), Vec3::DOWN, 30.0f32);
+    let ray_ok = match(hit) {
+        Some(rh) => rh.is_static and { abs_f32(rh.point.y - h) < 0.02f32 },
+        None => false
+    };
+    check(ray_ok, label);
+}
+
+fn test_1500_frame_continuous_walk_and_far_coords() / Console + Process {
+    let mut phys = PhysicsWorld::new();
+    phys.enable_default_terrain();
+
+    // 1. Solid ground collision + raycast at `(0,0)`, `(500,300)`, `(-2000,4500)`, `(10000,-10000)`.
+    verify_solid_ground_at(&mut phys, 0.0f32, 0.0f32, "solid terrain at (0, 0)");
+    verify_solid_ground_at(&mut phys, 500.0f32, 300.0f32, "solid terrain at (500, 300)");
+    verify_solid_ground_at(&mut phys, -2000.0f32, 4500.0f32, "solid terrain at (-2000, 4500)");
+    verify_solid_ground_at(&mut phys, 10000.0f32, -10000.0f32, "solid terrain at (10000, -10000)");
+
+    // 2. 1,500-frame continuous walking test (`x = 0 -> 1,500m`, crossing 50+ chunks!).
+    let mut streamer = TerrainStreamer::default_world();
+    let _w = streamer.warm_all(0.0f32, 0.0f32);
+    let baseline_verts = streamer.total_vertex_count();
+    let baseline_tris = streamer.total_triangle_count();
+
+    let h0 = sample_terrain_height(0.0f32, 0.0f32);
+    let mut cc = CharacterController::new(Vec3::new(0.0f32, h0 + 0.05f32, 0.0f32));
+    // Fast overland travel speed (`62 m/s` at 60 FPS -> ~1.03m/frame -> 1,550m in 1,500 frames)
+    // while still colliding every frame against the infinite heightfield!
+    cc.sprint_speed = 62.0f32;
+    cc.ground_accel = 240.0f32;
+    cc.air_accel = 120.0f32;
+
+    let mut max_rebuilds_seen: usize = 0usize;
+    let mut grounded_frames: usize = 0usize;
+    let mut min_clearance: f32 = 100.0f32;
+    let mut max_props_seen: usize = 0usize;
+
+    for(0usize..1500usize) {
+        _frame =>
+            let inp = CharacterInput::walk(Vec3::new(1.0f32, 0.0f32, 0.0f32)).with_sprint(true);
+            cc.update(inp, DT, &mut phys);
+            let h_here = sample_terrain_height(cc.position.x, cc.position.z);
+            let clearance = cc.position.y - h_here;
+            if(clearance < min_clearance) { min_clearance = clearance; };
+            check(clearance > -0.35f32, "character never falls through infinite terrain");
+            if(cc.grounded) { grounded_frames = grounded_frames + 1usize; };
+
+            let stats = streamer.update(cc.position.x, cc.position.z);
+            let rebuilt = stats.near_rebuilt + stats.horizon_rebuilt;
+            if(rebuilt > max_rebuilds_seen) { max_rebuilds_seen = rebuilt; };
+            check(rebuilt <= streamer.max_rebuilds_per_frame, "per-frame rebuild budget respected");
+            check(stats.active_near_chunks == NEAR_CHUNK_COUNT, "O(1) flat 49 active near chunks");
+            check(stats.active_horizon_tiles == HORIZON_RING_COUNT, "O(1) flat 12 horizon tiles");
+            if(stats.total_props > max_props_seen) { max_props_seen = stats.total_props; };
+            check(
+                stats.total_props <= NEAR_CHUNK_COUNT * MAX_PROPS_PER_CHUNK,
+                "O(1) bounded active prop count"
+            );
+    };
+
+    let chunks_crossed = (cc.position.x / CHUNK_SIZE) as usize;
+    check(cc.position.x >= 1450.0f32, "walked ~1,500m continuously across infinite world");
+    check(chunks_crossed >= 50usize, "crossed 50+ chunks continuously");
+    check(grounded_frames > 1100usize, "remained solidly grounded across hills and valleys");
+    check(max_rebuilds_seen <= 2usize, "max 2 chunk rebuilds per frame (zero spikes)");
+    check(
+        streamer.total_vertex_count() == baseline_verts,
+        "ZERO vertex Vec growth after 1,500 frames"
+    );
+    check(
+        streamer.total_triangle_count() == baseline_tris,
+        "ZERO triangle Vec growth after 1,500 frames"
+    );
+
+    // 3. Verify 10,000m jump also maintains 100% flat memory and draw count.
+    let _far = streamer.warm_all(10000.0f32, -10000.0f32);
+    check(streamer.total_vertex_count() == baseline_verts, "flat vertex count at 10,000m");
+    check(streamer.total_triangle_count() == baseline_tris, "flat triangle count at 10,000m");
+    check(streamer.active_near_count() == NEAR_CHUNK_COUNT, "flat 49 chunks at 10,000m");
+    check(
+        streamer.active_horizon_count() == HORIZON_RING_COUNT,
+        "flat 12 horizon tiles at 10,000m"
+    );
+
+    println(
+        "ok: 1,500-frame continuous walk (50+ chunks, O(1) flat verts/tris/props, <= 2 rebuilds/frame)"
+    );
+}
+
+fn main() {
+    run_host() {
+        test_heightfield_and_sanctuary();
+        test_chunk_seams_horizon_and_water();
+        test_procedural_props();
+        test_1500_frame_continuous_walk_and_far_coords();
+        println("nexus_terrain: all tests passed");
+    }
+}

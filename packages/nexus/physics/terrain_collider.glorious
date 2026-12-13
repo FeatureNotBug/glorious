@@ -1,0 +1,500 @@
+// Infinite analytical heightfield terrain collider (`nexus_physics::terrain_collider`).
+// Self-contained, pure Glorious, zero `unsafe`, zero heap allocation per query.
+// Matches `nexus_terrain::sample_terrain_height_params` bit-for-bit so visual terrain chunks
+// and physics collisions (capsule character, dynamic rigid bodies, and Toolgun/Inspector rays)
+// agree everywhere from `(-1e6, -1e6)` to `(+1e6, +1e6)`.
+
+use std::vec::{Vec};
+use std::intrinsics::{int_wrapping_mul, int_wrapping_add};
+use covey_math::{Vec3, Quat, Ray, abs_f32, sqrt_f32, min_f32, max_f32, clamp_f32, lerp_f32,
+    smoothstep, sin};
+use super::bvh::{Contact, WorldRayHit, closest_point_on_segment};
+
+const TERRAIN_WORLD_BODY: usize = 2147483647;
+
+pub const TERRAIN_SANCTUARY_FLAT_RADIUS: f32 = 26.0f32;
+pub const TERRAIN_SANCTUARY_ELEVATION: f32 = -0.05f32;
+pub const TERRAIN_WATER_LEVEL: f32 = -1.6f32;
+pub const TERRAIN_DEFAULT_SEED: u64 = 13374209u64;
+pub const TERRAIN_COLLIDER_TAG: u32 = 9001u32;
+
+// Infinite heightfield terrain configuration attached to `PhysicsWorld`.
+pub struct TerrainFloor {
+    pub enabled: Bool,
+    pub sanctuary_radius: f32,
+    pub water_level: f32,
+    pub seed: u64
+}
+impl Use<[0, *]> for TerrainFloor {}
+
+impl TerrainFloor {
+    pub fn disabled() -> TerrainFloor {
+        TerrainFloor {
+            enabled: false,
+            sanctuary_radius: TERRAIN_SANCTUARY_FLAT_RADIUS,
+            water_level: TERRAIN_WATER_LEVEL,
+            seed: TERRAIN_DEFAULT_SEED
+        }
+    }
+
+    pub fn default_world() -> TerrainFloor {
+        TerrainFloor {
+            enabled: true,
+            sanctuary_radius: TERRAIN_SANCTUARY_FLAT_RADIUS,
+            water_level: TERRAIN_WATER_LEVEL,
+            seed: TERRAIN_DEFAULT_SEED
+        }
+    }
+
+    pub fn new(sanctuary_radius: f32, water_level: f32, seed: u64) -> TerrainFloor {
+        TerrainFloor {
+            enabled: true,
+            sanctuary_radius: sanctuary_radius,
+            water_level: water_level,
+            seed: seed
+        }
+    }
+
+    #[inline(always)]
+    pub fn sample_height(self: &Self, x: f32, z: f32) -> f32 {
+        sample_terrain_height_seeded(x, z, self.sanctuary_radius, self.water_level, self.seed)
+    }
+
+    #[inline(always)]
+    pub fn sample_normal(self: &Self, x: f32, z: f32) -> Vec3 {
+        sample_terrain_normal_seeded(x, z, self.sanctuary_radius, self.water_level, self.seed)
+    }
+
+    #[inline(always)]
+    pub fn is_in_water(self: &Self, pos: Vec3) -> Bool {
+        self.enabled and { pos.y < self.water_level }
+    }
+
+    #[inline(always)]
+    pub fn water_depth(self: &Self, pos: Vec3) -> f32 {
+        if(self.enabled and { pos.y < self.water_level }) { self.water_level - pos.y }
+        else { 0.0f32 }
+    }
+}
+
+// =========================================================================
+// Bit-Exact Shared Heightfield Noise & Sampling (mirrors `nexus_terrain`)
+// =========================================================================
+
+#[inline(always)]
+fn tf_hash_2i(ix: i32, iz: i32, seed: u64) -> u64 {
+    let ux = ((ix as i64) + 2147483648i64) as u64;
+    let uz = ((iz as i64) + 2147483648i64) as u64;
+    let mut h = int_wrapping_add(
+        int_wrapping_mul(ux, 11400714819323198485u64),
+        int_wrapping_mul(uz, 14029467366897019727u64)
+    );
+    h = int_wrapping_add(h ^ seed, 7046029254386353131u64);
+    h = int_wrapping_mul(h ^ (h >> 30u64), 13787848793156543929u64);
+    h = int_wrapping_mul(h ^ (h >> 27u64), 10723151780598845931u64);
+    h ^ (h >> 31u64)
+}
+
+#[inline(always)]
+fn tf_quintic(t: f32) -> f32 {
+    t * t * t * (t * (t * 6.0f32 - 15.0f32) + 10.0f32)
+}
+
+#[inline(always)]
+fn tf_grad_dot_2d(ix: i32, iz: i32, dx: f32, dz: f32, seed: u64) -> f32 {
+    let h = (tf_hash_2i(ix, iz, seed) & 15u64) as u32;
+    let c1 = 0.9238795f32;
+    let s1 = 0.38268343f32;
+    let d1 = 0.70710677f32;
+    if(h == 0u32) { dx }
+    else if(h == 1u32) { dx * c1 + dz * s1 }
+    else if(h == 2u32) { dx * d1 + dz * d1 }
+    else if(h == 3u32) { dx * s1 + dz * c1 }
+    else if(h == 4u32) { dz }
+    else if(h == 5u32) { -dx * s1 + dz * c1 }
+    else if(h == 6u32) { -dx * d1 + dz * d1 }
+    else if(h == 7u32) { -dx * c1 + dz * s1 }
+    else if(h == 8u32) { -dx }
+    else if(h == 9u32) { -dx * c1 - dz * s1 }
+    else if(h == 10u32) { -dx * d1 - dz * d1 }
+    else if(h == 11u32) { -dx * s1 - dz * c1 }
+    else if(h == 12u32) { -dz }
+    else if(h == 13u32) { dx * s1 - dz * c1 }
+    else if(h == 14u32) { dx * d1 - dz * d1 }
+    else { dx * c1 - dz * s1 }
+}
+
+fn tf_gradient_noise_2d(x: f32, z: f32, seed: u64) -> f32 {
+    let fx_floor = f32::floor(x);
+    let fz_floor = f32::floor(z);
+    let ix = fx_floor as i32;
+    let iz = fz_floor as i32;
+    let fx = x - fx_floor;
+    let fz = z - fz_floor;
+    let u = tf_quintic(fx);
+    let v = tf_quintic(fz);
+    let g00 = tf_grad_dot_2d(ix, iz, fx, fz, seed);
+    let g10 = tf_grad_dot_2d(ix + 1i32, iz, fx - 1.0f32, fz, seed);
+    let g01 = tf_grad_dot_2d(ix, iz + 1i32, fx, fz - 1.0f32, seed);
+    let g11 = tf_grad_dot_2d(ix + 1i32, iz + 1i32, fx - 1.0f32, fz - 1.0f32, seed);
+    let nx0 = lerp_f32(g00, g10, u);
+    let nx1 = lerp_f32(g01, g11, u);
+    lerp_f32(nx0, nx1, v) * 1.4142135f32
+}
+
+fn tf_fbm_2d(
+    x: f32,
+    z: f32,
+    octaves: usize,
+    lacunarity: f32,
+    gain: f32,
+    seed: u64
+) -> f32 {
+    let mut sum = 0.0f32;
+    let mut amp = 1.0f32;
+    let mut norm = 0.0f32;
+    let mut px = x;
+    let mut pz = z;
+    let mut s = seed;
+    for(0usize..octaves) {
+        _i =>
+            sum = sum + tf_gradient_noise_2d(px, pz, s) * amp;
+            norm = norm + amp;
+            let nx = (px * 0.8f32 - pz * 0.6f32) * lacunarity + 17.3f32;
+            let nz = (px * 0.6f32 + pz * 0.8f32) * lacunarity - 11.7f32;
+            px = nx;
+            pz = nz;
+            amp = amp * gain;
+            s = int_wrapping_add(s, 7919u64);
+    };
+    if(norm > 0.00001f32) { sum / norm } else { 0.0f32 }
+}
+
+fn tf_ridged_fbm_2d(x: f32, z: f32, octaves: usize, seed: u64) -> f32 {
+    let mut sum = 0.0f32;
+    let mut amp = 0.5f32;
+    let mut norm = 0.0f32;
+    let mut weight = 1.0f32;
+    let mut px = x;
+    let mut pz = z;
+    let mut s = seed;
+    for(0usize..octaves) {
+        _i =>
+            let n = tf_gradient_noise_2d(px, pz, s);
+            let mut r = 1.0f32 - abs_f32(n);
+            if(r < 0.0f32) { r = 0.0f32; };
+            r = r * r * weight;
+            weight = r * 1.6f32;
+            if(weight > 1.0f32) { weight = 1.0f32; };
+            if(weight < 0.2f32) { weight = 0.2f32; };
+            sum = sum + r * amp;
+            norm = norm + amp;
+            let nx = (px * 0.8f32 + pz * 0.6f32) * 2.07f32 - 9.1f32;
+            let nz = (-px * 0.6f32 + pz * 0.8f32) * 2.07f32 + 13.4f32;
+            px = nx;
+            pz = nz;
+            amp = amp * 0.5f32;
+            s = int_wrapping_add(s, 104729u64);
+    };
+    if(norm > 0.00001f32) { sum / norm } else { 0.0f32 }
+}
+
+pub fn sample_terrain_height_seeded(
+    x: f32,
+    z: f32,
+    sanctuary_radius: f32,
+    water_level: f32,
+    seed: u64
+) -> f32 {
+    let r = sqrt_f32(x * x + z * z);
+    if(r <= sanctuary_radius) {
+        return(TERRAIN_SANCTUARY_ELEVATION, @sample_terrain_height_seeded)
+    };
+
+    let blend_end = sanctuary_radius + 32.0f32;
+    let t = smoothstep(sanctuary_radius, blend_end, r);
+
+    let s1 = int_wrapping_add(seed, 101u64);
+    let basin = tf_fbm_2d(x * 0.0045f32, z * 0.0045f32, 3usize, 2.02f32, 0.5f32, s1);
+
+    let s2 = int_wrapping_add(seed, 202u64);
+    let hills = tf_fbm_2d(x * 0.014f32, z * 0.014f32, 4usize, 2.05f32, 0.48f32, s2) * 5.2f32;
+
+    let s3 = int_wrapping_add(seed, 303u64);
+    let ridge_mask = smoothstep(0.06f32, 0.56f32, basin);
+    let ridge_raw = tf_ridged_fbm_2d(x * 0.009f32, z * 0.009f32, 3usize, s3);
+    let ridge_h = ridge_raw * 8.5f32;
+    let terraced = ridge_h - 0.32f32 * sin(ridge_h * 2.1f32) * (1.0f32 / 2.1f32);
+
+    let s4 = int_wrapping_add(seed, 404u64);
+    let s5 = int_wrapping_add(seed, 505u64);
+    let mtn_region = smoothstep(
+        0.16f32,
+        0.62f32,
+        tf_fbm_2d(x * 0.0028f32, z * 0.0028f32, 2usize, 2.0f32, 0.5f32, s4)
+    );
+    let dist_mtn = smoothstep(75.0f32, 220.0f32, r);
+    let mtn_ridge = tf_ridged_fbm_2d(x * 0.006f32, z * 0.006f32, 3usize, s5);
+    let mountains = mtn_region * dist_mtn * mtn_ridge * mtn_ridge * 32.0f32;
+
+    let s6 = int_wrapping_add(seed, 606u64);
+    let detail = tf_gradient_noise_2d(x * 0.065f32, z * 0.065f32, s6) * 0.34f32;
+
+    let raw_h = basin * 6.4f32 + 1.25f32 + hills + ridge_mask * terraced + mountains + detail;
+
+    let shallow_knee = water_level - 0.5f32;
+    let world_h = if(raw_h < shallow_knee) {
+        let compressed = shallow_knee + (raw_h - shallow_knee) * 0.35f32;
+        let floor_min = water_level - 4.0f32;
+        if(compressed < floor_min) { floor_min } else { compressed }
+    } else { raw_h };
+
+    lerp_f32(TERRAIN_SANCTUARY_ELEVATION, world_h, t)
+}
+
+pub fn sample_terrain_normal_seeded(
+    x: f32,
+    z: f32,
+    sanctuary_radius: f32,
+    water_level: f32,
+    seed: u64
+) -> Vec3 {
+    let r = sqrt_f32(x * x + z * z);
+    if(r <= sanctuary_radius - 0.5f32) {
+        return(Vec3::UP, @sample_terrain_normal_seeded)
+    };
+    let eps = 0.25f32;
+    let hx0 = sample_terrain_height_seeded(x - eps, z, sanctuary_radius, water_level, seed);
+    let hx1 = sample_terrain_height_seeded(x + eps, z, sanctuary_radius, water_level, seed);
+    let hz0 = sample_terrain_height_seeded(x, z - eps, sanctuary_radius, water_level, seed);
+    let hz1 = sample_terrain_height_seeded(x, z + eps, sanctuary_radius, water_level, seed);
+    Vec3::new(hx0 - hx1, 2.0f32 * eps, hz0 - hz1).normalize_or(Vec3::UP)
+}
+
+// =========================================================================
+// Narrow-Phase Collisions Against the Infinite Heightfield
+// =========================================================================
+
+fn probe_sphere_terrain(c: Vec3, r: f32, terrain: &TerrainFloor, out: &mut Vec<Contact>) {
+    let h = terrain.sample_height(c.x, c.z);
+    let n = terrain.sample_normal(c.x, c.z);
+    let dist = (c.y - h) * n.y;
+    if(dist < r) {
+        let depth = r - dist;
+        Vec::push(out, Contact { point: c - n.scale(dist), normal: n, depth: depth });
+    };
+    let off = r * 0.75f32;
+    let oxs = [off, -off, 0.0f32, 0.0f32];
+    let ozs = [0.0f32, 0.0f32, off, -off];
+    for(0usize..4usize) {
+        k =>
+            let qx = c.x + oxs[k];
+            let qz = c.z + ozs[k];
+            let hi = terrain.sample_height(qx, qz);
+            let q = Vec3::new(qx, hi, qz);
+            let diff = c - q;
+            let d_sq = diff.length_sq();
+            if(c.y < hi) {
+                let ni = terrain.sample_normal(qx, qz);
+                let depth = (hi - c.y) * ni.y + r;
+                Vec::push(out, Contact { point: q, normal: ni, depth: depth });
+            } else if(d_sq < r * r) {
+                let ni = terrain.sample_normal(qx, qz);
+                let d = sqrt_f32(d_sq);
+                let n_use = if(d > 0.0001f32) {
+                    (diff.scale(1.0f32 / d) + ni).normalize_or(ni)
+                } else { ni };
+                Vec::push(out, Contact { point: q, normal: n_use, depth: r - d });
+            } else {};
+    };
+}
+
+// Capsule (segment `p0..p1`, `radius`) against infinite terrain heightfield (normals push out of terrain).
+pub fn collide_capsule_terrain(
+    p0: Vec3,
+    p1: Vec3,
+    radius: f32,
+    terrain: &TerrainFloor,
+    out: &mut Vec<Contact>
+) {
+    if(not(terrain.enabled)) { return((), @collide_capsule_terrain) };
+
+    // Primary tangent-plane contact at capsule foot center `(p0.x, p0.z)`.
+    let h = terrain.sample_height(p0.x, p0.z);
+    let n = terrain.sample_normal(p0.x, p0.z);
+    let dist = (p0.y - h) * n.y;
+    if(dist < radius) {
+        Vec::push(out, Contact {
+            point: Vec3::new(p0.x, h, p0.z),
+            normal: n,
+            depth: radius - dist
+        });
+    };
+
+    // 4 cardinal perimeter probes catch adjacent cliff walls and concave valleys accurately.
+    let off = radius * 0.75f32;
+    let oxs = [off, -off, 0.0f32, 0.0f32];
+    let ozs = [0.0f32, 0.0f32, off, -off];
+    for(0usize..4usize) {
+        k =>
+            let qx = p0.x + oxs[k];
+            let qz = p0.z + ozs[k];
+            let hi = terrain.sample_height(qx, qz);
+            let q = Vec3::new(qx, hi, qz);
+            let seg_p = closest_point_on_segment(q, p0, p1);
+            if(seg_p.y < hi) {
+                let ni = terrain.sample_normal(qx, qz);
+                let depth = (hi - seg_p.y) * ni.y + radius;
+                Vec::push(out, Contact { point: q, normal: ni, depth: depth });
+            } else {
+                let diff = seg_p - q;
+                let d_sq = diff.length_sq();
+                if(d_sq < radius * radius) {
+                    let ni = terrain.sample_normal(qx, qz);
+                    let d = sqrt_f32(d_sq);
+                    let n_use = if(d > 0.0001f32) {
+                        (diff.scale(1.0f32 / d) + ni).normalize_or(ni)
+                    } else { ni };
+                    Vec::push(out, Contact { point: q, normal: n_use, depth: radius - d });
+                };
+            };
+    };
+}
+
+// Sphere at `c` with radius `r` against infinite terrain heightfield (normals toward sphere).
+pub fn collide_sphere_terrain(c: Vec3, r: f32, terrain: &TerrainFloor, out: &mut Vec<Contact>) {
+    if(not(terrain.enabled)) { return((), @collide_sphere_terrain) };
+    probe_sphere_terrain(c, r, terrain, out);
+}
+
+// Oriented box at `(pa, qa)` with half-extents `h_ext` against infinite terrain heightfield.
+pub fn collide_box_terrain(
+    pa: Vec3,
+    qa: Quat,
+    h_ext: Vec3,
+    terrain: &TerrainFloor,
+    out: &mut Vec<Contact>
+) {
+    if(not(terrain.enabled)) { return((), @collide_box_terrain) };
+    let ax0 = qa.mul_vec3(Vec3::X);
+    let ax1 = qa.mul_vec3(Vec3::Y);
+    let ax2 = qa.mul_vec3(Vec3::Z);
+    let signs = [-1.0f32, 1.0f32];
+    let start = Vec::len(out);
+    for(0usize..2usize) {
+        i =>
+            for(0usize..2usize) {
+                j =>
+                    for(0usize..2usize) {
+                        k =>
+                            let v = pa + ax0.scale(h_ext.x * signs[i])
+                                + ax1.scale(h_ext.y * signs[j]) + ax2.scale(h_ext.z * signs[k]);
+                            let ty = terrain.sample_height(v.x, v.z);
+                            if(v.y < ty) {
+                                let n = terrain.sample_normal(v.x, v.z);
+                                let depth = (ty - v.y) * n.y;
+                                Vec::push(out, Contact {
+                                    point: Vec3::new(v.x, ty, v.z),
+                                    normal: n,
+                                    depth: depth
+                                });
+                            };
+                    };
+            };
+    };
+    // Fallback center-bottom probe for wide boxes resting over a crest.
+    if(Vec::len(out) == start) {
+        let reach_y = abs_f32(ax0.y) * h_ext.x + abs_f32(ax1.y) * h_ext.y
+            + abs_f32(ax2.y) * h_ext.z;
+        let ty = terrain.sample_height(pa.x, pa.z);
+        if(pa.y - reach_y < ty) {
+            let n = terrain.sample_normal(pa.x, pa.z);
+            let depth = (ty - (pa.y - reach_y)) * n.y;
+            Vec::push(out, Contact {
+                point: Vec3::new(pa.x, ty, pa.z),
+                normal: n,
+                depth: depth
+            });
+        };
+    };
+}
+
+// Oriented capsule body at `(pa, qa)` with `(r, hh)` against infinite terrain heightfield.
+pub fn collide_capsule_body_terrain(
+    pa: Vec3,
+    qa: Quat,
+    r: f32,
+    hh: f32,
+    terrain: &TerrainFloor,
+    out: &mut Vec<Contact>
+) {
+    if(not(terrain.enabled)) { return((), @collide_capsule_body_terrain) };
+    let axis = qa.mul_vec3(Vec3::Y).scale(hh);
+    probe_sphere_terrain(pa - axis, r, terrain, out);
+    probe_sphere_terrain(pa + axis, r, terrain, out);
+}
+
+// =========================================================================
+// Adaptive Ray-Marching + Binary-Search Refinement Against Infinite Terrain
+// =========================================================================
+
+pub fn raycast_terrain(ray: Ray, max_t: f32, terrain: &TerrainFloor) -> Option<WorldRayHit> {
+    if(not(terrain.enabled) or { max_t <= 0.0f32 }) { return(None, @raycast_terrain) };
+
+    let h0 = terrain.sample_height(ray.origin.x, ray.origin.z);
+    if(ray.origin.y <= h0) {
+        let n0 = terrain.sample_normal(ray.origin.x, ray.origin.z);
+        return(
+            Some(WorldRayHit {
+                t: 0.0f32,
+                point: ray.origin,
+                normal: n0,
+                prim_index: TERRAIN_WORLD_BODY,
+                tag: TERRAIN_COLLIDER_TAG
+            }),
+            @raycast_terrain
+        )
+    };
+
+    let mut prev_t = 0.0f32;
+    let mut t = min_f32(0.25f32, max_t);
+    for(0usize..512usize) {
+        _step =>
+            let p = ray.at(t);
+            let h = terrain.sample_height(p.x, p.z);
+            if(p.y <= h) {
+                // Refine crossing in `[prev_t, t]` via 14 bisection steps (< 0.5mm precision).
+                let mut lo = prev_t;
+                let mut hi = t;
+                for(0usize..14usize) {
+                    _k =>
+                        let mid = (lo + hi) * 0.5f32;
+                        let pm = ray.at(mid);
+                        let hm = terrain.sample_height(pm.x, pm.z);
+                        if(pm.y <= hm) { hi = mid; } else { lo = mid; };
+                };
+                let hit_p = ray.at(hi);
+                let hit_n = terrain.sample_normal(hit_p.x, hit_p.z);
+                return(
+                    Some(WorldRayHit {
+                        t: hi,
+                        point: hit_p,
+                        normal: hit_n,
+                        prim_index: TERRAIN_WORLD_BODY,
+                        tag: TERRAIN_COLLIDER_TAG
+                    }),
+                    @raycast_terrain
+                )
+            };
+            if(t >= max_t) { return(None, @raycast_terrain) };
+            prev_t = t;
+            let clearance = p.y - h;
+            let step = clamp_f32(
+                max_f32(0.25f32 + t * 0.018f32, clearance * 0.35f32),
+                0.25f32,
+                4.0f32
+            );
+            t = min_f32(t + step, max_t);
+    };
+    None
+}

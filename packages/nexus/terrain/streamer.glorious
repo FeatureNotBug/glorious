@@ -1,0 +1,831 @@
+// O(1) fixed-pool infinite chunk streamer (`nexus_terrain::streamer`).
+// - Streams a 7x7 high-detail near grid (`49` chunks, `CHUNK_SIZE = 28.0m` -> `196m x 196m`).
+// - Surrounds it with an outer ring of `12` distant horizon terrain tiles spanning `> 400m`
+//   (`±448m` around the snapped horizon center) using `112m` horizon units.
+// - Centers a `900m x 900m` ocean/water plane on `(player_x, player_z)` snapped to an `8m` wave grid.
+// - Strictly reuses fixed `MeshData` and prop `Vec` buffers (`Vec::clear`), rebuilding at most
+//   `max_rebuilds_per_frame` (1-2) dirty chunks per frame so walking 10,000+ meters keeps memory
+//   and draw-call count 100% flat with zero frame-time spikes. Pure Glorious, zero `unsafe`.
+
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Color, Mat4, AABB, sqrt_f32, smoothstep, max_f32};
+use nexus_render::{RenderVertex, MeshData};
+use super::noise::{DEFAULT_TERRAIN_SEED};
+use super::heightfield::{SANCTUARY_FLAT_RADIUS, WATER_LEVEL, sample_terrain_height_params,
+    sample_terrain_color};
+use super::props::{ChunkPropInstance, MAX_PROPS_PER_CHUNK, generate_chunk_props_into};
+
+pub const CHUNK_SIZE: f32 = 28.0f32;
+pub const NEAR_GRID_DIM: usize = 7usize;
+pub const NEAR_GRID_RADIUS: i32 = 3i32;
+pub const NEAR_CHUNK_COUNT: usize = 49usize;
+pub const NEAR_QUADS_PER_SIDE: usize = 14usize;
+pub const NEAR_SKIRT_DROP: f32 = 2.2f32;
+
+pub const HORIZON_TILE_SIZE: f32 = 112.0f32;
+pub const HORIZON_RING_COUNT: usize = 12usize;
+pub const HORIZON_QUADS_PER_SIDE: usize = 8usize;
+pub const HORIZON_SNAP_SIZE: f32 = 56.0f32;
+pub const HORIZON_INNER_HALF: f32 = 56.0f32;
+pub const HORIZON_OUTER_HALF: f32 = 448.0f32;
+pub const HORIZON_SKIRT_DROP: f32 = 8.0f32;
+
+pub const WATER_PLANE_SIZE: f32 = 900.0f32;
+pub const WATER_WAVE_GRID: f32 = 8.0f32;
+pub const WATER_QUADS_PER_SIDE: usize = 16usize;
+
+pub const DEFAULT_REBUILDS_PER_FRAME: usize = 2usize;
+
+#[inline(always)]
+pub fn world_to_chunk_coord(v: f32, chunk_size: f32) -> i32 {
+    f32::floor(v / chunk_size) as i32
+}
+
+#[inline(always)]
+fn rem_euclid_i32(a: i32, m: i32) -> usize {
+    let r = a % m;
+    (if(r < 0i32) { r + m } else { r }) as usize
+}
+
+// Toroidal bijective slot index for any `(cx, cz)` inside the active 7x7 window.
+#[inline(always)]
+pub fn near_slot_index(cx: i32, cz: i32) -> usize {
+    let sx = rem_euclid_i32(cx, 7i32);
+    let sz = rem_euclid_i32(cz, 7i32);
+    sx * NEAR_GRID_DIM + sz
+}
+
+// Fixed-pool high-detail terrain chunk slot.
+pub struct TerrainChunkSlot {
+    pub cx: i32,
+    pub cz: i32,
+    pub target_cx: i32,
+    pub target_cz: i32,
+    pub initialized: Bool,
+    pub dirty: Bool,
+    pub mesh_version: u64,
+    pub mesh: MeshData,
+    pub props: Vec<ChunkPropInstance>
+}
+
+// Fixed-pool distant horizon tile slot (one of the 12 outer ring tiles).
+pub struct HorizonTileSlot {
+    pub ring_index: usize,
+    pub center_x: f32,
+    pub center_z: f32,
+    pub min_x: f32,
+    pub max_x: f32,
+    pub min_z: f32,
+    pub max_z: f32,
+    pub initialized: Bool,
+    pub dirty: Bool,
+    pub mesh_version: u64,
+    pub mesh: MeshData
+}
+
+// Player-centered infinite ocean/water plane snapped to `WATER_WAVE_GRID`.
+pub struct WaterPlane {
+    pub center_x: f32,
+    pub center_z: f32,
+    pub water_level: f32,
+    pub size: f32,
+    pub mesh: MeshData
+}
+
+impl WaterPlane {
+    pub fn new(water_level: f32) -> WaterPlane {
+        let mut verts: Vec<RenderVertex> = Vec::with_capacity(
+            (WATER_QUADS_PER_SIDE + 1usize) * (WATER_QUADS_PER_SIDE + 1usize)
+        );
+        let mut indices: Vec<u32> = Vec::with_capacity(WATER_QUADS_PER_SIDE * WATER_QUADS_PER_SIDE
+            * 6usize);
+        let half = WATER_PLANE_SIZE * 0.5f32;
+        let step = WATER_PLANE_SIZE / (WATER_QUADS_PER_SIDE as f32);
+        let row = WATER_QUADS_PER_SIDE + 1usize;
+        let water_col = Color::rgba(0.18f32, 0.58f32, 0.68f32, 0.86f32);
+        for(0usize..row) {
+            gz =>
+                let lz = -half + (gz as f32) * step;
+                for(0usize..row) {
+                    gx =>
+                        let lx = -half + (gx as f32) * step;
+                        let uv = Vec2::new(lx / WATER_WAVE_GRID, lz / WATER_WAVE_GRID);
+                        Vec::push(
+                            &mut verts,
+                            RenderVertex::new(Vec3::new(lx, 0.0f32, lz), Vec3::UP, uv, water_col)
+                        );
+                };
+        };
+        for(0usize..WATER_QUADS_PER_SIDE) {
+            gz =>
+                for(0usize..WATER_QUADS_PER_SIDE) {
+                    gx =>
+                        let i00 = (gz * row + gx) as u32;
+                        let i10 = i00 + 1u32;
+                        let i01 = ((gz + 1usize) * row + gx) as u32;
+                        let i11 = i01 + 1u32;
+                        Vec::push(&mut indices, i00);
+                        Vec::push(&mut indices, i01);
+                        Vec::push(&mut indices, i10);
+                        Vec::push(&mut indices, i10);
+                        Vec::push(&mut indices, i01);
+                        Vec::push(&mut indices, i11);
+                };
+        };
+        WaterPlane {
+            center_x: 0.0f32,
+            center_z: 0.0f32,
+            water_level: water_level,
+            size: WATER_PLANE_SIZE,
+            mesh: MeshData::new(verts, indices)
+        }
+    }
+
+    // Snap `(player_x, player_z)` to the wave grid so water UVs remain world-anchored.
+    pub fn follow(self: &mut Self, player_x: f32, player_z: f32) {
+        self.center_x = f32::floor(player_x / WATER_WAVE_GRID + 0.5f32) * WATER_WAVE_GRID;
+        self.center_z = f32::floor(player_z / WATER_WAVE_GRID + 0.5f32) * WATER_WAVE_GRID;
+    }
+
+    pub fn model_matrix(self: &Self) -> Mat4 {
+        Mat4::from_translation(Vec3::new(self.center_x, self.water_level, self.center_z))
+    }
+}
+
+// Per-frame telemetry returned by `TerrainStreamer::update`.
+pub struct StreamUpdateStats {
+    pub near_rebuilt: usize,
+    pub horizon_rebuilt: usize,
+    pub pending_dirty: usize,
+    pub active_near_chunks: usize,
+    pub active_horizon_tiles: usize,
+    pub total_props: usize
+}
+impl Use<[0, *]> for StreamUpdateStats {}
+
+// Build a smooth-shaded terrain mesh with a 1-vertex perimeter skirt directly into `mesh`
+// (reusing existing `vertices` and `indices` buffers via `Vec::clear`).
+// Boundary coordinates use exact endpoints `min_x`/`max_x`/`min_z`/`max_z` so adjacent chunks
+// match bit-for-bit across seams.
+pub fn build_terrain_patch_into(
+    min_x: f32,
+    max_x: f32,
+    min_z: f32,
+    max_z: f32,
+    quads: usize,
+    skirt_drop: f32,
+    inner_bias_center_x: f32,
+    inner_bias_center_z: f32,
+    apply_horizon_bias: Bool,
+    sanctuary_radius: f32,
+    water_level: f32,
+    seed: u64,
+    mesh: &mut MeshData
+) {
+    Vec::clear(&mut mesh.vertices);
+    Vec::clear(&mut mesh.indices);
+
+    let row = quads + 1usize;
+    let dx = (max_x - min_x) / (quads as f32);
+    let dz = (max_z - min_z) / (quads as f32);
+
+    let mut bmin = Vec3::new(min_x, 1000000.0f32, min_z);
+    let mut bmax = Vec3::new(max_x, -1000000.0f32, max_z);
+
+    // 1. Sample 1-ring padded height grid `(row + 2) x (row + 2)` so each chunk computes
+    //    seamless central-difference normals with ~4x fewer heightfield evaluations.
+    let pad_row = row + 2usize;
+    let mut hgrid: Vec<f32> = Vec::with_capacity(pad_row * pad_row);
+    for(0usize..pad_row) {
+        pz =>
+            let wz = if(pz == 0usize) { min_z - dz }
+            else if(pz == 1usize) { min_z }
+            else if(pz == quads + 1usize) { max_z }
+            else if(pz == quads + 2usize) { max_z + dz }
+            else { min_z + ((pz - 1usize) as f32) * dz };
+            for(0usize..pad_row) {
+                px =>
+                    let wx = if(px == 0usize) { min_x - dx }
+                    else if(px == 1usize) { min_x }
+                    else if(px == quads + 1usize) { max_x }
+                    else if(px == quads + 2usize) { max_x + dx }
+                    else { min_x + ((px - 1usize) as f32) * dx };
+                    let wy = sample_terrain_height_params(
+                        wx,
+                        wz,
+                        sanctuary_radius,
+                        water_level,
+                        seed
+                    );
+                    Vec::push(&mut hgrid, wy);
+            };
+    };
+
+    // 2. Emit surface grid vertices (`row * row`) with seamless grid-derived normals.
+    let inv_2dx = 1.0f32 / (2.0f32 * dx);
+    let inv_2dz = 1.0f32 / (2.0f32 * dz);
+    for(0usize..row) {
+        gz =>
+            let wz = if(gz == 0usize) { min_z }
+            else if(gz == quads) { max_z } else { min_z + (gz as f32) * dz };
+            let pz = gz + 1usize;
+            for(0usize..row) {
+                gx =>
+                    let wx = if(gx == 0usize) { min_x }
+                    else if(gx == quads) { max_x } else { min_x + (gx as f32) * dx };
+                    let px = gx + 1usize;
+                    let mut wy = hgrid[pz * pad_row + px];
+                    let hx0 = hgrid[pz * pad_row + (px - 1usize)];
+                    let hx1 = hgrid[pz * pad_row + (px + 1usize)];
+                    let hz0 = hgrid[(pz - 1usize) * pad_row + px];
+                    let hz1 = hgrid[(pz + 1usize) * pad_row + px];
+                    let n = Vec3::new(
+                        (hx0 - hx1) * inv_2dx,
+                        1.0f32,
+                        (hz0 - hz1) * inv_2dz
+                    ).normalize_or(Vec3::UP);
+                    let col = sample_terrain_color(wx, wz, wy, n, water_level, seed);
+                    if(apply_horizon_bias) {
+                        // Gently tuck horizon ring under the near grid overlap band to prevent z-fighting.
+                        let ox = wx - inner_bias_center_x;
+                        let oz = wz - inner_bias_center_z;
+                        let rd = sqrt_f32(ox * ox + oz * oz);
+                        let bias = (1.0f32 - smoothstep(82.0f32, 132.0f32, rd)) * 0.35f32;
+                        wy = wy - bias;
+                    };
+                    if(wy < bmin.y) { bmin.y = wy; };
+                    if(wy > bmax.y) { bmax.y = wy; };
+                    let uv = Vec2::new(wx * 0.125f32, wz * 0.125f32);
+                    Vec::push(
+                        &mut mesh.vertices,
+                        RenderVertex::new(Vec3::new(wx, wy, wz), n, uv, col)
+                    );
+            };
+    };
+
+    // 2. Surface quad triangles (CCW upward facing).
+    for(0usize..quads) {
+        gz =>
+            for(0usize..quads) {
+                gx =>
+                    let i00 = (gz * row + gx) as u32;
+                    let i10 = i00 + 1u32;
+                    let i01 = ((gz + 1usize) * row + gx) as u32;
+                    let i11 = i01 + 1u32;
+                    Vec::push(&mut mesh.indices, i00);
+                    Vec::push(&mut mesh.indices, i01);
+                    Vec::push(&mut mesh.indices, i10);
+                    Vec::push(&mut mesh.indices, i10);
+                    Vec::push(&mut mesh.indices, i01);
+                    Vec::push(&mut mesh.indices, i11);
+            };
+    };
+
+    // 3. 1-vertex perimeter skirt along all 4 chunk borders (guarantees ZERO cracks across seams/LODs).
+    // North edge (`gz = 0`), South edge (`gz = quads`), West edge (`gx = 0`), East edge (`gx = quads`).
+    let skirt_min_y = bmin.y - skirt_drop;
+    if(skirt_min_y < bmin.y) { bmin.y = skirt_min_y; };
+
+    // Helper pattern inline for each of the 4 edges:
+    // North edge (`gz = 0`, `gx = 0..=quads`)
+    let north_base = Vec::len(&mesh.vertices) as u32;
+    for(0usize..row) {
+        gx =>
+            let src = mesh.vertices[gx];
+            let mut p = src.pos;
+            p.y = p.y - skirt_drop;
+            Vec::push(&mut mesh.vertices, RenderVertex::new(p, src.normal, src.uv, src.color));
+    };
+    for(0usize..quads) {
+        gx =>
+            let t0 = gx as u32;
+            let t1 = (gx + 1usize) as u32;
+            let s0 = north_base + (gx as u32);
+            let s1 = north_base + ((gx + 1usize) as u32);
+            Vec::push(&mut mesh.indices, t0);
+            Vec::push(&mut mesh.indices, t1);
+            Vec::push(&mut mesh.indices, s0);
+            Vec::push(&mut mesh.indices, t1);
+            Vec::push(&mut mesh.indices, s1);
+            Vec::push(&mut mesh.indices, s0);
+    };
+
+    // South edge (`gz = quads`, `gx = 0..=quads`)
+    let south_base = Vec::len(&mesh.vertices) as u32;
+    let south_row_off = quads * row;
+    for(0usize..row) {
+        gx =>
+            let src = mesh.vertices[south_row_off + gx];
+            let mut p = src.pos;
+            p.y = p.y - skirt_drop;
+            Vec::push(&mut mesh.vertices, RenderVertex::new(p, src.normal, src.uv, src.color));
+    };
+    for(0usize..quads) {
+        gx =>
+            let t0 = (south_row_off + gx) as u32;
+            let t1 = (south_row_off + gx + 1usize) as u32;
+            let s0 = south_base + (gx as u32);
+            let s1 = south_base + ((gx + 1usize) as u32);
+            Vec::push(&mut mesh.indices, t0);
+            Vec::push(&mut mesh.indices, s0);
+            Vec::push(&mut mesh.indices, t1);
+            Vec::push(&mut mesh.indices, t1);
+            Vec::push(&mut mesh.indices, s0);
+            Vec::push(&mut mesh.indices, s1);
+    };
+
+    // West edge (`gx = 0`, `gz = 0..=quads`)
+    let west_base = Vec::len(&mesh.vertices) as u32;
+    for(0usize..row) {
+        gz =>
+            let src = mesh.vertices[gz * row];
+            let mut p = src.pos;
+            p.y = p.y - skirt_drop;
+            Vec::push(&mut mesh.vertices, RenderVertex::new(p, src.normal, src.uv, src.color));
+    };
+    for(0usize..quads) {
+        gz =>
+            let t0 = (gz * row) as u32;
+            let t1 = ((gz + 1usize) * row) as u32;
+            let s0 = west_base + (gz as u32);
+            let s1 = west_base + ((gz + 1usize) as u32);
+            Vec::push(&mut mesh.indices, t0);
+            Vec::push(&mut mesh.indices, s0);
+            Vec::push(&mut mesh.indices, t1);
+            Vec::push(&mut mesh.indices, t1);
+            Vec::push(&mut mesh.indices, s0);
+            Vec::push(&mut mesh.indices, s1);
+    };
+
+    // East edge (`gx = quads`, `gz = 0..=quads`)
+    let east_base = Vec::len(&mesh.vertices) as u32;
+    for(0usize..row) {
+        gz =>
+            let src = mesh.vertices[gz * row + quads];
+            let mut p = src.pos;
+            p.y = p.y - skirt_drop;
+            Vec::push(&mut mesh.vertices, RenderVertex::new(p, src.normal, src.uv, src.color));
+    };
+    for(0usize..quads) {
+        gz =>
+            let t0 = (gz * row + quads) as u32;
+            let t1 = ((gz + 1usize) * row + quads) as u32;
+            let s0 = east_base + (gz as u32);
+            let s1 = east_base + ((gz + 1usize) as u32);
+            Vec::push(&mut mesh.indices, t0);
+            Vec::push(&mut mesh.indices, t1);
+            Vec::push(&mut mesh.indices, s0);
+            Vec::push(&mut mesh.indices, t1);
+            Vec::push(&mut mesh.indices, s1);
+            Vec::push(&mut mesh.indices, s0);
+    };
+
+    mesh.bounds = AABB::new(bmin, bmax);
+}
+
+// Compute `(min_x, max_x, min_z, max_z)` for the `ring_index`-th tile (`0..12`) of the 4x4 outer
+// horizon ring (excluding the inner 2x2 `[-56, +56]^2` covered by the 7x7 near grid), spanning
+// `[-448m, +448m]` (`4 * HORIZON_TILE_SIZE` radius) around `(center_x, center_z)`.
+pub fn horizon_tile_bounds(
+    ring_index: usize,
+    center_x: f32,
+    center_z: f32
+) -> (f32, f32, f32, f32) {
+    let ticks: [f32; 5] = [
+        -HORIZON_OUTER_HALF,
+        -HORIZON_INNER_HALF,
+        0.0f32,
+        HORIZON_INNER_HALF,
+        HORIZON_OUTER_HALF
+    ];
+    // 12 non-center cells of the 4x4 partition (row-major skipping `(1,1),(2,1),(1,2),(2,2)`).
+    let ix_tbl: [usize; 12] = [
+        0usize,
+        1usize,
+        2usize,
+        3usize,
+        0usize,
+        3usize,
+        0usize,
+        3usize,
+        0usize,
+        1usize,
+        2usize,
+        3usize
+    ];
+    let iz_tbl: [usize; 12] = [
+        0usize,
+        0usize,
+        0usize,
+        0usize,
+        1usize,
+        1usize,
+        2usize,
+        2usize,
+        3usize,
+        3usize,
+        3usize,
+        3usize
+    ];
+    let k = if(ring_index < HORIZON_RING_COUNT) { ring_index } else { 0usize };
+    let ix = ix_tbl[k];
+    let iz = iz_tbl[k];
+    (
+        center_x + ticks[ix],
+        center_x + ticks[ix + 1usize],
+        center_z + ticks[iz],
+        center_z + ticks[iz + 1usize]
+    )
+}
+
+pub struct TerrainStreamer {
+    pub chunk_size: f32,
+    pub sanctuary_radius: f32,
+    pub water_level: f32,
+    pub seed: u64,
+    pub max_rebuilds_per_frame: usize,
+    pub center_cx: i32,
+    pub center_cz: i32,
+    pub horizon_center_x: f32,
+    pub horizon_center_z: f32,
+    pub has_centered: Bool,
+    pub near_slots: Vec<TerrainChunkSlot>,
+    pub horizon_slots: Vec<HorizonTileSlot>,
+    pub water_plane: WaterPlane,
+    pub total_rebuilds: u64
+}
+
+impl TerrainStreamer {
+    pub fn new(seed: u64) -> TerrainStreamer {
+        let near_vcap = (NEAR_QUADS_PER_SIDE + 1usize) * (NEAR_QUADS_PER_SIDE + 1usize)
+            + 4usize * (NEAR_QUADS_PER_SIDE + 1usize);
+        let near_icap = NEAR_QUADS_PER_SIDE * NEAR_QUADS_PER_SIDE * 6usize
+            + 4usize * NEAR_QUADS_PER_SIDE * 6usize;
+        let mut near_slots: Vec<TerrainChunkSlot> = Vec::with_capacity(NEAR_CHUNK_COUNT);
+        for(0usize..NEAR_CHUNK_COUNT) {
+            _i =>
+                Vec::push(&mut near_slots, TerrainChunkSlot {
+                    cx: 0i32,
+                    cz: 0i32,
+                    target_cx: 0i32,
+                    target_cz: 0i32,
+                    initialized: false,
+                    dirty: true,
+                    mesh_version: 0u64,
+                    mesh: MeshData {
+                        vertices: Vec::with_capacity(near_vcap),
+                        indices: Vec::with_capacity(near_icap),
+                        bounds: AABB::EMPTY
+                    },
+                    props: Vec::with_capacity(MAX_PROPS_PER_CHUNK)
+                });
+        };
+
+        let hor_vcap = (HORIZON_QUADS_PER_SIDE + 1usize) * (HORIZON_QUADS_PER_SIDE + 1usize)
+            + 4usize * (HORIZON_QUADS_PER_SIDE + 1usize);
+        let hor_icap = HORIZON_QUADS_PER_SIDE * HORIZON_QUADS_PER_SIDE * 6usize
+            + 4usize * HORIZON_QUADS_PER_SIDE * 6usize;
+        let mut horizon_slots: Vec<HorizonTileSlot> = Vec::with_capacity(HORIZON_RING_COUNT);
+        for(0usize..HORIZON_RING_COUNT) {
+            k =>
+                Vec::push(&mut horizon_slots, HorizonTileSlot {
+                    ring_index: k,
+                    center_x: 0.0f32,
+                    center_z: 0.0f32,
+                    min_x: 0.0f32,
+                    max_x: 0.0f32,
+                    min_z: 0.0f32,
+                    max_z: 0.0f32,
+                    initialized: false,
+                    dirty: true,
+                    mesh_version: 0u64,
+                    mesh: MeshData {
+                        vertices: Vec::with_capacity(hor_vcap),
+                        indices: Vec::with_capacity(hor_icap),
+                        bounds: AABB::EMPTY
+                    }
+                });
+        };
+
+        TerrainStreamer {
+            chunk_size: CHUNK_SIZE,
+            sanctuary_radius: SANCTUARY_FLAT_RADIUS,
+            water_level: WATER_LEVEL,
+            seed: seed,
+            max_rebuilds_per_frame: DEFAULT_REBUILDS_PER_FRAME,
+            center_cx: 0i32,
+            center_cz: 0i32,
+            horizon_center_x: 0.0f32,
+            horizon_center_z: 0.0f32,
+            has_centered: false,
+            near_slots: near_slots,
+            horizon_slots: horizon_slots,
+            water_plane: WaterPlane::new(WATER_LEVEL),
+            total_rebuilds: 0u64
+        }
+    }
+
+    pub fn default_world() -> TerrainStreamer {
+        TerrainStreamer::new(DEFAULT_TERRAIN_SEED)
+    }
+
+    fn sync_targets(self: &mut Self, player_x: f32, player_z: f32) {
+        let pcx = world_to_chunk_coord(player_x, self.chunk_size);
+        let pcz = world_to_chunk_coord(player_z, self.chunk_size);
+        if(not(self.has_centered) or { pcx != self.center_cx } or { pcz != self.center_cz }) {
+            self.center_cx = pcx;
+            self.center_cz = pcz;
+            for(0usize..NEAR_GRID_DIM) {
+                dz_u =>
+                    let cz = pcz + (dz_u as i32) - NEAR_GRID_RADIUS;
+                    for(0usize..NEAR_GRID_DIM) {
+                        dx_u =>
+                            let cx = pcx + (dx_u as i32) - NEAR_GRID_RADIUS;
+                            let idx = near_slot_index(cx, cz);
+                            self.near_slots[idx].target_cx = cx;
+                            self.near_slots[idx].target_cz = cz;
+                            if(not(self.near_slots[idx].initialized)
+                                or { self.near_slots[idx].cx != cx }
+                                or { self.near_slots[idx].cz != cz }) {
+                                self.near_slots[idx].dirty = true;
+                            };
+                    };
+            };
+        };
+
+        let hx = f32::floor(player_x / HORIZON_SNAP_SIZE + 0.5f32) * HORIZON_SNAP_SIZE;
+        let hz = f32::floor(player_z / HORIZON_SNAP_SIZE + 0.5f32) * HORIZON_SNAP_SIZE;
+        if(not(self.has_centered) or { hx != self.horizon_center_x }
+            or { hz != self.horizon_center_z }) {
+            self.horizon_center_x = hx;
+            self.horizon_center_z = hz;
+            for(0usize..HORIZON_RING_COUNT) {
+                k =>
+                    let (min_x, max_x, min_z, max_z) = horizon_tile_bounds(k, hx, hz);
+                    self.horizon_slots[k].center_x = hx;
+                    self.horizon_slots[k].center_z = hz;
+                    self.horizon_slots[k].min_x = min_x;
+                    self.horizon_slots[k].max_x = max_x;
+                    self.horizon_slots[k].min_z = min_z;
+                    self.horizon_slots[k].max_z = max_z;
+                    self.horizon_slots[k].dirty = true;
+            };
+        };
+
+        self.water_plane.follow(player_x, player_z);
+        self.has_centered = true;
+    }
+
+    fn rebuild_near_slot(self: &mut Self, idx: usize) {
+        let cx = self.near_slots[idx].target_cx;
+        let cz = self.near_slots[idx].target_cz;
+        let chunk_size = self.chunk_size;
+        let sanc_r = self.sanctuary_radius;
+        let water_lvl = self.water_level;
+        let seed = self.seed;
+        let min_x = (cx as f32) * chunk_size;
+        let max_x = ((cx + 1i32) as f32) * chunk_size;
+        let min_z = (cz as f32) * chunk_size;
+        let max_z = ((cz + 1i32) as f32) * chunk_size;
+        let slot_mesh = &mut self.near_slots[idx].mesh;
+        build_terrain_patch_into(
+            min_x,
+            max_x,
+            min_z,
+            max_z,
+            NEAR_QUADS_PER_SIDE,
+            NEAR_SKIRT_DROP,
+            0.0f32,
+            0.0f32,
+            false,
+            sanc_r,
+            water_lvl,
+            seed,
+            slot_mesh
+        );
+        let slot_props = &mut self.near_slots[idx].props;
+        generate_chunk_props_into(
+            cx,
+            cz,
+            chunk_size,
+            sanc_r,
+            water_lvl,
+            seed,
+            slot_props
+        );
+        self.near_slots[idx].cx = cx;
+        self.near_slots[idx].cz = cz;
+        self.near_slots[idx].initialized = true;
+        self.near_slots[idx].dirty = false;
+        self.near_slots[idx].mesh_version = self.near_slots[idx].mesh_version + 1u64;
+        self.total_rebuilds = self.total_rebuilds + 1u64;
+    }
+
+    fn rebuild_horizon_slot(self: &mut Self, idx: usize) {
+        let min_x = self.horizon_slots[idx].min_x;
+        let max_x = self.horizon_slots[idx].max_x;
+        let min_z = self.horizon_slots[idx].min_z;
+        let max_z = self.horizon_slots[idx].max_z;
+        let cx = self.horizon_slots[idx].center_x;
+        let cz = self.horizon_slots[idx].center_z;
+        let sanc_r = self.sanctuary_radius;
+        let water_lvl = self.water_level;
+        let seed = self.seed;
+        let slot_mesh = &mut self.horizon_slots[idx].mesh;
+        build_terrain_patch_into(
+            min_x,
+            max_x,
+            min_z,
+            max_z,
+            HORIZON_QUADS_PER_SIDE,
+            HORIZON_SKIRT_DROP,
+            cx,
+            cz,
+            true,
+            sanc_r,
+            water_lvl,
+            seed,
+            slot_mesh
+        );
+        self.horizon_slots[idx].initialized = true;
+        self.horizon_slots[idx].dirty = false;
+        self.horizon_slots[idx].mesh_version = self.horizon_slots[idx].mesh_version + 1u64;
+        self.total_rebuilds = self.total_rebuilds + 1u64;
+    }
+
+    // Build all 49 near chunks + 12 horizon tiles immediately (used once at startup/teleport).
+    pub fn warm_all(self: &mut Self, player_x: f32, player_z: f32) -> StreamUpdateStats {
+        self.sync_targets(player_x, player_z);
+        let mut near_rebuilt = 0usize;
+        for(0usize..NEAR_CHUNK_COUNT) {
+            i =>
+                if(self.near_slots[i].dirty) {
+                    self.rebuild_near_slot(i);
+                    near_rebuilt = near_rebuilt + 1usize;
+                };
+        };
+        let mut horizon_rebuilt = 0usize;
+        for(0usize..HORIZON_RING_COUNT) {
+            k =>
+                if(self.horizon_slots[k].dirty) {
+                    self.rebuild_horizon_slot(k);
+                    horizon_rebuilt = horizon_rebuilt + 1usize;
+                };
+        };
+        StreamUpdateStats {
+            near_rebuilt: near_rebuilt,
+            horizon_rebuilt: horizon_rebuilt,
+            pending_dirty: 0usize,
+            active_near_chunks: self.active_near_count(),
+            active_horizon_tiles: self.active_horizon_count(),
+            total_props: self.total_prop_count()
+        }
+    }
+
+    // Per-frame incremental O(1) streaming update. Rebuilds at most `self.max_rebuilds_per_frame`
+    // (1-2) closest dirty slots so walking across chunk boundaries causes zero frame-time spikes.
+    pub fn update(self: &mut Self, player_x: f32, player_z: f32) -> StreamUpdateStats {
+        self.sync_targets(player_x, player_z);
+        let budget = max_f32(self.max_rebuilds_per_frame as f32, 1.0f32) as usize;
+        let mut used = 0usize;
+        let mut near_rebuilt = 0usize;
+        let mut horizon_rebuilt = 0usize;
+
+        while({ used < budget }) {
+            // Prioritize the dirty near chunk closest to the player.
+            let mut best_near = NEAR_CHUNK_COUNT;
+            let mut best_dist_sq = 1000000000000.0f32;
+            for(0usize..NEAR_CHUNK_COUNT) {
+                i =>
+                    if(self.near_slots[i].dirty) {
+                        let cx = ((self.near_slots[i].target_cx as f32) + 0.5f32) * self.chunk_size;
+                        let cz = ((self.near_slots[i].target_cz as f32) + 0.5f32) * self.chunk_size;
+                        let dx = cx - player_x;
+                        let dz = cz - player_z;
+                        let d2 = dx * dx + dz * dz;
+                        if(d2 < best_dist_sq) {
+                            best_dist_sq = d2;
+                            best_near = i;
+                        };
+                    };
+            };
+            if(best_near < NEAR_CHUNK_COUNT) {
+                self.rebuild_near_slot(best_near);
+                near_rebuilt = near_rebuilt + 1usize;
+                used = used + 1usize;
+            } else {
+                // Next, rebuild the closest dirty horizon tile.
+                let mut best_hor = HORIZON_RING_COUNT;
+                let mut best_h_d2 = 1000000000000.0f32;
+                for(0usize..HORIZON_RING_COUNT) {
+                    k =>
+                        if(self.horizon_slots[k].dirty) {
+                            let mx = (self.horizon_slots[k].min_x + self.horizon_slots[k].max_x)
+                                * 0.5f32;
+                            let mz = (self.horizon_slots[k].min_z + self.horizon_slots[k].max_z)
+                                * 0.5f32;
+                            let dx = mx - player_x;
+                            let dz = mz - player_z;
+                            let d2 = dx * dx + dz * dz;
+                            if(d2 < best_h_d2) {
+                                best_h_d2 = d2;
+                                best_hor = k;
+                            };
+                        };
+                };
+                if(best_hor < HORIZON_RING_COUNT) {
+                    self.rebuild_horizon_slot(best_hor);
+                    horizon_rebuilt = horizon_rebuilt + 1usize;
+                    used = used + 1usize;
+                } else {
+                    used = budget;
+                };
+            };
+        };
+
+        StreamUpdateStats {
+            near_rebuilt: near_rebuilt,
+            horizon_rebuilt: horizon_rebuilt,
+            pending_dirty: self.dirty_count(),
+            active_near_chunks: self.active_near_count(),
+            active_horizon_tiles: self.active_horizon_count(),
+            total_props: self.total_prop_count()
+        }
+    }
+
+    pub fn dirty_count(self: &Self) -> usize {
+        let mut n = 0usize;
+        for(0usize..NEAR_CHUNK_COUNT) { i => if(self.near_slots[i].dirty) { n = n + 1usize; }; };
+        for(0usize..HORIZON_RING_COUNT) {
+            k => if(self.horizon_slots[k].dirty) { n = n + 1usize; };
+        };
+        n
+    }
+
+    pub fn active_near_count(self: &Self) -> usize {
+        let mut n = 0usize;
+        for(0usize..NEAR_CHUNK_COUNT) {
+            i => if(self.near_slots[i].initialized) { n = n + 1usize; };
+        };
+        n
+    }
+
+    pub fn active_horizon_count(self: &Self) -> usize {
+        let mut n = 0usize;
+        for(0usize..HORIZON_RING_COUNT) {
+            k => if(self.horizon_slots[k].initialized) { n = n + 1usize; };
+        };
+        n
+    }
+
+    pub fn total_prop_count(self: &Self) -> usize {
+        let mut n = 0usize;
+        for(0usize..NEAR_CHUNK_COUNT) {
+            i =>
+                if(self.near_slots[i].initialized) {
+                    let p = &self.near_slots[i].props;
+                    n = n + Vec::len(p);
+                };
+        };
+        n
+    }
+
+    pub fn total_vertex_count(self: &Self) -> usize {
+        let mut n = Vec::len(&self.water_plane.mesh.vertices);
+        for(0usize..NEAR_CHUNK_COUNT) {
+            i =>
+                let v = &self.near_slots[i].mesh.vertices;
+                n = n + Vec::len(v);
+        };
+        for(0usize..HORIZON_RING_COUNT) {
+            k =>
+                let v = &self.horizon_slots[k].mesh.vertices;
+                n = n + Vec::len(v);
+        };
+        n
+    }
+
+    pub fn total_triangle_count(self: &Self) -> usize {
+        let mut n = Vec::len(&self.water_plane.mesh.indices) / 3usize;
+        for(0usize..NEAR_CHUNK_COUNT) {
+            i =>
+                let ix = &self.near_slots[i].mesh.indices;
+                n = n + Vec::len(ix) / 3usize;
+        };
+        for(0usize..HORIZON_RING_COUNT) {
+            k =>
+                let ix = &self.horizon_slots[k].mesh.indices;
+                n = n + Vec::len(ix) / 3usize;
+        };
+        n
+    }
+
+    // Look up a loaded near chunk by integer chunk coordinate `(cx, cz)`.
+    pub fn find_near_slot(self: &Self, cx: i32, cz: i32) -> Option<usize> {
+        let idx = near_slot_index(cx, cz);
+        if(self.near_slots[idx].initialized and { self.near_slots[idx].cx == cx }
+            and { self.near_slots[idx].cz == cz }) {
+            Some(idx)
+        } else { None }
+    }
+}

@@ -1,0 +1,230 @@
+// Deterministic seamless infinite heightfield, normals, biomes, and sunlit palette
+// (`nexus_terrain::heightfield`). Zero `unsafe`, zero heap allocation, valid everywhere from
+// `(-1e6, -1e6)` to `(+1e6, +1e6)`.
+//
+// IMPORTANT: The height equation in `sample_terrain_height_params` is mirrored bit-for-bit in
+// `nexus_physics::terrain_collider` so visual terrain meshes and physics heightfield collision
+// align to exact floating-point equality everywhere in the infinite world.
+
+use std::intrinsics::{int_wrapping_add};
+use covey_math::{Vec3, Color, sqrt_f32, clamp_f32, lerp_f32, smoothstep, sin};
+use super::noise::{DEFAULT_TERRAIN_SEED, gradient_noise_2d, fbm_2d, ridged_fbm_2d};
+
+pub const SANCTUARY_FLAT_RADIUS: f32 = 26.0f32;
+pub const SANCTUARY_BLEND_RADIUS: f32 = 58.0f32;
+pub const SANCTUARY_ELEVATION: f32 = -0.05f32;
+pub const WATER_LEVEL: f32 = -1.6f32;
+
+pub enum TerrainBiome {
+    SanctuaryMeadow,
+    EmeraldHills,
+    CoastalSand,
+    LimestoneRidge,
+    AlpinePeak,
+    Shallows
+}
+impl Use<[0, *]> for TerrainBiome {}
+
+impl Eq for TerrainBiome {
+    fn ==(a: TerrainBiome, b: TerrainBiome) -> Bool {
+        match((a, b)) {
+            (TerrainBiome::SanctuaryMeadow, TerrainBiome::SanctuaryMeadow) => true,
+            (TerrainBiome::EmeraldHills, TerrainBiome::EmeraldHills) => true,
+            (TerrainBiome::CoastalSand, TerrainBiome::CoastalSand) => true,
+            (TerrainBiome::LimestoneRidge, TerrainBiome::LimestoneRidge) => true,
+            (TerrainBiome::AlpinePeak, TerrainBiome::AlpinePeak) => true,
+            (TerrainBiome::Shallows, TerrainBiome::Shallows) => true,
+            _ => false
+        }
+    }
+}
+
+pub fn biome_name(b: TerrainBiome) -> &'static str {
+    match(b) {
+        TerrainBiome::SanctuaryMeadow => "Sanctuary Meadow",
+        TerrainBiome::EmeraldHills => "Emerald Hills",
+        TerrainBiome::CoastalSand => "Coastal Sand",
+        TerrainBiome::LimestoneRidge => "Limestone Ridge",
+        TerrainBiome::AlpinePeak => "Alpine Peak",
+        TerrainBiome::Shallows => "Turquoise Shallows"
+    }
+}
+
+// Parameterized deterministic infinite heightfield (`y` in meters).
+// - `r <= sanctuary_radius`: flat `SANCTUARY_ELEVATION` (`-0.05m`) under the Home Sanctuary plaza.
+// - `sanctuary_radius -> sanctuary_radius + 32m`: smooth C1 cubic Hermite blend into coastal hills.
+// - Beyond: multi-octave FBM emerald meadows, terraced limestone ridges, turquoise coastal bays,
+//   and dramatic distant mountain ranges.
+pub fn sample_terrain_height_params(
+    x: f32,
+    z: f32,
+    sanctuary_radius: f32,
+    water_level: f32,
+    seed: u64
+) -> f32 {
+    let r = sqrt_f32(x * x + z * z);
+    if(r <= sanctuary_radius) { return(SANCTUARY_ELEVATION, @sample_terrain_height_params) };
+
+    let blend_end = sanctuary_radius + 32.0f32;
+    let t = smoothstep(sanctuary_radius, blend_end, r);
+
+    // 1. Macro coastal basin & continent undulation (creates turquoise bays and scenic valleys).
+    let s1 = int_wrapping_add(seed, 101u64);
+    let basin = fbm_2d(x * 0.0045f32, z * 0.0045f32, 3usize, 2.02f32, 0.5f32, s1);
+
+    // 2. Rolling emerald meadow hills (4-octave rotated FBM).
+    let s2 = int_wrapping_add(seed, 202u64);
+    let hills = fbm_2d(x * 0.014f32, z * 0.014f32, 4usize, 2.05f32, 0.48f32, s2) * 5.2f32;
+
+    // 3. Softly terraced limestone ridges on elevated ground.
+    let s3 = int_wrapping_add(seed, 303u64);
+    let ridge_mask = smoothstep(0.06f32, 0.56f32, basin);
+    let ridge_raw = ridged_fbm_2d(x * 0.009f32, z * 0.009f32, 3usize, s3);
+    let ridge_h = ridge_raw * 8.5f32;
+    let terraced = ridge_h - 0.32f32 * sin(ridge_h * 2.1f32) * (1.0f32 / 2.1f32);
+
+    // 4. Dramatic distant mountain ranges rising cleanly beyond the near coastal ring.
+    let s4 = int_wrapping_add(seed, 404u64);
+    let s5 = int_wrapping_add(seed, 505u64);
+    let mtn_region = smoothstep(
+        0.16f32,
+        0.62f32,
+        fbm_2d(x * 0.0028f32, z * 0.0028f32, 2usize, 2.0f32, 0.5f32, s4)
+    );
+    let dist_mtn = smoothstep(75.0f32, 220.0f32, r);
+    let mtn_ridge = ridged_fbm_2d(x * 0.006f32, z * 0.006f32, 3usize, s5);
+    let mountains = mtn_region * dist_mtn * mtn_ridge * mtn_ridge * 32.0f32;
+
+    // 5. Fine tactile meadow undulation.
+    let s6 = int_wrapping_add(seed, 606u64);
+    let detail = gradient_noise_2d(x * 0.065f32, z * 0.065f32, s6) * 0.34f32;
+
+    let raw_h = basin * 6.4f32 + 1.25f32 + hills + ridge_mask * terraced + mountains + detail;
+
+    // Compress deep seafloors softly so coves remain inviting shallow turquoise bays.
+    let shallow_knee = water_level - 0.5f32;
+    let world_h = if(raw_h < shallow_knee) {
+        let compressed = shallow_knee + (raw_h - shallow_knee) * 0.35f32;
+        let floor_min = water_level - 4.0f32;
+        if(compressed < floor_min) { floor_min } else { compressed }
+    } else { raw_h };
+
+    lerp_f32(SANCTUARY_ELEVATION, world_h, t)
+}
+
+// Default infinite world height sample (zero-alloc, deterministic everywhere).
+#[inline(always)]
+pub fn sample_terrain_height(x: f32, z: f32) -> f32 {
+    sample_terrain_height_params(x, z, SANCTUARY_FLAT_RADIUS, WATER_LEVEL, DEFAULT_TERRAIN_SEED)
+}
+
+// Smooth central-difference unit surface normal at `(x, z)`.
+pub fn sample_terrain_normal_params(
+    x: f32,
+    z: f32,
+    sanctuary_radius: f32,
+    water_level: f32,
+    seed: u64
+) -> Vec3 {
+    let r = sqrt_f32(x * x + z * z);
+    if(r <= sanctuary_radius - 0.5f32) { return(Vec3::UP, @sample_terrain_normal_params) };
+    let eps = 0.25f32;
+    let hx0 = sample_terrain_height_params(x - eps, z, sanctuary_radius, water_level, seed);
+    let hx1 = sample_terrain_height_params(x + eps, z, sanctuary_radius, water_level, seed);
+    let hz0 = sample_terrain_height_params(x, z - eps, sanctuary_radius, water_level, seed);
+    let hz1 = sample_terrain_height_params(x, z + eps, sanctuary_radius, water_level, seed);
+    Vec3::new(hx0 - hx1, 2.0f32 * eps, hz0 - hz1).normalize_or(Vec3::UP)
+}
+
+#[inline(always)]
+pub fn sample_terrain_normal(x: f32, z: f32) -> Vec3 {
+    sample_terrain_normal_params(x, z, SANCTUARY_FLAT_RADIUS, WATER_LEVEL, DEFAULT_TERRAIN_SEED)
+}
+
+// Classify `(x, z)` into one of 6 sunlit landscape biomes.
+pub fn sample_biome_params(
+    x: f32,
+    z: f32,
+    sanctuary_radius: f32,
+    water_level: f32,
+    seed: u64
+) -> TerrainBiome {
+    let r = sqrt_f32(x * x + z * z);
+    if(r <= sanctuary_radius + 8.0f32) {
+        return(TerrainBiome::SanctuaryMeadow, @sample_biome_params)
+    };
+    let h = sample_terrain_height_params(x, z, sanctuary_radius, water_level, seed);
+    if(h < water_level - 0.15f32) { return(TerrainBiome::Shallows, @sample_biome_params) };
+    if(h < water_level + 1.05f32) { return(TerrainBiome::CoastalSand, @sample_biome_params) };
+    if(h > 17.5f32) { return(TerrainBiome::AlpinePeak, @sample_biome_params) };
+    let n = sample_terrain_normal_params(x, z, sanctuary_radius, water_level, seed);
+    if(n.y < 0.78f32 or { h > 10.5f32 }) { TerrainBiome::LimestoneRidge }
+    else { TerrainBiome::EmeraldHills }
+}
+
+#[inline(always)]
+pub fn sample_biome(x: f32, z: f32) -> TerrainBiome {
+    sample_biome_params(x, z, SANCTUARY_FLAT_RADIUS, WATER_LEVEL, DEFAULT_TERRAIN_SEED)
+}
+
+fn lerp_color(a: Color, b: Color, t: f32) -> Color {
+    let u = clamp_f32(t, 0.0f32, 1.0f32);
+    Color::rgba(
+        lerp_f32(a.r, b.r, u),
+        lerp_f32(a.g, b.g, u),
+        lerp_f32(a.b, b.b, u),
+        lerp_f32(a.a, b.a, u)
+    )
+}
+
+// Smooth painterly golden-hour vertex color for terrain height, normal, and world position.
+pub fn sample_terrain_color(
+    x: f32,
+    z: f32,
+    height: f32,
+    normal: Vec3,
+    water_level: f32,
+    seed: u64
+) -> Color {
+    let tint_n = gradient_noise_2d(
+        x * 0.032f32,
+        z * 0.032f32,
+        int_wrapping_add(seed, 909u64)
+    ) * 0.5f32 + 0.5f32;
+
+    let shallows = Color::rgb(0.24f32, 0.56f32, 0.62f32);
+    let sand = Color::rgb(0.86f32, 0.79f32, 0.63f32);
+    let meadow_a = Color::rgb(0.36f32, 0.63f32, 0.34f32);
+    let meadow_b = Color::rgb(0.49f32, 0.69f32, 0.36f32);
+    let meadow = lerp_color(meadow_a, meadow_b, tint_n);
+    let sanctuary_grass = Color::rgb(0.42f32, 0.67f32, 0.39f32);
+    let limestone = Color::rgb(0.76f32, 0.73f32, 0.67f32);
+    let alpine_rock = Color::rgb(0.64f32, 0.66f32, 0.70f32);
+    let snow = Color::rgb(0.92f32, 0.94f32, 0.97f32);
+
+    // Base elevation gradient: shallows -> coastal sand -> emerald meadow.
+    let beach_t = smoothstep(water_level - 0.8f32, water_level + 0.25f32, height);
+    let grass_t = smoothstep(water_level + 0.55f32, water_level + 1.85f32, height);
+    let mut col = lerp_color(shallows, sand, beach_t);
+    col = lerp_color(col, meadow, grass_t);
+
+    // Blend slightly softer manicured tone around the Home Sanctuary basin.
+    let r = sqrt_f32(x * x + z * z);
+    let sanc_t = 1.0f32 - smoothstep(22.0f32, 46.0f32, r);
+    col = lerp_color(col, sanctuary_grass, sanc_t * 0.55f32);
+
+    // Expose warm limestone on steeper slopes and highland ridges.
+    let slope = clamp_f32(1.0f32 - normal.y, 0.0f32, 1.0f32);
+    let rock_t = clamp_f32(
+        smoothstep(0.14f32, 0.34f32, slope) + smoothstep(9.5f32, 15.0f32, height) * 0.75f32,
+        0.0f32,
+        1.0f32
+    );
+    col = lerp_color(col, limestone, rock_t);
+
+    // High alpine granite and sunlit snowcaps on distant mountain peaks.
+    let alpine_t = smoothstep(14.5f32, 20.0f32, height);
+    col = lerp_color(col, alpine_rock, alpine_t * 0.8f32);
+    let snow_t = smoothstep(19.0f32, 25.0f32, height) * smoothstep(0.55f32, 0.82f32, normal.y);
+    lerp_color(col, snow, snow_t)
+}
