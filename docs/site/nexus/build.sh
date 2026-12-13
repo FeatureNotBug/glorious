@@ -42,7 +42,8 @@ fi
 
 # Copy CC0 `.vrm` assets cleanly into `docs/site/nexus/assets/` (real files for GitHub Pages artifact upload)
 mkdir -p "$SCRIPT_DIR/assets"
-for f in polydancer.vrm polybot.vrm astrodisco.vrm CC0-ASSETS.md; do
+rm -f "$SCRIPT_DIR/assets/polydancer.vrm" "$SCRIPT_DIR/assets/polybot.vrm" "$SCRIPT_DIR/assets/astrodisco.vrm"
+for f in vita.vrm shino.vrm kai.vrm CC0-ASSETS.md; do
   rm -f "$SCRIPT_DIR/assets/$f"
   cp "$REPO_ROOT/packages/nexus/client/assets/$f" "$SCRIPT_DIR/assets/$f"
 done

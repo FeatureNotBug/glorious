@@ -19,9 +19,9 @@ use std::intrinsics::{ptr_read, ptr_write, mem_alloc, mem_free, mem_copy, ptr_mu
 use covey_math::{Vec4, Mat4};
 use nexus_render::{GpuMeshBuffers, CameraUniforms, UNIFORM_STRIDE, BONE_MATRIX_SIZE,
     POINT_LIGHT_SIZE, LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE,
-    SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, scene_wgsl, scene_lit_shadow_wgsl,
-    shadow_wgsl, bloom_wgsl, particle_wgsl, skinning_compute_wgsl};
-use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32};
+    SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, pack_vertex, scene_wgsl,
+    scene_lit_shadow_wgsl, shadow_wgsl, bloom_wgsl, particle_wgsl, skinning_compute_wgsl};
+use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32, put_u32};
 use nexus_homeworld::{TimeOfDay, ToolMode};
 use nexus_script::{ScriptDiagnostic};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
@@ -52,6 +52,7 @@ struct WebState {
     reset_epoch: u32,
     // Static GPU assets (incrementally packed ONLY when meshes/materials grow)
     packed_meshes: Vec<GpuMeshBuffers>,
+    pending_gpu_dirty_meshes: Vec<u32>,
     packed_materials: Vec<u8>,
     material_tex_ids: Vec<i32>,
     materials_dirty_frame: Bool,
@@ -81,6 +82,7 @@ struct WebState {
     line_vertex_count: u32,
     // Per-frame HUD JSON, Inspector/Script JSON, tones JSON, relay TX, mic scratch, SW RGBA
     hud_json_bytes: Vec<u8>,
+    hud_dirty: Bool,
     inspector_json_bytes: Vec<u8>,
     script_result_bytes: Vec<u8>,
     relay_tx_bytes: Vec<u8>,
@@ -423,7 +425,20 @@ fn write_inspector_json(st: &mut WebState) {
     write_str_into(&mut st.inspector_json_bytes, j.as_str())
 }
 
-// Incrementally pack newly added static meshes & materials (ONLY on init/VRM/GLB load/reset).
+// Re-pack a mutated terrain chunk mesh into an existing `GpuMeshBuffers` slot in-place (ZERO alloc!).
+fn pack_mesh_into(dst: &mut GpuMeshBuffers, mesh: &nexus_render::MeshData) {
+    Vec::truncate(&mut dst.vertices, 0usize);
+    Vec::truncate(&mut dst.indices, 0usize);
+    let vc = Vec::len(&mesh.vertices);
+    let ic = Vec::len(&mesh.indices);
+    for(0..vc) { i => pack_vertex(&mut dst.vertices, mesh.vertices[i]) };
+    for(0..ic) { i => put_u32(&mut dst.indices, mesh.indices[i]) };
+    dst.vertex_count = vc as u32;
+    dst.index_count = ic as u32
+}
+
+// Incrementally pack newly added static meshes & materials (ONLY on init/VRM/GLB load/reset)
+// and update recycled terrain chunk mesh slots in-place via `dirty_meshes` (O(1), ZERO alloc!).
 fn sync_static_assets(st: &mut WebState) {
     let mut changed = false;
     let scene = &st.app.scene;
@@ -434,6 +449,22 @@ fn sync_static_assets(st: &mut WebState) {
             i => Vec::push(&mut st.packed_meshes, pack_mesh(&scene.meshes[i]))
         };
         changed = true
+    };
+    let dirty_mc = st.app.dirty_meshes.len();
+    if(dirty_mc > 0usize) {
+        for(0..dirty_mc) {
+            di =>
+                let mid_u32 = st.app.dirty_meshes[di];
+                let mid = mid_u32 as usize;
+                if(mid < st.packed_meshes.len() and { mid < scene.meshes.len() }) {
+                    pack_mesh_into(&mut st.packed_meshes[mid], &scene.meshes[mid]);
+                    let mut dup = false;
+                    for(0..st.pending_gpu_dirty_meshes.len()) {
+                        k => if(st.pending_gpu_dirty_meshes[k] == mid_u32) { dup = true };
+                    };
+                    if(not(dup)) { Vec::push(&mut st.pending_gpu_dirty_meshes, mid_u32) };
+                };
+        };
     };
     let mat_total = scene.materials.len();
     let cur_mats = st.material_tex_ids.len();
@@ -450,6 +481,7 @@ fn sync_static_assets(st: &mut WebState) {
         };
         changed = true
     };
+    if(dirty_mc > 0usize) { Vec::truncate(&mut st.app.dirty_meshes, 0usize) };
     if(changed or { st.asset_epoch == 0u32 }) {
         st.asset_epoch = st.asset_epoch + 1u32
     };
@@ -508,7 +540,8 @@ fn pack_dynamic_gpu(st: &mut WebState) {
     let mat_count = scene.materials.len();
     let dc = scene.draws.len();
     let mut vis_count = 0u32;
-    let mirror_on = st.app.homeworld.mirror.enabled;
+    let mirror_dist_sq = (st.app.character.position - st.app.homeworld.mirror.origin).length_sq();
+    let mirror_on = st.app.homeworld.mirror.enabled and { mirror_dist_sq < 32.0f32 * 32.0f32 };
     for(0..dc) {
         d =>
             let cmd = scene.draws[d];
@@ -586,6 +619,7 @@ fn rebuild_world_preserving_vrms(st: &mut WebState) {
     st.app.hud_enabled = false;
     st.app.set_room_slug(room_slug.as_str());
     st.packed_meshes = Vec::new();
+    Vec::truncate(&mut st.pending_gpu_dirty_meshes, 0usize);
     Vec::truncate(&mut st.packed_materials, 0usize);
     Vec::truncate(&mut st.material_tex_ids, 0usize);
     st.reset_epoch = st.reset_epoch + 1u32;
@@ -635,9 +669,10 @@ pub extern "C" fn nexus_init(width: i32, height: i32) -> i32 {
         app: app,
         asset_epoch: 0u32,
         reset_epoch: 0u32,
-        packed_meshes: Vec::with_capacity(128),
-        packed_materials: Vec::with_capacity(UNIFORM_STRIDE * 64),
-        material_tex_ids: Vec::with_capacity(64),
+        packed_meshes: Vec::with_capacity(256),
+        pending_gpu_dirty_meshes: Vec::with_capacity(64),
+        packed_materials: Vec::with_capacity(UNIFORM_STRIDE * 128),
+        material_tex_ids: Vec::with_capacity(128),
         materials_dirty_frame: false,
         scene_wgsl_bytes: string_to_utf8_vec(swgsl.as_str()),
         scene_shadow_wgsl_bytes: string_to_utf8_vec(sswgsl.as_str()),
@@ -651,13 +686,14 @@ pub extern "C" fn nexus_init(width: i32, height: i32) -> i32 {
         mirror_camera_buf: Vec::with_capacity(CAMERA_UNIFORM_SIZE),
         mirror_sky_buf: Vec::with_capacity(SKY_UNIFORM_SIZE),
         lights_buf: Vec::with_capacity(POINT_LIGHT_SIZE * 16),
-        bones_buf: Vec::with_capacity(BONE_MATRIX_SIZE * 160),
-        draws_buf: Vec::with_capacity(UNIFORM_STRIDE * 256),
-        packets_buf: Vec::with_capacity(2816),
+        bones_buf: Vec::with_capacity(BONE_MATRIX_SIZE * 512),
+        draws_buf: Vec::with_capacity(UNIFORM_STRIDE * 1024),
+        packets_buf: Vec::with_capacity(11264),
         packet_count: 0u32,
         lines_buf: Vec::with_capacity(LINE_VERTEX_STRIDE * 256),
         line_vertex_count: 0u32,
         hud_json_bytes: Vec::with_capacity(768),
+        hud_dirty: true,
         inspector_json_bytes: Vec::with_capacity(2048),
         script_result_bytes: Vec::with_capacity(512),
         relay_tx_bytes: Vec::with_capacity(512),
@@ -1013,7 +1049,7 @@ pub extern "C" fn nexus_step(
             st.app.step_scene(&inp, step_dt);
             pack_dynamic_gpu(st);
             st.relay_tx_bytes = st.app.drain_relay_tx_bytes();
-            write_hud_json(st);
+            st.hud_dirty = true;
             st.asset_epoch as i32
     } else {
         -1i32
@@ -1219,6 +1255,45 @@ pub extern "C" fn nexus_texture_len(idx: i32) -> i32 {
     } else { 0i32 }
 }
 
+#[export_name = "nexus_teleport"]
+pub extern "C" fn nexus_teleport(
+    x: f32,
+    y: f32,
+    z: f32,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    avatar_yaw: f32
+) {
+    if(state_mut()) {
+        st =>
+            st.app.teleport(x, y, z, cam_yaw, cam_pitch, avatar_yaw);
+            st.app.step_scene(&InputState::idle(), 1.0f32 / 60.0f32);
+            pack_dynamic_gpu(st);
+            write_hud_json(st)
+    };
+}
+
+#[export_name = "nexus_dirty_mesh_count"]
+pub extern "C" fn nexus_dirty_mesh_count() -> i32 {
+    if(state_ref()) { st => st.pending_gpu_dirty_meshes.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_dirty_mesh_id"]
+pub extern "C" fn nexus_dirty_mesh_id(idx: i32) -> i32 {
+    if(idx < 0i32) { return(-1i32, @nexus_dirty_mesh_id) };
+    if(state_ref()) {
+        st =>
+            let i = idx as usize;
+            if(i < st.pending_gpu_dirty_meshes.len()) { st.pending_gpu_dirty_meshes[i] as i32 }
+            else { -1i32 }
+    } else { -1i32 }
+}
+
+#[export_name = "nexus_clear_dirty_meshes"]
+pub extern "C" fn nexus_clear_dirty_meshes() {
+    if(state_mut()) { st => Vec::truncate(&mut st.pending_gpu_dirty_meshes, 0usize) };
+}
+
 #[export_name = "nexus_dirty_tex_count"]
 pub extern "C" fn nexus_dirty_tex_count() -> i32 {
     if(state_ref()) { st => st.app.dirty_textures.len() as i32 } else { 0i32 }
@@ -1417,12 +1492,26 @@ pub extern "C" fn nexus_line_vertex_count() -> i32 {
 
 #[export_name = "nexus_hud_json_ptr"]
 pub extern "C" fn nexus_hud_json_ptr() -> i32 {
-    if(state_ref()) { st => vec_u8_ptr(&st.hud_json_bytes) } else { 0i32 }
+    if(state_mut()) {
+        st =>
+            if(st.hud_dirty) {
+                write_hud_json(st);
+                st.hud_dirty = false
+            };
+            vec_u8_ptr(&st.hud_json_bytes)
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_hud_json_len"]
 pub extern "C" fn nexus_hud_json_len() -> i32 {
-    if(state_ref()) { st => st.hud_json_bytes.len() as i32 } else { 0i32 }
+    if(state_mut()) {
+        st =>
+            if(st.hud_dirty) {
+                write_hud_json(st);
+                st.hud_dirty = false
+            };
+            st.hud_json_bytes.len() as i32
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_relay_tx_ptr"]

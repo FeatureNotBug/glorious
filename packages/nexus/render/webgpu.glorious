@@ -197,6 +197,33 @@ pub fn pack_material(out: &mut Vec<u8>, m: Material) {
     while({ Vec::len(out) < start + UNIFORM_STRIDE }) { Vec::push(out, 0u8) }
 }
 
+// Fast normal-matrix helper: skips 4x4 cofactor inversion for orthogonal / uniform-scale TRS matrices.
+#[inline(always)]
+fn fast_normal_mat(m: Mat4) -> Mat4 {
+    let l0 = m.c0.x * m.c0.x + m.c0.y * m.c0.y + m.c0.z * m.c0.z;
+    let l1 = m.c1.x * m.c1.x + m.c1.y * m.c1.y + m.c1.z * m.c1.z;
+    let l2 = m.c2.x * m.c2.x + m.c2.y * m.c2.y + m.c2.z * m.c2.z;
+    let d01 = m.c0.x * m.c1.x + m.c0.y * m.c1.y + m.c0.z * m.c1.z;
+    let d02 = m.c0.x * m.c2.x + m.c0.y * m.c2.y + m.c0.z * m.c2.z;
+    let d12 = m.c1.x * m.c2.x + m.c1.y * m.c2.y + m.c1.z * m.c2.z;
+    let dl1 = if(l0 > l1) { l0 - l1 } else { l1 - l0 };
+    let dl2 = if(l0 > l2) { l0 - l2 } else { l2 - l0 };
+    let ad01 = if(d01 < 0.0f32) { 0.0f32 - d01 } else { d01 };
+    let ad02 = if(d02 < 0.0f32) { 0.0f32 - d02 } else { d02 };
+    let ad12 = if(d12 < 0.0f32) { 0.0f32 - d12 } else { d12 };
+    if(l0 > 0.0001f32 and { dl1 <= l0 * 0.002f32 } and { dl2 <= l0 * 0.002f32 }
+        and { ad01 <= l0 * 0.002f32 } and { ad02 <= l0 * 0.002f32 } and { ad12 <= l0 * 0.002f32 }) {
+        Mat4::from_cols(
+            Vec4::new(m.c0.x, m.c0.y, m.c0.z, 0.0f32),
+            Vec4::new(m.c1.x, m.c1.y, m.c1.z, 0.0f32),
+            Vec4::new(m.c2.x, m.c2.y, m.c2.z, 0.0f32),
+            Vec4::new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+        )
+    } else {
+        match(m.inverse()) { Some(inv) => inv.transpose(), None => m }
+    }
+}
+
 // One `DrawUniforms` block (144 bytes) padded to `UNIFORM_STRIDE`.
 pub fn pack_draw(
     out: &mut Vec<u8>,
@@ -208,8 +235,7 @@ pub fn pack_draw(
 ) {
     let start = Vec::len(out);
     put_mat4(out, model);
-    let normal_mat = match(model.inverse()) { Some(inv) => inv.transpose(), None => model };
-    put_mat4(out, normal_mat);
+    put_mat4(out, fast_normal_mat(model));
     put_uvec4(out, skin_start, skin_count, material_id, draw_index);
     while({ Vec::len(out) < start + UNIFORM_STRIDE }) { Vec::push(out, 0u8) }
 }
@@ -758,12 +784,15 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
     ln(o, "        discard;");
     ln(o, "    }");
     ln(o, "    let emissive_add = material.emissive.rgb * material.emissive.w;");
+    ln(o, "    let out_a = select(1.0, base.a, (mflags & 512u) != 0u);");
     ln(o, "    if (material.flags.w != 0u || (mflags & 1u) != 0u) {");
-    ln(o, "        return vec4<f32>(aces_filmic(base.rgb + emissive_add), 1.0);");
+    ln(o, "        return vec4<f32>(aces_filmic(base.rgb + emissive_add), out_a);");
     ln(o, "    }");
     ln(o, "    let shade = material.shade_color * surface;");
     ln(o, "    var n = normalize(v.world_normal);");
-    ln(o, "    if (!front) {");
+    ln(o, "    let is_mirror_cam = dot(camera.clip_plane.xyz, camera.clip_plane.xyz) > 0.0001;");
+    ln(o, "    let is_front = select(front, !front, is_mirror_cam);");
+    ln(o, "    if (!is_front) {");
     ln(o, "        n = -n;");
     ln(o, "    }");
     ln(o, "    let l = normalize(camera.sun_dir.xyz);");
@@ -780,7 +809,14 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
     ln(o, "        base = vec4<f32>(eval_terrain_albedo(v.world_pos, n) * v.color.rgb, base.a);");
     ln(o, "    }");
     ln(o, "    var color = vec3<f32>(0.0);");
-    ln(o, "    if ((mflags & 4u) != 0u) {");
+    ln(o, "    if ((mflags & 2u) != 0u) {");
+    ln(o, "        let ndv_m = saturate(dot(n, view_dir));");
+    ln(o, "        let edge_f = pow(1.0 - ndv_m, 4.0) * 0.14;");
+    ln(
+        o,
+        "        color = tex.rgb * vec3<f32>(0.95, 0.97, 1.0) + vec3<f32>(0.82, 0.90, 1.0) * edge_f;"
+    );
+    ln(o, "    } else if ((mflags & 4u) != 0u) {");
     ln(o, "        let t = sky.cloud_params.y;");
     ln(o, "        let wx = sin(v.world_pos.x * 1.45 + v.world_pos.z * 0.95 + t * 1.35) * 0.045");
     ln(o, "            + cos(v.world_pos.x * 3.10 - v.world_pos.z * 2.40 - t * 1.85) * 0.022;");
@@ -884,7 +920,6 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
     );
     ln(o, "        color = mix(color, aerial, clamp(fog_t, 0.0, 0.92));");
     ln(o, "    }");
-    ln(o, "    let out_a = select(1.0, base.a, (mflags & 512u) != 0u);");
     ln(o, "    return vec4<f32>(aces_filmic(color), out_a);");
     ln(o, "}");
     ln(o, "")
