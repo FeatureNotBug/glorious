@@ -33,7 +33,24 @@ use nexus_terrain::{TerrainStreamer, NEAR_CHUNK_COUNT, HORIZON_RING_COUNT, prop_
     build_all_prop_meshes};
 use nexus_net::{CellCoord, CellOpKind, NodeKeypair, MockRelayNet, NexusNetSession, NetTransport,
     world_to_cell, AssetStore, AssetHash, RoomConfig, DEFAULT_IROH_RELAY_URL, normalize_room_slug,
-    DataModelSync};
+    DataModelSync, JoinParams, PeerInfo, is_gossip_msg, RoomGossipState, parse_join_params,
+    encode_join_url, parse_node_id_hex, room_pkarr_url, encode_room_pkarr_payload,
+    verify_room_pkarr_payload, RoomPkarrRecord};
+use iroh::relay::{PublicRelayClient, new_public_relay_client_str, DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
+    canonical_relay_url, relay_ws_url};
+use nexus_portals::{SpacePresence, CommonsDirectory, DockPlacement, PortalSpec, PRESENCE_WIRE_MAGIC,
+    encode_presence, decode_presence, step_dock_placements, build_default_portal_arch_mesh,
+    build_dock_portal_spec, check_portal_crossing, DEFAULT_COMMONS_RADIUS, DEFAULT_PORTAL_WIDTH,
+    DEFAULT_PORTAL_HEIGHT, zero_bytes32};
+use nexus_tools::{PersonalInventory, InventoryItem, capture_slot_subtree_with_meta,
+    spawn_from_inventory, hash_to_hex, GizmoMode, GizmoAxis, GizmoState, build_gizmo_visuals,
+    pick_gizmo_axis, GIZMO_DEFAULT_SNAP_GRID, GIZMO_DEFAULT_SNAP_DEG, RibbonBrush, build_brush_mesh,
+    build_brush_material, SeatAnchor, VehicleInput, SeatController};
+use nexus_creative::{compile_live_material_shader_str, CompiledMaterialShader, ShaderDiagnostic,
+    shader_preset_by_name, SignalPort, SignalAction, SignalGraph, wire_curves_to_debug_lines,
+    MediaControlKind, MediaControlHit, MediaScreenState, hit_test_media_controls,
+    ray_hit_media_screen, build_cinema_frame_meshes, GroundMaterial, AmbientMix, AmbientTracker,
+    XrFrameInput, xr_to_avatar_pose, xr_locomotion_input};
 use nexus_homeworld::{HomeWorldSpec, SceneUploadMap, TimeOfDay, time_of_day_label, ToolMode,
     UiAction, build_home_world, populate_scene, populate_physics, refresh_welcome_board,
     refresh_devtip_tablet, apply_time_of_day, apply_ui_action, ray_intersect_screen,
@@ -114,6 +131,189 @@ pub fn tool_mode_label(mode: ToolMode) -> &'static str {
         ToolMode::BuildToolgun => "Toolgun",
         ToolMode::GlueJoint => "Glue"
     }
+}
+
+pub fn extra_tool_label(id: u32) -> &'static str {
+    if(id == 1u32) { "Inspector" }
+    else if(id == 2u32) { "Toolgun" }
+    else if(id == 3u32) { "Glue" }
+    else if(id == 4u32) { "Draw" }
+    else if(id == 5u32) { "Wire" }
+    else { "Grab" }
+}
+
+pub fn ground_material_id(m: GroundMaterial) -> u32 {
+    match(m) {
+        GroundMaterial::Stone => 0u32,
+        GroundMaterial::Wood => 1u32,
+        GroundMaterial::Grass => 2u32,
+        GroundMaterial::Sand => 3u32,
+        GroundMaterial::ShallowWater => 4u32
+    }
+}
+
+pub fn vec_to_bytes32(src: &Vec<u8>) -> [u8; 32] {
+    let mut out = zero_bytes32();
+    let n = if(src.len() < 32usize) { src.len() } else { 32usize };
+    for(0usize..n) { i => out[i] = src[i] };
+    out
+}
+
+pub fn bytes_to_hex(src: &Vec<u8>) -> String {
+    let hex_chars = "0123456789abcdef".as_bytes();
+    let mut out = String::with_capacity(src.len() * 2usize);
+    for(0usize..src.len()) {
+        i =>
+            let b = src[i];
+            let hi = ((b >> 4u8) & 15u8) as usize;
+            let lo = (b & 15u8) as usize;
+            out.push(char(int(hex_chars[hi])) else { '0' });
+            out.push(char(int(hex_chars[lo])) else { '0' })
+    };
+    out
+}
+
+fn push_f32_le(out: &mut Vec<u8>, v: f32) {
+    let b = f32::to_bits(v);
+    Vec::push(out, (b & 255u32) as u8);
+    Vec::push(out, ((b >> 8u32) & 255u32) as u8);
+    Vec::push(out, ((b >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((b >> 24u32) & 255u32) as u8)
+}
+
+fn read_f32_le_buf(buf: &Vec<u8>, off: usize) -> f32 {
+    if(off + 4usize > buf.len()) { return(0.0f32, @read_f32_le_buf) };
+    let b = (buf[off] as u32) | ((buf[off + 1usize] as u32) << 8u32)
+        | ((buf[off + 2usize] as u32) << 16u32) | ((buf[off + 3usize] as u32) << 24u32);
+    f32::from_bits(b)
+}
+
+fn make_portal_vortex_mesh(width: f32, height: f32, bridge_length: f32) -> MeshData {
+    let hw = width * 0.46f32;
+    let h = height * 0.92f32;
+    let z = bridge_length + 0.08f32;
+    let n = Vec3::new(0.0f32, 0.0f32, -1.0f32);
+    let col = Color::rgba(0.32f32, 0.72f32, 1.0f32, 0.78f32);
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(4);
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(Vec3::new(-hw, 0.08f32, z), n, Vec2::new(0.0f32, 0.0f32), col)
+    );
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(Vec3::new(hw, 0.08f32, z), n, Vec2::new(1.0f32, 0.0f32), col)
+    );
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(Vec3::new(hw, h, z), n, Vec2::new(1.0f32, 1.0f32), col)
+    );
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(Vec3::new(-hw, h, z), n, Vec2::new(0.0f32, 1.0f32), col)
+    );
+    let mut idx: Vec<u32> = Vec::with_capacity(6);
+    Vec::push(&mut idx, 0u32);
+    Vec::push(&mut idx, 1u32);
+    Vec::push(&mut idx, 2u32);
+    Vec::push(&mut idx, 0u32);
+    Vec::push(&mut idx, 2u32);
+    Vec::push(&mut idx, 3u32);
+    MeshData::new(verts, idx)
+}
+
+fn make_hovercraft_mesh() -> MeshData {
+    // Sleek multi-deck hovercraft platform (hull + cockpit seat + twin thruster pods)
+    let hull = make_box(Vec3::new(1.05f32, 0.16f32, 1.45f32));
+    let deck = make_box(Vec3::new(0.76f32, 0.10f32, 0.95f32));
+    let pod = make_box(Vec3::new(0.22f32, 0.14f32, 0.72f32));
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(128);
+    let mut idx: Vec<u32> = Vec::with_capacity(192);
+    let append = fn(
+        dst_v: &mut Vec<RenderVertex>,
+        dst_i: &mut Vec<u32>,
+        src: &MeshData,
+        off: Vec3,
+        tint: Color
+    ) {
+        let base = dst_v.len() as u32;
+        for(0usize..src.vertices.len()) {
+            i =>
+                let v = src.vertices[i];
+                Vec::push(dst_v, RenderVertex::new(v.pos + off, v.normal, v.uv, tint))
+        };
+        for(0usize..src.indices.len()) { i => Vec::push(dst_i, src.indices[i] + base) }
+    };
+    append(&mut verts, &mut idx, &hull, Vec3::ZERO, Color::rgb(0.22f32, 0.28f32, 0.36f32));
+    append(
+        &mut verts,
+        &mut idx,
+        &deck,
+        Vec3::new(0.0f32, 0.18f32, -0.08f32),
+        Color::rgb(0.88f32, 0.62f32, 0.28f32)
+    );
+    append(
+        &mut verts,
+        &mut idx,
+        &pod,
+        Vec3::new(-0.98f32, 0.04f32, 0.35f32),
+        Color::rgb(0.22f32, 0.84f32, 0.96f32)
+    );
+    append(
+        &mut verts,
+        &mut idx,
+        &pod,
+        Vec3::new(0.98f32, 0.04f32, 0.35f32),
+        Color::rgb(0.22f32, 0.84f32, 0.96f32)
+    );
+    MeshData::new(verts, idx)
+}
+
+fn make_cinema_placeholder_texture(w: u32, h: u32) -> Texture2D {
+    let n = (w as usize) * (h as usize) * 4usize;
+    let mut px: Vec<u8> = Vec::with_capacity(n);
+    for(0u32..h) {
+        y =>
+            let v = (y as f32) / (h as f32);
+            for(0u32..w) {
+                x =>
+                    let u = (x as f32) / (w as f32);
+                    let border = u < 0.02f32 or { u > 0.98f32 } or { v < 0.03f32 }
+                        or { v > 0.97f32 };
+                    let ctrl_bar = v > 0.84f32;
+                    if(border) {
+                        Vec::push(&mut px, 64u8);
+                        Vec::push(&mut px, 178u8);
+                        Vec::push(&mut px, 232u8);
+                        Vec::push(&mut px, 255u8)
+                    } else if(ctrl_bar) {
+                        let btn = (u > 0.04f32 and { u < 0.14f32 })
+                            or { u > 0.18f32 and { u < 0.28f32 } }
+                            or { u > 0.74f32 and { u < 0.94f32 } };
+                        Vec::push(&mut px, if(btn) { 46u8 } else { 14u8 });
+                        Vec::push(&mut px, if(btn) { 126u8 } else { 20u8 });
+                        Vec::push(&mut px, if(btn) { 172u8 } else { 32u8 });
+                        Vec::push(&mut px, 255u8)
+                    } else {
+                        let wave = 0.5f32 + 0.5f32 * sin(u * 9.0f32 + v * 4.0f32);
+                        let r = (16.0f32 + wave * 24.0f32) as u8;
+                        let g = (30.0f32 + (1.0f32 - v) * 42.0f32 + wave * 22.0f32) as u8;
+                        let b = (56.0f32 + (1.0f32 - u) * 58.0f32 + wave * 36.0f32) as u8;
+                        Vec::push(&mut px, r);
+                        Vec::push(&mut px, g);
+                        Vec::push(&mut px, b);
+                        Vec::push(&mut px, 255u8)
+                    }
+            }
+    };
+    Texture2D::new(w, h, px)
+}
+
+fn copy_mesh_into(dst: &mut MeshData, src: &MeshData) {
+    Vec::clear(&mut dst.vertices);
+    Vec::clear(&mut dst.indices);
+    for(0usize..src.vertices.len()) { i => Vec::push(&mut dst.vertices, src.vertices[i]) };
+    for(0usize..src.indices.len()) { i => Vec::push(&mut dst.indices, src.indices[i]) };
+    dst.bounds = src.bounds
 }
 
 pub fn emote_kind_from_u32(id: u32) -> EmoteKind {
@@ -700,6 +900,76 @@ impl VrmAvatar {
                 }
         }
     }
+
+    // Render any live remote peer using this VRM's already-uploaded GPU meshes/rig
+    // with the peer's own per-peer Locomotion & EmoteState (ZERO extra VRM memory!).
+    pub fn draw_remote_peer(
+        self: &Self,
+        scene: &mut SceneDrawList,
+        locomotion: &mut Locomotion,
+        emote: &mut EmoteState,
+        world_pos: Vec3,
+        world_vel: Vec3,
+        facing_yaw: f32,
+        head_pitch: f32,
+        sim_time: f32,
+        dt: f32
+    ) {
+        let model_yaw = wrap_angle(facing_yaw + self.model.normalized_yaw_offset());
+        let model_rot = Quat::from_rotation_y(model_yaw);
+        let inv_rot = model_rot.conjugate();
+        let local_vel = inv_rot.mul_vec3(world_vel);
+        let look_pitch_q = Quat::from_axis_angle(
+            self.rig.right(),
+            clamp_f32(head_pitch, -0.7f32, 0.7f32)
+        );
+        let look_dir = look_pitch_q.mul_vec3(self.rig.forward());
+        let step_dt = clamp_f32(dt, 0.001f32, 0.05f32);
+        emote.step(step_dt);
+        let mut pose = locomotion.update(&self.rig, local_vel, true, look_dir, sim_time);
+        emote.apply_to_pose(&self.rig, &mut pose);
+        let locals = self.rig.apply_pose(&pose);
+        let worlds = compute_world_transforms(&self.rig.parents, &locals);
+        let root_pos = Vec3::new(world_pos.x, world_pos.y + self.feet_offset_y, world_pos.z);
+        let avatar_mat = Mat4::from_trs(root_pos, model_rot, Vec3::ONE);
+        let mut skin_offsets: Vec<Option<(
+            usize,
+            usize
+        )>> = Vec::with_capacity(self.model.gltf.skins.len());
+        for(0..self.model.gltf.skins.len()) {
+            si =>
+                let mats = compute_skin_matrices(&self.model.gltf.skins[si], &worlds);
+                let pal = SceneDrawList::push_skin_palette(scene, &mats);
+                Vec::push(&mut skin_offsets, Some(pal))
+        };
+        for(0..self.bindings.len()) {
+            bi =>
+                let b = self.bindings[bi];
+                if(b.skinned and { b.skin_idx >= 0 }
+                    and { (b.skin_idx as usize) < skin_offsets.len() }) {
+                    SceneDrawList::draw_mesh(
+                        scene,
+                        b.mesh_id,
+                        b.material_id,
+                        avatar_mat,
+                        skin_offsets[b.skin_idx as usize]
+                    )
+                } else {
+                    let node_world = if(b.node_idx < worlds.len()) {
+                        worlds[b.node_idx]
+                    } else {
+                        Mat4::IDENTITY
+                    };
+                    SceneDrawList::draw_mesh(
+                        scene,
+                        b.mesh_id,
+                        b.material_id,
+                        avatar_mat * node_world,
+                        None
+                    )
+                }
+        }
+    }
 }
 
 // =========================================================================
@@ -758,6 +1028,39 @@ pub struct PendingTone {
 }
 impl Use<[0, *]> for PendingTone {}
 
+pub struct LiveRelayPeer {
+    pub node_id: Vec<u8>,
+    pub pos: Vec3,
+    pub render_pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32,
+    pub render_yaw: f32,
+    pub pitch: f32,
+    pub emote_id: u32,
+    pub preset_id: u8,
+    pub locomotion: Locomotion,
+    pub emote: EmoteState,
+    pub last_seen_s: f32
+}
+
+pub struct SeatSpot {
+    pub anchor: SeatAnchor,
+    pub world_pos: Vec3,
+    pub world_rot: Quat,
+    pub prop_idx: Option<usize>,
+    pub bounds_half: Vec3,
+    pub label: String
+}
+
+pub struct LiveShaderBinding {
+    pub slot_id: u64,
+    pub material_id: usize,
+    pub source: String,
+    pub wgsl_body: String,
+    pub glsl_body: String,
+    pub has_alpha: Bool
+}
+
 // =========================================================================
 // NexusApp (100% safe, zero-unsafe shared Desktop + Web runtime)
 // =========================================================================
@@ -805,6 +1108,7 @@ pub struct NexusApp {
     pub tool_mesh_ids: [usize; 4],
     pub tool_mat_id: usize,
     pub active_tool: ToolMode,
+    pub extra_tool_mode: u32,
     pub toolgun_shape: u32,
     pub grabbed_body: Option<usize>,
     pub grab_distance: f32,
@@ -818,6 +1122,7 @@ pub struct NexusApp {
     pub dirty_meshes: Vec<u32>,
     pub materials_dirty: Bool,
     pub terrain: TerrainStreamer,
+    pub terrain_floor: TerrainFloor,
     pub terrain_near_mesh_ids: Vec<usize>,
     pub terrain_near_versions: Vec<u64>,
     pub terrain_horizon_mesh_ids: Vec<usize>,
@@ -842,7 +1147,66 @@ pub struct NexusApp {
     pub status_msg: String,
     pub hud: HudTelemetry,
     pub hud_enabled: Bool,
-    pub pending_relay_tx: Vec<Vec<u8>>
+    pub pending_relay_tx: Vec<Vec<u8>>,
+    // Stage 3A: Real Public n0 Iroh Relay + Zero-Server Discovery + Live Peer Mesh
+    pub identity_seed: Vec<u8>,
+    pub local_avatar_preset: u8,
+    pub public_relay: PublicRelayClient,
+    pub public_relay_url: String,
+    pub relay_connected: Bool,
+    pub relay_host_node_id: Option<Vec<u8>>,
+    pub relay_tx_queue: Vec<Vec<u8>>,
+    pub gossip: RoomGossipState,
+    pub live_peers: Vec<LiveRelayPeer>,
+    pub relay_pose_accum: f32,
+    pub relay_presence_accum: f32,
+    pub peer_marker_mesh_id: usize,
+    pub peer_marker_mat_id: usize,
+    // Stage 3B: Docked Spaces & Seamless Walk-Through Portals
+    pub commons: CommonsDirectory,
+    pub dock_placements: Vec<DockPlacement>,
+    pub active_portals: Vec<PortalSpec>,
+    pub docks_dirty: Bool,
+    pub public_dock_enabled: Bool,
+    pub pending_portal_room: Option<String>,
+    pub portal_arch_mesh_id: usize,
+    pub portal_arch_mat_id: usize,
+    pub portal_vortex_mesh_id: usize,
+    pub portal_vortex_mat_id: usize,
+    pub portal_cooldown: f32,
+    pub prev_char_pos: Vec3,
+    // Stage 3C: Personal Inventory, 3D Gizmos, 3D Ribbon Brush, Click-to-Sit & Hovercraft
+    pub inventory: PersonalInventory,
+    pub gizmo: GizmoState,
+    pub gizmo_enabled: Bool,
+    pub gizmo_mesh_id: usize,
+    pub gizmo_mat_id: usize,
+    pub gizmo_last_sig: u64,
+    pub brush: RibbonBrush,
+    pub brush_mesh_id: usize,
+    pub brush_mat_id: usize,
+    pub brush_dirty: Bool,
+    pub seats: Vec<SeatSpot>,
+    pub seat_ctrl: SeatController,
+    pub active_seat_idx: Option<usize>,
+    pub hovercraft_mesh_id: usize,
+    pub hovercraft_mat_id: usize,
+    // Stage 3D: Live `@gpu` Shaders, Laser Signal Wiring, Cinema Screen, Ambient Audio & WebXR
+    pub live_shaders: Vec<LiveShaderBinding>,
+    pub signal_graph: SignalGraph,
+    pub wire_first_slot: Option<u64>,
+    pub media_screen: MediaScreenState,
+    pub cinema_pos: Vec3,
+    pub cinema_yaw: f32,
+    pub cinema_tex_id: usize,
+    pub cinema_screen_mesh_id: usize,
+    pub cinema_bezel_mesh_id: usize,
+    pub cinema_screen_mat_id: usize,
+    pub cinema_bezel_mat_id: usize,
+    pub pending_cinema_action: u32,
+    pub ambient_tracker: AmbientTracker,
+    pub last_ambient: AmbientMix,
+    pub xr_input: XrFrameInput
 }
 
 fn load_or_synth_avatar(
@@ -1102,24 +1466,6 @@ impl NexusApp {
             )
         );
 
-        // 2. Load local & remote VRM avatars
-        let local_avatar = load_or_synth_avatar(
-            &mut scene,
-            local_vrm_opt,
-            "NexusPilot",
-            0.24f32,
-            0.62f32,
-            0.96f32
-        );
-        let bot_avatar = load_or_synth_avatar(
-            &mut scene,
-            bot_vrm_opt,
-            "PlazaBot",
-            0.96f32,
-            0.48f32,
-            0.28f32
-        );
-
         // 3. Populate PhysicsWorld (static BVH + infinite TerrainFloor + dynamic props + joints!)
         let mut phys = PhysicsWorld::new();
         populate_physics(&homeworld, &mut phys);
@@ -1280,27 +1626,268 @@ impl NexusApp {
                 particles.emit_fireflies(em.origin, max_f32(em.extents.x, 1.5f32), 14usize)
         };
 
-        // 7. Networking: `?room=` RoomConfig + BLAKE3 AssetStore + Iroh QUIC MockRelayNet
-        let room = RoomConfig::from_slug("sanctuary-01", DEFAULT_IROH_RELAY_URL);
+        // 7. Networking: `?room=` RoomConfig + BLAKE3 AssetStore + Iroh QUIC MockRelayNet + Public n0 Relay
+        let room = RoomConfig::from_slug("lobby", DEFAULT_IROH_RELAY_URL);
         let dm_sync = DataModelSync::new(clone_rgba_bytes(&room.topic_id));
         let dm_sync_log = DataModelSyncLog::new(1u64);
         let assets = AssetStore::new(32usize * 1024usize * 1024usize);
 
         let wid = default_world_id();
         let local_kp = NodeKeypair::from_label("nexus-local-pilot");
+        let identity_seed = clone_rgba_bytes(&local_kp.seed);
+        let local_seed_copy = clone_rgba_bytes(&local_kp.seed);
         let authority = local_kp.clone_public();
+        let local_pub_copy = clone_rgba_bytes(&authority);
         let bot_kp = NodeKeypair::from_label("nexus-plaza-bot");
         let bot_id = bot_kp.clone_public();
+
+        let public_relay_url = String::from(DEFAULT_PUBLIC_IROH_RELAY_NA_EAST);
+        let public_relay = new_public_relay_client_str(
+            local_seed_copy,
+            public_relay_url.as_str(),
+            "iroh-relay-v3"
+        );
+        let self_peer_info = PeerInfo {
+            node_id: local_pub_copy,
+            avatar_hash: hash_bytes_32(1u64),
+            display_name: String::from("NexusPilot"),
+            last_seen_ms: 0u64
+        };
+        let gossip = RoomGossipState::new(self_peer_info, clone_rgba_bytes(&room.topic_id));
+
+        // Stage 3B: Docked Spaces & Walk-Through Portals (pre-allocated arch + vortex meshes!)
+        let mut commons = CommonsDirectory::with_default_ttl();
+        let demo_host_key = vec_to_bytes32(&bot_id);
+        let _ = CommonsDirectory::upsert(
+            &mut commons,
+            SpacePresence {
+                owner_pubkey: demo_host_key,
+                space_slug: String::from("horizon-commons"),
+                title: String::from("Horizon Commons"),
+                peer_count: 1u32,
+                merkle_root: zero_bytes32(),
+                relay_url: String::from(DEFAULT_PUBLIC_IROH_RELAY_NA_EAST),
+                is_public: true,
+                last_seen_ms: 0u64,
+                seq: 1u64
+            },
+            0u64
+        );
+        let portal_arch_mesh_id = SceneDrawList::add_mesh(
+            &mut scene,
+            build_default_portal_arch_mesh()
+        );
+        let portal_arch_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_pbr(Color::WHITE).with_emissive(
+                Vec3::new(0.18f32, 0.56f32, 0.85f32),
+                0.35f32
+            )
+        );
+        let portal_vortex_mesh_id = SceneDrawList::add_mesh(
+            &mut scene,
+            make_portal_vortex_mesh(DEFAULT_PORTAL_WIDTH, DEFAULT_PORTAL_HEIGHT, 8.0f32)
+        );
+        let portal_vortex_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::unlit_color(Color::rgba(0.26f32, 0.72f32, 1.0f32, 0.72f32))
+                .with_emissive(Vec3::new(0.32f32, 0.76f32, 1.0f32), 1.45f32)
+                .with_double_sided(true)
+                .with_flags(MAT_UNLIT | MAT_DOUBLE_SIDED | MAT_ALPHA_BLEND)
+        );
+        let peer_marker_mesh_id = SceneDrawList::add_mesh(
+            &mut scene,
+            make_uv_sphere(0.38f32, 10u32, 14u32)
+        );
+        let peer_marker_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_toon(
+                Color::rgb(0.30f32, 0.92f32, 0.72f32),
+                Color::rgb(0.14f32, 0.48f32, 0.42f32)
+            ).with_emissive(Vec3::new(0.24f32, 0.85f32, 0.68f32), 0.75f32)
+        );
+
+        // Stage 3C: Pre-allocated Gizmo, 3D Ribbon Brush, Seats (Lounge Cushions) & Hovercraft!
+        let gizmo_mesh_id = SceneDrawList::add_mesh(
+            &mut scene,
+            MeshData::new(Vec::new(), Vec::new())
+        );
+        let gizmo_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::unlit_color(Color::WHITE)
+                .with_double_sided(true)
+                .with_flags(
+                    MAT_UNLIT | MAT_DOUBLE_SIDED
+                )
+        );
+        let brush = RibbonBrush::new(
+            Color::rgba(0.28f32, 0.88f32, 1.0f32, 1.0f32),
+            0.055f32,
+            1.25f32
+        );
+        let brush_mesh_id = SceneDrawList::add_mesh(
+            &mut scene,
+            MeshData::new(Vec::new(), Vec::new())
+        );
+        let brush_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            build_brush_material(Color::rgba(0.28f32, 0.88f32, 1.0f32, 1.0f32), 1.25f32)
+        );
+        let hovercraft_mesh_id = SceneDrawList::add_mesh(&mut scene, make_hovercraft_mesh());
+        let hovercraft_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_pbr(Color::WHITE).with_emissive(
+                Vec3::new(0.14f32, 0.56f32, 0.72f32),
+                0.35f32
+            )
+        );
+        let terrain_floor = TerrainFloor::default_world().with_sanctuary_cutout();
+
+        // Register 2 Sunken Lounge cushion seats + 1 parked drivable Hovercraft near Maker Courtyard
+        let mut seats: Vec<SeatSpot> = Vec::with_capacity(8);
+        let west_seat_sid = datamodel.create_slot("LoungeCushionWest", Some(root_slot), true, 1u64);
+        let west_seat_pos = Vec3::new(-1.75f32, 0.09f32, 0.0f32);
+        let _ = datamodel.set_transform(west_seat_sid, west_seat_pos, Quat::IDENTITY, Vec3::ONE);
+        Vec::push(&mut seats, SeatSpot {
+            anchor: SeatAnchor::lounge_cushion(
+                west_seat_sid,
+                Vec3::new(0.0f32, 0.02f32, 0.0f32),
+                -1.5708f32
+            ),
+            world_pos: west_seat_pos,
+            world_rot: Quat::IDENTITY,
+            prop_idx: None,
+            bounds_half: Vec3::new(0.55f32, 0.45f32, 1.48f32),
+            label: String::from("West Lounge Cushion")
+        });
+        let east_seat_sid = datamodel.create_slot("LoungeCushionEast", Some(root_slot), true, 1u64);
+        let east_seat_pos = Vec3::new(1.75f32, 0.09f32, 0.0f32);
+        let _ = datamodel.set_transform(east_seat_sid, east_seat_pos, Quat::IDENTITY, Vec3::ONE);
+        Vec::push(&mut seats, SeatSpot {
+            anchor: SeatAnchor::lounge_cushion(
+                east_seat_sid,
+                Vec3::new(0.0f32, 0.02f32, 0.0f32),
+                1.5708f32
+            ),
+            world_pos: east_seat_pos,
+            world_rot: Quat::IDENTITY,
+            prop_idx: None,
+            bounds_half: Vec3::new(0.55f32, 0.45f32, 1.48f32),
+            label: String::from("East Lounge Cushion")
+        });
+
+        let hc_pos = Vec3::new(
+            11.5f32,
+            terrain_floor.sample_height(11.5f32, 4.8f32) + 1.35f32,
+            4.8f32
+        );
+        let hc_body = RigidBody::dynamic(
+                Shape::Box(Vec3::new(1.05f32, 0.25f32, 1.45f32)),
+                hc_pos,
+                12.0f32
+            )
+            .with_friction(0.35f32)
+            .with_restitution(0.15f32)
+            .with_entity(1900u64);
+        let hc_bi = phys.add_body(hc_body);
+        let hc_sid = datamodel.create_slot("Hovercraft#1", Some(props_slot), true, 1u64);
+        let _ = datamodel.set_transform(hc_sid, hc_pos, Quat::IDENTITY, Vec3::ONE);
+        let _ = datamodel.attach_component(
+            hc_sid,
+            ComponentKind::RigidBody(12.0f32, false, true, 0.08f32, 0.12f32, 1900u64)
+        );
+        let hc_prop_idx = props.len();
+        Vec::push(&mut props, PropVisual {
+            slot_id: hc_sid,
+            body_idx: hc_bi,
+            mesh_id: hovercraft_mesh_id,
+            material_id: hovercraft_mat_id,
+            prop_id: 1900u64,
+            is_tier1: false,
+            grabbable: false,
+            has_light: true,
+            light_color: Color::rgb(0.28f32, 0.85f32, 1.0f32),
+            light_intensity: 1.4f32,
+            light_range: 6.5f32,
+            name: String::from("Hovercraft#1"),
+            extra_meshes: Vec::new()
+        });
+        Vec::push(&mut seats, SeatSpot {
+            anchor: SeatAnchor::hovercraft_driver(
+                hc_sid,
+                Vec3::new(0.0f32, 0.34f32, 0.0f32),
+                0.0f32,
+                260.0f32,
+                160.0f32,
+                95.0f32,
+                1.35f32
+            ),
+            world_pos: hc_pos,
+            world_rot: Quat::IDENTITY,
+            prop_idx: Some(hc_prop_idx),
+            bounds_half: Vec3::new(1.25f32, 0.75f32, 1.65f32),
+            label: String::from("Hovercraft#1")
+        });
+
+        // Stage 3D: SignalGraph demo wire + Sunken Lounge Cinema / Screen-Share Quad + Ambient Audio
+        let mut signal_graph = SignalGraph::new();
+        if(script_bindings.len() >= 2usize) {
+            let s0 = script_bindings[0].slot_id;
+            let s1 = script_bindings[1].slot_id;
+            let _ = signal_graph.connect(
+                s0,
+                SignalPort::OnInteract,
+                s1,
+                SignalAction::BurstParticles,
+                1.0f32
+            );
+            let _ = signal_graph.connect(
+                s0,
+                SignalPort::OnInteract,
+                s1,
+                SignalAction::PlayChime,
+                0.5f32
+            );
+        };
+        let cinema_sid = datamodel.create_slot("LoungeCinemaScreen", Some(root_slot), true, 1u64);
+        let cinema_pos = Vec3::new(-4.65f32, 1.85f32, -4.35f32);
+        let cinema_yaw = 0.58f32;
+        let _ = datamodel.set_transform(
+            cinema_sid,
+            cinema_pos,
+            Quat::from_rotation_y(cinema_yaw),
+            Vec3::ONE
+        );
+        let cmeshes = build_cinema_frame_meshes(2.88f32, 1.62f32, 0.09f32, 0.12f32);
+        let cinema_tex_id = SceneDrawList::add_texture(
+            &mut scene,
+            make_cinema_placeholder_texture(256u32, 144u32)
+        );
+        let cinema_screen_mesh_id = SceneDrawList::add_mesh(&mut scene, cmeshes.screen_quad);
+        let cinema_bezel_mesh_id = SceneDrawList::add_mesh(&mut scene, cmeshes.bezel_frame);
+        let cinema_screen_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::unlit_color(Color::WHITE)
+                .with_texture(cinema_tex_id)
+                .with_double_sided(true)
+                .with_flags(MAT_UNLIT | MAT_DOUBLE_SIDED)
+        );
+        let cinema_bezel_mat_id = SceneDrawList::add_material(
+            &mut scene,
+            Material::default_pbr(Color::rgb(0.11f32, 0.13f32, 0.17f32)).with_rim(
+                Color::rgba(0.32f32, 0.78f32, 1.0f32, 0.35f32),
+                3.0f32
+            )
+        );
+        let media_screen = MediaScreenState::new(cinema_sid.raw, 2.88f32, 1.62f32);
 
         let mut relay = MockRelayNet::new();
         relay.register(&authority);
         relay.register(&bot_id);
 
         let mut local_session = NexusNetSession::new(local_kp, wid, &authority);
-        local_session.vrm_hash = local_avatar.vrm_hash;
         local_session.add_bootstrap_peer(&bot_id);
         let mut bot_session = NexusNetSession::new(bot_kp, wid, &authority);
-        bot_session.vrm_hash = bot_avatar.vrm_hash;
         bot_session.add_bootstrap_peer(&authority);
 
         let acl_kind = CellOpKind::SetParcelAcl {
@@ -1310,6 +1897,29 @@ impl NexusApp {
             public_build: true
         };
         let _ = local_session.sign_and_push(CellCoord::new(0i32, 0i32), 1u32, acl_kind);
+
+        // 8. Load local & remote VRM avatars (zero CFG branches before moving into NexusApp)
+        let local_avatar = load_or_synth_avatar(
+            &mut scene,
+            local_vrm_opt,
+            "NexusPilot",
+            0.24f32,
+            0.62f32,
+            0.96f32
+        );
+        let bot_avatar = load_or_synth_avatar(
+            &mut scene,
+            bot_vrm_opt,
+            "PlazaBot",
+            0.96f32,
+            0.48f32,
+            0.28f32
+        );
+        local_session.vrm_hash = local_avatar.vrm_hash;
+        bot_session.vrm_hash = bot_avatar.vrm_hash;
+        let mut gossip = gossip;
+        gossip.self_info.avatar_hash = hash_bytes_32(local_avatar.vrm_hash);
+        gossip.self_info.display_name = clone(&local_avatar.name);
 
         // 8. Spawn character on Home World travertine plaza facing North across sunken hearth
         let character = CharacterController::new(spawn_pos + Vec3::new(0.0f32, 0.02f32, 0.0f32));
@@ -1322,6 +1932,7 @@ impl NexusApp {
         let vrm_name = clone(&local_avatar.name);
         let vrm_tris = local_avatar.triangle_count;
         let vrm_springs = local_avatar.spring_joint_count;
+        let init_char_pos = character.position;
 
         let mut app = NexusApp {
             width: w,
@@ -1366,6 +1977,7 @@ impl NexusApp {
             tool_mesh_ids: tool_mesh_ids,
             tool_mat_id: tool_mat_id,
             active_tool: ToolMode::Grab,
+            extra_tool_mode: 0u32,
             toolgun_shape: 0u32,
             grabbed_body: None,
             grab_distance: 2.2f32,
@@ -1379,6 +1991,7 @@ impl NexusApp {
             dirty_meshes: Vec::with_capacity(64),
             materials_dirty: false,
             terrain: terrain,
+            terrain_floor: terrain_floor,
             terrain_near_mesh_ids: terrain_near_mesh_ids,
             terrain_near_versions: terrain_near_versions,
             terrain_horizon_mesh_ids: terrain_horizon_mesh_ids,
@@ -1403,7 +2016,69 @@ impl NexusApp {
             status_msg: String::from("Welcome to Nexus Home"),
             hud: HudTelemetry::empty(),
             hud_enabled: true,
-            pending_relay_tx: Vec::new()
+            pending_relay_tx: Vec::new(),
+            identity_seed: identity_seed,
+            local_avatar_preset: 0u8,
+            public_relay: public_relay,
+            public_relay_url: public_relay_url,
+            relay_connected: false,
+            relay_host_node_id: None,
+            relay_tx_queue: Vec::with_capacity(32),
+            gossip: gossip,
+            live_peers: Vec::with_capacity(16),
+            relay_pose_accum: 0.0f32,
+            relay_presence_accum: 0.0f32,
+            peer_marker_mesh_id: peer_marker_mesh_id,
+            peer_marker_mat_id: peer_marker_mat_id,
+            commons: commons,
+            dock_placements: Vec::with_capacity(8),
+            active_portals: Vec::with_capacity(8),
+            docks_dirty: true,
+            public_dock_enabled: false,
+            pending_portal_room: None,
+            portal_arch_mesh_id: portal_arch_mesh_id,
+            portal_arch_mat_id: portal_arch_mat_id,
+            portal_vortex_mesh_id: portal_vortex_mesh_id,
+            portal_vortex_mat_id: portal_vortex_mat_id,
+            portal_cooldown: 0.0f32,
+            prev_char_pos: init_char_pos,
+            inventory: PersonalInventory::new(),
+            gizmo: GizmoState::new(GizmoMode::Translate),
+            gizmo_enabled: false,
+            gizmo_mesh_id: gizmo_mesh_id,
+            gizmo_mat_id: gizmo_mat_id,
+            gizmo_last_sig: 0u64,
+            brush: brush,
+            brush_mesh_id: brush_mesh_id,
+            brush_mat_id: brush_mat_id,
+            brush_dirty: false,
+            seats: seats,
+            seat_ctrl: SeatController::new(),
+            active_seat_idx: None,
+            hovercraft_mesh_id: hovercraft_mesh_id,
+            hovercraft_mat_id: hovercraft_mat_id,
+            live_shaders: Vec::with_capacity(16),
+            signal_graph: signal_graph,
+            wire_first_slot: None,
+            media_screen: media_screen,
+            cinema_pos: cinema_pos,
+            cinema_yaw: cinema_yaw,
+            cinema_tex_id: cinema_tex_id,
+            cinema_screen_mesh_id: cinema_screen_mesh_id,
+            cinema_bezel_mesh_id: cinema_bezel_mesh_id,
+            cinema_screen_mat_id: cinema_screen_mat_id,
+            cinema_bezel_mat_id: cinema_bezel_mat_id,
+            pending_cinema_action: 0u32,
+            ambient_tracker: AmbientTracker::new(),
+            last_ambient: AmbientMix {
+                ocean_surf: 0.0f32,
+                hilltop_wind: 0.0f32,
+                hearth_crackle: 0.0f32,
+                footstep_trigger: false,
+                footstep_mat: GroundMaterial::Stone,
+                footstep_gain: 0.0f32
+            },
+            xr_input: XrFrameInput::inactive()
         };
         app.hud.vrm_name = vrm_name;
         app.hud.vrm_tris = vrm_tris;
@@ -1543,12 +2218,845 @@ impl NexusApp {
 
     pub fn set_room_slug(self: &mut Self, slug: &str) {
         let norm = normalize_room_slug(slug);
-        self.room = RoomConfig::from_slug(norm.as_str(), DEFAULT_IROH_RELAY_URL);
+        self.room = RoomConfig::from_slug(norm.as_str(), self.public_relay_url.as_str());
         self.dm_sync = DataModelSync::new(clone_rgba_bytes(&self.room.topic_id));
+        self.gossip.room_topic = clone_rgba_bytes(&self.room.topic_id);
         self.homeworld.welcome_state.room_code = clone(&self.room.slug);
         refresh_welcome_board(&mut self.homeworld);
         self.sync_screen_texture_to_scene(0usize);
         self.status_msg = String::from("Room: ?room=") + self.room.slug.as_str()
+    }
+
+    pub fn set_extra_tool(self: &mut Self, id: u32) {
+        let clamped = if(id > 5u32) { 0u32 } else { id };
+        self.extra_tool_mode = clamped;
+        if(clamped != 4u32 and { self.brush.is_drawing() }) {
+            if(self.brush.end_stroke()) { self.brush_dirty = true };
+        };
+        if(clamped != 5u32) { self.wire_first_slot = None };
+        if(clamped <= 3u32) {
+            self.set_tool(tool_mode_from_u32(clamped))
+        } else {
+            self.grabbed_body = None;
+            self.glue_first_body = None;
+            self.glue_first_slot = None;
+            self.homeworld.inspector_state.active_tool = String::from(extra_tool_label(clamped));
+            refresh_devtip_tablet(&mut self.homeworld);
+            self.sync_screen_texture_to_scene(1usize);
+            self.status_msg = String::from("Tool: ") + extra_tool_label(clamped)
+        }
+    }
+
+    // =========================================================================
+    // Stage 3A & 3B: Public n0 Iroh Relays, Zero-Server Discovery & Portals
+    // =========================================================================
+
+    pub fn set_identity_seed(self: &mut Self, seed32: &Vec<u8>) {
+        if(seed32.len() < 32usize) { return((), @set_identity_seed) };
+        let mut s32: Vec<u8> = Vec::with_capacity(32);
+        for(0usize..32usize) { i => Vec::push(&mut s32, seed32[i]) };
+        self.identity_seed = clone_rgba_bytes(&s32);
+        let url_copy = clone(&self.public_relay_url);
+        self.public_relay = new_public_relay_client_str(s32, url_copy.as_str(), "iroh-relay-v3");
+        self.relay_connected = false;
+        Vec::truncate(&mut self.relay_tx_queue, 0usize);
+        self.gossip.self_info.node_id = clone_rgba_bytes(&self.public_relay.node_id);
+        self.gossip.self_info.display_name = clone(&self.local_avatar.name)
+    }
+
+    pub fn set_avatar_preset_id(self: &mut Self, preset_id: u8) {
+        self.local_avatar_preset = preset_id
+    }
+
+    pub fn relay_set_url(self: &mut Self, raw_url: &str) {
+        let ws = relay_ws_url(raw_url);
+        if(ws.len() == 0usize) { return((), @relay_set_url) };
+        self.public_relay_url = clone(&ws);
+        self.room.relay_url = clone(&ws);
+        let seed_copy = clone_rgba_bytes(&self.identity_seed);
+        self.public_relay = new_public_relay_client_str(seed_copy, ws.as_str(), "iroh-relay-v3");
+        self.relay_connected = false
+    }
+
+    fn drain_public_relay_tx(self: &mut Self) {
+        let mut guard = 0usize;
+        while({ guard < 64usize }) {
+            match(self.public_relay.poll_ws_tx()) {
+                Some(frame) => {
+                    if(self.relay_tx_queue.len() < 128usize) {
+                        Vec::push(&mut self.relay_tx_queue, frame)
+                    };
+                    guard = guard + 1usize
+                },
+                None => { guard = 64usize }
+            }
+        }
+    }
+
+    pub fn relay_set_protocol(self: &mut Self, subproto: &str) {
+        self.public_relay.set_negotiated_protocol(subproto);
+        self.relay_connected = false;
+        self.drain_public_relay_tx()
+    }
+
+    pub fn relay_keepalive(self: &mut Self) {
+        let _ = self.public_relay.send_keepalive_ping();
+        self.drain_public_relay_tx()
+    }
+
+    pub fn relay_dial_host(self: &mut Self, host_node_id: &Vec<u8>) {
+        if(host_node_id.len() != 32usize) { return((), @relay_dial_host) };
+        self.relay_host_node_id = Some(clone_rgba_bytes(host_node_id));
+        if(self.public_relay.is_connected()) {
+            let hello = self.gossip.make_hello();
+            let _ = self.public_relay.send_packet(host_node_id, &hello);
+            self.drain_public_relay_tx()
+        };
+    }
+
+    pub fn relay_on_ws_frame(self: &mut Self, frame: &Vec<u8>) -> Bool {
+        let was_conn = self.public_relay.is_connected();
+        let ok = self.public_relay.on_ws_frame(frame);
+        let now_conn = self.public_relay.is_connected();
+        self.relay_connected = now_conn;
+        if(not(was_conn) and { now_conn }) {
+            self.status_msg = String::from("Public Iroh Relay connected!");
+            let hid_opt = match(&self.relay_host_node_id) {
+                Some(h) => Some(clone_rgba_bytes(h)),
+                None => None
+            };
+            if(hid_opt) {
+                hid =>
+                    let hello = self.gossip.make_hello();
+                    let _ = self.public_relay.send_packet(&hid, &hello);
+            };
+        };
+        let now_ms = (self.sim_time * 1000.0f32) as u64;
+        let mut guard = 0usize;
+        while({ guard < 64usize }) {
+            match(self.public_relay.poll_rx_packet()) {
+                Some((src_id, payload)) => {
+                    self.handle_public_relay_packet(&src_id, &payload, now_ms);
+                    guard = guard + 1usize
+                },
+                None => { guard = 64usize }
+            }
+        };
+        self.drain_public_relay_tx();
+        ok
+    }
+
+    fn make_live_pose_packet(self: &Self) -> Vec<u8> {
+        let mut pkt: Vec<u8> = Vec::with_capacity(37);
+        Vec::push(&mut pkt, 78u8); // 'N'
+        Vec::push(&mut pkt, 88u8); // 'X'
+        Vec::push(&mut pkt, 1u8); // Pose
+        push_f32_le(&mut pkt, self.character.position.x);
+        push_f32_le(&mut pkt, self.character.position.y);
+        push_f32_le(&mut pkt, self.character.position.z);
+        push_f32_le(&mut pkt, self.character.velocity.x);
+        push_f32_le(&mut pkt, self.character.velocity.y);
+        push_f32_le(&mut pkt, self.character.velocity.z);
+        push_f32_le(&mut pkt, self.avatar_yaw);
+        push_f32_le(&mut pkt, self.camera.pitch);
+        Vec::push(&mut pkt, emote_kind_id(self.local_avatar.emote.active) as u8);
+        Vec::push(&mut pkt, self.local_avatar_preset);
+        pkt
+    }
+
+    fn handle_public_relay_packet(
+        self: &mut Self,
+        src_id: &Vec<u8>,
+        payload: &Vec<u8>,
+        now_ms: u64
+    ) {
+        if(payload.len() == 0usize) { return((), @handle_public_relay_packet) };
+        if(is_gossip_msg(payload)) {
+            let replies = self.gossip.on_gossip_packet(src_id, payload, now_ms);
+            for(0usize..replies.len()) {
+                i =>
+                    let pair = &replies[i];
+                    let _ = self.public_relay.send_packet(&pair.0, &pair.1);
+            };
+            // Immediately share our live avatar pose so new peers render us within <100ms!
+            let pose_pkt = self.make_live_pose_packet();
+            let _ = self.public_relay.send_packet(src_id, &pose_pkt);
+            return((), @handle_public_relay_packet)
+        };
+        if(payload[0] == PRESENCE_WIRE_MAGIC) {
+            if(decode_presence(payload)) {
+                pres =>
+                    if(CommonsDirectory::upsert(&mut self.commons, pres, now_ms)) {
+                        self.docks_dirty = true
+                    };
+            };
+            return((), @handle_public_relay_packet)
+        };
+        // Compact Nexus Live Pose packet: ['N','X', 1, 8x f32, 1x u8 emote, optional 1x u8 preset] = 36-37 bytes
+        if(payload.len() >= 36usize and { payload[0] == 78u8 } and { payload[1] == 88u8 }
+            and { payload[2] == 1u8 }) {
+            let px = sanitize_f32(read_f32_le_buf(payload, 3usize), 0.0f32);
+            let py = sanitize_f32(read_f32_le_buf(payload, 7usize), 0.0f32);
+            let pz = sanitize_f32(read_f32_le_buf(payload, 11usize), 0.0f32);
+            let vx = sanitize_f32(read_f32_le_buf(payload, 15usize), 0.0f32);
+            let vy = sanitize_f32(read_f32_le_buf(payload, 19usize), 0.0f32);
+            let vz = sanitize_f32(read_f32_le_buf(payload, 23usize), 0.0f32);
+            let yaw = sanitize_f32(read_f32_le_buf(payload, 27usize), 0.0f32);
+            let pitch = sanitize_f32(read_f32_le_buf(payload, 31usize), 0.0f32);
+            let emote = payload[35] as u32;
+            let preset = if(payload.len() >= 37usize) { payload[36] } else { 1u8 };
+            let mut found = false;
+            for(0usize..self.live_peers.len()) {
+                i =>
+                    if(self.live_peers[i].node_id.len() == src_id.len()) {
+                        let mut eq = true;
+                        for(0usize..src_id.len()) {
+                            k => if(self.live_peers[i].node_id[k] != src_id[k]) { eq = false };
+                        };
+                        if(eq) {
+                            self.live_peers[i].pos = Vec3::new(px, py, pz);
+                            self.live_peers[i].vel = Vec3::new(vx, vy, vz);
+                            self.live_peers[i].yaw = yaw;
+                            self.live_peers[i].pitch = pitch;
+                            if(self.live_peers[i].emote_id != emote) {
+                                self.live_peers[i].emote_id = emote;
+                                self.live_peers[i].emote.set_emote(emote_kind_from_u32(emote))
+                            };
+                            self.live_peers[i].preset_id = preset;
+                            self.live_peers[i].last_seen_s = self.sim_time;
+                            found = true
+                        };
+                    };
+            };
+            if(not(found) and { self.live_peers.len() < 16usize }) {
+                let mut em_st = EmoteState::new();
+                em_st.set_emote(emote_kind_from_u32(emote));
+                let init_p = Vec3::new(px, py, pz);
+                Vec::push(&mut self.live_peers, LiveRelayPeer {
+                    node_id: clone_rgba_bytes(src_id),
+                    pos: init_p,
+                    render_pos: init_p,
+                    vel: Vec3::new(vx, vy, vz),
+                    yaw: yaw,
+                    render_yaw: yaw,
+                    pitch: pitch,
+                    emote_id: emote,
+                    preset_id: preset,
+                    locomotion: Locomotion::new(),
+                    emote: em_st,
+                    last_seen_s: self.sim_time
+                })
+            };
+        };
+    }
+
+    pub fn share_join_url(self: &Self, base_url: &str) -> String {
+        encode_join_url(
+            base_url,
+            &self.public_relay.node_id,
+            self.public_relay_url.as_str(),
+            self.room.slug.as_str()
+        )
+    }
+
+    pub fn encode_pkarr_for_room(self: &Self, timestamp_us: u64, ttl: u32) -> Option<Vec<u8>> {
+        encode_room_pkarr_payload(
+            self.room.slug.as_str(),
+            &self.public_relay.node_id,
+            self.public_relay_url.as_str(),
+            timestamp_us,
+            ttl
+        )
+    }
+
+    pub fn verify_pkarr_for_room(self: &Self, payload: &Vec<u8>) -> Option<RoomPkarrRecord> {
+        verify_room_pkarr_payload(self.room.slug.as_str(), payload)
+    }
+
+    pub fn toggle_public_dock(self: &mut Self, enabled: Bool) {
+        self.public_dock_enabled = enabled;
+        let my_key = vec_to_bytes32(&self.public_relay.node_id);
+        let now_ms = (self.sim_time * 1000.0f32) as u64;
+        if(enabled) {
+            let pres = SpacePresence {
+                owner_pubkey: my_key,
+                space_slug: clone(&self.room.slug),
+                title: String::from("Public Sanctuary: ") + self.room.slug.as_str(),
+                peer_count: (1usize + self.gossip.peer_count()) as u32,
+                merkle_root: zero_bytes32(),
+                relay_url: clone(&self.public_relay_url),
+                is_public: true,
+                last_seen_ms: now_ms,
+                seq: self.frame_count + 1u64
+            };
+            let _ = CommonsDirectory::upsert(&mut self.commons, pres, now_ms);
+            self.docks_dirty = true;
+            self.status_msg = String::from("Public Dock: HOSTING at r=30m")
+        } else {
+            let _ = CommonsDirectory::undock(&mut self.commons, &my_key);
+            self.docks_dirty = true;
+            self.status_msg = String::from("Public Dock: Private")
+        }
+    }
+
+    // =========================================================================
+    // Stage 3C: Personal Inventory (.nxslot), 3D Gizmos, Ribbon Brush & Seats
+    // =========================================================================
+
+    pub fn save_selected_to_inventory(self: &mut Self, name_override: &str) -> Option<String> {
+        let sid_raw = if(self.selected_slot_id != 0u64) {
+            self.selected_slot_id
+        } else if(self.props.len() > 0usize) {
+            self.props[0].slot_id.raw
+        } else {
+            return(None, @save_selected_to_inventory)
+        };
+        let label = if(name_override.len() > 0usize) {
+            String::from(name_override)
+        } else {
+            self.datamodel.slot_name(SlotId::new(sid_raw)) else { String::from("SavedSlot") }
+        };
+        let now_ms = (self.sim_time * 1000.0f32) as u64;
+        match(capture_slot_subtree_with_meta(
+            &self.datamodel,
+            SlotId::new(sid_raw),
+            clone(&label),
+            String::from("Props"),
+            now_ms
+        )) {
+            Some(item) => {
+                let hx = item.hash_hex();
+                if(self.inventory.save(item)) {
+                    self.status_msg = String::from("Saved to Inventory: ") + label.as_str();
+                    Some(hx)
+                } else {
+                    None
+                }
+            },
+            None => None
+        }
+    }
+
+    fn find_inventory_hash_by_hex(self: &Self, hex: &str) -> Option<[u8; 32]> {
+        for(0usize..self.inventory.items.len()) {
+            i =>
+                if(self.inventory.items[i].hash_hex().as_str() == hex) {
+                    return(Some(self.inventory.items[i].hash), @find_inventory_hash_by_hex)
+                };
+        };
+        None
+    }
+
+    pub fn spawn_from_inventory_hex(self: &mut Self, hex: &str) -> Bool {
+        let h = self.find_inventory_hash_by_hex(hex) else {
+            return(false, @spawn_from_inventory_hex)
+        };
+        let item = self.inventory.get(h) else { return(false, @spawn_from_inventory_hex) };
+        let ray = Ray::new(self.camera_pose.eye, self.camera_pose.forward);
+        let spawn_pos = match(raycast_world(&self.phys, ray.origin, ray.dir, 18.0f32)) {
+            Some(hit) => hit.point + hit.normal.scale(0.38f32),
+            None =>
+                self.character.position + self.camera.flat_forward().scale(2.4f32)
+                    + Vec3::new(0.0f32, 0.9f32, 0.0f32)
+        };
+        match(spawn_from_inventory(&mut self.datamodel, &item, spawn_pos, Quat::IDENTITY, 1u64)) {
+            Some(new_sid) => {
+                let prop_id = self.next_prop_id;
+                self.next_prop_id = self.next_prop_id + 1u64;
+                let body = RigidBody::dynamic(Shape::Box(Vec3::splat(0.32f32)), spawn_pos, 3.2f32)
+                    .with_friction(0.62f32)
+                    .with_restitution(0.24f32)
+                    .with_entity(prop_id);
+                let bi = self.phys.add_body(body);
+                Vec::push(&mut self.props, PropVisual {
+                    slot_id: new_sid,
+                    body_idx: bi,
+                    mesh_id: self.crate_mesh_id,
+                    material_id: self.tier1_mat_id,
+                    prop_id: prop_id,
+                    is_tier1: true,
+                    grabbable: true,
+                    has_light: false,
+                    light_color: Color::WHITE,
+                    light_intensity: 0.0f32,
+                    light_range: 0.0f32,
+                    name: clone(&item.name),
+                    extra_meshes: Vec::new()
+                });
+                let _ = self.select_slot(new_sid.raw);
+                self.particles.emit_spawn_burst(
+                    spawn_pos,
+                    Color::rgb(0.32f32, 0.94f32, 0.72f32),
+                    18usize
+                );
+                self.push_tone(660.0f32, 0.12f32, 0.30f32, spawn_pos);
+                self.status_msg = String::from("Spawned from Inventory: ") + item.name.as_str();
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn remove_inventory_hex(self: &mut Self, hex: &str) -> Bool {
+        let h = self.find_inventory_hash_by_hex(hex) else { return(false, @remove_inventory_hex) };
+        self.inventory.remove(h)
+    }
+
+    pub fn export_inventory_hex(self: &Self, hex: &str) -> Option<Vec<u8>> {
+        let h = self.find_inventory_hash_by_hex(hex) else { return(None, @export_inventory_hex) };
+        self.inventory.export_handoff_packet(h)
+    }
+
+    pub fn import_inventory_packet(self: &mut Self, pkt: &Vec<u8>) -> Option<String> {
+        match(self.inventory.import_handoff_packet(pkt)) {
+            Some(h) => Some(hash_to_hex(h)),
+            None => None
+        }
+    }
+
+    fn slot_world_transform(self: &Self, slot_id: u64) -> Option<Transform> {
+        for(0usize..self.props.len()) {
+            i =>
+                if(self.props[i].slot_id.raw == slot_id
+                    and { self.props[i].body_idx < self.phys.bodies.len() }) {
+                    let b = self.phys.bodies[self.props[i].body_idx];
+                    return(
+                        Some(Transform {
+                            translation: b.transform.translation,
+                            rotation: b.transform.rotation,
+                            scale: Vec3::ONE
+                        }),
+                        @slot_world_transform
+                    )
+                };
+        };
+        if(self.find_script_binding_idx(slot_id)) {
+            bi =>
+                let sb = &self.script_bindings[bi];
+                return(
+                    Some(Transform {
+                        translation: sb.position,
+                        rotation: sb.rotation,
+                        scale: sb.scale
+                    }),
+                    @slot_world_transform
+                )
+        };
+        if(self.datamodel.slot_index(SlotId::new(slot_id))) {
+            idx =>
+                let s = &self.datamodel.slots[idx];
+                return(
+                    Some(Transform {
+                        translation: s.local_pos,
+                        rotation: s.local_rot,
+                        scale: s.local_scale
+                    }),
+                    @slot_world_transform
+                )
+        };
+        None
+    }
+
+    fn apply_slot_transform(self: &mut Self, slot_id: u64, tf: Transform) {
+        let _ = self.datamodel.set_transform(
+            SlotId::new(slot_id),
+            tf.translation,
+            tf.rotation,
+            tf.scale
+        );
+        for(0usize..self.props.len()) {
+            i =>
+                if(self.props[i].slot_id.raw == slot_id
+                    and { self.props[i].body_idx < self.phys.bodies.len() }) {
+                    let bi = self.props[i].body_idx;
+                    self.phys.bodies[bi].transform.translation = tf.translation;
+                    self.phys.bodies[bi].transform.rotation = tf.rotation;
+                    self.phys.bodies[bi].linear_velocity = Vec3::ZERO;
+                    self.phys.bodies[bi].angular_velocity = Vec3::ZERO;
+                    self.phys.bodies[bi].sleeping = false
+                };
+        };
+        if(self.find_script_binding_idx(slot_id)) {
+            bi =>
+                self.script_bindings[bi].position = tf.translation;
+                self.script_bindings[bi].rotation = tf.rotation;
+                self.script_bindings[bi].scale = tf.scale
+        };
+    }
+
+    pub fn set_gizmo_mode(self: &mut Self, mode_id: i32) {
+        if(mode_id < 0i32) {
+            self.gizmo_enabled = false;
+            let _ = self.gizmo.end_drag();
+            self.status_msg = String::from("Gizmo: OFF")
+        } else {
+            let m = if(mode_id == 1i32) { GizmoMode::Rotate }
+            else if(mode_id == 2i32) { GizmoMode::Scale }
+            else { GizmoMode::Translate };
+            self.gizmo.set_mode(m);
+            self.gizmo_enabled = true;
+            self.gizmo_last_sig = 0u64;
+            let lbl = if(mode_id == 1i32) { "Rotate (R)" }
+            else if(mode_id == 2i32) { "Scale (X)" }
+            else { "Move (G)" };
+            self.status_msg = String::from("Gizmo: ") + lbl
+        }
+    }
+
+    pub fn gizmo_pointer_down(self: &mut Self) -> Bool {
+        if(not(self.gizmo_enabled) or { self.selected_slot_id == 0u64 }) {
+            return(false, @gizmo_pointer_down)
+        };
+        let tf = self.slot_world_transform(self.selected_slot_id)
+        else { return(false, @gizmo_pointer_down) };
+        let ray = Ray::new(self.camera_pose.eye, self.camera_pose.forward);
+        let cam_dist = (tf.translation - self.camera_pose.eye).length();
+        let axis = pick_gizmo_axis(ray, tf.translation, tf.rotation, cam_dist, self.gizmo.mode);
+        if(axis == GizmoAxis::None) { return(false, @gizmo_pointer_down) };
+        self.gizmo.begin_drag(ray, tf, axis, cam_dist)
+    }
+
+    pub fn gizmo_pointer_move(self: &mut Self, snap: Bool) -> Bool {
+        if(not(self.gizmo.dragging) or { self.selected_slot_id == 0u64 }) {
+            return(false, @gizmo_pointer_move)
+        };
+        let ray = Ray::new(self.camera_pose.eye, self.camera_pose.forward);
+        let sg = if(snap) { GIZMO_DEFAULT_SNAP_GRID } else { 0.0f32 };
+        let sd = if(snap) { GIZMO_DEFAULT_SNAP_DEG } else { 0.0f32 };
+        let next_tf = self.gizmo.update_drag(ray, sg, sd);
+        let sid = self.selected_slot_id;
+        self.apply_slot_transform(sid, next_tf);
+        true
+    }
+
+    pub fn gizmo_pointer_up(self: &mut Self) {
+        if(self.gizmo.dragging) {
+            let final_tf = self.gizmo.end_drag();
+            let sid = self.selected_slot_id;
+            if(sid != 0u64) { self.apply_slot_transform(sid, final_tf) };
+        };
+    }
+
+    pub fn brush_begin(self: &mut Self) {
+        let p = self.camera_pose.eye + self.camera_pose.forward.scale(2.6f32);
+        let n = self.camera_pose.forward.scale(-1.0f32).normalize_or(Vec3::UP);
+        self.brush.begin_stroke(p, n);
+        self.brush_dirty = true
+    }
+
+    pub fn brush_move(self: &mut Self) {
+        if(self.brush.is_drawing()) {
+            let p = self.camera_pose.eye + self.camera_pose.forward.scale(2.6f32);
+            let n = self.camera_pose.forward.scale(-1.0f32).normalize_or(Vec3::UP);
+            if(self.brush.add_point(p, n)) { self.brush_dirty = true };
+        };
+    }
+
+    pub fn brush_end(self: &mut Self) {
+        if(self.brush.end_stroke()) {
+            self.brush_dirty = true;
+            self.status_msg = String::from("Ribbon strokes: ")
+                + self.brush.stroke_count().to_string().as_str()
+        };
+    }
+
+    pub fn brush_undo(self: &mut Self) -> Bool {
+        if(self.brush.undo()) {
+            self.brush_dirty = true;
+            self.status_msg = String::from("Undid ribbon stroke");
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn brush_clear(self: &mut Self) {
+        self.brush.clear();
+        self.brush_dirty = true;
+        self.status_msg = String::from("Cleared ribbon strokes")
+    }
+
+    pub fn brush_set_style(self: &mut Self, r: f32, g: f32, b: f32, width: f32, emissive: f32) {
+        let col = Color::rgba(
+            clamp_f32(r, 0.0f32, 1.0f32),
+            clamp_f32(g, 0.0f32, 1.0f32),
+            clamp_f32(b, 0.0f32, 1.0f32),
+            1.0f32
+        );
+        self.brush.set_style(col, width, emissive);
+        if(self.brush_mat_id < self.scene.materials.len()) {
+            self.scene.materials[self.brush_mat_id] = build_brush_material(col, emissive);
+            self.materials_dirty = true
+        };
+    }
+
+    pub fn spawn_hovercraft_at(self: &mut Self, pos: Vec3) -> Bool {
+        let prop_id = self.next_prop_id;
+        self.next_prop_id = self.next_prop_id + 1u64;
+        let ground_y = self.terrain_floor.sample_height(pos.x, pos.z);
+        let spawn_p = Vec3::new(pos.x, max_f32(pos.y, ground_y + 1.35f32), pos.z);
+        let body = RigidBody::dynamic(
+                Shape::Box(Vec3::new(1.05f32, 0.25f32, 1.45f32)),
+                spawn_p,
+                12.0f32
+            )
+            .with_friction(0.35f32)
+            .with_restitution(0.15f32)
+            .with_entity(prop_id);
+        let bi = self.phys.add_body(body);
+        let hname = String::from("Hovercraft#") + prop_id.to_string().as_str();
+        let sid = self.datamodel.create_slot(hname.as_str(), None, true, 1u64);
+        let _ = self.datamodel.set_transform(sid, spawn_p, Quat::IDENTITY, Vec3::ONE);
+        let p_idx = self.props.len();
+        Vec::push(&mut self.props, PropVisual {
+            slot_id: sid,
+            body_idx: bi,
+            mesh_id: self.hovercraft_mesh_id,
+            material_id: self.hovercraft_mat_id,
+            prop_id: prop_id,
+            is_tier1: false,
+            grabbable: false,
+            has_light: true,
+            light_color: Color::rgb(0.28f32, 0.85f32, 1.0f32),
+            light_intensity: 1.4f32,
+            light_range: 6.5f32,
+            name: clone(&hname),
+            extra_meshes: Vec::new()
+        });
+        Vec::push(&mut self.seats, SeatSpot {
+            anchor: SeatAnchor::hovercraft_driver(
+                sid,
+                Vec3::new(0.0f32, 0.34f32, 0.0f32),
+                0.0f32,
+                260.0f32,
+                160.0f32,
+                95.0f32,
+                1.35f32
+            ),
+            world_pos: spawn_p,
+            world_rot: Quat::IDENTITY,
+            prop_idx: Some(p_idx),
+            bounds_half: Vec3::new(1.25f32, 0.75f32, 1.65f32),
+            label: clone(&hname)
+        });
+        self.particles.emit_spawn_burst(spawn_p, Color::rgb(0.28f32, 0.86f32, 1.0f32), 22usize);
+        self.push_tone(440.0f32, 0.14f32, 0.32f32, spawn_p);
+        self.status_msg = String::from("Spawned ") + hname.as_str();
+        true
+    }
+
+    pub fn exit_active_seat(self: &mut Self) -> Bool {
+        match(self.active_seat_idx) {
+            None => false,
+            Some(si) => {
+                let seat_tf = if(si < self.seats.len()) {
+                    Transform {
+                        translation: self.seats[si].world_pos,
+                        rotation: self.seats[si].world_rot,
+                        scale: Vec3::ONE
+                    }
+                } else {
+                    Transform {
+                        translation: self.character.position,
+                        rotation: Quat::IDENTITY,
+                        scale: Vec3::ONE
+                    }
+                };
+                let dismount = self.seat_ctrl.exit_seat(seat_tf);
+                self.active_seat_idx = None;
+                self.character.position = dismount.translation;
+                self.character.velocity = Vec3::ZERO;
+                self.local_avatar.emote.set_emote(EmoteKind::None);
+                self.status_msg = String::from("Stood up");
+                true
+            }
+        }
+    }
+
+    // =========================================================================
+    // Stage 3D: Live `@gpu` Shaders, Laser Signal Wiring, Cinema & WebXR
+    // =========================================================================
+
+    pub fn compile_live_shader_for_selected(
+        self: &mut Self,
+        source: &str
+    ) -> Result<(usize, CompiledMaterialShader), ShaderDiagnostic> {
+        let compiled = compile_live_material_shader_str(source)
+        else { d => return(Err(d), @compile_live_shader_for_selected) };
+        let sid = if(self.selected_slot_id != 0u64) {
+            self.selected_slot_id
+        } else if(self.script_bindings.len() > 0usize) {
+            self.script_bindings[0].slot_id
+        } else if(self.props.len() > 0usize) {
+            self.props[0].slot_id.raw
+        } else {
+            return(
+                Err(ShaderDiagnostic::new(1usize, 1usize, String::from("no slot selected"))),
+                @compile_live_shader_for_selected
+            )
+        };
+        self.selected_slot_id = sid;
+
+        // Reuse existing dedicated material if already compiled for this slot, else allocate one!
+        let mut target_mat: Option<usize> = None;
+        for(0usize..self.live_shaders.len()) {
+            i => if(self.live_shaders[i].slot_id == sid) {
+                target_mat = Some(self.live_shaders[i].material_id)
+            };
+        };
+        let mat_id = target_mat else {
+            if(self.find_script_binding_idx(sid)) {
+                bi => self.script_bindings[bi].material_id
+            } else {
+                let new_m = SceneDrawList::add_material(
+                    &mut self.scene,
+                    Material::default_pbr(Color::WHITE)
+                );
+                for(0usize..self.props.len()) {
+                    pi => if(self.props[pi].slot_id.raw == sid) {
+                        self.props[pi].material_id = new_m
+                    };
+                };
+                new_m
+            }
+        };
+        if(mat_id < self.scene.materials.len()) {
+            let mut flags = self.scene.materials[mat_id].material_flags;
+            if(compiled.has_alpha) { flags = flags | MAT_ALPHA_BLEND; };
+            self.scene.materials[mat_id].material_flags = flags;
+            self.materials_dirty = true
+        };
+        let mut existing_idx: Option<usize> = None;
+        for(0usize..self.live_shaders.len()) {
+            i => if(self.live_shaders[i].slot_id == sid) { existing_idx = Some(i) };
+        };
+        match(existing_idx) {
+            Some(idx) => {
+                self.live_shaders[idx].material_id = mat_id;
+                self.live_shaders[idx].source = String::from(source);
+                self.live_shaders[idx].wgsl_body = clone(&compiled.wgsl_body);
+                self.live_shaders[idx].glsl_body = clone(&compiled.glsl_body);
+                self.live_shaders[idx].has_alpha = compiled.has_alpha
+            },
+            None => {
+                Vec::push(&mut self.live_shaders, LiveShaderBinding {
+                    slot_id: sid,
+                    material_id: mat_id,
+                    source: String::from(source),
+                    wgsl_body: clone(&compiled.wgsl_body),
+                    glsl_body: clone(&compiled.glsl_body),
+                    has_alpha: compiled.has_alpha
+                })
+            }
+        };
+        self.status_msg = String::from("Compiled live @gpu shader!");
+        Ok((mat_id, compiled))
+    }
+
+    pub fn fire_signal_event(self: &mut Self, src_slot: u64, port: SignalPort, value: f32) {
+        let dispatches = self.signal_graph.fire_event(src_slot, port, value);
+        for(0usize..dispatches.len()) {
+            di =>
+                let d = dispatches[di];
+                let dpos = match(self.slot_world_transform(d.dst_slot)) {
+                    Some(tf) => tf.translation,
+                    None => self.character.position
+                };
+                match(d.action) {
+                    SignalAction::ToggleLight => {
+                        if(self.find_script_binding_idx(d.dst_slot)) {
+                            bi =>
+                                self.script_bindings[bi].has_light = not(self.script_bindings[bi].has_light);
+                                if(self.script_bindings[bi].has_light
+                                    and { self.script_bindings[bi].light_intensity < 0.2f32 }) {
+                                    self.script_bindings[bi].light_intensity = 2.8f32
+                                };
+                        };
+                        for(0usize..self.props.len()) {
+                            pi =>
+                                if(self.props[pi].slot_id.raw == d.dst_slot) {
+                                    self.props[pi].has_light = not(self.props[pi].has_light);
+                                    if(self.props[pi].has_light
+                                        and { self.props[pi].light_intensity < 0.2f32 }) {
+                                        self.props[pi].light_intensity = 2.4f32;
+                                        self.props[pi].light_range = 9.0f32
+                                    };
+                                };
+                        };
+                    },
+                    SignalAction::SetColor => {
+                        let hue = d.param * TAU;
+                        let col = Color::rgb(
+                            0.5f32 + 0.45f32 * sin(hue),
+                            0.5f32 + 0.45f32 * sin(hue + 2.094f32),
+                            0.5f32 + 0.45f32 * sin(hue + 4.188f32)
+                        );
+                        if(self.find_script_binding_idx(d.dst_slot)) {
+                            bi =>
+                                let mid = self.script_bindings[bi].material_id;
+                                if(mid < self.scene.materials.len()) {
+                                    self.scene.materials[mid].base_color = col;
+                                    self.materials_dirty = true
+                                };
+                        };
+                    },
+                    SignalAction::TriggerScript => {
+                        if(self.find_script_binding_idx(d.dst_slot)) {
+                            bi => self.trigger_script_interact(bi)
+                        };
+                    },
+                    SignalAction::PlayChime => {
+                        let freq = 440.0f32 + clamp_f32(d.param, 0.0f32, 2.0f32) * 260.0f32;
+                        self.push_tone(freq, 0.28f32, 0.36f32, dpos)
+                    },
+                    SignalAction::BurstParticles => {
+                        self.particles.emit_spawn_burst(
+                            dpos,
+                            Color::rgb(0.32f32, 0.90f32, 1.0f32),
+                            22usize
+                        )
+                    },
+                    SignalAction::ToggleActive => {
+                        if(self.find_script_binding_idx(d.dst_slot)) {
+                            bi =>
+                                self.script_bindings[bi].running = not(self.script_bindings[bi].running)
+                        };
+                    },
+                    SignalAction::SetTimeOfDay => {
+                        let next_id = (time_of_day_id(self.homeworld.time_of_day) + 1u32) % 3u32;
+                        self.set_time_of_day(time_of_day_from_u32(next_id))
+                    }
+                }
+        }
+    }
+
+    pub fn apply_cinema_control(self: &mut Self, kind_id: u32, val: f32) -> Bool {
+        let kind = if(kind_id == 1u32) { MediaControlKind::PlayPause }
+        else if(kind_id == 2u32) { MediaControlKind::Mute }
+        else if(kind_id == 3u32) { MediaControlKind::ShareScreen }
+        else if(kind_id == 4u32) { MediaControlKind::Volume }
+        else { MediaControlKind::None };
+        let ok = self.media_screen.apply_control(MediaControlHit { kind: kind, value: val });
+        if(ok) {
+            self.pending_cinema_action = kind_id;
+            self.status_msg = if(kind_id == 3u32) {
+                String::from("Cinema: Screen Share requested")
+            } else if(kind_id == 2u32) {
+                if(self.media_screen.muted) { String::from("Cinema: Muted") }
+                else { String::from("Cinema: Unmuted") }
+            } else if(kind_id == 1u32) {
+                if(self.media_screen.playing) { String::from("Cinema: Playing") }
+                else { String::from("Cinema: Paused") }
+            } else {
+                String::from("Cinema: Updated")
+            };
+        };
+        ok
+    }
+
+    pub fn set_xr_input(self: &mut Self, xr: XrFrameInput) {
+        self.xr_input = xr;
+        if(not(self.xr_input.active)) { self.local_avatar.vr_target = AvatarPoseTarget::none() };
     }
 
     pub fn set_time_of_day(self: &mut Self, tod: TimeOfDay) {
@@ -1570,6 +3078,7 @@ impl NexusApp {
     }
 
     pub fn set_tool(self: &mut Self, mode: ToolMode) {
+        self.extra_tool_mode = tool_mode_id(mode);
         if(self.active_tool != mode) {
             self.active_tool = mode;
             if(mode != ToolMode::Grab) { self.grabbed_body = None };
@@ -1585,11 +3094,12 @@ impl NexusApp {
     }
 
     pub fn set_toolgun_shape(self: &mut Self, shape_id: u32) {
-        self.toolgun_shape = shape_id % 4u32;
+        self.toolgun_shape = shape_id % 5u32;
         let lbl = if(self.toolgun_shape == 0u32) { "Cube" }
         else if(self.toolgun_shape == 1u32) { "Sphere" }
         else if(self.toolgun_shape == 2u32) { "Crate" }
-        else { "Light" };
+        else if(self.toolgun_shape == 3u32) { "Light" }
+        else { "Hovercraft" };
         self.status_msg = String::from("Build Shape: ") + lbl
     }
 
@@ -2174,6 +3684,169 @@ impl NexusApp {
     pub fn interact_primary(self: &mut Self) -> Bool {
         let ray = Ray::new(self.camera_pose.eye, self.camera_pose.forward);
 
+        // 0. Stage 3C/3D: Cinema Screen click hit-test (Sunken Lounge, when in Grab/Inspect mode)
+        if(self.extra_tool_mode <= 1u32) {
+            let c_rot = Quat::from_rotation_y(self.cinema_yaw);
+            let c_right = c_rot.mul_vec3(Vec3::X);
+            let c_up = Vec3::UP;
+            if(ray_hit_media_screen(
+                ray,
+                self.cinema_pos,
+                c_right,
+                c_up,
+                self.media_screen.width,
+                self.media_screen.height
+            )) {
+                (t, u, v) =>
+                    if(t < 14.0f32) {
+                        let hit_ctrl = hit_test_media_controls(u, v);
+                        let kind_id = match(hit_ctrl.kind) {
+                            MediaControlKind::PlayPause => 1u32,
+                            MediaControlKind::Mute => 2u32,
+                            MediaControlKind::ShareScreen => 3u32,
+                            MediaControlKind::Volume => 4u32,
+                            MediaControlKind::None => 1u32
+                        };
+                        let _ = self.apply_cinema_control(kind_id, hit_ctrl.value);
+                        let hit_pt = ray.at(t);
+                        self.particles.emit_spawn_burst(
+                            hit_pt,
+                            Color::rgb(0.28f32, 0.86f32, 1.0f32),
+                            12usize
+                        );
+                        self.push_tone(680.0f32, 0.08f32, 0.25f32, hit_pt);
+                        return(true, @interact_primary)
+                    };
+            };
+        };
+
+        // 0b. Stage 3C/3D Extended Tools: 4 = 3D Ribbon Draw, 5 = Laser Signal Wire
+        if(self.extra_tool_mode == 4u32) {
+            if(self.brush.is_drawing()) { self.brush_end() } else { self.brush_begin() };
+            return(true, @interact_primary)
+        };
+        if(self.extra_tool_mode == 5u32) {
+            let mut picked_sid = 0u64;
+            let mut picked_pt = self.character.position;
+            let mut best_t = 18.0f32;
+            for(0usize..self.homeworld.script_triggers.len()) {
+                ti =>
+                    let tr = &self.homeworld.script_triggers[ti];
+                    if(ray_intersect_aabb_hit(ray, tr.bounds, best_t)) {
+                        h =>
+                            for(0usize..self.script_bindings.len()) {
+                                bi =>
+                                    if(self.script_bindings[bi].trigger_idx == Some(ti)) {
+                                        best_t = h.t;
+                                        picked_sid = self.script_bindings[bi].slot_id;
+                                        picked_pt = h.point
+                                    };
+                            };
+                    };
+            };
+            if(raycast_world(&self.phys, ray.origin, ray.dir, best_t)) {
+                hit =>
+                    if(not(hit.is_static)) {
+                        if(self.find_prop_by_body(hit.body_id)) {
+                            pi =>
+                                picked_sid = self.props[pi].slot_id.raw;
+                                picked_pt = hit.point
+                        };
+                    };
+            };
+            if(picked_sid != 0u64) {
+                match(self.wire_first_slot) {
+                    None => {
+                        self.wire_first_slot = Some(picked_sid);
+                        self.particles.emit_spawn_burst(
+                            picked_pt,
+                            Color::rgb(0.25f32, 0.92f32, 0.85f32),
+                            14usize
+                        );
+                        self.push_tone(640.0f32, 0.08f32, 0.24f32, picked_pt);
+                        self.status_msg = String::from("Wire: click destination Slot");
+                        return(true, @interact_primary)
+                    },
+                    Some(src_sid) => {
+                        self.wire_first_slot = None;
+                        if(src_sid != picked_sid) {
+                            let _ = self.signal_graph.connect(
+                                src_sid,
+                                SignalPort::OnInteract,
+                                picked_sid,
+                                SignalAction::BurstParticles,
+                                1.0f32
+                            );
+                            let _ = self.signal_graph.connect(
+                                src_sid,
+                                SignalPort::OnInteract,
+                                picked_sid,
+                                SignalAction::PlayChime,
+                                0.8f32
+                            );
+                            let _ = self.signal_graph.connect(
+                                src_sid,
+                                SignalPort::OnInteract,
+                                picked_sid,
+                                SignalAction::ToggleLight,
+                                1.0f32
+                            );
+                            self.particles.emit_spawn_burst(
+                                picked_pt,
+                                Color::rgb(0.32f32, 0.96f32, 0.65f32),
+                                20usize
+                            );
+                            self.push_tone(880.0f32, 0.14f32, 0.30f32, picked_pt);
+                            self.status_msg = String::from("Wired laser signal (")
+                                + self.signal_graph.wire_count().to_string().as_str() + " wires)";
+                            return(true, @interact_primary)
+                        };
+                    }
+                }
+            };
+            self.status_msg = String::from("Wire: aim at a Slot or Script");
+            return(false, @interact_primary)
+        };
+
+        // 0c. Stage 3C: Click-to-Sit Lounge Cushions & Drivable Hovercraft (when in Grab mode)
+        if(self.extra_tool_mode == 0u32 and { self.grabbed_body.is_none() }) {
+            let mut best_seat: Option<usize> = None;
+            let mut best_seat_t = 9.0f32;
+            for(0usize..self.seats.len()) {
+                si =>
+                    let s = &self.seats[si];
+                    let sb = AABB::new(s.world_pos - s.bounds_half, s.world_pos + s.bounds_half);
+                    if(ray_intersect_aabb_hit(ray, sb, best_seat_t)) {
+                        h =>
+                            best_seat_t = h.t;
+                            best_seat = Some(si)
+                    };
+            };
+            if(best_seat) {
+                si =>
+                    let anchor = self.seats[si].anchor;
+                    let slabel = clone(&self.seats[si].label);
+                    let spos = self.seats[si].world_pos;
+                    if(self.seat_ctrl.enter_seat(anchor)) {
+                        self.active_seat_idx = Some(si);
+                        self.local_avatar.emote.set_emote(EmoteKind::Sit);
+                        self.particles.emit_spawn_burst(
+                            spos + Vec3::new(0.0f32, 0.4f32, 0.0f32),
+                            Color::rgb(0.95f32, 0.78f32, 0.35f32),
+                            14usize
+                        );
+                        self.push_tone(520.0f32, 0.10f32, 0.25f32, spos);
+                        self.status_msg = if(anchor.is_vehicle_driver) {
+                            String::from("Piloting ") + slabel.as_str()
+                                + " (WASD + Space boost, C exit)"
+                        } else {
+                            String::from("Seated on ") + slabel.as_str() + " (Space to stand)"
+                        };
+                        return(true, @interact_primary)
+                    };
+            };
+        };
+
         // 1. Check diegetic 3D World Screens (Welcome Board & DevTip Tablet)
         for(0..self.homeworld.screens.len()) {
             si =>
@@ -2324,7 +3997,11 @@ impl NexusApp {
                             + Vec3::new(0.0f32, 1.0f32, 0.0f32)
                 };
                 let shp = self.toolgun_shape;
-                self.spawn_prop_at(target_pos, shp, true)
+                if(shp == 4u32) {
+                    self.spawn_hovercraft_at(target_pos)
+                } else {
+                    self.spawn_prop_at(target_pos, shp, true)
+                }
             },
             ToolMode::GlueJoint => {
                 match(raycast_world(&self.phys, ray.origin, ray.dir, 14.0f32)) {
@@ -2453,7 +4130,8 @@ impl NexusApp {
         let pdist = (self.character.position - pos).length();
         let ctx = ScriptContext::new(self.sim_time, 1.0f32 / 60.0f32, pos, pdist, true, 1u64);
         let res = self.script_engine.trigger_interact(sid, 1u64, &ctx);
-        self.apply_script_result(bi, &res)
+        self.apply_script_result(bi, &res);
+        self.fire_signal_event(sid, SignalPort::OnInteract, 1.0f32)
     }
 
     fn apply_script_result(self: &mut Self, bi: usize, res: &nexus_script::TickResult) {
@@ -2657,8 +4335,8 @@ impl NexusApp {
         if(input.scroll_delta != 0.0f32) {
             self.camera.apply_scroll(input.scroll_delta)
         };
-        if(input.tool_select >= 0i32 and { input.tool_select <= 3i32 }) {
-            self.set_tool(tool_mode_from_u32(input.tool_select as u32))
+        if(input.tool_select >= 0i32 and { input.tool_select <= 5i32 }) {
+            self.set_extra_tool(input.tool_select as u32)
         };
         if(input.emote_select >= 0i32 and { input.emote_select <= 6i32 }) {
             self.set_emote(input.emote_select as u32)
@@ -2689,26 +4367,157 @@ impl NexusApp {
             }
         };
 
-        // 2. Character locomotion (WASD + Space + Shift + C)
-        let f_axis = (if(input.forward) { 1.0f32 } else { 0.0f32 })
-            - (if(input.backward) { 1.0f32 } else { 0.0f32 });
-        let s_axis = (if(input.right) { 1.0f32 } else { 0.0f32 })
-            - (if(input.left) { 1.0f32 } else { 0.0f32 });
-        let move_dir = self.camera.move_direction(s_axis, f_axis);
-        let c_in = CharacterInput::walk(move_dir)
-            .with_jump(input.jump)
-            .with_sprint(input.sprint)
-            .with_crouch(input.crouch);
-        self.character.update(c_in, dt, &mut self.phys);
+        if(self.portal_cooldown > 0.0f32) {
+            self.portal_cooldown = max_f32(0.0f32, self.portal_cooldown - dt)
+        };
+        self.prev_char_pos = self.character.position;
 
-        if(self.camera.is_first_person) {
-            self.avatar_yaw = self.camera.yaw
-        } else if(move_dir.length_sq() > 0.01f32) {
-            let target_yaw = atan2(0.0f32 - move_dir.x, 0.0f32 - move_dir.z);
-            let diff = angle_diff(self.avatar_yaw, target_yaw);
-            self.avatar_yaw = wrap_angle(self.avatar_yaw
-                + diff * clamp_f32(dt * 12.0f32, 0.0f32, 1.0f32))
-        } else {};
+        // Sync dynamic vehicle seat spots with their rigid bodies
+        for(0usize..self.seats.len()) {
+            si =>
+                if(self.seats[si].prop_idx) {
+                    pi =>
+                        if(pi < self.props.len()) {
+                            let bi = self.props[pi].body_idx;
+                            if(bi < self.phys.bodies.len()) {
+                                let b = self.phys.bodies[bi];
+                                self.seats[si].world_pos = b.transform.translation;
+                                self.seats[si].world_rot = b.transform.rotation
+                            };
+                        };
+                };
+        };
+
+        // 2. Character locomotion (WASD + Space + Shift + C) OR Seated / Hovercraft / WebXR 6DoF!
+        let mut f_axis = (if(input.forward) { 1.0f32 } else { 0.0f32 })
+            - (if(input.backward) { 1.0f32 } else { 0.0f32 });
+        let mut s_axis = (if(input.right) { 1.0f32 } else { 0.0f32 })
+            - (if(input.left) { 1.0f32 } else { 0.0f32 });
+        let mut jump_in = input.jump;
+        if(self.xr_input.active) {
+            self.local_avatar.vr_target = xr_to_avatar_pose(
+                &self.xr_input,
+                self.character.position.y
+            );
+            let xloc = xr_locomotion_input(&self.xr_input);
+            if(abs_f32(xloc.turn_yaw_delta) > 0.0001f32) {
+                self.camera.yaw = wrap_angle(self.camera.yaw + xloc.turn_yaw_delta * dt);
+                self.camera.target_yaw = self.camera.yaw
+            };
+            if(xloc.snap_turn_dir != 0i32) {
+                self.camera.yaw = wrap_angle(
+                    self.camera.yaw + (xloc.snap_turn_dir as f32) * 0.5236f32
+                );
+                self.camera.target_yaw = self.camera.yaw
+            };
+            if(xloc.jump_pressed) { jump_in = true };
+            if(xloc.move_world.length_sq() > 0.001f32) {
+                let fwd = self.camera.flat_forward();
+                let rgt = Vec3::new(0.0f32 - fwd.z, 0.0f32, fwd.x);
+                f_axis = f_axis + xloc.move_world.dot(fwd);
+                s_axis = s_axis + xloc.move_world.dot(rgt)
+            };
+        };
+
+        let mut drove_seat = false;
+        if(self.active_seat_idx) {
+            si =>
+                if(si < self.seats.len()) {
+                    let is_driver = self.seats[si].anchor.is_vehicle_driver;
+                    if(input.crouch or { not(is_driver) and { jump_in } }) {
+                        let _ = self.exit_active_seat();
+                    } else {
+                        drove_seat = true;
+                        if(is_driver) {
+                            if(self.seats[si].prop_idx) {
+                                pi =>
+                                    if(pi < self.props.len()) {
+                                        let bi = self.props[pi].body_idx;
+                                        if(bi < self.phys.bodies.len()) {
+                                            let v_in = VehicleInput::new(
+                                                f_axis,
+                                                0.0f32 - s_axis,
+                                                0.0f32,
+                                                0.0f32,
+                                                jump_in or { input.sprint }
+                                            );
+                                            let _ = self.seat_ctrl.step_vehicle_body(
+                                                &mut self.phys.bodies[bi],
+                                                &self.terrain_floor,
+                                                v_in,
+                                                dt
+                                            );
+                                            self.seats[si].world_pos = self.phys.bodies[bi].transform.translation;
+                                            self.seats[si].world_rot = self.phys.bodies[bi].transform.rotation;
+                                        };
+                                    };
+                            };
+                        };
+                        let seat_tf = Transform {
+                            translation: self.seats[si].world_pos,
+                            rotation: self.seats[si].world_rot,
+                            scale: Vec3::ONE
+                        };
+                        let pose_res = self.seat_ctrl.compute_avatar_pose(seat_tf);
+                        self.character.position = pose_res.world_transform.translation;
+                        self.character.velocity = Vec3::ZERO;
+                        self.character.grounded = true;
+                        let fwd_s = pose_res.world_transform.rotation.mul_vec3(Vec3::FORWARD);
+                        self.avatar_yaw = atan2(0.0f32 - fwd_s.x, 0.0f32 - fwd_s.z);
+                        self.local_avatar.emote.set_emote(pose_res.emote);
+                    };
+                } else {
+                    self.active_seat_idx = None
+                };
+        };
+
+        if(not(drove_seat)) {
+            let move_dir = self.camera.move_direction(s_axis, f_axis);
+            let c_in = CharacterInput::walk(move_dir)
+                .with_jump(jump_in)
+                .with_sprint(input.sprint)
+                .with_crouch(input.crouch);
+            self.character.update(c_in, dt, &mut self.phys);
+
+            if(self.camera.is_first_person) {
+                self.avatar_yaw = self.camera.yaw
+            } else if(move_dir.length_sq() > 0.01f32) {
+                let target_yaw = atan2(0.0f32 - move_dir.x, 0.0f32 - move_dir.z);
+                let diff = angle_diff(self.avatar_yaw, target_yaw);
+                self.avatar_yaw = wrap_angle(self.avatar_yaw
+                    + diff * clamp_f32(dt * 12.0f32, 0.0f32, 1.0f32))
+            } else {};
+        };
+
+        // Ambient soundscape & material-aware footstep cadence
+        let cp = self.character.position;
+        let terr_h = self.phys.sample_terrain_height(cp.x, cp.z);
+        let g_mat = if(abs_f32(cp.x) < 3.4f32 and { abs_f32(cp.z) < 3.4f32 }) {
+            GroundMaterial::Wood
+        } else if(abs_f32(cp.x) < 13.8f32 and { abs_f32(cp.z) < 7.0f32 }) {
+            GroundMaterial::Stone
+        } else if(cp.y < -1.15f32) {
+            GroundMaterial::ShallowWater
+        } else if(cp.y < -0.35f32) {
+            GroundMaterial::Sand
+        } else {
+            GroundMaterial::Grass
+        };
+        let horiz_spd = Vec3::new(
+            self.character.velocity.x,
+            0.0f32,
+            self.character.velocity.z
+        ).length();
+        self.last_ambient = self.ambient_tracker.step(
+            cp,
+            terr_h,
+            -1.40f32,
+            Vec3::new(0.0f32, -0.36f32, 0.0f32),
+            if(drove_seat) { 0.0f32 } else { horiz_spd },
+            self.character.grounded and { not(drove_seat) },
+            g_mat,
+            dt
+        );
 
         // 3. Drive held Grab prop cleanly at VRM `RightHand` bone socket (or 1P hold point)
         if(self.grabbed_body) {
@@ -2798,6 +4607,136 @@ impl NexusApp {
         self.bot_session.set_local_pose(self.bot_pos, self.bot_vel, self.bot_yaw, 0.0f32);
         self.pump_net((dt * 1000.0f32 + 0.5f32) as i64);
 
+        // 9b. Stage 3A/3B: Public n0 Iroh Relay live pose/presence broadcast & Docked Portals
+        if(self.public_relay.is_connected()) {
+            self.relay_pose_accum = self.relay_pose_accum + dt;
+            if(self.relay_pose_accum >= 0.066f32 and { self.gossip.peer_count() > 0usize }) {
+                self.relay_pose_accum = 0.0f32;
+                let pkt = self.make_live_pose_packet();
+                let gpeers = self.gossip.peers();
+                for(0usize..gpeers.len()) {
+                    pi => let _ = self.public_relay.send_packet(&gpeers[pi].node_id, &pkt);
+                };
+                self.drain_public_relay_tx()
+            };
+            self.relay_presence_accum = self.relay_presence_accum + dt;
+            if(self.relay_presence_accum >= 3.0f32 and { self.public_dock_enabled }
+                and { self.gossip.peer_count() > 0usize }) {
+                self.relay_presence_accum = 0.0f32;
+                let now_ms = (self.sim_time * 1000.0f32) as u64;
+                let pres = SpacePresence {
+                    owner_pubkey: vec_to_bytes32(&self.public_relay.node_id),
+                    space_slug: clone(&self.room.slug),
+                    title: String::from("Sanctuary: ") + self.room.slug.as_str(),
+                    peer_count: (1usize + self.gossip.peer_count()) as u32,
+                    merkle_root: zero_bytes32(),
+                    relay_url: clone(&self.public_relay_url),
+                    is_public: true,
+                    last_seen_ms: now_ms,
+                    seq: self.frame_count
+                };
+                let pbytes = encode_presence(&pres);
+                let gpeers = self.gossip.peers();
+                for(0usize..gpeers.len()) {
+                    pi => let _ = self.public_relay.send_packet(&gpeers[pi].node_id, &pbytes);
+                };
+                self.drain_public_relay_tx()
+            };
+        };
+
+        // Keep Docked Spaces smoothly animated (ZERO per-frame allocs once converged!)
+        let mut need_dock_step = self.docks_dirty
+            or { self.dock_placements.len() != self.commons.entries.len() };
+        if(not(need_dock_step)) {
+            for(0usize..self.dock_placements.len()) {
+                di => if(self.dock_placements[di].smooth_alpha < 0.999f32) {
+                    need_dock_step = true
+                };
+            };
+        };
+        if(need_dock_step) {
+            self.docks_dirty = false;
+            self.dock_placements = step_dock_placements(
+                &self.dock_placements,
+                &self.commons,
+                DEFAULT_COMMONS_RADIUS,
+                dt
+            );
+            let mut next_portals: Vec<PortalSpec> = Vec::with_capacity(self.dock_placements.len());
+            for(0usize..self.dock_placements.len()) {
+                di =>
+                    let dp = self.dock_placements[di];
+                    if(CommonsDirectory::find_index(&self.commons, &dp.space_key)) {
+                        ci =>
+                            let spec = build_dock_portal_spec(
+                                (di as u64) + 1u64,
+                                &dp,
+                                &self.commons.entries[ci]
+                            );
+                            Vec::push(&mut next_portals, spec)
+                    };
+            };
+            self.active_portals = next_portals
+        };
+        if(self.portal_cooldown <= 0.0f32 and { not(drove_seat) }) {
+            let mut crossed_idx: Option<usize> = None;
+            let mut cross_pos = Vec3::ZERO;
+            let mut cross_vel = Vec3::ZERO;
+            let mut cross_yaw = 0.0f32;
+            let mut cross_slug = String::new();
+            for(0usize..self.active_portals.len()) {
+                pi =>
+                    if(crossed_idx.is_none()) {
+                        if(check_portal_crossing(
+                            self.prev_char_pos,
+                            self.character.position,
+                            self.character.velocity,
+                            self.avatar_yaw,
+                            &self.active_portals[pi]
+                        )) {
+                            cr =>
+                                crossed_idx = Some(pi);
+                                cross_pos = cr.new_pos;
+                                cross_vel = cr.new_vel;
+                                cross_yaw = cr.new_yaw;
+                                cross_slug = cr.target_space_slug
+                        };
+                    };
+            };
+            if(crossed_idx.is_some()) {
+                let wy = self.phys.sample_terrain_height(cross_pos.x, cross_pos.z);
+                self.character.position = Vec3::new(
+                    cross_pos.x,
+                    max_f32(cross_pos.y, wy + 0.05f32),
+                    cross_pos.z
+                );
+                self.character.velocity = cross_vel;
+                self.avatar_yaw = cross_yaw;
+                self.portal_cooldown = 1.5f32;
+                let next_slug = clone(&cross_slug);
+                self.set_room_slug(next_slug.as_str());
+                self.pending_portal_room = Some(cross_slug);
+                self.particles.emit_spawn_burst(
+                    self.character.position + Vec3::new(0.0f32, 1.0f32, 0.0f32),
+                    Color::rgb(0.32f32, 0.85f32, 1.0f32),
+                    28usize
+                );
+                let cpos = self.character.position;
+                self.push_tone(784.0f32, 0.25f32, 0.40f32, cpos);
+                self.status_msg = String::from("Stepped through portal -> ")
+                    + self.room.slug.as_str()
+            };
+        };
+
+        // 9c. Stage 3C: O(1) in-place 3D Ribbon Brush mesh sync (zero leaks!)
+        if(self.brush_dirty) {
+            self.brush_dirty = false;
+            let bmid = self.brush_mesh_id;
+            let rebuilt = build_brush_mesh(&self.brush);
+            copy_mesh_into(&mut self.scene.meshes[bmid], &rebuilt);
+            self.mark_mesh_dirty(bmid)
+        };
+
         // 10. Stream infinite terrain chunks incrementally (O(1), <= 2 dirty slots/frame)
         let _ = self.terrain.update(self.character.position.x, self.character.position.z);
         self.sync_terrain_slots_to_scene();
@@ -2843,6 +4782,10 @@ impl NexusApp {
         // Infinite streaming terrain chunks (7x7 near + 12 horizon tiles + frustum-culled props + 900m ocean)
         let px = self.character.position.x;
         let pz = self.character.position.z;
+        let cam_ex = self.camera_pose.eye.x;
+        let cam_ez = self.camera_pose.eye.z;
+        let cam_fx = self.camera_pose.forward.x;
+        let cam_fz = self.camera_pose.forward.z;
         for(0usize..NEAR_CHUNK_COUNT) {
             i =>
                 if(self.terrain.near_slots[i].initialized) {
@@ -2863,7 +4806,9 @@ impl NexusApp {
                                 let pr = self.terrain.near_slots[i].props[pi];
                                 let dx = pr.pos.x - px;
                                 let dz = pr.pos.z - pz;
-                                if(dx * dx + dz * dz < 88.0f32 * 88.0f32) {
+                                let in_front = (pr.pos.x - cam_ex) * cam_fx
+                                    + (pr.pos.z - cam_ez) * cam_fz > -6.0f32;
+                                if(in_front and { dx * dx + dz * dz < 88.0f32 * 88.0f32 }) {
                                     let ki = prop_kind_index(pr.kind);
                                     let model = Mat4::from_trs(
                                         pr.pos,
@@ -2917,8 +4862,16 @@ impl NexusApp {
                 };
         };
 
-        // Static Home World architecture (skip finite outer terrain skirt; honor mirror toggle; distance-cull far away!)
-        let near_sanctuary = px * px + pz * pz < 150.0f32 * 150.0f32;
+        // Static Home World architecture (skip finite outer terrain skirt; honor mirror toggle; frustum+distance cull!)
+        let sanc_box = AABB::new(
+            Vec3::new(-22.0f32, -4.0f32, -14.0f32),
+            Vec3::new(22.0f32, 16.0f32, 30.0f32)
+        );
+        let near_sanctuary = px * px + pz * pz < 150.0f32 * 150.0f32
+            and {
+                px * px + pz * pz < 36.0f32 * 36.0f32
+                    or { main_cam.frustum.intersects_aabb(sanc_box) }
+            };
         if(near_sanctuary) {
             for(0..self.homeworld.static_instances.len()) {
                 i =>
@@ -2951,6 +4904,205 @@ impl NexusApp {
                     sc.model,
                     None
                 )
+        };
+
+        // Stage 3D: Sunken Lounge In-World Cinema / Screen-Share Screen
+        if(near_sanctuary) {
+            let c_model = Mat4::from_trs(
+                self.cinema_pos,
+                Quat::from_rotation_y(self.cinema_yaw),
+                Vec3::ONE
+            );
+            SceneDrawList::draw_mesh(
+                &mut self.scene,
+                self.cinema_bezel_mesh_id,
+                self.cinema_bezel_mat_id,
+                c_model,
+                None
+            );
+            SceneDrawList::draw_mesh(
+                &mut self.scene,
+                self.cinema_screen_mesh_id,
+                self.cinema_screen_mat_id,
+                c_model,
+                None
+            )
+        };
+
+        // Stage 3B: Docked Public Spaces & Glowing Walk-Through Portal Archways (`r = 30m`)
+        for(0usize..self.dock_placements.len()) {
+            di =>
+                let dp = self.dock_placements[di];
+                if(dp.smooth_alpha > 0.02f32) {
+                    let drop_y = (1.0f32 - dp.smooth_alpha) * 1.6f32;
+                    let arch_pos = Vec3::new(
+                        dp.bridge_origin.x,
+                        dp.bridge_origin.y - drop_y,
+                        dp.bridge_origin.z
+                    );
+                    let arch_mat = Mat4::from_trs(
+                        arch_pos,
+                        Quat::from_rotation_y(dp.bridge_yaw),
+                        Vec3::ONE
+                    );
+                    SceneDrawList::draw_mesh(
+                        &mut self.scene,
+                        self.portal_arch_mesh_id,
+                        self.portal_arch_mat_id,
+                        arch_mat,
+                        None
+                    );
+                    SceneDrawList::draw_mesh(
+                        &mut self.scene,
+                        self.portal_vortex_mesh_id,
+                        self.portal_vortex_mat_id,
+                        arch_mat,
+                        None
+                    );
+                    SceneDrawList::add_point_light(
+                        &mut self.scene,
+                        PointLight::new(
+                            dp.portal_pos + Vec3::new(0.0f32, 1.8f32, 0.0f32),
+                            Color::rgb(0.28f32, 0.82f32, 1.0f32),
+                            2.2f32 * dp.smooth_alpha,
+                            10.0f32
+                        )
+                    )
+                };
+        };
+
+        // Stage 3C: 3D Spatial Ribbon Brush strokes (O(1) single reused mesh slot!)
+        if(self.scene.meshes[self.brush_mesh_id].indices.len() > 0usize) {
+            SceneDrawList::draw_mesh(
+                &mut self.scene,
+                self.brush_mesh_id,
+                self.brush_mat_id,
+                Mat4::IDENTITY,
+                None
+            )
+        };
+
+        // Stage 3C: Interactive 3D Move/Rotate/Scale Gizmo on Selected Slot
+        if(self.gizmo_enabled and { self.selected_slot_id != 0u64 }) {
+            if(self.slot_world_transform(self.selected_slot_id)) {
+                tf =>
+                    let cam_dist = (tf.translation - self.camera_pose.eye).length();
+                    let gvis = build_gizmo_visuals(
+                        tf.translation,
+                        tf.rotation,
+                        cam_dist,
+                        self.gizmo.mode,
+                        self.gizmo.active_axis
+                    );
+                    for(0usize..gvis.lines.len()) {
+                        li =>
+                            let l = gvis.lines[li];
+                            SceneDrawList::draw_debug_line(&mut self.scene, l.start, l.end, l.color)
+                    };
+                    let sx = (((tf.translation.x * 100.0f32) as i64) & 65535i64) as u64;
+                    let sy = (((tf.translation.y * 100.0f32) as i64) & 65535i64) as u64;
+                    let sz = (((tf.translation.z * 100.0f32) as i64) & 65535i64) as u64;
+                    let sd = (((cam_dist * 10.0f32) as i64) & 65535i64) as u64;
+                    let sig = sx ^ (sy << 16u64) ^ (sz << 32u64) ^ (sd << 48u64);
+                    if(sig != self.gizmo_last_sig) {
+                        self.gizmo_last_sig = sig;
+                        let gmid = self.gizmo_mesh_id;
+                        copy_mesh_into(&mut self.scene.meshes[gmid], &gvis.mesh);
+                        self.mark_mesh_dirty(gmid)
+                    };
+                    if(self.scene.meshes[self.gizmo_mesh_id].indices.len() > 0usize) {
+                        SceneDrawList::draw_mesh(
+                            &mut self.scene,
+                            self.gizmo_mesh_id,
+                            self.gizmo_mat_id,
+                            Mat4::IDENTITY,
+                            None
+                        )
+                    };
+            };
+        };
+
+        // Stage 3D: Glowing Curved Bezier 3D Laser Signal Wires
+        if(self.signal_graph.wire_count() > 0usize
+            and { self.extra_tool_mode == 5u32 or { self.debug_mode > 0u32 } }) {
+            let mut slot_positions: Vec<(u64, Vec3)> = Vec::with_capacity(
+                self.script_bindings.len() + self.props.len()
+            );
+            for(0usize..self.script_bindings.len()) {
+                bi => Vec::push(
+                    &mut slot_positions,
+                    (self.script_bindings[bi].slot_id, self.script_bindings[bi].position)
+                )
+            };
+            for(0usize..self.props.len()) {
+                pi =>
+                    let bi = self.props[pi].body_idx;
+                    if(bi < self.phys.bodies.len()) {
+                        Vec::push(
+                            &mut slot_positions,
+                            (self.props[pi].slot_id.raw, self.phys.bodies[bi].transform.translation)
+                        )
+                    };
+            };
+            let curves = self.signal_graph.build_wire_curves(&slot_positions, 12usize);
+            let wlines = wire_curves_to_debug_lines(&curves);
+            for(0usize..wlines.len()) {
+                wi =>
+                    let l = wlines[wi];
+                    SceneDrawList::draw_debug_line(&mut self.scene, l.start, l.end, l.color)
+            };
+        };
+
+        // Stage 3A: Render REAL Live Animated Humanoid VRM Avatars for Remote Public Relay Peers!
+        let interp_a = clamp_f32(dt * 12.0f32, 0.0f32, 1.0f32);
+        let lp_count = self.live_peers.len();
+        for(0usize..lp_count) {
+            lpi =>
+                if(self.sim_time - self.live_peers[lpi].last_seen_s < 12.0f32) {
+                    let target_p = self.live_peers[lpi].pos;
+                    let cur_p = self.live_peers[lpi].render_pos;
+                    let next_p = cur_p + (target_p - cur_p).scale(interp_a);
+                    let dyaw = angle_diff(
+                        self.live_peers[lpi].render_yaw,
+                        self.live_peers[lpi].yaw
+                    );
+                    let next_yaw = wrap_angle(self.live_peers[lpi].render_yaw + dyaw * interp_a);
+                    self.live_peers[lpi].render_pos = next_p;
+                    self.live_peers[lpi].render_yaw = next_yaw;
+                    let rvel = self.live_peers[lpi].vel;
+                    let rpitch = self.live_peers[lpi].pitch;
+                    let use_local_vrm = self.live_peers[lpi].preset_id == 0u8;
+                    let mut loc = self.live_peers[lpi].locomotion;
+                    let mut em = self.live_peers[lpi].emote;
+                    let sim_t = self.sim_time;
+                    if(use_local_vrm) {
+                        self.local_avatar.draw_remote_peer(
+                            &mut self.scene,
+                            &mut loc,
+                            &mut em,
+                            next_p,
+                            rvel,
+                            next_yaw,
+                            rpitch,
+                            sim_t,
+                            dt
+                        )
+                    } else {
+                        self.bot_avatar.draw_remote_peer(
+                            &mut self.scene,
+                            &mut loc,
+                            &mut em,
+                            next_p,
+                            rvel,
+                            next_yaw,
+                            rpitch,
+                            sim_t,
+                            dt
+                        )
+                    };
+                    self.live_peers[lpi].locomotion = loc;
+                    self.live_peers[lpi].emote = em
+                };
         };
 
         // Interactive Scripted Kinetic Orbs/Beacons (driven live by `ScriptEngine`)
@@ -3163,12 +5315,13 @@ impl NexusApp {
 
         // 11. Update HUD Telemetry
         let cell = world_to_cell(self.character.position);
-        let peer_cnt = if(self.bot_enabled) {
+        let local_peer_cnt = if(self.bot_enabled) {
             let auth = self.local_session.authenticated_links();
             if(auth > 0usize) { auth } else { 1usize }
         } else {
             0usize
         };
+        let peer_cnt = local_peer_cnt + self.gossip.peer_count();
         self.hud = HudTelemetry {
             fps: self.fps_smooth,
             frame: self.frame_count,
@@ -3188,8 +5341,8 @@ impl NexusApp {
             debug_mode: self.debug_mode,
             bot_enabled: self.bot_enabled,
             grabbing: self.grabbed_body.is_some(),
-            active_tool: String::from(tool_mode_label(self.active_tool)),
-            active_tool_id: tool_mode_id(self.active_tool),
+            active_tool: String::from(extra_tool_label(self.extra_tool_mode)),
+            active_tool_id: self.extra_tool_mode,
             active_emote: String::from(emote_kind_label(self.local_avatar.emote.active)),
             active_emote_id: emote_kind_id(self.local_avatar.emote.active),
             time_of_day: String::from(time_of_day_label(self.homeworld.time_of_day)),

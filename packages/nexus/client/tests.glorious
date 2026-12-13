@@ -11,8 +11,11 @@
 
 use std::vec::{Vec};
 use std::host::{run_host, read_file, println, eprintln, exit, Console, FileRead, Process};
-use covey_math::{Vec3, Color, sin, TAU};
+use covey_math::{Vec3, Quat, Color, sin, TAU};
 use nexus_homeworld::{TimeOfDay, ToolMode};
+use iroh::relay::{new_public_relay_mock_server, RelayProtocolVersion};
+use nexus_net::{parse_join_params};
+use nexus_creative::{shader_preset_by_name, SignalPort, XrFrameInput, XrHandState};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb, serialize_snapshot,
     restore_snapshot};
 
@@ -241,11 +244,125 @@ fn test_stage2_resonite_integration() / Console + FileRead + Process {
     )
 }
 
+fn test_stage3_full_integration() / Console + Process {
+    let mut app = NexusApp::new(160u32, 120u32);
+    let inp = InputState::idle();
+    app.step_scene(&inp, 1.0f32 / 60.0f32);
+
+    // 1. Public n0 Iroh Relay v3 handshake + `?join=` + `pkarr` roundtrip
+    let mut srv = new_public_relay_mock_server(app.public_relay_url.as_str());
+    let (slot_a, ch_a) = srv.accept_peer(RelayProtocolVersion::V3);
+    app.relay_set_protocol("iroh-relay-v3");
+    check(app.relay_on_ws_frame(&ch_a), "relay accepted ServerChallenge");
+    check(app.relay_tx_queue.len() >= 1usize, "relay queued ClientAuth frame");
+    let auth_frame = Vec::remove(&mut app.relay_tx_queue, 0usize) else {
+        eprintln("FAIL: missing ClientAuth frame");
+        exit(1)
+    };
+    srv.on_client_frame(slot_a, &auth_frame);
+    if(srv.poll_server_tx(slot_a)) {
+        conf => check(app.relay_on_ws_frame(&conf), "relay processed ServerConfirmsAuth")
+    };
+    check(app.relay_connected, "PublicRelayClient authenticated live v3");
+    let share_url = app.share_join_url("https://example.com/nexus/");
+    let jp = parse_join_params(share_url.as_str());
+    check(jp.host_node_id.is_some(), "share_join_url contains valid host_node_id");
+    let pkarr_bytes = app.encode_pkarr_for_room(1700000000000000u64, 60u32) else {
+        eprintln("FAIL: encode_pkarr_for_room returned None");
+        exit(1)
+    };
+    let rec = app.verify_pkarr_for_room(&pkarr_bytes) else {
+        eprintln("FAIL: verify_pkarr_for_room failed");
+        exit(1)
+    };
+    check(rec.host_node_id.len() == 32usize, "verified pkarr host_node_id");
+
+    // 2. Docked Spaces & Walk-Through Portals
+    app.toggle_public_dock(true);
+    check(app.public_dock_enabled, "public dock enabled");
+    app.step_scene(&inp, 1.0f32 / 60.0f32);
+    check(app.dock_placements.len() >= 2usize, "dock placements spawned at perimeter");
+    check(app.active_portals.len() >= 2usize, "active portals built");
+
+    // 3. Personal Inventory (.nxslot), 3D Gizmos, 3D Ribbon Brush, Hovercraft & Seats
+    let saved_hx = app.save_selected_to_inventory("TestSlot") else {
+        eprintln("FAIL: save_selected_to_inventory failed");
+        exit(1)
+    };
+    let exported = app.export_inventory_hex(saved_hx.as_str()) else {
+        eprintln("FAIL: export_inventory_hex failed");
+        exit(1)
+    };
+    check(app.import_inventory_packet(&exported).is_some(), "import_inventory_packet ok");
+    check(app.spawn_from_inventory_hex(saved_hx.as_str()), "spawn_from_inventory_hex ok");
+
+    app.set_gizmo_mode(0i32);
+    check(app.gizmo_enabled, "3D gizmo enabled");
+    app.step_scene(&inp, 1.0f32 / 60.0f32);
+    app.set_gizmo_mode(-1i32);
+
+    app.set_extra_tool(4u32); // Draw
+    app.brush_begin();
+    let mut turn_inp = InputState::idle();
+    turn_inp.mouse_dx = 45.0f32;
+    app.step_scene(&turn_inp, 1.0f32 / 60.0f32);
+    app.brush_move();
+    app.step_scene(&turn_inp, 1.0f32 / 60.0f32);
+    app.brush_move();
+    app.brush_end();
+    app.step_scene(&inp, 1.0f32 / 60.0f32);
+    check(app.brush.stroke_count() == 1usize, "3D ribbon stroke recorded");
+    check(app.brush_undo(), "3D ribbon undo ok");
+
+    check(app.spawn_hovercraft_at(Vec3::new(12.0f32, 2.0f32, 6.0f32)), "spawned hovercraft");
+    check(app.seats.len() >= 4usize, "lounge cushions + hovercraft seats registered");
+
+    // 4. Live `@gpu` Shaders, Laser Signal Wiring, Cinema, Ambient Audio & WebXR 6DoF
+    let presets = ["PortalVortex", "HologramGrid", "LavaCrystal", "AuroraGlow", "IridescentGlass"];
+    for(0usize..5usize) {
+        pi =>
+            let p = shader_preset_by_name(presets[pi]) else {
+                eprintln("FAIL: missing @gpu preset");
+                exit(1)
+            };
+            check(
+                app.compile_live_shader_for_selected(p.source.as_str()).is_ok(),
+                "compiled @gpu shader preset"
+            )
+    };
+    check(
+        app.compile_live_shader_for_selected("for (let i = 0; i < 10; i = i + 1) {}").is_err(),
+        "rejected disallowed loop in @gpu shader"
+    );
+    check(app.signal_graph.wire_count() >= 2usize, "starter signal wires present");
+    if(app.script_bindings.len() > 0usize) {
+        let s0 = app.script_bindings[0].slot_id;
+        app.fire_signal_event(s0, SignalPort::OnInteract, 1.0f32);
+    };
+    check(app.apply_cinema_control(1u32, 0.0f32), "cinema play/pause control");
+    check(app.apply_cinema_control(2u32, 0.0f32), "cinema mute control");
+
+    let mut xr = XrFrameInput::inactive();
+    xr.active = true;
+    xr.head_pos = Vec3::new(0.0f32, 1.65f32, 0.0f32);
+    xr.left_hand = XrHandState::at(Vec3::new(-0.3f32, 1.2f32, -0.3f32), Quat::IDENTITY);
+    xr.right_hand = XrHandState::at(Vec3::new(0.3f32, 1.2f32, -0.3f32), Quat::IDENTITY);
+    app.set_xr_input(xr);
+    app.step_scene(&inp, 1.0f32 / 60.0f32);
+    check(app.local_avatar.vr_target.head_pose.is_some(), "WebXR 6DoF drove AvatarPoseTarget");
+    app.set_xr_input(XrFrameInput::inactive());
+
+    println(
+        "[PASS] Stage 3 full integration (public n0 relay + portals + inventory/gizmo/brush/hovercraft + @gpu/wiring/cinema/ambient/XR)"
+    )
+}
+
 fn main() {
     run_host(fn() {
-        println("=== Nexus Client Stage 2 End-to-End Integration Suite ===");
+        println("=== Nexus Client Stage 2+3 End-to-End Integration Suite ===");
         test_real_cc0_vrm_avatars();
         test_stage2_resonite_integration();
-        println("=== ALL NEXUS CLIENT STAGE 2 TESTS PASSED ===")
+        test_stage3_full_integration();
+        println("=== ALL NEXUS CLIENT TESTS PASSED ===")
     })
 }

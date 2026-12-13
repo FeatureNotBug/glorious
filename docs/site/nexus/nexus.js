@@ -35,6 +35,15 @@ const MAT_ALPHA_BLEND_FLAG = 512;
 const SHADOW_SIZE = 1024;
 const MIRROR_SIZE = 1024;
 
+export const DEFAULT_PUBLIC_IROH_RELAYS = [
+  "wss://use1-1.relay.n0.iroh.link/relay",
+  "wss://usw1-1.relay.n0.iroh.link/relay",
+  "wss://euc1-1.relay.n0.iroh.link/relay",
+  "wss://aps1-1.relay.n0.iroh.link/relay"
+];
+const IROH_SUBPROTOCOLS = ["iroh-relay-v3", "iroh-relay-v2", "iroh-relay-v1"];
+const INV_STORAGE_KEY = "nexus_personal_inventory_v1";
+
 const CC0_PRESETS = {
   "vita.vrm": {
     localUrl: "./assets/vita.vrm",
@@ -194,7 +203,10 @@ export class NexusWasmHost {
   setEmote(id) { this.ex.nexus_set_emote(id | 0); }
   setTimeOfDay(id) { this.ex.nexus_set_time_of_day(id | 0); }
   toggleMirror() { this.ex.nexus_toggle_mirror(); }
-  setRoom(slug) { this.withUtf8(slug || "sanctuary-01", (p, n) => this.ex.nexus_set_room(p, n)); }
+  setRoom(slug) { this.withUtf8(slug || "lobby", (p, n) => this.ex.nexus_set_room(p, n)); }
+  setAvatarPresetId(id) {
+    if (typeof this.ex.nexus_set_avatar_preset_id === "function") this.ex.nexus_set_avatar_preset_id(id | 0);
+  }
   selectSlot(slotId) { return this.ex.nexus_select_slot(slotId | 0) !== 0; }
 
   reloadScript(source) {
@@ -264,6 +276,204 @@ export class NexusWasmHost {
     return this.viewU8(this.ex.nexus_relay_tx_ptr(), this.ex.nexus_relay_tx_len());
   }
 
+  readOutBytes() {
+    if (typeof this.ex.nexus_out_buf_ptr !== "function") return new Uint8Array(0);
+    return this.viewU8(this.ex.nexus_out_buf_ptr(), this.ex.nexus_out_buf_len()).slice();
+  }
+
+  readOutText() {
+    const raw = this.readOutBytes();
+    return raw.byteLength === 0 ? "" : textDecoder.decode(raw);
+  }
+
+  readOutJson() {
+    const s = this.readOutText();
+    if (!s) return null;
+    try { return JSON.parse(s); } catch (_e) { return null; }
+  }
+
+  setIdentitySeed(seed32) {
+    if (typeof this.ex.nexus_set_identity_seed === "function" && seed32 && seed32.byteLength >= 32) {
+      this.withBytes(seed32, (p, n) => this.ex.nexus_set_identity_seed(p, n));
+    }
+  }
+
+  relaySetUrl(url) {
+    if (typeof this.ex.nexus_relay_set_url === "function" && url) {
+      this.withUtf8(url, (p, n) => this.ex.nexus_relay_set_url(p, n));
+    }
+  }
+
+  relaySetProtocol(proto) {
+    if (typeof this.ex.nexus_relay_set_protocol === "function") {
+      this.withUtf8(proto || "iroh-relay-v3", (p, n) => this.ex.nexus_relay_set_protocol(p, n));
+    }
+  }
+
+  relayOnWsFrame(bytes) {
+    if (typeof this.ex.nexus_relay_on_ws_frame !== "function" || !bytes || bytes.byteLength === 0) return false;
+    return this.withBytes(bytes, (p, n) => this.ex.nexus_relay_on_ws_frame(p, n)) !== 0;
+  }
+
+  drainRelayWsTx() {
+    const out = [];
+    if (typeof this.ex.nexus_relay_poll_tx_len !== "function") return out;
+    for (let guard = 0; guard < 64; guard++) {
+      const len = this.ex.nexus_relay_poll_tx_len();
+      if (len <= 0) break;
+      const ptr = this.ex.nexus_relay_poll_tx_ptr();
+      out.push(this.viewU8(ptr, len).slice());
+      this.ex.nexus_relay_poll_tx_pop();
+    }
+    return out;
+  }
+
+  relayKeepalive() {
+    if (typeof this.ex.nexus_relay_keepalive === "function") this.ex.nexus_relay_keepalive();
+  }
+
+  relayDialHost(hex) {
+    if (typeof this.ex.nexus_relay_dial_host !== "function" || !hex) return false;
+    return this.withUtf8(hex, (p, n) => this.ex.nexus_relay_dial_host(p, n)) !== 0;
+  }
+
+  parseJoinUrl(query) {
+    if (typeof this.ex.nexus_parse_join_url !== "function") return null;
+    this.withUtf8(query || "", (p, n) => this.ex.nexus_parse_join_url(p, n));
+    return this.readOutJson();
+  }
+
+  roomPkarrUrl(slug) {
+    if (typeof this.ex.nexus_room_pkarr_url !== "function") return "";
+    this.withUtf8(slug || "sanctuary-01", (p, n) => this.ex.nexus_room_pkarr_url(p, n));
+    return this.readOutText();
+  }
+
+  encodePkarrPayload(tsUs, ttlSec = 60) {
+    if (typeof this.ex.nexus_encode_pkarr_payload !== "function") return new Uint8Array(0);
+    const big = BigInt(Math.max(0, Math.floor(tsUs)));
+    const lo = Number(big & 0xffffffffn) | 0;
+    const hi = Number((big >> 32n) & 0xffffffffn) | 0;
+    const n = this.ex.nexus_encode_pkarr_payload(lo, hi, ttlSec | 0);
+    return n > 0 ? this.readOutBytes() : new Uint8Array(0);
+  }
+
+  verifyPkarrPayload(bytes) {
+    if (typeof this.ex.nexus_verify_pkarr_payload !== "function" || !bytes || bytes.byteLength === 0) return null;
+    const ok = this.withBytes(bytes, (p, n) => this.ex.nexus_verify_pkarr_payload(p, n));
+    return ok ? this.readOutJson() : null;
+  }
+
+  shareJoinUrl(baseUrl) {
+    if (typeof this.ex.nexus_share_join_url !== "function") return baseUrl;
+    this.withUtf8(baseUrl || "", (p, n) => this.ex.nexus_share_join_url(p, n));
+    return this.readOutText() || baseUrl;
+  }
+
+  togglePublicDock(enabled) {
+    if (typeof this.ex.nexus_toggle_public_dock === "function") {
+      this.ex.nexus_toggle_public_dock(enabled ? 1 : 0);
+    }
+  }
+
+  inventorySaveSelected(name) {
+    if (typeof this.ex.nexus_inventory_save_selected !== "function") return "";
+    const ok = this.withUtf8(name || "", (p, n) => this.ex.nexus_inventory_save_selected(p, n));
+    return ok ? this.readOutText() : "";
+  }
+
+  inventorySpawn(hashHex) {
+    if (typeof this.ex.nexus_inventory_spawn !== "function" || !hashHex) return false;
+    return this.withUtf8(hashHex, (p, n) => this.ex.nexus_inventory_spawn(p, n)) !== 0;
+  }
+
+  inventoryRemove(hashHex) {
+    if (typeof this.ex.nexus_inventory_remove !== "function" || !hashHex) return false;
+    return this.withUtf8(hashHex, (p, n) => this.ex.nexus_inventory_remove(p, n)) !== 0;
+  }
+
+  inventoryList() {
+    if (typeof this.ex.nexus_inventory_list !== "function") return [];
+    this.ex.nexus_inventory_list();
+    return this.readOutJson() || [];
+  }
+
+  inventoryExport(hashHex) {
+    if (typeof this.ex.nexus_inventory_export !== "function" || !hashHex) return new Uint8Array(0);
+    const n = this.withUtf8(hashHex, (p, n) => this.ex.nexus_inventory_export(p, n));
+    return n > 0 ? this.readOutBytes() : new Uint8Array(0);
+  }
+
+  inventoryImport(bytes) {
+    if (typeof this.ex.nexus_inventory_import !== "function" || !bytes || bytes.byteLength === 0) return "";
+    const ok = this.withBytes(bytes, (p, n) => this.ex.nexus_inventory_import(p, n));
+    return ok ? this.readOutText() : "";
+  }
+
+  gizmoSetMode(modeId) {
+    if (typeof this.ex.nexus_gizmo_set_mode === "function") this.ex.nexus_gizmo_set_mode(modeId | 0);
+  }
+
+  gizmoPointer(kind, snap) {
+    if (typeof this.ex.nexus_gizmo_pointer !== "function") return false;
+    return this.ex.nexus_gizmo_pointer(kind | 0, snap ? 1 : 0) !== 0;
+  }
+
+  brushEvent(kind) {
+    if (typeof this.ex.nexus_brush_event !== "function") return false;
+    return this.ex.nexus_brush_event(kind | 0) !== 0;
+  }
+
+  brushSetStyle(r, g, b, w, em) {
+    if (typeof this.ex.nexus_brush_set_style === "function") {
+      this.ex.nexus_brush_set_style(r, g, b, w, em);
+    }
+  }
+
+  spawnHovercraft() {
+    return typeof this.ex.nexus_spawn_hovercraft === "function" && this.ex.nexus_spawn_hovercraft() !== 0;
+  }
+
+  seatExit() {
+    return typeof this.ex.nexus_seat_exit === "function" && this.ex.nexus_seat_exit() !== 0;
+  }
+
+  compileLiveShader(source) {
+    if (typeof this.ex.nexus_compile_live_shader !== "function") {
+      return { ok: false, error: "Live shader export unavailable" };
+    }
+    const ok = this.withUtf8(source || "", (p, n) => this.ex.nexus_compile_live_shader(p, n));
+    return this.readOutJson() || { ok: ok !== 0, error: "" };
+  }
+
+  shaderPresetSource(name) {
+    if (typeof this.ex.nexus_shader_preset_source !== "function") return "";
+    this.withUtf8(name || "", (p, n) => this.ex.nexus_shader_preset_source(p, n));
+    return this.readOutText();
+  }
+
+  cinemaTexId() {
+    return typeof this.ex.nexus_cinema_tex_id === "function" ? this.ex.nexus_cinema_tex_id() : -1;
+  }
+
+  cinemaControl(kindId, val = 0) {
+    if (typeof this.ex.nexus_cinema_control !== "function") return false;
+    return this.ex.nexus_cinema_control(kindId | 0, val) !== 0;
+  }
+
+  xrSetActive(on) {
+    if (typeof this.ex.nexus_xr_set_active === "function") this.ex.nexus_xr_set_active(on ? 1 : 0);
+  }
+
+  xrSetPose(hPos, hRot, lPos, lRot, lTrig, lGrip, lTx, lTy, rPos, rRot, rTrig, rGrip, rTx, rTy, rBtn) {
+    if (typeof this.ex.nexus_xr_set_pose !== "function") return;
+    this.ex.nexus_xr_set_pose(
+      hPos[0], hPos[1], hPos[2], hRot[0], hRot[1], hRot[2], hRot[3],
+      lPos[0], lPos[1], lPos[2], lRot[0], lRot[1], lRot[2], lRot[3], lTrig, lGrip, lTx, lTy,
+      rPos[0], rPos[1], rPos[2], rRot[0], rRot[1], rRot[2], rRot[3], rTrig, rGrip, rTx, rTy, rBtn ? 1 : 0
+    );
+  }
+
   renderSoftwareRgba() {
     const ptr = this.ex.nexus_render_sw();
     const len = this.ex.nexus_sw_rgba_len();
@@ -277,7 +487,7 @@ export class NexusWasmHost {
 // =========================================================================
 
 class WebGpuRenderer {
-  constructor(canvas, device, ctx, format, pipelines, layouts, samplers, whiteTex) {
+  constructor(canvas, device, ctx, format, pipelines, layouts, samplers, whiteTex, liveExtras) {
     this.kind = "WebGPU";
     this.canvas = canvas;
     this.device = device;
@@ -291,6 +501,10 @@ class WebGpuRenderer {
     this.whiteTex = whiteTex;
     this.whiteView = whiteTex.createView();
     this.sampleCount = 4;
+    this.sceneMod = liveExtras.sceneMod;
+    this.meshLayout = liveExtras.meshLayout;
+    this.vertexBufferLayout = liveExtras.vertexBufferLayout;
+    this.customPipelines = new Map();
 
     // Fixed-size offscreen Shadow Map (1024x1024) & Planar Mirror (512x512) — created ONCE!
     this.shadowTex = device.createTexture({
@@ -613,8 +827,119 @@ class WebGpuRenderer {
       },
       { bgl0, bgl1, bgl2, bglShadow0, bglPart0, bglPart1, bglBloom },
       samplers,
-      whiteTex
+      whiteTex,
+      { sceneMod, meshLayout, vertexBufferLayout }
     );
+  }
+
+  async setLiveMaterialShader(matId, wgslBody, _glslBody, hasAlpha) {
+    const wgslCode = `
+struct CameraUniforms {
+  view_proj: mat4x4<f32>,
+  view: mat4x4<f32>,
+  eye: vec4<f32>,
+  sun_dir: vec4<f32>,
+  sun_color: vec4<f32>,
+  ambient: vec4<f32>,
+  ground: vec4<f32>,
+  counts: vec4<u32>,
+  clip_plane: vec4<f32>,
+  fog_color: vec4<f32>,
+  fog_params: vec4<f32>,
+};
+struct SkyUniforms {
+  inv_view_proj: mat4x4<f32>,
+  zenith: vec4<f32>,
+  horizon: vec4<f32>,
+  ground: vec4<f32>,
+  sun_dir: vec4<f32>,
+  sun_color: vec4<f32>,
+  cloud_params: vec4<f32>,
+};
+struct MaterialUniforms {
+  base_color: vec4<f32>,
+  shade_color: vec4<f32>,
+  rim_color: vec4<f32>,
+  params: vec4<f32>,
+  flags: vec4<u32>,
+  emissive: vec4<f32>,
+  extra_flags: vec4<u32>,
+};
+struct VertexOutput {
+  @builtin(position) clip_position: vec4<f32>,
+  @location(0) world_pos: vec3<f32>,
+  @location(1) world_normal: vec3<f32>,
+  @location(2) uv: vec2<f32>,
+  @location(3) color: vec4<f32>,
+};
+@group(0) @binding(0) var<uniform> cam: CameraUniforms;
+@group(0) @binding(2) var<uniform> sky: SkyUniforms;
+@group(1) @binding(0) var<uniform> mat: MaterialUniforms;
+@fragment
+fn fs_live(in_v: VertexOutput) -> @location(0) vec4<f32> {
+  let in_uv = in_v.uv;
+  let in_world_pos = in_v.world_pos;
+  let in_normal = normalize(in_v.world_normal);
+  let in_view_dir = normalize(cam.eye.xyz - in_v.world_pos);
+  let u_time = sky.cloud_params.y;
+  ${wgslBody}
+  let n = in_normal;
+  let l = normalize(cam.sun_dir.xyz);
+  let ndl = clamp(dot(n, l), 0.0, 1.0);
+  let lit = out_color * (0.35 + 0.65 * ndl) + out_emissive;
+  return vec4<f32>(lit, clamp(out_alpha, 0.0, 1.0));
+}
+`;
+    const mod = this.device.createShaderModule({ label: `live_gpu_${matId}`, code: wgslCode });
+    if (typeof mod.getCompilationInfo === "function") {
+      const info = await mod.getCompilationInfo();
+      const errs = info.messages.filter((x) => x.type === "error");
+      if (errs.length > 0) throw new Error(errs[0].message);
+    }
+    const mk = (cullMode) => this.device.createRenderPipeline({
+      layout: this.meshLayout,
+      vertex: { module: this.sceneMod, entryPoint: "vs_main", buffers: [this.vertexBufferLayout] },
+      fragment: {
+        module: mod,
+        entryPoint: "fs_live",
+        targets: [hasAlpha ? {
+          format: "rgba8unorm",
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha", operation: "add" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" }
+          }
+        } : { format: "rgba8unorm" }]
+      },
+      primitive: { topology: "triangle-list", frontFace: "ccw", cullMode },
+      depthStencil: { format: "depth24plus", depthWriteEnabled: !hasAlpha, depthCompare: "less" },
+      multisample: { count: 4 }
+    });
+    this.customPipelines.set(matId, { cull: mk("back"), noCull: mk("none") });
+  }
+
+  uploadVideoToTexture(texId, videoEl) {
+    if (!videoEl || videoEl.readyState < 2 || texId < 0 || texId >= this.textures.length) return;
+    const entry = this.textures[texId];
+    if (!entry) return;
+    const vw = videoEl.videoWidth | 0;
+    const vh = videoEl.videoHeight | 0;
+    if (vw < 2 || vh < 2) return;
+    if (entry.w !== vw || entry.h !== vh) {
+      entry.tex.destroy();
+      const tex = this.device.createTexture({
+        size: [vw, vh, 1], format: "rgba8unorm",
+        usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
+      });
+      this.textures[texId] = { tex, view: tex.createView(), w: vw, h: vh };
+      this.texBindGroups.delete(texId);
+    }
+    try {
+      this.device.queue.copyExternalImageToTexture(
+        { source: videoEl },
+        { texture: this.textures[texId].tex },
+        [vw, vh]
+      );
+    } catch (_err) {}
   }
 
   makeBuf(size, usage) {
@@ -805,7 +1130,7 @@ class WebGpuRenderer {
         }
         const tex = this.device.createTexture({
           size: [tw, th, 1], format: "rgba8unorm",
-          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST
+          usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | GPUTextureUsage.RENDER_ATTACHMENT
         });
         this.device.queue.writeTexture({ texture: tex }, pixels, { bytesPerRow: tw * 4, rowsPerImage: th }, [tw, th, 1]);
         this.textures.push({ tex, view: tex.createView(), w: tw, h: th });
@@ -1098,9 +1423,13 @@ class WebGpuRenderer {
         if (!mesh || idxCount === 0) continue;
 
         const noCull = doubleSided || (matFlags & MAT_DOUBLE_SIDED_FLAG) !== 0;
-        const pipe = blendPass === 0
-          ? (noCull ? this.pipelines.meshNoCullMain : this.pipelines.meshCullMain)
-          : (noCull ? this.pipelines.meshBlendNoCullMain : this.pipelines.meshBlendCullMain);
+        const matId = packets[base + 1];
+        const customPipe = this.customPipelines.get(matId);
+        const pipe = customPipe
+          ? (noCull ? customPipe.noCull : customPipe.cull)
+          : (blendPass === 0
+            ? (noCull ? this.pipelines.meshNoCullMain : this.pipelines.meshCullMain)
+            : (noCull ? this.pipelines.meshBlendNoCullMain : this.pipelines.meshBlendCullMain));
         if (pipe !== curPipe) {
           pass.setPipeline(pipe);
           pass.setBindGroup(0, this.bg0Main);
@@ -1909,6 +2238,83 @@ void main() {
 }
 `;
 
+export function buildGl2LiveShaderFs(glslBody) {
+  return `#version 300 es
+precision highp float;
+precision highp int;
+
+layout(std140) uniform CameraUniforms {
+  mat4 view_proj;
+  mat4 view;
+  vec4 eye;
+  vec4 sun_dir;
+  vec4 sun_color;
+  vec4 ambient;
+  vec4 ground;
+  uvec4 counts;
+  vec4 clip_plane;
+  vec4 fog_color;
+  vec4 fog_params;
+} u_cam;
+
+layout(std140) uniform MaterialUniforms {
+  vec4 base_color;
+  vec4 shade_color;
+  vec4 rim_color;
+  vec4 params;
+  uvec4 flags;
+  vec4 emissive;
+  uvec4 extra_flags;
+} u_mat;
+
+layout(std140) uniform SkyUniforms {
+  mat4 inv_view_proj;
+  vec4 zenith;
+  vec4 horizon;
+  vec4 ground;
+  vec4 sun_dir;
+  vec4 sun_color;
+  vec4 cloud_params;
+} u_sky;
+
+uniform float u_apply_tonemap;
+
+in vec3 v_world_pos;
+in vec3 v_world_normal;
+in vec2 v_uv;
+in vec4 v_color;
+
+out vec4 frag_color;
+
+vec3 acesFilmicLive(vec3 x) {
+  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
+}
+
+void main() {
+  if (dot(u_cam.clip_plane.xyz, u_cam.clip_plane.xyz) > 0.0001) {
+    if (dot(v_world_pos, u_cam.clip_plane.xyz) + u_cam.clip_plane.w < 0.0) {
+      discard;
+    }
+  }
+  vec3 v_normal = normalize(v_world_normal);
+  vec3 viewVec = u_cam.eye.xyz - v_world_pos;
+  float camDist = length(viewVec);
+  vec3 v_view_dir = viewVec / max(camDist, 0.00001);
+  float u_time = u_sky.cloud_params.y;
+  ${glslBody}
+  vec3 l = normalize(u_cam.sun_dir.xyz);
+  float ndl = clamp(dot(v_normal, l), 0.0, 1.0);
+  vec3 color = out_color * (0.35 + 0.65 * ndl) + out_emissive;
+  if (u_cam.fog_color.w > 0.0001) {
+    float fogD = max(camDist - u_cam.fog_params.x, 0.0);
+    float fogT = 1.0 - exp(-fogD * u_cam.fog_color.w);
+    color = mix(color, u_cam.fog_color.rgb, clamp(fogT, 0.0, 0.92));
+  }
+  frag_color = vec4(u_apply_tonemap > 0.5 ? acesFilmicLive(color) : color, clamp(out_alpha, 0.0, 1.0));
+}
+`;
+}
+
 function compileGlProgram(gl, vsSrc, fsSrc) {
   const compile = (type, src) => {
     const sh = gl.createShader(type);
@@ -2099,6 +2505,50 @@ class WebGl2Renderer {
     this.syncedResetEpoch = -1;
     this.meshes = [];
     this.textures = [];
+    this.customProgs = new Map();
+  }
+
+  async setLiveMaterialShader(matId, _wgslBody, glslBody, _hasAlpha) {
+    const gl = this.gl;
+    const prog = compileGlProgram(gl, GL2_MESH_VS, buildGl2LiveShaderFs(glslBody));
+    const bindUbo = (name, slot) => {
+      const idx = gl.getUniformBlockIndex(prog, name);
+      if (idx !== gl.INVALID_INDEX) gl.uniformBlockBinding(prog, idx, slot);
+    };
+    bindUbo("CameraUniforms", 0);
+    bindUbo("MaterialUniforms", 1);
+    bindUbo("DrawUniforms", 2);
+    bindUbo("SkyUniforms", 3);
+    gl.useProgram(prog);
+    const bonesLoc = gl.getUniformLocation(prog, "u_bones");
+    if (bonesLoc) gl.uniform1i(bonesLoc, 1);
+    const tmLoc = gl.getUniformLocation(prog, "u_apply_tonemap");
+    const prev = this.customProgs.get(matId);
+    if (prev) gl.deleteProgram(prev.prog);
+    this.customProgs.set(matId, { prog, tmLoc });
+  }
+
+  uploadVideoToTexture(texId, videoEl) {
+    if (!videoEl || videoEl.readyState < 2 || texId < 0 || texId >= this.textures.length) return;
+    const t = this.textures[texId];
+    if (!t) return;
+    const vw = videoEl.videoWidth | 0;
+    const vh = videoEl.videoHeight | 0;
+    if (vw < 2 || vh < 2) return;
+    const gl = this.gl;
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, t.tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    if (t.w !== vw || t.h !== vh) {
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+      t.w = vw;
+      t.h = vh;
+    } else {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, videoEl);
+    }
   }
 
   static create(canvas) {
@@ -2296,6 +2746,7 @@ class WebGl2Renderer {
 
   drawSceneMeshes(packets, packetCount, mirrorActive, isMirrorPass) {
     const gl = this.gl;
+    let activeProg = this.meshProg;
     gl.useProgram(this.meshProg);
     gl.uniform1f(this.meshTonemapLoc, isMirrorPass ? 1.0 : 0.0);
     gl.activeTexture(gl.TEXTURE0);
@@ -2313,6 +2764,7 @@ class WebGl2Renderer {
       for (let i = 0; i < packetCount; i++) {
         const base = i * PACKET_WORDS;
         const meshId = packets[base];
+        const matId = packets[base + 1];
         const idxCount = packets[base + 2];
         const drawOff = packets[base + 3];
         const matOff = packets[base + 4];
@@ -2327,6 +2779,15 @@ class WebGl2Renderer {
 
         const mesh = this.meshes[meshId];
         if (!mesh || idxCount === 0) continue;
+
+        const custom = this.customProgs.get(matId);
+        const wantProg = custom ? custom.prog : this.meshProg;
+        if (wantProg !== activeProg) {
+          gl.useProgram(wantProg);
+          const tmLoc = custom ? custom.tmLoc : this.meshTonemapLoc;
+          if (tmLoc) gl.uniform1f(tmLoc, isMirrorPass ? 1.0 : 0.0);
+          activeProg = wantProg;
+        }
 
         const noCull = isMirrorPass || doubleSided || (matFlags & MAT_DOUBLE_SIDED_FLAG) !== 0;
         const wantCull = noCull ? 0 : 1;
@@ -2607,17 +3068,95 @@ class NexusAudio {
     this.analyser = null;
     this.pcmBuf = new Float32Array(512);
     this.micActive = false;
+    this.ambientReady = false;
+    this.surfGain = null;
+    this.windGain = null;
+    this.hearthGain = null;
+    this.noiseBuf = null;
   }
 
   ensureContext() {
     if (this.ctx) {
       if (this.ctx.state === "suspended") this.ctx.resume().catch(() => {});
+      if (!this.ambientReady && this.ctx.state === "running") this.initAmbientBeds();
       return this.ctx;
     }
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return null;
     this.ctx = new AudioCtx();
+    if (this.ctx.state === "running") this.initAmbientBeds();
     return this.ctx;
+  }
+
+  initAmbientBeds() {
+    if (this.ambientReady || !this.ctx) return;
+    this.ambientReady = true;
+    const ctx = this.ctx;
+    const sr = ctx.sampleRate;
+    const len = sr * 2;
+    const buf = ctx.createBuffer(1, len, sr);
+    const data = buf.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      const w = Math.random() * 2 - 1;
+      last = (last + 0.04 * w) / 1.04;
+      data[i] = Math.max(-1, Math.min(1, last * 2.8));
+    }
+    this.noiseBuf = buf;
+
+    const mkBed = (type, freq, q) => {
+      const src = ctx.createBufferSource();
+      src.buffer = buf;
+      src.loop = true;
+      const filt = ctx.createBiquadFilter();
+      filt.type = type;
+      filt.frequency.value = freq;
+      filt.Q.value = q;
+      const gain = ctx.createGain();
+      gain.gain.value = 0.0001;
+      src.connect(filt);
+      filt.connect(gain);
+      gain.connect(ctx.destination);
+      src.start();
+      return gain;
+    };
+    this.surfGain = mkBed("lowpass", 260, 0.8);
+    this.windGain = mkBed("bandpass", 520, 1.4);
+    this.hearthGain = mkBed("bandpass", 1550, 2.2);
+  }
+
+  updateAmbient(amb) {
+    if (!this.ctx || this.ctx.state !== "running" || !amb) return;
+    if (!this.ambientReady) this.initAmbientBeds();
+    const now = this.ctx.currentTime;
+    if (this.surfGain) this.surfGain.gain.setTargetAtTime(Math.min(0.11, (amb.surf || 0) * 0.10), now, 0.12);
+    if (this.windGain) this.windGain.gain.setTargetAtTime(Math.min(0.08, (amb.wind || 0) * 0.07), now, 0.12);
+    if (this.hearthGain) this.hearthGain.gain.setTargetAtTime(Math.min(0.07, (amb.hearth || 0) * 0.06), now, 0.12);
+    if (amb.step) this.playFootstep(amb.mat | 0, amb.gain || 0.45);
+  }
+
+  playFootstep(matId, stepGain) {
+    if (!this.ctx || this.ctx.state !== "running" || !this.noiseBuf) return;
+    const ctx = this.ctx;
+    const now = ctx.currentTime;
+    const src = ctx.createBufferSource();
+    src.buffer = this.noiseBuf;
+    const filt = ctx.createBiquadFilter();
+    const gain = ctx.createGain();
+    // 0=Stone, 1=Wood, 2=Grass, 3=Sand, 4=ShallowWater
+    const freqs = [950, 380, 1400, 2100, 1800];
+    const durs = [0.065, 0.08, 0.09, 0.11, 0.14];
+    filt.type = matId === 1 ? "lowpass" : "bandpass";
+    filt.frequency.value = freqs[matId] || 900;
+    filt.Q.value = matId === 4 ? 0.9 : 1.6;
+    const vol = Math.max(0.02, Math.min(0.22, stepGain * 0.24));
+    const dur = durs[matId] || 0.08;
+    gain.gain.setValueAtTime(vol, now);
+    gain.gain.exponentialRampToValueAtTime(0.0005, now + dur);
+    src.connect(filt);
+    filt.connect(gain);
+    gain.connect(ctx.destination);
+    src.start(now, Math.random() * 1.4, dur + 0.02);
   }
 
   updateListener(pos) {
@@ -2720,9 +3259,11 @@ async function bootBrowserApp() {
   const hudFps = document.getElementById("hud-fps");
   const hudBackend = document.getElementById("hud-backend");
   const hudCam = document.getElementById("hud-cam");
+  const relayDot = document.getElementById("relay-dot");
   const btnCopyRoom = document.getElementById("btn-copy-room");
   const hudAvatarLabel = document.getElementById("hud-avatar-label");
   const statusDot = document.getElementById("status-dot");
+  const btnVr = document.getElementById("btn-vr");
   const btnMenu = document.getElementById("btn-menu");
   const menuDrawer = document.getElementById("menu-drawer");
   const btnInspectorTop = document.getElementById("btn-inspector-top");
@@ -2732,14 +3273,28 @@ async function bootBrowserApp() {
   const scriptSourceEl = document.getElementById("script-source");
   const scriptStatusEl = document.getElementById("script-status");
   const btnReloadScript = document.getElementById("btn-reload-script");
+  const shaderSourceEl = document.getElementById("shader-source");
+  const shaderStatusEl = document.getElementById("shader-status");
+  const btnCompileShader = document.getElementById("btn-compile-shader");
+  const invSaveName = document.getElementById("inv-save-name");
+  const btnInvSave = document.getElementById("btn-inv-save");
+  const invListEl = document.getElementById("inv-list");
+  const invCountEl = document.getElementById("inv-count");
+  const btnBrushUndo = document.getElementById("btn-brush-undo");
+  const btnBrushClear = document.getElementById("btn-brush-clear");
   const presetSelect = document.getElementById("vrm-preset");
   const btnUploadVrm = document.getElementById("btn-upload-vrm");
   const fileInput = document.getElementById("vrm-file-input");
   const btnMirror = document.getElementById("btn-mirror");
+  const btnPublicDock = document.getElementById("btn-public-dock");
+  const btnHovercraft = document.getElementById("btn-hovercraft");
   const btnProp = document.getElementById("btn-prop");
   const btnBot = document.getElementById("btn-bot");
   const btnDebug = document.getElementById("btn-debug");
   const btnReset = document.getElementById("btn-reset");
+  const btnCinemaShare = document.getElementById("btn-cinema-share");
+  const btnCinemaPlay = document.getElementById("btn-cinema-play");
+  const btnCinemaMute = document.getElementById("btn-cinema-mute");
   const relayUrlInput = document.getElementById("relay-url");
   const btnRelay = document.getElementById("btn-relay");
   const btnShareRoom = document.getElementById("btn-share-room");
@@ -2759,6 +3314,14 @@ async function bootBrowserApp() {
   const todBtns = Array.from(document.querySelectorAll("[data-tod]"));
   const shapeBtns = Array.from(document.querySelectorAll("[data-shape]"));
   const presetChips = Array.from(document.querySelectorAll("[data-preset]"));
+  const shaderPresetChips = Array.from(document.querySelectorAll("[data-shader-preset]"));
+  const gizmoBtns = Array.from(document.querySelectorAll("[data-gizmo]"));
+  const tabBtns = Array.from(document.querySelectorAll("[data-tab]"));
+  const tabPanes = {
+    script: document.getElementById("tab-script"),
+    shader: document.getElementById("tab-shader"),
+    inventory: document.getElementById("tab-inventory")
+  };
 
   const audio = new NexusAudio();
   let toastTimer = null;
@@ -2814,10 +3377,24 @@ async function bootBrowserApp() {
   canvas.height = initH;
   let currentEpoch = wasm.init(initW, initH);
 
-  // Parse `?room=<slug>` from URL
+  // Generate fresh ephemeral Ed25519 identity seed per browser session for real n0 Iroh Relays
+  try {
+    const idSeed = new Uint8Array(32);
+    crypto.getRandomValues(idSeed);
+    wasm.setIdentitySeed(idSeed);
+  } catch (_err) {}
+
+  // Parse `?join=<host>&relay=<url>&room=<slug>` or `?room=<slug>` via pure-Glorious parser
+  // Default room when opening bare URL with NO query string is `"lobby"` so two tabs auto-meet!
   const urlParams = new URLSearchParams(window.location.search);
-  const initialRoom = urlParams.get("room") || "sanctuary-01";
+  const joinParams = wasm.parseJoinUrl(window.location.search || "") || {};
+  const initialRoom = joinParams.hasExplicitRoom
+    ? joinParams.roomSlug
+    : (urlParams.get("room") || "lobby");
+  const initialRelayUrl = joinParams.relayUrl || DEFAULT_PUBLIC_IROH_RELAYS[0];
+  wasm.relaySetUrl(initialRelayUrl);
   wasm.setRoom(initialRoom);
+  if (relayUrlInput) relayUrlInput.value = initialRelayUrl;
 
   // 2. Select best GPU renderer: WebGPU -> WebGL2 -> SW
   let renderer = null;
@@ -2929,7 +3506,7 @@ async function bootBrowserApp() {
     });
   }
 
-  // 5. Tools, Emotes, Atmosphere, Room Sharing & Mic Lip-Sync
+  // 5. Tools, Emotes, Gizmos, Inventory, Live @gpu Shaders, Cinema, Public n0 Relay & WebXR
   let heldKeys = 0;
   let pendingActions = 0;
   let accumDx = 0;
@@ -2939,14 +3516,252 @@ async function bootBrowserApp() {
   let lastX = 0;
   let lastY = 0;
   let dragMoved = false;
+  let activeToolId = 0;
+  let activeGizmoMode = -1;
+  let gizmoDragging = false;
+  let brushDrawing = false;
+  let publicDockOn = false;
   let relayWs = null;
+  let relayKeepaliveTimer = null;
+  let pkarrRepublishTimer = null;
+  let hostTakeoverTimer = null;
+  let isRoomHost = false;
+  let relayFallbackIdx = 0;
   let activeRoomSlug = initialRoom;
+  let activeRelayUrl = initialRelayUrl;
+  let cinemaVideo = null;
+  let cinemaStream = null;
+  let xrSession = null;
+  let xrRefSpace = null;
   const presetCache = new Map();
 
+  // Inspector Tab Switching (`Script` | `@gpu Shader` | `Inventory`)
+  function selectInspectorTab(tabName) {
+    tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    for (const [k, el] of Object.entries(tabPanes)) {
+      if (el) el.hidden = k !== tabName;
+    }
+    if (tabName === "inventory") refreshInventoryUi();
+  }
+  tabBtns.forEach((b) => b.addEventListener("click", () => selectInspectorTab(b.dataset.tab)));
+
+  // Live `@gpu` Material Shader Editor & Presets
+  if (shaderSourceEl) {
+    const defSrc = wasm.shaderPresetSource("PortalVortex");
+    if (defSrc) shaderSourceEl.value = defSrc;
+  }
+  async function compileLiveShaderUi() {
+    if (!shaderSourceEl) return;
+    const res = wasm.compileLiveShader(shaderSourceEl.value);
+    if (!res || !res.ok) {
+      const msg = res && res.error ? `Line ${res.line || 1}: ${res.error}` : "Shader compile error";
+      if (shaderStatusEl) {
+        shaderStatusEl.textContent = msg;
+        shaderStatusEl.className = "script-status err";
+      }
+      return;
+    }
+    try {
+      if (typeof renderer.setLiveMaterialShader === "function") {
+        await renderer.setLiveMaterialShader(res.materialId, res.wgsl, res.glsl, !!res.hasAlpha);
+      }
+      currentEpoch = wasm.ex.nexus_asset_epoch();
+      if (shaderStatusEl) {
+        shaderStatusEl.textContent = `Compiled live @gpu shader -> mat #${res.materialId}`;
+        shaderStatusEl.className = "script-status";
+      }
+      showToast("Compiled live @gpu shader!");
+    } catch (err) {
+      if (shaderStatusEl) {
+        shaderStatusEl.textContent = `GPU Error: ${err.message}`;
+        shaderStatusEl.className = "script-status err";
+      }
+    }
+  }
+  if (btnCompileShader) btnCompileShader.addEventListener("click", compileLiveShaderUi);
+  if (shaderSourceEl) {
+    shaderSourceEl.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        compileLiveShaderUi();
+      }
+    });
+  }
+  for (const chip of shaderPresetChips) {
+    chip.addEventListener("click", () => {
+      const name = chip.dataset.shaderPreset;
+      const src = wasm.shaderPresetSource(name);
+      if (src && shaderSourceEl) {
+        shaderSourceEl.value = src;
+        compileLiveShaderUi();
+      }
+    });
+  }
+
+  // Personal Inventory (`.nxslot` / `.nxho` base64 persisted in `localStorage`)
+  function u8ToBase64(u8) {
+    let bin = "";
+    for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+    return btoa(bin);
+  }
+  function base64ToU8(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function persistInventoryToStorage() {
+    try {
+      const items = wasm.inventoryList();
+      const packets = [];
+      for (const it of items) {
+        const pkt = wasm.inventoryExport(it.hash);
+        if (pkt.byteLength > 0) packets.push(u8ToBase64(pkt));
+      }
+      localStorage.setItem(INV_STORAGE_KEY, JSON.stringify(packets));
+    } catch (_err) {}
+  }
+  function loadInventoryFromStorage() {
+    try {
+      const raw = localStorage.getItem(INV_STORAGE_KEY);
+      if (!raw) return;
+      const packets = JSON.parse(raw);
+      if (Array.isArray(packets)) {
+        for (const b64 of packets) {
+          if (typeof b64 === "string" && b64.length > 0) {
+            wasm.inventoryImport(base64ToU8(b64));
+          }
+        }
+      }
+    } catch (_err) {}
+  }
+  function refreshInventoryUi() {
+    if (!invListEl) return;
+    const items = wasm.inventoryList();
+    if (invCountEl) invCountEl.textContent = `${items.length} item${items.length === 1 ? "" : "s"}`;
+    invListEl.innerHTML = "";
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "inv-meta";
+      empty.textContent = "No saved slots yet. Select a Slot & click Save Selected.";
+      invListEl.appendChild(empty);
+      return;
+    }
+    for (const it of items) {
+      const row = document.createElement("div");
+      row.className = "inv-row";
+      const left = document.createElement("div");
+      left.style.minWidth = "0";
+      left.style.flex = "1";
+      const nm = document.createElement("div");
+      nm.className = "inv-name";
+      nm.textContent = it.name;
+      const meta = document.createElement("div");
+      meta.className = "inv-meta";
+      meta.textContent = `${it.hash.slice(0, 8)} • ${it.slots}s • ${it.bytes}B`;
+      left.appendChild(nm);
+      left.appendChild(meta);
+      const bSpawn = document.createElement("button");
+      bSpawn.type = "button";
+      bSpawn.className = "preset-chip";
+      bSpawn.textContent = "Spawn";
+      bSpawn.addEventListener("click", () => {
+        if (wasm.inventorySpawn(it.hash)) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          showToast(`Spawned ${it.name}`);
+        }
+      });
+      const bDel = document.createElement("button");
+      bDel.type = "button";
+      bDel.className = "preset-chip";
+      bDel.textContent = "×";
+      bDel.addEventListener("click", () => {
+        wasm.inventoryRemove(it.hash);
+        persistInventoryToStorage();
+        refreshInventoryUi();
+      });
+      row.appendChild(left);
+      row.appendChild(bSpawn);
+      row.appendChild(bDel);
+      invListEl.appendChild(row);
+    }
+  }
+  loadInventoryFromStorage();
+  if (btnInvSave) {
+    btnInvSave.addEventListener("click", () => {
+      const nm = invSaveName ? invSaveName.value.trim() : "";
+      const hx = wasm.inventorySaveSelected(nm);
+      if (hx) {
+        if (invSaveName) invSaveName.value = "";
+        persistInventoryToStorage();
+        refreshInventoryUi();
+        showToast(`Saved .nxslot (${hx.slice(0, 8)})`);
+      } else {
+        showToast("Select a Slot first to save");
+      }
+    });
+  }
+  if (btnBrushUndo) btnBrushUndo.addEventListener("click", () => { if (wasm.brushEvent(3)) showToast("Undid ribbon stroke"); });
+  if (btnBrushClear) btnBrushClear.addEventListener("click", () => { wasm.brushEvent(4); showToast("Cleared ribbon strokes"); });
+
+  // 3D Transform Gizmos (`G` Move, `R` Rotate, `X` Scale)
+  function setGizmoUi(modeId) {
+    activeGizmoMode = activeGizmoMode === modeId ? -1 : modeId;
+    wasm.gizmoSetMode(activeGizmoMode);
+    gizmoBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.gizmo) === activeGizmoMode));
+    const names = { "-1": "Off", 0: "Move", 1: "Rotate", 2: "Scale" };
+    showToast(`3D Gizmo: ${names[activeGizmoMode] || "Off"}`);
+  }
+  gizmoBtns.forEach((b) => b.addEventListener("click", () => setGizmoUi(Number(b.dataset.gizmo))));
+
+  // Sunken Lounge Cinema / Live Screen-Share (`getDisplayMedia`)
+  async function startCinemaScreenShare() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
+      showToast("Screen share unavailable in this browser");
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
+      if (cinemaStream) {
+        for (const tr of cinemaStream.getTracks()) tr.stop();
+      }
+      cinemaStream = stream;
+      if (!cinemaVideo) {
+        cinemaVideo = document.createElement("video");
+        cinemaVideo.muted = true;
+        cinemaVideo.playsInline = true;
+        cinemaVideo.autoplay = true;
+      }
+      cinemaVideo.srcObject = stream;
+      await cinemaVideo.play();
+      wasm.cinemaControl(3, 0);
+      showToast("Streaming screen to Lounge Cinema!");
+    } catch (_err) {
+      showToast("Screen share cancelled");
+    }
+  }
+  if (btnCinemaShare) btnCinemaShare.addEventListener("click", startCinemaScreenShare);
+  if (btnCinemaPlay) {
+    btnCinemaPlay.addEventListener("click", () => {
+      wasm.cinemaControl(1, 0);
+      if (cinemaVideo) {
+        if (cinemaVideo.paused) cinemaVideo.play().catch(() => {});
+        else cinemaVideo.pause();
+      }
+    });
+  }
+  if (btnCinemaMute) {
+    btnCinemaMute.addEventListener("click", () => {
+      wasm.cinemaControl(2, 0);
+      if (cinemaVideo) cinemaVideo.muted = !cinemaVideo.muted;
+    });
+  }
+
   function selectToolUi(id) {
+    activeToolId = id;
     wasm.setTool(id);
     toolBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.tool) === id));
-    const colors = ["#ffffff", "#38bdf8", "#4ade80", "#c084fc"];
+    const colors = ["#ffffff", "#38bdf8", "#4ade80", "#c084fc", "#f59e0b", "#22d3ee"];
     crosshairEl.style.background = colors[id] || "#ffffff";
     if (id === 1 && inspectorDrawer.hidden) setInspectorOpen(true);
   }
@@ -2967,15 +3782,31 @@ async function bootBrowserApp() {
     shapeBtns.forEach((sb) => sb.classList.toggle("active", Number(sb.dataset.shape) === id));
   }));
   btnMirror.addEventListener("click", () => wasm.toggleMirror());
+  if (btnPublicDock) {
+    btnPublicDock.addEventListener("click", () => {
+      publicDockOn = !publicDockOn;
+      wasm.togglePublicDock(publicDockOn);
+      btnPublicDock.classList.toggle("active", publicDockOn);
+      btnPublicDock.textContent = publicDockOn ? "Public Dock: ON" : "Host Public Dock";
+      showToast(publicDockOn ? "Hosting Public Dock at r=30m" : "Public Dock hidden");
+    });
+  }
+  if (btnHovercraft) {
+    btnHovercraft.addEventListener("click", () => {
+      if (wasm.spawnHovercraft()) {
+        currentEpoch = wasm.ex.nexus_asset_epoch();
+        showToast("Spawned Hovercraft — click to pilot!");
+      }
+    });
+  }
 
   function copyRoomLink() {
-    const url = new URL(window.location.href);
-    url.searchParams.set("room", activeRoomSlug);
-    window.history.replaceState({}, "", url.toString());
+    const base = window.location.origin + window.location.pathname;
+    const shareUrl = wasm.shareJoinUrl(base);
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(url.toString()).then(
-        () => showToast(`Copied invite link: ?room=${activeRoomSlug}`),
-        () => showToast(`Room URL: ?room=${activeRoomSlug}`)
+      navigator.clipboard.writeText(shareUrl).then(
+        () => showToast(`Copied invite link (?room=${activeRoomSlug})`),
+        () => showToast(`Invite ready (?room=${activeRoomSlug})`)
       );
     } else {
       showToast(`Room: ?room=${activeRoomSlug}`);
@@ -2983,6 +3814,248 @@ async function bootBrowserApp() {
   }
   btnCopyRoom.addEventListener("click", copyRoomLink);
   btnShareRoom.addEventListener("click", copyRoomLink);
+
+  // Public n0 Iroh Relay (iroh-relay-v3/v2/v1) + Zero-Server `dns.iroh.link/pkarr` Discovery
+  function flushRelayTxQueue() {
+    if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return;
+    const frames = wasm.drainRelayWsTx();
+    for (const f of frames) {
+      if (f.byteLength > 0) {
+        try { relayWs.send(f); } catch (_err) { break; }
+      }
+    }
+  }
+
+  async function publishRoomPkarr(slug) {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    const pkarrUrl = wasm.roomPkarrUrl(slug);
+    if (!pkarrUrl) return;
+    const payload = wasm.encodePkarrPayload(Date.now() * 1000, 60);
+    if (payload.byteLength === 0) return;
+    try {
+      await fetch(pkarrUrl, { method: "PUT", body: payload });
+    } catch (_err) {
+      // Offline / sandboxed browser — gracefully ignore
+    }
+  }
+
+  async function becomeRoomHost(slug) {
+    isRoomHost = true;
+    await publishRoomPkarr(slug);
+    if (pkarrRepublishTimer) clearInterval(pkarrRepublishTimer);
+    pkarrRepublishTimer = setInterval(() => {
+      if (isRoomHost && relayWs && relayWs.readyState === WebSocket.OPEN) {
+        publishRoomPkarr(activeRoomSlug);
+      }
+    }, 30000);
+  }
+
+  async function discoverOrHostRoom(slug, explicitHostHex) {
+    if (pkarrRepublishTimer) { clearInterval(pkarrRepublishTimer); pkarrRepublishTimer = null; }
+    if (hostTakeoverTimer) { clearTimeout(hostTakeoverTimer); hostTakeoverTimer = null; }
+    isRoomHost = false;
+    if (explicitHostHex) {
+      wasm.relayDialHost(explicitHostHex);
+      flushRelayTxQueue();
+      return;
+    }
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    const pkarrUrl = wasm.roomPkarrUrl(slug);
+    if (!pkarrUrl) return;
+    const myHud = wasm.hudJson();
+    const myNodeHex = myHud && myHud.myNodeId ? myHud.myNodeId : "";
+    try {
+      const resp = await fetch(pkarrUrl);
+      if (resp.ok) {
+        const ab = await resp.arrayBuffer();
+        const rec = wasm.verifyPkarrPayload(new Uint8Array(ab));
+        const ageMs = rec && rec.timestampUs ? Math.abs(Date.now() - rec.timestampUs / 1000) : 999999;
+        if (rec && rec.ok && rec.hostNodeId && rec.hostNodeId !== myNodeHex && ageMs < 120000) {
+          if (rec.relayUrl && rec.relayUrl !== activeRelayUrl) {
+            connectPublicRelay(rec.relayUrl, rec.hostNodeId, slug);
+          } else {
+            wasm.relayDialHost(rec.hostNodeId);
+            flushRelayTxQueue();
+          }
+          // If the previous host is stale/offline and never answers within 3s, promote ourselves!
+          hostTakeoverTimer = setTimeout(() => {
+            hostTakeoverTimer = null;
+            if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return;
+            const h = wasm.hudJson();
+            if (!h || (h.gossipPeers | 0) === 0) {
+              becomeRoomHost(activeRoomSlug);
+            }
+          }, 3000);
+          return;
+        }
+      }
+    } catch (_err) {
+      return;
+    }
+    // No active host found (404 / stale / self) -> publish ourselves as room host & republish every 30s
+    await becomeRoomHost(slug);
+  }
+
+  function closePublicRelay() {
+    if (relayKeepaliveTimer) { clearInterval(relayKeepaliveTimer); relayKeepaliveTimer = null; }
+    if (relayWs) {
+      const prev = relayWs;
+      relayWs = null;
+      prev.onopen = prev.onmessage = prev.onerror = prev.onclose = null;
+      try { prev.close(); } catch (_err) {}
+    }
+  }
+
+  function connectPublicRelay(targetUrl, hostNodeIdHex, roomSlug) {
+    closePublicRelay();
+    if (typeof navigator !== "undefined" && navigator.onLine === false) {
+      relayStatus.textContent = "Offline / Local P2P";
+      return;
+    }
+    const url = targetUrl || DEFAULT_PUBLIC_IROH_RELAYS[0];
+    activeRelayUrl = url;
+    if (relayUrlInput) relayUrlInput.value = url;
+    wasm.relaySetUrl(url);
+    try {
+      relayStatus.textContent = "Connecting…";
+      const ws = new WebSocket(url, IROH_SUBPROTOCOLS);
+      ws.binaryType = "arraybuffer";
+      relayWs = ws;
+      let opened = false;
+      ws.onopen = () => {
+        if (relayWs !== ws) return;
+        opened = true;
+        wasm.relaySetProtocol(ws.protocol || "iroh-relay-v3");
+        flushRelayTxQueue();
+        relayStatus.textContent = `Live (${ws.protocol || "v3"})`;
+        if (relayDot) relayDot.classList.add("live");
+        btnRelay.textContent = "Disconnect";
+        relayKeepaliveTimer = setInterval(() => {
+          if (relayWs === ws && ws.readyState === WebSocket.OPEN) {
+            wasm.relayKeepalive();
+            flushRelayTxQueue();
+          }
+        }, 15000);
+        discoverOrHostRoom(roomSlug || activeRoomSlug, hostNodeIdHex || "");
+      };
+      ws.onmessage = (ev) => {
+        if (relayWs !== ws) return;
+        if (ev.data instanceof ArrayBuffer) {
+          wasm.relayOnWsFrame(new Uint8Array(ev.data));
+          flushRelayTxQueue();
+        }
+      };
+      ws.onerror = () => {
+        if (relayWs !== ws) return;
+        if (relayDot) relayDot.classList.remove("live");
+        relayStatus.textContent = "Offline / Local P2P";
+        btnRelay.textContent = "Reconnect";
+      };
+      ws.onclose = () => {
+        if (relayWs !== ws) return;
+        closePublicRelay();
+        if (relayDot) relayDot.classList.remove("live");
+        if (!opened && relayFallbackIdx + 1 < DEFAULT_PUBLIC_IROH_RELAYS.length) {
+          relayFallbackIdx++;
+          connectPublicRelay(DEFAULT_PUBLIC_IROH_RELAYS[relayFallbackIdx], hostNodeIdHex, roomSlug);
+          return;
+        }
+        relayStatus.textContent = "Offline / Local P2P";
+        btnRelay.textContent = "Reconnect";
+      };
+    } catch (_err) {
+      relayStatus.textContent = "Offline / Local P2P";
+      btnRelay.textContent = "Reconnect";
+    }
+  }
+
+  // Conditional WebXR 6DoF ("Enter VR" shown ONLY when immersive-vr is supported)
+  async function startXrSession() {
+    if (!navigator.xr || xrSession) return;
+    try {
+      const session = await navigator.xr.requestSession("immersive-vr", {
+        optionalFeatures: ["local-floor", "bounded-floor"]
+      });
+      xrSession = session;
+      wasm.xrSetActive(true);
+      xrRefSpace = await session.requestReferenceSpace("local-floor").catch(
+        () => session.requestReferenceSpace("local")
+      );
+      if (btnVr) btnVr.textContent = "Exit VR";
+      session.addEventListener("end", () => {
+        xrSession = null;
+        xrRefSpace = null;
+        wasm.xrSetActive(false);
+        if (btnVr) btnVr.textContent = "Enter VR";
+      });
+      const onXrFrame = (time, xrFrame) => {
+        if (!xrSession) return;
+        xrSession.requestAnimationFrame(onXrFrame);
+        const pose = xrRefSpace ? xrFrame.getViewerPose(xrRefSpace) : null;
+        if (pose) {
+          const hp = pose.transform.position;
+          const hq = pose.transform.orientation;
+          const lPos = [hp.x - 0.25, hp.y - 0.35, hp.z - 0.3];
+          const lRot = [0, 0, 0, 1];
+          const rPos = [hp.x + 0.25, hp.y - 0.35, hp.z - 0.3];
+          const rRot = [0, 0, 0, 1];
+          let lTrig = 0, lGrip = 0, lTx = 0, lTy = 0;
+          let rTrig = 0, rGrip = 0, rTx = 0, rTy = 0, rBtn = false;
+          for (const src of session.inputSources) {
+            const gPose = src.gripSpace ? xrFrame.getPose(src.gripSpace, xrRefSpace) : null;
+            const gp = src.gamepad;
+            if (src.handedness === "left") {
+              if (gPose) {
+                const p = gPose.transform.position, q = gPose.transform.orientation;
+                lPos[0] = p.x; lPos[1] = p.y; lPos[2] = p.z;
+                lRot[0] = q.x; lRot[1] = q.y; lRot[2] = q.z; lRot[3] = q.w;
+              }
+              if (gp) {
+                lTrig = gp.buttons[0] ? gp.buttons[0].value : 0;
+                lGrip = gp.buttons[1] ? gp.buttons[1].value : 0;
+                lTx = gp.axes[2] || gp.axes[0] || 0;
+                lTy = gp.axes[3] || gp.axes[1] || 0;
+              }
+            } else if (src.handedness === "right") {
+              if (gPose) {
+                const p = gPose.transform.position, q = gPose.transform.orientation;
+                rPos[0] = p.x; rPos[1] = p.y; rPos[2] = p.z;
+                rRot[0] = q.x; rRot[1] = q.y; rRot[2] = q.z; rRot[3] = q.w;
+              }
+              if (gp) {
+                rTrig = gp.buttons[0] ? gp.buttons[0].value : 0;
+                rGrip = gp.buttons[1] ? gp.buttons[1].value : 0;
+                rTx = gp.axes[2] || gp.axes[0] || 0;
+                rTy = gp.axes[3] || gp.axes[1] || 0;
+                rBtn = !!(gp.buttons[4] && gp.buttons[4].pressed);
+              }
+            }
+          }
+          wasm.xrSetPose(
+            [hp.x, hp.y, hp.z], [hq.x, hq.y, hq.z, hq.w],
+            lPos, lRot, lTrig, lGrip, lTx, lTy,
+            rPos, rRot, rTrig, rGrip, rTx, rTy, rBtn
+          );
+        }
+        currentEpoch = wasm.step(1 / 72, heldKeys, 0, 0, 0, 0);
+        renderer.render(wasm, currentEpoch);
+      };
+      session.requestAnimationFrame(onXrFrame);
+    } catch (_err) {
+      showToast("WebXR session cancelled");
+    }
+  }
+  if (typeof navigator !== "undefined" && navigator.xr && typeof navigator.xr.isSessionSupported === "function") {
+    navigator.xr.isSessionSupported("immersive-vr").then((ok) => {
+      if (ok && btnVr) {
+        btnVr.hidden = false;
+        btnVr.addEventListener("click", () => {
+          if (xrSession) xrSession.end().catch(() => {});
+          else startXrSession();
+        });
+      }
+    }).catch(() => {});
+  }
 
   btnMic.addEventListener("click", async () => {
     try {
@@ -3013,6 +4086,8 @@ async function bootBrowserApp() {
       if (ep > 0) {
         currentEpoch = ep;
         presetSelect.value = key;
+        const pid = key === "vita.vrm" ? 0 : (key === "shino.vrm" ? 1 : 2);
+        wasm.setAvatarPresetId(pid);
         statusDot.className = "menu-avatar-dot";
         showToast(`Equipped ${key.replace(/\.vrm$/i, "")}`);
       } else {
@@ -3076,17 +4151,21 @@ async function bootBrowserApp() {
       else if (e.code === "Digit2") selectToolUi(1);
       else if (e.code === "Digit3") selectToolUi(2);
       else if (e.code === "Digit4") selectToolUi(3);
-      else if (e.code === "Digit5") wasm.setEmote(1);
-      else if (e.code === "Digit6") wasm.setEmote(2);
-      else if (e.code === "Digit7") wasm.setEmote(3);
-      else if (e.code === "Digit8") wasm.setEmote(4);
-      else if (e.code === "Digit9") wasm.setEmote(5);
+      else if (e.code === "Digit5" || e.code === "KeyB") selectToolUi(4);
+      else if (e.code === "Digit6") selectToolUi(5);
+      else if (e.code === "Digit7") wasm.setEmote(1);
+      else if (e.code === "Digit8") wasm.setEmote(2);
+      else if (e.code === "Digit9") wasm.setEmote(3);
       else if (e.code === "Digit0") wasm.setEmote(0);
+      else if (e.code === "KeyG") setGizmoUi(0);
+      else if (e.code === "KeyR") setGizmoUi(1);
+      else if (e.code === "KeyX") setGizmoUi(2);
+      else if (e.code === "KeyZ") { if (wasm.brushEvent(3)) showToast("Undid ribbon stroke"); }
       else if (e.code === "KeyE") pendingActions |= ACT_INTERACT;
       else if (e.code === "KeyI") setInspectorOpen(inspectorDrawer.hidden);
       else if (e.code === "KeyP") pendingActions |= ACT_SPAWN_PROP;
       else if (e.code === "KeyV") pendingActions |= ACT_CYCLE_DEBUG;
-      else if (e.code === "KeyB") pendingActions |= ACT_TOGGLE_BOT;
+      else if (e.code === "KeyT") pendingActions |= ACT_TOGGLE_BOT;
       else if (e.code === "KeyM") setMenuOpen(menuDrawer.hidden);
       else if (e.code === "BracketLeft" || e.code === "BracketRight") {
         const opts = Array.from(presetSelect.options).map((o) => o.value);
@@ -3102,12 +4181,26 @@ async function bootBrowserApp() {
     const bit = keyMap[e.code];
     if (bit) heldKeys &= ~bit;
   });
-  window.addEventListener("blur", () => { heldKeys = 0; dragging = false; });
+  window.addEventListener("blur", () => {
+    heldKeys = 0;
+    dragging = false;
+    if (gizmoDragging) { wasm.gizmoPointer(2, false); gizmoDragging = false; }
+    if (brushDrawing) { wasm.brushEvent(2); brushDrawing = false; }
+  });
 
   canvas.addEventListener("mousedown", (e) => {
     audio.ensureContext();
     if (!menuDrawer.hidden) setMenuOpen(false);
     canvas.focus();
+    if (e.button === 0 && activeGizmoMode >= 0 && wasm.gizmoPointer(0, e.shiftKey)) {
+      gizmoDragging = true;
+      return;
+    }
+    if (e.button === 0 && activeToolId === 4) {
+      brushDrawing = true;
+      wasm.brushEvent(0);
+      return;
+    }
     if (document.pointerLockElement === canvas) {
       if (e.button === 0) pendingActions |= ACT_THROW;
       return;
@@ -3121,6 +4214,16 @@ async function bootBrowserApp() {
   });
 
   window.addEventListener("mouseup", (e) => {
+    if (gizmoDragging) {
+      wasm.gizmoPointer(2, e.shiftKey);
+      gizmoDragging = false;
+      return;
+    }
+    if (brushDrawing) {
+      wasm.brushEvent(2);
+      brushDrawing = false;
+      return;
+    }
     if (dragging && !dragMoved && e.target === canvas && document.pointerLockElement !== canvas) {
       pendingActions |= ACT_THROW;
       if (canvas.requestPointerLock) {
@@ -3131,6 +4234,18 @@ async function bootBrowserApp() {
   });
 
   window.addEventListener("mousemove", (e) => {
+    if (gizmoDragging) {
+      accumDx += (e.movementX || 0) * 0.4;
+      accumDy += (e.movementY || 0) * 0.4;
+      wasm.gizmoPointer(1, e.shiftKey);
+      return;
+    }
+    if (brushDrawing) {
+      accumDx += e.movementX || 0;
+      accumDy += e.movementY || 0;
+      wasm.brushEvent(1);
+      return;
+    }
     if (document.pointerLockElement === canvas) {
       accumDx += e.movementX || 0;
       accumDy += e.movementY || 0;
@@ -3192,32 +4307,24 @@ async function bootBrowserApp() {
 
   btnRelay.addEventListener("click", () => {
     if (relayWs && relayWs.readyState <= 1) {
-      relayWs.close();
-      relayWs = null;
-      relayStatus.textContent = "Local P2P";
-      btnRelay.textContent = "Connect Relay";
+      closePublicRelay();
+      if (relayDot) relayDot.classList.remove("live");
+      relayStatus.textContent = "Disconnected";
+      btnRelay.textContent = "Reconnect";
       return;
     }
-    const url = relayUrlInput.value.trim();
-    if (!url) return;
-    try {
-      relayStatus.textContent = "Connecting…";
-      relayWs = new WebSocket(url);
-      relayWs.binaryType = "arraybuffer";
-      relayWs.onopen = () => {
-        relayStatus.textContent = `Connected (${activeRoomSlug})`;
-        btnRelay.textContent = "Disconnect";
-        showToast("Connected to Iroh Relay");
-      };
-      relayWs.onmessage = (ev) => {
-        if (ev.data instanceof ArrayBuffer) wasm.pushRelayRx(new Uint8Array(ev.data));
-      };
-      relayWs.onerror = () => { relayStatus.textContent = "Local P2P"; btnRelay.textContent = "Connect Relay"; };
-      relayWs.onclose = () => { relayStatus.textContent = "Local P2P"; btnRelay.textContent = "Connect Relay"; };
-    } catch (_err) {
-      relayStatus.textContent = "Local P2P";
-    }
+    relayFallbackIdx = 0;
+    const url = (relayUrlInput ? relayUrlInput.value.trim() : "") || DEFAULT_PUBLIC_IROH_RELAYS[0];
+    connectPublicRelay(url, joinParams.hostNodeId || "", activeRoomSlug);
   });
+
+  // Auto-connect to live public n0 Iroh Relay unless `?offline=1`
+  if (urlParams.get("offline") !== "1") {
+    connectPublicRelay(initialRelayUrl, joinParams.hostNodeId || "", activeRoomSlug);
+  } else {
+    relayStatus.textContent = "Offline / Local P2P";
+    btnRelay.textContent = "Connect Relay";
+  }
 
   // Optional deep-link `?pos=x,y,z,camYaw,camPitch[,avatarYaw]` for sharing viewpoints
   const posParam = urlParams.get("pos");
@@ -3269,12 +4376,13 @@ async function bootBrowserApp() {
     const stepMs = performance.now() - t0;
     stepMsSmooth = stepMsSmooth * 0.9 + stepMs * 0.1;
 
+    if (cinemaVideo && cinemaVideo.readyState >= 2 && typeof renderer.uploadVideoToTexture === "function") {
+      renderer.uploadVideoToTexture(wasm.cinemaTexId(), cinemaVideo);
+    }
+
     renderer.render(wasm, currentEpoch);
 
-    if (relayWs && relayWs.readyState === WebSocket.OPEN) {
-      const tx = wasm.relayTxBytes();
-      if (tx.byteLength > 0) relayWs.send(tx.slice());
-    }
+    flushRelayTxQueue();
 
     fpsAccum += dt;
     fpsFrames++;
@@ -3300,11 +4408,22 @@ async function bootBrowserApp() {
         statStep.textContent = `${stepMsSmooth.toFixed(1)} ms`;
         btnMirror.textContent = hud.mirror ? "Mirror: ON" : "Mirror: OFF";
         btnMirror.classList.toggle("active", !!hud.mirror);
+        if (relayDot) relayDot.classList.toggle("live", !!hud.relayConnected);
         todBtns.forEach((tb) => tb.classList.toggle("active", Number(tb.dataset.tod) === hud.todId));
         toolBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.tool) === hud.toolId));
 
         if (hud.avatarRequest) {
           applyPreset(hud.avatarRequest);
+        }
+        if (hud.portalRoom) {
+          showToast(`Portal transition -> ?room=${hud.portalRoom}`);
+          discoverOrHostRoom(hud.portalRoom, "");
+        }
+        if (hud.cinemaAction === 3) {
+          startCinemaScreenShare();
+        }
+        if (hud.ambient) {
+          audio.updateAmbient(hud.ambient);
         }
         if (hud.tones && hud.tones.length > 0) {
           audio.updateListener(hud.pos);

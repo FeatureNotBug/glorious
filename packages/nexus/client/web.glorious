@@ -16,7 +16,7 @@
 use std::vec::{Vec};
 use std::intrinsics::{ptr_read, ptr_write, mem_alloc, mem_free, mem_copy, ptr_mut_at, ptr_ref,
     ptr_mut_ref, ptr_mut_address};
-use covey_math::{Vec4, Mat4};
+use covey_math::{Vec3, Vec4, Quat, Mat4};
 use nexus_render::{GpuMeshBuffers, CameraUniforms, UNIFORM_STRIDE, BONE_MATRIX_SIZE,
     POINT_LIGHT_SIZE, LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE,
     SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, pack_vertex, scene_wgsl,
@@ -24,8 +24,12 @@ use nexus_render::{GpuMeshBuffers, CameraUniforms, UNIFORM_STRIDE, BONE_MATRIX_S
 use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32, put_u32};
 use nexus_homeworld::{TimeOfDay, ToolMode};
 use nexus_script::{ScriptDiagnostic};
+use nexus_net::{parse_join_params, parse_node_id_hex, room_pkarr_url};
+use nexus_tools::{GizmoMode};
+use nexus_creative::{shader_preset_by_name, XrHandState, XrFrameInput};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
-use nexus_client::world::{tool_mode_from_u32, time_of_day_from_u32};
+use nexus_client::world::{tool_mode_from_u32, time_of_day_from_u32, bytes_to_hex,
+    ground_material_id};
 
 const STATE_SLOT: usize = 128usize;
 
@@ -85,6 +89,7 @@ struct WebState {
     hud_dirty: Bool,
     inspector_json_bytes: Vec<u8>,
     script_result_bytes: Vec<u8>,
+    out_buf: Vec<u8>,
     relay_tx_bytes: Vec<u8>,
     mic_pcm_scratch: Vec<f32>,
     sw_rgba_bytes: Vec<u8>,
@@ -346,6 +351,105 @@ fn write_hud_json(st: &mut WebState) {
             j.push_str(json_escape(fname.as_str()).as_str());
             j.push_str("\"")
     };
+
+    // Pending portal room transition (consumed once by JS)
+    let p_room = replace(&mut st.app.pending_portal_room, None);
+    if(p_room) {
+        slug =>
+            j.push_str(",\"portalRoom\":\"");
+            j.push_str(json_escape(slug.as_str()).as_str());
+            j.push_str("\"")
+    };
+
+    // Stage 3 compact telemetry: relay, docks, gizmo, seat, brush, wires, cinema, ambient
+    let gz_id = if(not(st.app.gizmo_enabled)) { -1i64 } else {
+        match(st.app.gizmo.mode) {
+            GizmoMode::Translate => 0i64,
+            GizmoMode::Rotate => 1i64,
+            GizmoMode::Scale => 2i64
+        }
+    };
+    let cin_act = st.app.pending_cinema_action;
+    st.app.pending_cinema_action = 0u32;
+    let amb = st.app.last_ambient;
+    j.push_str(",\"relayConnected\":");
+    j.push_str(if(st.app.relay_connected) { "true" } else { "false" });
+    j.push_str(",\"myNodeId\":\"");
+    j.push_str(bytes_to_hex(&st.app.public_relay.node_id).as_str());
+    j.push_str("\",\"gossipPeers\":");
+    j.push_str((st.app.gossip.peer_count() as i64).to_string().as_str());
+    let mut active_lp = 0usize;
+    for(0usize..st.app.live_peers.len()) {
+        lpi =>
+            if(st.app.sim_time - st.app.live_peers[lpi].last_seen_s < 12.0f32) {
+                active_lp = active_lp + 1usize
+            };
+    };
+    j.push_str(",\"livePeers\":");
+    j.push_str((active_lp as i64).to_string().as_str());
+    if(active_lp > 0usize) {
+        j.push_str(",\"livePeerPos\":[");
+        let mut emitted_lp = 0usize;
+        for(0usize..st.app.live_peers.len()) {
+            lpi =>
+                if(st.app.sim_time - st.app.live_peers[lpi].last_seen_s < 12.0f32) {
+                    if(emitted_lp > 0usize) { j.push(',') };
+                    let lp = &st.app.live_peers[lpi];
+                    j.push('[');
+                    j.push_str(fmt_f32_2(lp.render_pos.x).as_str());
+                    j.push(',');
+                    j.push_str(fmt_f32_2(lp.render_pos.y).as_str());
+                    j.push(',');
+                    j.push_str(fmt_f32_2(lp.render_pos.z).as_str());
+                    j.push(',');
+                    j.push_str(fmt_f32_2(lp.render_yaw).as_str());
+                    j.push(',');
+                    j.push_str((lp.emote_id as i64).to_string().as_str());
+                    j.push(',');
+                    j.push_str((lp.preset_id as i64).to_string().as_str());
+                    j.push(']');
+                    emitted_lp = emitted_lp + 1usize
+                };
+        };
+        j.push(']')
+    };
+    j.push_str(",\"publicDock\":");
+    j.push_str(if(st.app.public_dock_enabled) { "true" } else { "false" });
+    j.push_str(",\"docks\":");
+    j.push_str((st.app.dock_placements.len() as i64).to_string().as_str());
+    j.push_str(",\"gizmo\":");
+    j.push_str(gz_id.to_string().as_str());
+    j.push_str(",\"seated\":");
+    j.push_str(if(st.app.seat_ctrl.is_seated()) { "true" } else { "false" });
+    j.push_str(",\"driving\":");
+    j.push_str(if(st.app.seat_ctrl.is_driving()) { "true" } else { "false" });
+    j.push_str(",\"strokes\":");
+    j.push_str((st.app.brush.stroke_count() as i64).to_string().as_str());
+    j.push_str(",\"wires\":");
+    j.push_str((st.app.signal_graph.wire_count() as i64).to_string().as_str());
+    j.push_str(",\"cinemaTex\":");
+    j.push_str((st.app.cinema_tex_id as i64).to_string().as_str());
+    j.push_str(",\"cinemaPlaying\":");
+    j.push_str(if(st.app.media_screen.playing) { "true" } else { "false" });
+    j.push_str(",\"cinemaMuted\":");
+    j.push_str(if(st.app.media_screen.muted) { "true" } else { "false" });
+    if(cin_act > 0u32) {
+        j.push_str(",\"cinemaAction\":");
+        j.push_str((cin_act as i64).to_string().as_str())
+    };
+    j.push_str(",\"ambient\":{\"surf\":");
+    j.push_str(fmt_f32_2(amb.ocean_surf).as_str());
+    j.push_str(",\"wind\":");
+    j.push_str(fmt_f32_2(amb.hilltop_wind).as_str());
+    j.push_str(",\"hearth\":");
+    j.push_str(fmt_f32_2(amb.hearth_crackle).as_str());
+    j.push_str(",\"step\":");
+    j.push_str(if(amb.footstep_trigger) { "true" } else { "false" });
+    j.push_str(",\"mat\":");
+    j.push_str((ground_material_id(amb.footstep_mat) as i64).to_string().as_str());
+    j.push_str(",\"gain\":");
+    j.push_str(fmt_f32_2(amb.footstep_gain).as_str());
+    j.push('}');
 
     // Pending spatial audio tones emitted this frame (at most 6)
     if(st.app.pending_tones.len() > 0usize) {
@@ -696,6 +800,7 @@ pub extern "C" fn nexus_init(width: i32, height: i32) -> i32 {
         hud_dirty: true,
         inspector_json_bytes: Vec::with_capacity(2048),
         script_result_bytes: Vec::with_capacity(512),
+        out_buf: Vec::with_capacity(4096),
         relay_tx_bytes: Vec::with_capacity(512),
         mic_pcm_scratch: Vec::with_capacity(2048),
         sw_rgba_bytes: Vec::new(),
@@ -839,8 +944,7 @@ pub extern "C" fn nexus_load_glb_prop(ptr: i32, len: i32, name_ptr: i32, name_le
 pub extern "C" fn nexus_set_tool(tool_id: i32) {
     if(state_mut()) {
         st =>
-            st.app.set_tool(tool_mode_from_u32(if(tool_id < 0i32) { 0u32 }
-            else { tool_id as u32 }));
+            st.app.set_extra_tool(if(tool_id < 0i32) { 0u32 } else { tool_id as u32 });
             write_hud_json(st)
     };
 }
@@ -1522,6 +1626,519 @@ pub extern "C" fn nexus_relay_tx_ptr() -> i32 {
 #[export_name = "nexus_relay_tx_len"]
 pub extern "C" fn nexus_relay_tx_len() -> i32 {
     if(state_ref()) { st => st.relay_tx_bytes.len() as i32 } else { 0i32 }
+}
+
+// =========================================================================
+// Stage 3 C-ABI Exports: Public n0 Iroh Relay, Discovery, Portals, Tools, Creative & WebXR
+// =========================================================================
+
+#[export_name = "nexus_out_buf_ptr"]
+pub extern "C" fn nexus_out_buf_ptr() -> i32 {
+    if(state_ref()) { st => vec_u8_ptr(&st.out_buf) } else { 0i32 }
+}
+
+#[export_name = "nexus_out_buf_len"]
+pub extern "C" fn nexus_out_buf_len() -> i32 {
+    if(state_ref()) { st => st.out_buf.len() as i32 } else { 0i32 }
+}
+
+#[export_name = "nexus_set_identity_seed"]
+pub extern "C" fn nexus_set_identity_seed(ptr: i32, len: i32) {
+    if(ptr <= 0i32 or { len < 32i32 }) { return((), @nexus_set_identity_seed) };
+    if(state_mut()) {
+        st =>
+            let seed = copy_from_wasm_ptr(ptr, len);
+            st.app.set_identity_seed(&seed);
+            st.hud_dirty = true
+    };
+}
+
+#[export_name = "nexus_set_avatar_preset_id"]
+pub extern "C" fn nexus_set_avatar_preset_id(preset_id: i32) {
+    if(state_mut()) {
+        st =>
+            let pid = if(preset_id < 0i32) { 0u8 } else { (preset_id & 255i32) as u8 };
+            st.app.set_avatar_preset_id(pid)
+    };
+}
+
+#[export_name = "nexus_relay_set_url"]
+pub extern "C" fn nexus_relay_set_url(ptr: i32, len: i32) {
+    if(state_mut()) {
+        st =>
+            let url = copy_utf8_string(ptr, len);
+            st.app.relay_set_url(url.as_str())
+    };
+}
+
+#[export_name = "nexus_relay_set_protocol"]
+pub extern "C" fn nexus_relay_set_protocol(ptr: i32, len: i32) {
+    if(state_mut()) {
+        st =>
+            let proto = copy_utf8_string(ptr, len);
+            st.app.relay_set_protocol(proto.as_str())
+    };
+}
+
+#[export_name = "nexus_relay_on_ws_frame"]
+pub extern "C" fn nexus_relay_on_ws_frame(ptr: i32, len: i32) -> i32 {
+    if(ptr <= 0i32 or { len <= 0i32 }) { return(0i32, @nexus_relay_on_ws_frame) };
+    if(state_mut()) {
+        st =>
+            let frame = copy_from_wasm_ptr(ptr, len);
+            let ok = st.app.relay_on_ws_frame(&frame);
+            st.hud_dirty = true;
+            if(ok) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_relay_poll_tx_ptr"]
+pub extern "C" fn nexus_relay_poll_tx_ptr() -> i32 {
+    if(state_ref()) {
+        st =>
+            if(st.app.relay_tx_queue.len() > 0usize) { vec_u8_ptr(&st.app.relay_tx_queue[0]) }
+            else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_relay_poll_tx_len"]
+pub extern "C" fn nexus_relay_poll_tx_len() -> i32 {
+    if(state_ref()) {
+        st =>
+            if(st.app.relay_tx_queue.len() > 0usize) { st.app.relay_tx_queue[0].len() as i32 }
+            else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_relay_poll_tx_pop"]
+pub extern "C" fn nexus_relay_poll_tx_pop() {
+    if(state_mut()) {
+        st =>
+            if(st.app.relay_tx_queue.len() > 0usize) {
+                let _ = Vec::remove(&mut st.app.relay_tx_queue, 0usize);
+            };
+    };
+}
+
+#[export_name = "nexus_relay_keepalive"]
+pub extern "C" fn nexus_relay_keepalive() {
+    if(state_mut()) { st => st.app.relay_keepalive() };
+}
+
+#[export_name = "nexus_relay_dial_host"]
+pub extern "C" fn nexus_relay_dial_host(ptr: i32, len: i32) -> i32 {
+    if(ptr <= 0i32 or { len <= 0i32 }) { return(0i32, @nexus_relay_dial_host) };
+    if(state_mut()) {
+        st =>
+            let s = copy_utf8_string(ptr, len);
+            match(parse_node_id_hex(s.as_str())) {
+                Some(hid) => { st.app.relay_dial_host(&hid); 1i32 },
+                None => 0i32
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_parse_join_url"]
+pub extern "C" fn nexus_parse_join_url(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let q = copy_utf8_string(ptr, len);
+            let jp = parse_join_params(q.as_str());
+            let mut j = String::with_capacity(256);
+            j.push_str("{\"hostNodeId\":\"");
+            if(jp.host_node_id) { hid => j.push_str(bytes_to_hex(&hid).as_str()) };
+            j.push_str("\",\"roomSlug\":\"");
+            j.push_str(json_escape(jp.room_slug.as_str()).as_str());
+            j.push_str("\",\"hasExplicitRoom\":");
+            j.push_str(if(jp.has_explicit_room) { "true" } else { "false" });
+            j.push_str(",\"relayUrl\":\"");
+            j.push_str(json_escape(jp.relay_url.as_str()).as_str());
+            j.push_str("\"}");
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_room_pkarr_url"]
+pub extern "C" fn nexus_room_pkarr_url(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let slug = copy_utf8_string(ptr, len);
+            let u = room_pkarr_url(slug.as_str());
+            write_str_into(&mut st.out_buf, u.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_encode_pkarr_payload"]
+pub extern "C" fn nexus_encode_pkarr_payload(ts_lo: i32, ts_hi: i32, ttl: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let ts_us = ((ts_lo as u32) as u64) | (((ts_hi as u32) as u64) << 32u64);
+            let ttl_u = if(ttl <= 0i32) { 60u32 } else { ttl as u32 };
+            Vec::truncate(&mut st.out_buf, 0usize);
+            match(st.app.encode_pkarr_for_room(ts_us, ttl_u)) {
+                Some(bytes) => {
+                    for(0usize..bytes.len()) { i => Vec::push(&mut st.out_buf, bytes[i]) };
+                    st.out_buf.len() as i32
+                },
+                None => 0i32
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_verify_pkarr_payload"]
+pub extern "C" fn nexus_verify_pkarr_payload(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let bytes = copy_from_wasm_ptr(ptr, len);
+            match(st.app.verify_pkarr_for_room(&bytes)) {
+                Some(rec) => {
+                    let mut j = String::with_capacity(256);
+                    j.push_str("{\"ok\":true,\"hostNodeId\":\"");
+                    j.push_str(bytes_to_hex(&rec.host_node_id).as_str());
+                    j.push_str("\",\"relayUrl\":\"");
+                    j.push_str(json_escape(rec.relay_url.as_str()).as_str());
+                    j.push_str("\",\"timestampUs\":");
+                    j.push_str((rec.timestamp_us as i64).to_string().as_str());
+                    j.push('}');
+                    write_str_into(&mut st.out_buf, j.as_str());
+                    1i32
+                },
+                None => {
+                    write_str_into(&mut st.out_buf, "{\"ok\":false}");
+                    0i32
+                }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_share_join_url"]
+pub extern "C" fn nexus_share_join_url(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let base = copy_utf8_string(ptr, len);
+            let url = st.app.share_join_url(base.as_str());
+            write_str_into(&mut st.out_buf, url.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_toggle_public_dock"]
+pub extern "C" fn nexus_toggle_public_dock(enabled: i32) {
+    if(state_mut()) {
+        st =>
+            st.app.toggle_public_dock(enabled != 0i32);
+            write_hud_json(st)
+    };
+}
+
+// Stage 3C: Personal Inventory, 3D Gizmos, Ribbon Brush & Seats/Hovercraft
+
+#[export_name = "nexus_inventory_save_selected"]
+pub extern "C" fn nexus_inventory_save_selected(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let name = copy_utf8_string(ptr, len);
+            match(st.app.save_selected_to_inventory(name.as_str())) {
+                Some(hx) => {
+                    write_str_into(&mut st.out_buf, hx.as_str());
+                    write_hud_json(st);
+                    1i32
+                },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_inventory_spawn"]
+pub extern "C" fn nexus_inventory_spawn(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            let ok = st.app.spawn_from_inventory_hex(hx.as_str());
+            sync_static_assets(st);
+            write_hud_json(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_inventory_remove"]
+pub extern "C" fn nexus_inventory_remove(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            if(st.app.remove_inventory_hex(hx.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_inventory_list"]
+pub extern "C" fn nexus_inventory_list() -> i32 {
+    if(state_mut()) {
+        st =>
+            let mut j = String::with_capacity(512);
+            j.push('[');
+            for(0usize..st.app.inventory.items.len()) {
+                i =>
+                    let it = &st.app.inventory.items[i];
+                    if(i > 0usize) { j.push(',') };
+                    j.push_str("{\"hash\":\"");
+                    j.push_str(it.hash_hex().as_str());
+                    j.push_str("\",\"name\":\"");
+                    j.push_str(json_escape(it.name.as_str()).as_str());
+                    j.push_str("\",\"slots\":");
+                    j.push_str((it.slot_count as i64).to_string().as_str());
+                    j.push_str(",\"bytes\":");
+                    j.push_str((it.bytes.len() as i64).to_string().as_str());
+                    j.push('}')
+            };
+            j.push(']');
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_inventory_export"]
+pub extern "C" fn nexus_inventory_export(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            Vec::truncate(&mut st.out_buf, 0usize);
+            match(st.app.export_inventory_hex(hx.as_str())) {
+                Some(bytes) => {
+                    for(0usize..bytes.len()) { i => Vec::push(&mut st.out_buf, bytes[i]) };
+                    st.out_buf.len() as i32
+                },
+                None => 0i32
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_inventory_import"]
+pub extern "C" fn nexus_inventory_import(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let bytes = copy_from_wasm_ptr(ptr, len);
+            match(st.app.import_inventory_packet(&bytes)) {
+                Some(hx) => { write_str_into(&mut st.out_buf, hx.as_str()); 1i32 },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_gizmo_set_mode"]
+pub extern "C" fn nexus_gizmo_set_mode(mode_id: i32) {
+    if(state_mut()) {
+        st =>
+            st.app.set_gizmo_mode(mode_id);
+            write_hud_json(st)
+    };
+}
+
+#[export_name = "nexus_gizmo_pointer"]
+pub extern "C" fn nexus_gizmo_pointer(event_kind: i32, snap: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            if(event_kind == 0i32) {
+                if(st.app.gizmo_pointer_down()) { 1i32 } else { 0i32 }
+            } else if(event_kind == 1i32) {
+                if(st.app.gizmo_pointer_move(snap != 0i32)) { 1i32 } else { 0i32 }
+            } else {
+                st.app.gizmo_pointer_up();
+                1i32
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_brush_event"]
+pub extern "C" fn nexus_brush_event(kind: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            if(kind == 0i32) { st.app.brush_begin(); 1i32 }
+            else if(kind == 1i32) { st.app.brush_move(); 1i32 }
+            else if(kind == 2i32) { st.app.brush_end(); 1i32 }
+            else if(kind == 3i32) { if(st.app.brush_undo()) { 1i32 } else { 0i32 } }
+            else { st.app.brush_clear(); 1i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_brush_set_style"]
+pub extern "C" fn nexus_brush_set_style(r: f32, g: f32, b: f32, width: f32, emissive: f32) {
+    if(state_mut()) { st => st.app.brush_set_style(r, g, b, width, emissive) };
+}
+
+#[export_name = "nexus_spawn_hovercraft"]
+pub extern "C" fn nexus_spawn_hovercraft() -> i32 {
+    if(state_mut()) {
+        st =>
+            let fwd = st.app.camera.flat_forward();
+            let pos = st.app.character.position + fwd.scale(4.0f32)
+                + Vec3::new(0.0f32, 1.35f32, 0.0f32);
+            let ok = st.app.spawn_hovercraft_at(pos);
+            sync_static_assets(st);
+            write_hud_json(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_seat_exit"]
+pub extern "C" fn nexus_seat_exit() -> i32 {
+    if(state_mut()) {
+        st =>
+            let ok = st.app.exit_active_seat();
+            write_hud_json(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+// Stage 3D: Live `@gpu` Shaders, Cinema Screen, & WebXR 6DoF
+
+#[export_name = "nexus_compile_live_shader"]
+pub extern "C" fn nexus_compile_live_shader(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let src = copy_utf8_string(ptr, len);
+            match(st.app.compile_live_shader_for_selected(src.as_str())) {
+                Ok((mat_id, comp)) => {
+                    sync_static_assets(st);
+                    let mut j = String::with_capacity(2048);
+                    j.push_str("{\"ok\":true,\"materialId\":");
+                    j.push_str((mat_id as i64).to_string().as_str());
+                    j.push_str(",\"hasAlpha\":");
+                    j.push_str(if(comp.has_alpha) { "true" } else { "false" });
+                    j.push_str(",\"wgsl\":\"");
+                    j.push_str(json_escape(comp.wgsl_body.as_str()).as_str());
+                    j.push_str("\",\"glsl\":\"");
+                    j.push_str(json_escape(comp.glsl_body.as_str()).as_str());
+                    j.push_str("\",\"error\":\"\"}");
+                    write_str_into(&mut st.out_buf, j.as_str());
+                    write_hud_json(st);
+                    1i32
+                },
+                Err(diag) => {
+                    let mut j = String::with_capacity(256);
+                    j.push_str("{\"ok\":false,\"line\":");
+                    j.push_str((diag.line as i64).to_string().as_str());
+                    j.push_str(",\"col\":");
+                    j.push_str((diag.col as i64).to_string().as_str());
+                    j.push_str(",\"error\":\"");
+                    j.push_str(json_escape(diag.message.as_str()).as_str());
+                    j.push_str("\"}");
+                    write_str_into(&mut st.out_buf, j.as_str());
+                    0i32
+                }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_shader_preset_source"]
+pub extern "C" fn nexus_shader_preset_source(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let name = copy_utf8_string(ptr, len);
+            match(shader_preset_by_name(name.as_str())) {
+                Some(p) => {
+                    write_str_into(&mut st.out_buf, p.source.as_str());
+                    st.out_buf.len() as i32
+                },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_cinema_tex_id"]
+pub extern "C" fn nexus_cinema_tex_id() -> i32 {
+    if(state_ref()) { st => st.app.cinema_tex_id as i32 } else { -1i32 }
+}
+
+#[export_name = "nexus_cinema_control"]
+pub extern "C" fn nexus_cinema_control(kind_id: i32, val: f32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let ok = st.app.apply_cinema_control(
+                if(kind_id < 0i32) { 0u32 } else { kind_id as u32 },
+                val
+            );
+            write_hud_json(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_xr_set_active"]
+pub extern "C" fn nexus_xr_set_active(active: i32) {
+    if(state_mut()) {
+        st =>
+            if(active == 0i32) { st.app.set_xr_input(XrFrameInput::inactive()) }
+            else { st.app.xr_input.active = true }
+    };
+}
+
+#[export_name = "nexus_xr_set_pose"]
+pub extern "C" fn nexus_xr_set_pose(
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    hqx: f32,
+    hqy: f32,
+    hqz: f32,
+    hqw: f32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    lqx: f32,
+    lqy: f32,
+    lqz: f32,
+    lqw: f32,
+    ltrig: f32,
+    lgrip: f32,
+    ltx: f32,
+    lty: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    rqx: f32,
+    rqy: f32,
+    rqz: f32,
+    rqw: f32,
+    rtrig: f32,
+    rgrip: f32,
+    rtx: f32,
+    rty: f32,
+    rbtn: i32
+) {
+    if(state_mut()) {
+        st =>
+            let xr = XrFrameInput {
+                active: true,
+                head_pos: Vec3::new(hx, hy, hz),
+                head_rot: Quat::from_xyzw(hqx, hqy, hqz, hqw).normalize(),
+                left_eye_view: Mat4::IDENTITY,
+                left_eye_proj: Mat4::IDENTITY,
+                right_eye_view: Mat4::IDENTITY,
+                right_eye_proj: Mat4::IDENTITY,
+                left_hand: XrHandState {
+                    active: true,
+                    pos: Vec3::new(lx, ly, lz),
+                    rot: Quat::from_xyzw(lqx, lqy, lqz, lqw).normalize(),
+                    trigger: ltrig,
+                    grip: lgrip,
+                    thumbstick_x: ltx,
+                    thumbstick_y: lty,
+                    primary_btn: false
+                },
+                right_hand: XrHandState {
+                    active: true,
+                    pos: Vec3::new(rx, ry, rz),
+                    rot: Quat::from_xyzw(rqx, rqy, rqz, rqw).normalize(),
+                    trigger: rtrig,
+                    grip: rgrip,
+                    thumbstick_x: rtx,
+                    thumbstick_y: rty,
+                    primary_btn: rbtn != 0i32
+                }
+            };
+            st.app.set_xr_input(xr)
+    };
 }
 
 fn main() {}
