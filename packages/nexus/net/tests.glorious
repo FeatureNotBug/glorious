@@ -13,11 +13,15 @@
 //   7. 10,000-avatar crowd plaza stress test: nearest-24 full rate, quantized quadtree
 //      LOD batches, aggregation, full decode verification, and bounded bandwidth.
 
+use std::intrinsics::{int_xor};
 use std::host::{run_host, println, eprintln, exit, Console, Process};
 use std::vec::{Vec};
 
 use covey_math::{Vec3, Quat, PI, HALF_PI, abs_f32, angle_diff};
-use iroh::crypto::{sha256, ct_eq, slice_bytes};
+use iroh::crypto::{sha256, ct_eq, slice_bytes, ed25519_public};
+use iroh::relay::{DEFAULT_PUBLIC_IROH_RELAY_NA_EAST, IROH_RELAY_SUBPROTO_V3, RelayProtocolVersion,
+    PublicRelayClient, PublicRelayMockServer, new_public_relay_client_str,
+    new_public_relay_mock_server};
 use db::{WalKv, Tx, Storage, MemStorage, with_mem_storage};
 use nexus_net::wire::{CellCoord, AvatarPose, PropKinematics, CrowdLodEntry, CrowdLodBatch,
     CellAnnounce, CellOp, CellOpKind, MerkleSyncReq, MerkleSyncResp, NexusWireMsg,
@@ -45,6 +49,10 @@ use nexus_net::assets::{blake3, ASSET_CHUNK_BYTES, AssetHash, AssetStore, AssetW
 use nexus_net::room::{DEFAULT_IROH_RELAY_URL, normalize_room_slug, extract_room_from_query,
     room_topic_id, room_topic_hex, build_invite_url, RoomConfig, EPHEMERAL_TRANSFORM,
     EphemeralDatagram, encode_ephemeral_datagram, decode_ephemeral_datagram, DataModelSync};
+use nexus_net::discovery::{DEFAULT_PKARR_RELAY_URL, encode_join_url, parse_join_params, PeerInfo,
+    GossipMsg, is_gossip_msg, encode_gossip_msg, decode_gossip_msg, RoomGossipState, z32_encode,
+    z32_decode, room_pkarr_seed, room_pkarr_public_key, room_pkarr_z32, room_pkarr_url,
+    format_room_txt, parse_room_txt, encode_room_pkarr_payload, verify_room_pkarr_payload};
 
 // ---------------------------------------------------------------- Harness
 
@@ -1606,6 +1614,270 @@ fn test_room_routing_and_bounded_sync(st: &mut TestStats) / {Console} {
     let _ = build_invite_url;
 }
 
+// ---------------------------------------------------------------- 10. Zero-Server Discovery + Gossip + pkarr
+
+fn make_peer_info(nid: &Vec<u8>, tag: u8, name: &str) -> PeerInfo {
+    let mut ahash: Vec<u8> = Vec::with_capacity(32usize);
+    for(0..32usize) { _ => Vec::push(&mut ahash, tag) };
+    PeerInfo {
+        node_id: slice_bytes(nid, 0usize, 32usize),
+        avatar_hash: ahash,
+        display_name: String::from(name),
+        last_seen_ms: 0u64
+    }
+}
+
+fn complete_mock_relay_auth(
+    srv: &mut PublicRelayMockServer,
+    cli: &mut PublicRelayClient
+) -> usize {
+    let (slot, ch) = srv.accept_peer(RelayProtocolVersion::V3);
+    discard(cli.on_ws_frame(&ch));
+    let auth = cli.poll_ws_tx() else { Vec::new() };
+    srv.on_client_frame(slot, &auth);
+    let conf = srv.poll_server_tx(slot) else { Vec::new() };
+    discard(cli.on_ws_frame(&conf));
+    slot
+}
+
+fn pump_public_relay_frame(
+    srv: &mut PublicRelayMockServer,
+    src_slot: usize,
+    src_cli: &mut PublicRelayClient,
+    dst_slot: usize,
+    dst_cli: &mut PublicRelayClient
+) {
+    while({ src_cli.tx_queue_len() > 0usize }) {
+        if(src_cli.poll_ws_tx()) { f => srv.on_client_frame(src_slot, &f) };
+    };
+    let mut more = true;
+    while({ more }) {
+        match(srv.poll_server_tx(dst_slot)) {
+            Some(f) => discard(dst_cli.on_ws_frame(&f)),
+            None => { more = false }
+        };
+    };
+}
+
+fn test_zero_server_discovery_gossip_and_pkarr(st: &mut TestStats) / {Console} {
+    println("[10] zero-server ?join= ticket, mesh peer-gossip & public pkarr (dns.iroh.link)");
+
+    // 1. Direct host invite ticket `?join=<hex64>&relay=<url>&room=<slug>` + `?room=<slug>`
+    let seed_a = blake3(&bytes_of("nexus-host-a"));
+    let seed_b = blake3(&bytes_of("nexus-peer-b"));
+    let seed_c = blake3(&bytes_of("nexus-peer-c"));
+    let nid_a = ed25519_public(&seed_a);
+    let nid_b = ed25519_public(&seed_b);
+    let nid_c = ed25519_public(&seed_c);
+
+    let invite = encode_join_url(
+        "https://nexus.app/play",
+        &nid_a,
+        DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
+        "Starlight Plaza!"
+    );
+    let jp = parse_join_params(String::as_str(&invite));
+    let join_id_ok = match(&jp.host_node_id) {
+        Some(h) => ct_eq(h, &nid_a),
+        None => false
+    };
+    check(
+        st,
+        "join_url_roundtrip_host_relay_room",
+        join_id_ok and { jp.has_explicit_room }
+            and { String::as_str(&jp.room_slug) == "starlight-plaza" }
+            and { String::as_str(&jp.relay_url) == DEFAULT_PUBLIC_IROH_RELAY_NA_EAST }
+    );
+
+    let room_only = parse_join_params("?room=Sunset_Terrace#spawn");
+    check(
+        st,
+        "parse_join_params_room_only_fallback",
+        room_only.host_node_id.is_none() and { room_only.has_explicit_room }
+            and { String::as_str(&room_only.room_slug) == "sunset-terrace" }
+            and { String::as_str(&room_only.relay_url) == DEFAULT_PUBLIC_IROH_RELAY_NA_EAST }
+    );
+
+    let bad_join = parse_join_params("?join=not-valid-hex");
+    check(st, "parse_join_params_rejects_bad_hex", bad_join.host_node_id.is_none());
+
+    // 2. Mesh Peer-Gossip over PublicRelayClient (Host A + Peer B + Peer C -> full mesh!)
+    let topic = room_topic_id("starlight-plaza");
+    let mut g_a = RoomGossipState::new(
+        make_peer_info(&nid_a, 1u8, "HostAlice"),
+        slice_bytes(&topic, 0usize, 32usize)
+    );
+    let mut g_b = RoomGossipState::new(
+        make_peer_info(&nid_b, 2u8, "Bob"),
+        slice_bytes(&topic, 0usize, 32usize)
+    );
+    let mut g_c = RoomGossipState::new(
+        make_peer_info(&nid_c, 3u8, "Carol"),
+        slice_bytes(&topic, 0usize, 32usize)
+    );
+
+    // Connect A, B, C to PublicRelayMockServer via PublicRelayClient (iroh-relay-v3)
+    let mut srv = new_public_relay_mock_server(DEFAULT_PUBLIC_IROH_RELAY_NA_EAST);
+    let mut rc_a = new_public_relay_client_str(
+        slice_bytes(&seed_a, 0usize, 32usize),
+        DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
+        IROH_RELAY_SUBPROTO_V3
+    );
+    let mut rc_b = new_public_relay_client_str(
+        slice_bytes(&seed_b, 0usize, 32usize),
+        DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
+        IROH_RELAY_SUBPROTO_V3
+    );
+    let mut rc_c = new_public_relay_client_str(
+        slice_bytes(&seed_c, 0usize, 32usize),
+        DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
+        IROH_RELAY_SUBPROTO_V3
+    );
+    let slot_a = complete_mock_relay_auth(&mut srv, &mut rc_a);
+    let slot_b = complete_mock_relay_auth(&mut srv, &mut rc_b);
+    let slot_c = complete_mock_relay_auth(&mut srv, &mut rc_c);
+
+    // Peer B sends Hello -> Host A; Host A replies PeerList -> Peer B
+    let hello_b = g_b.make_hello();
+    check(
+        st,
+        "gossip_hello_magic_and_decode",
+        is_gossip_msg(&hello_b) and { decode_gossip_msg(&hello_b).is_some() }
+    );
+    discard(rc_b.send_packet(&nid_a, &hello_b));
+    pump_public_relay_frame(&mut srv, slot_b, &mut rc_b, slot_a, &mut rc_a);
+    if(rc_a.poll_rx_packet()) {
+        (src, pkt) => {
+            let replies = g_a.on_gossip_packet(&src, &pkt, 1000u64);
+            for(0..replies.len()) {
+                i => discard(rc_a.send_packet(&replies[i].0, &replies[i].1))
+            };
+        }
+    };
+    pump_public_relay_frame(&mut srv, slot_a, &mut rc_a, slot_b, &mut rc_b);
+    if(rc_b.poll_rx_packet()) {
+        (src, pkt) => discard(g_b.on_gossip_packet(&src, &pkt, 1010u64))
+    };
+    check(st, "gossip_host_and_b_connected", g_a.has_peer(&nid_b) and { g_b.has_peer(&nid_a) });
+
+    // Peer C joins Host A -> Host A replies PeerList([A, B]) -> Peer C auto-hellos Peer B!
+    let hello_c = g_c.make_hello();
+    discard(rc_c.send_packet(&nid_a, &hello_c));
+    pump_public_relay_frame(&mut srv, slot_c, &mut rc_c, slot_a, &mut rc_a);
+    if(rc_a.poll_rx_packet()) {
+        (src, pkt) => {
+            let replies = g_a.on_gossip_packet(&src, &pkt, 2000u64);
+            for(0..replies.len()) {
+                i => discard(rc_a.send_packet(&replies[i].0, &replies[i].1))
+            };
+        }
+    };
+    pump_public_relay_frame(&mut srv, slot_a, &mut rc_a, slot_c, &mut rc_c);
+    if(rc_c.poll_rx_packet()) {
+        (src, pkt) => {
+            let intros = g_c.on_gossip_packet(&src, &pkt, 2010u64);
+            for(0..intros.len()) {
+                i => discard(rc_c.send_packet(&intros[i].0, &intros[i].1))
+            };
+        }
+    };
+    // Deliver Peer C's automatic Hello -> Peer B!
+    pump_public_relay_frame(&mut srv, slot_c, &mut rc_c, slot_b, &mut rc_b);
+    if(rc_b.poll_rx_packet()) {
+        (src, pkt) => discard(g_b.on_gossip_packet(&src, &pkt, 2020u64))
+    };
+    check(
+        st,
+        "gossip_3_peer_full_mesh_formed",
+        g_a.has_peer(&nid_b) and { g_a.has_peer(&nid_c) } and { g_b.has_peer(&nid_a) }
+            and { g_b.has_peer(&nid_c) } and { g_c.has_peer(&nid_a) } and { g_c.has_peer(&nid_b) }
+    );
+
+    // Heartbeat refreshes timestamp & anti-spoofing rejects mismatched sender
+    let hb_b = g_b.make_heartbeat();
+    let spoof_out = g_a.on_gossip_packet(&nid_c, &hello_b, 3000u64);
+    check(st, "gossip_anti_spoof_rejects_mismatched_src", spoof_out.len() == 0usize);
+    discard(g_a.on_gossip_packet(&nid_b, &hb_b, 5000u64));
+    let pruned = g_a.prune_stale(
+        6500u64,
+        3000u64
+    ); // C last_seen=2000 (stale), B last_seen=5000 (fresh)
+    check(
+        st,
+        "gossip_heartbeat_and_prune_stale",
+        pruned == 1usize and { g_a.has_peer(&nid_b) } and { not(g_a.has_peer(&nid_c)) }
+    );
+
+    // 3. z-base-32 (`z32`) codec round-trip + invalid rejection
+    let z32_a = z32_encode(&nid_a);
+    let z32_dec_ok = match(z32_decode(String::as_str(&z32_a))) {
+        Some(raw) => ct_eq(&raw, &nid_a),
+        None => false
+    };
+    check(
+        st,
+        "z32_encode_decode_32_bytes_is_52_chars",
+        String::len(&z32_a) == 52usize and { z32_dec_ok }
+    );
+    check(st, "z32_rejects_invalid_chars", z32_decode("0l2!@#").is_none());
+
+    // 4. Deterministic pkarr room identity & signed BEP 44 / DNS TXT payload round-trip
+    let p_seed_1 = room_pkarr_seed("Starlight_Plaza");
+    let p_seed_2 = room_pkarr_seed("starlight-plaza");
+    let p_pk = room_pkarr_public_key("starlight-plaza");
+    let p_z32 = room_pkarr_z32("starlight-plaza");
+    let p_url = room_pkarr_url("starlight-plaza");
+    check(
+        st,
+        "pkarr_room_keypair_deterministic",
+        p_seed_1.len() == 32usize and { ct_eq(&p_seed_1, &p_seed_2) } and { p_pk.len() == 32usize }
+            and { String::len(&p_z32) == 52usize }
+            and { String::as_str(&p_url).starts_with(DEFAULT_PKARR_RELAY_URL) }
+    );
+
+    let txt = format_room_txt(&nid_a, DEFAULT_PUBLIC_IROH_RELAY_NA_EAST);
+    let txt_ok = match(parse_room_txt(String::as_str(&txt))) {
+        Some((h, r)) =>
+            ct_eq(&h, &nid_a) and { String::as_str(&r) == DEFAULT_PUBLIC_IROH_RELAY_NA_EAST },
+        None => false
+    };
+    check(st, "pkarr_room_txt_format_and_parse", txt_ok);
+
+    let ts_us = 1765589000000000u64;
+    let payload_opt = encode_room_pkarr_payload(
+        "starlight-plaza",
+        &nid_a,
+        DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
+        ts_us,
+        60u32
+    );
+    let payload = payload_opt else { Vec::new() };
+    let verify_ok = match(verify_room_pkarr_payload("Starlight_Plaza", &payload)) {
+        Some(rec) =>
+            ct_eq(&rec.host_node_id, &nid_a)
+                and { String::as_str(&rec.relay_url) == DEFAULT_PUBLIC_IROH_RELAY_NA_EAST }
+                and { rec.timestamp_us == ts_us },
+        None => false
+    };
+    check(st, "pkarr_signed_bep44_dns_txt_roundtrip", payload.len() > 72usize and { verify_ok });
+
+    // Tampered payload & wrong room slug must be cryptographically rejected!
+    let mut tampered = slice_bytes(&payload, 0usize, payload.len());
+    let last_idx = tampered.len() - 1usize;
+    tampered[last_idx] = int_xor(tampered[last_idx], 1u8);
+    check(
+        st,
+        "pkarr_rejects_tampered_payload",
+        verify_room_pkarr_payload("starlight-plaza", &tampered).is_none()
+    );
+    check(
+        st,
+        "pkarr_rejects_wrong_room_slug",
+        verify_room_pkarr_payload("other-room", &payload).is_none()
+    );
+    let _ = encode_gossip_msg;
+}
+
 fn main() {
     run_host() {
         println("=== nexus_net verification suite ===");
@@ -1619,6 +1891,7 @@ fn main() {
         test_10k_crowd_plaza(&mut st);
         test_blake3_and_asset_sync(&mut st);
         test_room_routing_and_bounded_sync(&mut st);
+        test_zero_server_discovery_gossip_and_pkarr(&mut st);
         println(("NEXUS_NET SUITE: " + st.passed + " passed, " + st.failed + " failed").as_str());
         if(st.failed != 0) { exit(1i32) };
     }

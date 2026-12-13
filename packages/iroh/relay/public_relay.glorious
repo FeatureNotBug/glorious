@@ -1,0 +1,1180 @@
+// Real Public n0 Iroh Relay WebSocket Wire Client (`iroh-relay-v3` / `v2` / `v1`).
+//
+// Pure Glorious, zero `unsafe`, Native (LLVM) + WebAssembly compatible.
+// Implements the exact `n0-computer/iroh` `iroh-relay` `/relay` binary WebSocket wire
+// protocol:
+//   - Subprotocol negotiation: `iroh-relay-v3`, `iroh-relay-v2`, `iroh-relay-v1`
+//   - Ed25519 challenge-response handshake (`ServerChallenge` -> `ClientAuth` ->
+//     `ServerConfirmsAuth` / `ServerDeniesAuth`) with BLAKE3 `derive_key` domain separation
+//     (v3 binds the canonical relay URL; v1/v2 use the unbound v1 domain separator)
+//   - Datagram forwarding (`ClientToRelayDatagram` / `RelayToClientDatagram` + batch)
+//   - Automatic `Ping` -> `Pong` keepalive replies, `EndpointGone`, `Status`, `Restarting`
+//   - Strictly bounded TX/RX/event queues (O(1) memory, zero leaks).
+
+use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr, int_wrapping_add,
+    int_wrapping_mul};
+use std::vec::{Vec};
+
+// Pure-std byte & bit helpers (zero parent/crate imports so `public_relay` is cycle-free
+// both standalone and when `iroh` is mounted as a dependency by `glorious-build`).
+fn shl32(x: u32, s: u32) -> u32 { int_wrapping_mul(x, int_shl(1u32, s)) }
+fn shr32(x: u32, s: u32) -> u32 { int_shr(x, s) }
+fn rotr32(x: u32, s: u32) -> u32 { int_or(shr32(x, s), shl32(x, 32u32 - s)) }
+fn shl16(x: u16, s: u32) -> u16 { int_wrapping_mul(x, int_shl(1u16, s as u16)) }
+fn shr16(x: u16, s: u32) -> u16 { int_shr(x, s as u16) }
+fn shl64(x: u64, s: u32) -> u64 { int_wrapping_mul(x, int_shl(1u64, s as u64)) }
+fn shr64(x: u64, s: u32) -> u64 { int_shr(x, s as u64) }
+fn add32(a: u32, b: u32) -> u32 { int_wrapping_add(a, b) }
+
+fn load_le32(b: &Vec<u8>, o: usize) -> u32 {
+    int_or(
+        int_or(b[o] as u32, shl32(b[o + 1usize] as u32, 8u32)),
+        int_or(shl32(b[o + 2usize] as u32, 16u32), shl32(b[o + 3usize] as u32, 24u32))
+    )
+}
+
+fn load_be32(b: &Vec<u8>, o: usize) -> u32 {
+    int_or(
+        int_or(shl32(b[o] as u32, 24u32), shl32(b[o + 1usize] as u32, 16u32)),
+        int_or(shl32(b[o + 2usize] as u32, 8u32), b[o + 3usize] as u32)
+    )
+}
+
+fn push_be16(out: &mut Vec<u8>, v: u16) {
+    Vec::push(out, int_and(shr16(v, 8u32), 255u16) as u8);
+    Vec::push(out, int_and(v, 255u16) as u8);
+}
+
+fn push_be64(out: &mut Vec<u8>, v: u64) {
+    for(0..8usize) {
+        i => Vec::push(out, int_and(shr64(v, ((7usize - i) * 8usize) as u32), 255u64) as u8)
+    };
+}
+
+fn push_bytes(out: &mut Vec<u8>, src: &Vec<u8>) {
+    for(0..src.len()) { i => Vec::push(out, src[i]) };
+}
+
+fn slice_bytes(src: &Vec<u8>, start: usize, len: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    for(0..len) { i => Vec::push(&mut out, src[start + i]) };
+    out
+}
+
+fn ct_eq(a: &Vec<u8>, b: &Vec<u8>) -> Bool {
+    if(a.len() != b.len()) { return(false, @ct_eq) };
+    let mut diff: u8 = 0u8;
+    for(0..a.len()) { i => diff = int_or(diff, int_xor(a[i], b[i])) };
+    diff == 0u8
+}
+
+// ---------------------------------------------------------------- Public n0 Iroh Relay Endpoints
+
+pub const IROH_RELAY_WS_PATH: &str = "/relay";
+pub const IROH_RELAY_PROBE_PATH: &str = "/ping";
+
+pub const IROH_RELAY_SUBPROTO_V3: &str = "iroh-relay-v3";
+pub const IROH_RELAY_SUBPROTO_V2: &str = "iroh-relay-v2";
+pub const IROH_RELAY_SUBPROTO_V1: &str = "iroh-relay-v1";
+pub const IROH_RELAY_SUBPROTOCOLS_HEADER: &str = "iroh-relay-v3, iroh-relay-v2, iroh-relay-v1";
+
+// Verified live public n0 production relays (from n0-computer/iroh defaults.rs).
+pub const DEFAULT_PUBLIC_IROH_RELAY_NA_EAST: &str = "wss://use1-1.relay.n0.iroh.link/relay";
+pub const DEFAULT_PUBLIC_IROH_RELAY_NA_WEST: &str = "wss://usw1-1.relay.n0.iroh.link/relay";
+pub const DEFAULT_PUBLIC_IROH_RELAY_EU: &str = "wss://euc1-1.relay.n0.iroh.link/relay";
+pub const DEFAULT_PUBLIC_IROH_RELAY_AP: &str = "wss://aps1-1.relay.n0.iroh.link/relay";
+
+pub const DEFAULT_PUBLIC_IROH_RELAYS: [&str; 4] = [
+    "wss://use1-1.relay.n0.iroh.link/relay",
+    "wss://usw1-1.relay.n0.iroh.link/relay",
+    "wss://euc1-1.relay.n0.iroh.link/relay",
+    "wss://aps1-1.relay.n0.iroh.link/relay"
+];
+
+pub fn default_public_iroh_relays() -> Vec<String> {
+    let mut out: Vec<String> = Vec::with_capacity(4usize);
+    Vec::push(&mut out, String::from(DEFAULT_PUBLIC_IROH_RELAY_NA_EAST));
+    Vec::push(&mut out, String::from(DEFAULT_PUBLIC_IROH_RELAY_NA_WEST));
+    Vec::push(&mut out, String::from(DEFAULT_PUBLIC_IROH_RELAY_EU));
+    Vec::push(&mut out, String::from(DEFAULT_PUBLIC_IROH_RELAY_AP));
+    out
+}
+
+// ---------------------------------------------------------------- Exact iroh-relay Frame Types
+
+pub const WS_FRAME_SERVER_CHALLENGE: u8 = 0u8;
+pub const WS_FRAME_CLIENT_AUTH: u8 = 1u8;
+pub const WS_FRAME_SERVER_CONFIRMS_AUTH: u8 = 2u8;
+pub const WS_FRAME_SERVER_DENIES_AUTH: u8 = 3u8;
+pub const WS_FRAME_CLIENT_TO_RELAY_DATAGRAM: u8 = 4u8;
+pub const WS_FRAME_CLIENT_TO_RELAY_DATAGRAM_BATCH: u8 = 5u8;
+pub const WS_FRAME_RELAY_TO_CLIENT_DATAGRAM: u8 = 6u8;
+pub const WS_FRAME_RELAY_TO_CLIENT_DATAGRAM_BATCH: u8 = 7u8;
+pub const WS_FRAME_ENDPOINT_GONE: u8 = 8u8;
+pub const WS_FRAME_PING: u8 = 9u8;
+pub const WS_FRAME_PONG: u8 = 10u8;
+pub const WS_FRAME_HEALTH: u8 = 11u8;
+pub const WS_FRAME_RESTARTING: u8 = 12u8;
+pub const WS_FRAME_STATUS: u8 = 13u8;
+
+pub const PUBLIC_RELAY_MAX_PACKET_SIZE: usize = 65536usize;
+pub const PUBLIC_RELAY_MAX_TX_QUEUE: usize = 256usize;
+pub const PUBLIC_RELAY_MAX_RX_QUEUE: usize = 256usize;
+pub const PUBLIC_RELAY_MAX_EVENTS: usize = 64usize;
+
+const DOMAIN_SEP_CHALLENGE_V1: &str = "iroh-relay handshake v1 challenge signature";
+const DOMAIN_SEP_CHALLENGE_V3: &str = "iroh-relay handshake v3 challenge signature";
+
+// ---------------------------------------------------------------- Pure-Glorious BLAKE3 derive_key
+
+const B3_CHUNK_LEN: usize = 1024usize;
+const B3_BLOCK_LEN: usize = 64usize;
+const B3_FLAG_CHUNK_START: u32 = 1u32;
+const B3_FLAG_CHUNK_END: u32 = 2u32;
+const B3_FLAG_PARENT: u32 = 4u32;
+const B3_FLAG_ROOT: u32 = 8u32;
+const B3_FLAG_DERIVE_KEY_CONTEXT: u32 = 32u32;
+const B3_FLAG_DERIVE_KEY_MATERIAL: u32 = 64u32;
+
+fn b3_iv() -> Vec<u32> {
+    let mut iv: Vec<u32> = Vec::with_capacity(8usize);
+    Vec::push(&mut iv, 1779033703u32);
+    Vec::push(&mut iv, 3144134277u32);
+    Vec::push(&mut iv, 1013904242u32);
+    Vec::push(&mut iv, 2773480762u32);
+    Vec::push(&mut iv, 1359893119u32);
+    Vec::push(&mut iv, 2600822924u32);
+    Vec::push(&mut iv, 528734635u32);
+    Vec::push(&mut iv, 1541459225u32);
+    iv
+}
+
+fn b3_g(st: &mut Vec<u32>, a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
+    st[a] = add32(add32(st[a], st[b]), mx);
+    st[d] = rotr32(int_xor(st[d], st[a]), 16u32);
+    st[c] = add32(st[c], st[d]);
+    st[b] = rotr32(int_xor(st[b], st[c]), 12u32);
+    st[a] = add32(add32(st[a], st[b]), my);
+    st[d] = rotr32(int_xor(st[d], st[a]), 8u32);
+    st[c] = add32(st[c], st[d]);
+    st[b] = rotr32(int_xor(st[b], st[c]), 7u32);
+}
+
+fn b3_round(st: &mut Vec<u32>, m: &Vec<u32>) {
+    b3_g(st, 0usize, 4usize, 8usize, 12usize, m[0usize], m[1usize]);
+    b3_g(st, 1usize, 5usize, 9usize, 13usize, m[2usize], m[3usize]);
+    b3_g(st, 2usize, 6usize, 10usize, 14usize, m[4usize], m[5usize]);
+    b3_g(st, 3usize, 7usize, 11usize, 15usize, m[6usize], m[7usize]);
+    b3_g(st, 0usize, 5usize, 10usize, 15usize, m[8usize], m[9usize]);
+    b3_g(st, 1usize, 6usize, 11usize, 12usize, m[10usize], m[11usize]);
+    b3_g(st, 2usize, 7usize, 8usize, 13usize, m[12usize], m[13usize]);
+    b3_g(st, 3usize, 4usize, 9usize, 14usize, m[14usize], m[15usize]);
+}
+
+fn b3_permute(m: &Vec<u32>) -> Vec<u32> {
+    let mut p: Vec<u32> = Vec::with_capacity(16usize);
+    Vec::push(&mut p, m[2usize]);
+    Vec::push(&mut p, m[6usize]);
+    Vec::push(&mut p, m[3usize]);
+    Vec::push(&mut p, m[10usize]);
+    Vec::push(&mut p, m[7usize]);
+    Vec::push(&mut p, m[0usize]);
+    Vec::push(&mut p, m[4usize]);
+    Vec::push(&mut p, m[13usize]);
+    Vec::push(&mut p, m[1usize]);
+    Vec::push(&mut p, m[11usize]);
+    Vec::push(&mut p, m[12usize]);
+    Vec::push(&mut p, m[5usize]);
+    Vec::push(&mut p, m[9usize]);
+    Vec::push(&mut p, m[14usize]);
+    Vec::push(&mut p, m[15usize]);
+    Vec::push(&mut p, m[8usize]);
+    p
+}
+
+fn b3_compress(
+    cv: &Vec<u32>,
+    block_words: &Vec<u32>,
+    counter: u64,
+    block_len: u32,
+    flags: u32
+) -> Vec<u32> {
+    let iv = b3_iv();
+    let mut st: Vec<u32> = Vec::with_capacity(16usize);
+    for(0..8usize) { i => Vec::push(&mut st, cv[i]) };
+    Vec::push(&mut st, iv[0usize]);
+    Vec::push(&mut st, iv[1usize]);
+    Vec::push(&mut st, iv[2usize]);
+    Vec::push(&mut st, iv[3usize]);
+    Vec::push(&mut st, int_and(counter, 4294967295u64) as u32);
+    Vec::push(&mut st, shr64(counter, 32u32) as u32);
+    Vec::push(&mut st, block_len);
+    Vec::push(&mut st, flags);
+
+    let mut m: Vec<u32> = Vec::with_capacity(16usize);
+    for(0..16usize) { i => Vec::push(&mut m, block_words[i]) };
+
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+    m = b3_permute(&m);
+    b3_round(&mut st, &m);
+
+    for(0..8usize) {
+        i => {
+            st[i] = int_xor(st[i], st[i + 8usize]);
+            st[i + 8usize] = int_xor(st[i + 8usize], cv[i]);
+        }
+    };
+    st
+}
+
+fn b3_first_8(st: &Vec<u32>) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(8usize);
+    for(0..8usize) { i => Vec::push(&mut out, st[i]) };
+    out
+}
+
+fn b3_words_from_slice(data: &Vec<u8>, offset: usize, len: usize) -> Vec<u32> {
+    let mut block: Vec<u8> = Vec::with_capacity(64usize);
+    for(0..64usize) {
+        i => {
+            if(i < len) { Vec::push(&mut block, data[offset + i]) }
+            else { Vec::push(&mut block, 0u8) }
+        }
+    };
+    let mut words: Vec<u32> = Vec::with_capacity(16usize);
+    for(0..16usize) { i => Vec::push(&mut words, load_le32(&block, i * 4usize)) };
+    words
+}
+
+fn b3_chunk_cv_keyed(
+    key_words: &Vec<u32>,
+    base_flags: u32,
+    data: &Vec<u8>,
+    chunk_offset: usize,
+    chunk_len: usize,
+    chunk_counter: u64,
+    is_root: Bool
+) -> Vec<u32> {
+    let mut cv: Vec<u32> = Vec::with_capacity(8usize);
+    for(0..8usize) { i => Vec::push(&mut cv, key_words[i]) };
+    let total_blocks = if(chunk_len == 0usize) { 1usize }
+    else { (chunk_len + B3_BLOCK_LEN - 1usize) / B3_BLOCK_LEN };
+    for(0..total_blocks) {
+        bi => {
+            let boff = chunk_offset + bi * B3_BLOCK_LEN;
+            let rem = if(chunk_len > bi * B3_BLOCK_LEN) { chunk_len - bi * B3_BLOCK_LEN }
+            else { 0usize };
+            let blen = if(rem > B3_BLOCK_LEN) { B3_BLOCK_LEN } else { rem };
+            let words = b3_words_from_slice(data, boff, blen);
+            let mut flags = base_flags;
+            if(bi == 0usize) { flags = int_or(flags, B3_FLAG_CHUNK_START) };
+            if(bi + 1usize == total_blocks) {
+                flags = int_or(flags, B3_FLAG_CHUNK_END);
+                if(is_root) { flags = int_or(flags, B3_FLAG_ROOT) };
+            };
+            let st = b3_compress(&cv, &words, chunk_counter, blen as u32, flags);
+            cv = b3_first_8(&st);
+        }
+    };
+    cv
+}
+
+fn b3_parent_cv_keyed(
+    key_words: &Vec<u32>,
+    base_flags: u32,
+    left: &Vec<u32>,
+    right: &Vec<u32>,
+    is_root: Bool
+) -> Vec<u32> {
+    let mut words: Vec<u32> = Vec::with_capacity(16usize);
+    for(0..8usize) { i => Vec::push(&mut words, left[i]) };
+    for(0..8usize) { i => Vec::push(&mut words, right[i]) };
+    let mut flags = int_or(base_flags, B3_FLAG_PARENT);
+    if(is_root) { flags = int_or(flags, B3_FLAG_ROOT) };
+    let st = b3_compress(key_words, &words, 0u64, 64u32, flags);
+    b3_first_8(&st)
+}
+
+fn b3_hash_words(key_words: &Vec<u32>, base_flags: u32, data: &Vec<u8>) -> Vec<u32> {
+    let n = data.len();
+    if(n <= B3_CHUNK_LEN) {
+        return(
+            b3_chunk_cv_keyed(key_words, base_flags, data, 0usize, n, 0u64, true),
+            @b3_hash_words
+        )
+    };
+    let mut stack: Vec<Vec<u32>> = Vec::new();
+    let total_chunks = (n + B3_CHUNK_LEN - 1usize) / B3_CHUNK_LEN;
+    for(0..total_chunks) {
+        ci => {
+            let off = ci * B3_CHUNK_LEN;
+            let rem = n - off;
+            let clen = if(rem > B3_CHUNK_LEN) { B3_CHUNK_LEN } else { rem };
+            let mut cv = b3_chunk_cv_keyed(
+                key_words,
+                base_flags,
+                data,
+                off,
+                clen,
+                ci as u64,
+                false
+            );
+            let mut total = (ci + 1usize) as u64;
+            while({ int_and(total, 1u64) == 0u64 and { stack.len() > 0usize } }) {
+                if(Vec::pop(&mut stack)) {
+                    l => {
+                        let is_last = (ci + 1usize == total_chunks) and { stack.len() == 0usize };
+                        cv = b3_parent_cv_keyed(key_words, base_flags, &l, &cv, is_last);
+                    }
+                };
+                total = shr64(total, 1u32);
+            };
+            Vec::push(&mut stack, cv);
+        }
+    };
+    while({ stack.len() > 1usize }) {
+        let right_o = Vec::pop(&mut stack);
+        let left_o = Vec::pop(&mut stack);
+        let is_root = stack.len() == 0usize;
+        match((left_o, right_o)) {
+            (Some(l), Some(r)) => {
+                let p = b3_parent_cv_keyed(key_words, base_flags, &l, &r, is_root);
+                Vec::push(&mut stack, p);
+            },
+            _ => {}
+        };
+    };
+    Vec::pop(&mut stack) else { b3_iv() }
+}
+
+fn b3_words_to_bytes(words: &Vec<u32>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(32usize);
+    for(0..8usize) {
+        i => {
+            let w = words[i];
+            Vec::push(&mut out, int_and(w, 255u32) as u8);
+            Vec::push(&mut out, int_and(shr32(w, 8u32), 255u32) as u8);
+            Vec::push(&mut out, int_and(shr32(w, 16u32), 255u32) as u8);
+            Vec::push(&mut out, int_and(shr32(w, 24u32), 255u32) as u8);
+        }
+    };
+    out
+}
+
+fn str_to_vec(s: &str) -> Vec<u8> {
+    let bs = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bs.len());
+    for(0..bs.len()) { i => Vec::push(&mut out, bs[i]) };
+    out
+}
+
+// Exact BLAKE3 `derive_key(context, key_material)` -> 32-byte derived key.
+pub fn blake3_derive_key(context: &str, key_material: &Vec<u8>) -> Vec<u8> {
+    let iv = b3_iv();
+    let ctx_bytes = str_to_vec(context);
+    let ctx_key = b3_hash_words(&iv, B3_FLAG_DERIVE_KEY_CONTEXT, &ctx_bytes);
+    let out_words = b3_hash_words(&ctx_key, B3_FLAG_DERIVE_KEY_MATERIAL, key_material);
+    b3_words_to_bytes(&out_words)
+}
+
+// ---------------------------------------------------------------- URL Canonicalization Helpers
+
+// Normalize a relay URL (`wss://host/relay`, `https://host`, `https://host:443/`) to
+// `iroh_base::RelayUrl::signature_canonical()` form (`https://host/`), used by `iroh-relay-v3`.
+pub fn canonical_relay_url(raw_url: &str) -> String {
+    let bs = raw_url.as_bytes();
+    let n = bs.len();
+    let mut pos: usize = 0usize;
+    let mut is_https = true;
+
+    if(raw_url.starts_with("wss://")) {
+        pos = 6usize;
+        is_https = true;
+    } else if(raw_url.starts_with("https://")) {
+        pos = 8usize;
+        is_https = true;
+    } else if(raw_url.starts_with("ws://")) {
+        pos = 5usize;
+        is_https = false;
+    } else if(raw_url.starts_with("http://")) {
+        pos = 7usize;
+        is_https = false;
+    } else {};
+
+    // Strip query / fragment if present.
+    let mut end = n;
+    for(pos..n) {
+        i => {
+            if(end == n and { bs[i] == 63u8 or { bs[i] == 35u8 } }) {
+                end = i;
+            };
+        }
+    };
+
+    // Split authority and path.
+    let mut slash = end;
+    for(pos..end) {
+        i => {
+            if(slash == end and { bs[i] == 47u8 }) {
+                slash = i;
+            };
+        }
+    };
+
+    // Extract host[:port], lowercasing ASCII domain chars and removing default port & trailing dot.
+    let mut auth_bytes: Vec<u8> = Vec::with_capacity(slash - pos);
+    for(pos..slash) {
+        i => {
+            let c = bs[i];
+            let lower = if(c >= 65u8 and { c <= 90u8 }) { c + 32u8 } else { c };
+            Vec::push(&mut auth_bytes, lower);
+        }
+    };
+
+    // Find port separator ':' (ignore IPv6 bracketed addresses).
+    let mut colon: usize = auth_bytes.len();
+    let mut in_brackets = false;
+    for(0..auth_bytes.len()) {
+        i => {
+            let c = auth_bytes[i];
+            if(c == 91u8) { in_brackets = true }
+            else if(c == 93u8) { in_brackets = false }
+            else if(c == 58u8 and { not(in_brackets) }) { colon = i }
+            else {};
+        }
+    };
+
+    let mut host_end = colon;
+    if(host_end > 0usize and { auth_bytes[host_end - 1usize] == 46u8 }) {
+        host_end = host_end - 1usize;
+    };
+
+    let mut port_bytes: Vec<u8> = Vec::new();
+    if(colon < auth_bytes.len()) {
+        for((colon + 1usize)..auth_bytes.len()) { i => Vec::push(&mut port_bytes, auth_bytes[i]) };
+    };
+    let port_str = String::from_utf8(port_bytes) else { String::new() };
+    let omit_port = String::len(&port_str) == 0usize
+        or { is_https and { String::as_str(&port_str) == "443" } }
+        or { not(is_https) and { String::as_str(&port_str) == "80" } };
+
+    // Extract path and strip trailing `/relay` (the WS endpoint segment, not part of RelayUrl).
+    let mut path_bytes: Vec<u8> = Vec::new();
+    for(slash..end) { i => Vec::push(&mut path_bytes, bs[i]) };
+    let mut path_str = String::from_utf8(path_bytes) else { String::new() };
+    if(String::as_str(&path_str).ends_with("/relay")) {
+        let keep_len = String::len(&path_str) - 5usize; // keep the '/' before 'relay'
+        let pbs = String::as_bytes(&path_str);
+        let mut trimmed: Vec<u8> = Vec::with_capacity(keep_len);
+        for(0..keep_len) { i => Vec::push(&mut trimmed, pbs[i]) };
+        path_str = String::from_utf8(trimmed) else { String::from("/") };
+    };
+    if(String::len(&path_str) == 0usize) {
+        path_str = String::from("/");
+    } else if(not(String::as_str(&path_str).ends_with("/"))) {
+        String::push_str(&mut path_str, "/");
+    } else {};
+
+    let mut out = String::from(if(is_https) { "https://" } else { "http://" });
+    let mut host_vec: Vec<u8> = Vec::with_capacity(host_end);
+    for(0..host_end) { i => Vec::push(&mut host_vec, auth_bytes[i]) };
+    let host_str = String::from_utf8(host_vec) else { String::new() };
+    String::push_string(&mut out, &host_str);
+    if(not(omit_port)) {
+        String::push_str(&mut out, ":");
+        String::push_string(&mut out, &port_str);
+    };
+    String::push_string(&mut out, &path_str);
+    out
+}
+
+// Convert a base relay URL (`https://use1-1.relay.n0.iroh.link`) or `wss://` URL to its
+// WebSocket `/relay` endpoint URL (`wss://use1-1.relay.n0.iroh.link/relay`).
+pub fn relay_ws_url(raw_url: &str) -> String {
+    let canon = canonical_relay_url(raw_url);
+    let cstr = String::as_str(&canon);
+    let mut out = if(cstr.starts_with("https://")) {
+        let rest_bytes = String::as_bytes(&canon);
+        let mut rest: Vec<u8> = Vec::with_capacity(rest_bytes.len() - 8usize);
+        for(8usize..rest_bytes.len()) { i => Vec::push(&mut rest, rest_bytes[i]) };
+        let rstr = String::from_utf8(rest) else { String::new() };
+        let mut w = String::from("wss://");
+        String::push_string(&mut w, &rstr);
+        w
+    } else if(cstr.starts_with("http://")) {
+        let rest_bytes = String::as_bytes(&canon);
+        let mut rest: Vec<u8> = Vec::with_capacity(rest_bytes.len() - 7usize);
+        for(7usize..rest_bytes.len()) { i => Vec::push(&mut rest, rest_bytes[i]) };
+        let rstr = String::from_utf8(rest) else { String::new() };
+        let mut w = String::from("ws://");
+        String::push_string(&mut w, &rstr);
+        w
+    } else {
+        canon
+    };
+    String::push_str(&mut out, "relay");
+    out
+}
+
+// ---------------------------------------------------------------- Protocol Types & Wire Codec
+
+pub enum RelayProtocolVersion {
+    V1,
+    V2,
+    V3
+}
+
+pub fn parse_relay_protocol_version(proto: &str) -> RelayProtocolVersion {
+    if(proto == IROH_RELAY_SUBPROTO_V3) { RelayProtocolVersion::V3 }
+    else if(proto == IROH_RELAY_SUBPROTO_V1) { RelayProtocolVersion::V1 }
+    else { RelayProtocolVersion::V2 }
+}
+
+pub fn relay_protocol_version_str(v: &RelayProtocolVersion) -> &str {
+    match(v) {
+        RelayProtocolVersion::V1 => IROH_RELAY_SUBPROTO_V1,
+        RelayProtocolVersion::V2 => IROH_RELAY_SUBPROTO_V2,
+        RelayProtocolVersion::V3 => IROH_RELAY_SUBPROTO_V3
+    }
+}
+
+pub enum RelayHealthStatus {
+    Healthy,
+    SameEndpointIdConnected,
+    RateLimited,
+    Unknown(u8)
+}
+
+pub enum PublicRelayEvent {
+    Authenticated,
+    AuthDenied(String),
+    EndpointGone(Vec<u8>),
+    Status(RelayHealthStatus),
+    Health(String),
+    Restarting(u32, u32),
+    Pong(Vec<u8>)
+}
+
+pub enum PublicRelayState {
+    Handshaking,
+    AwaitingAuthConfirm,
+    Connected,
+    AuthDenied,
+    Closed
+}
+
+// Decode a QUIC RFC 9000 variable-length integer (used for `FrameType` tags).
+fn decode_quic_varint(buf: &Vec<u8>, pos: usize) -> Option<(u64, usize)> {
+    if(pos >= buf.len()) { return(None, @decode_quic_varint) };
+    let first = buf[pos];
+    let prefix = int_and(first >> 6u8, 3u8);
+    if(prefix == 0u8) {
+        Some((int_and(first, 63u8) as u64, pos + 1usize))
+    } else if(prefix == 1u8) {
+        if(pos + 2usize > buf.len()) { return(None, @decode_quic_varint) };
+        let v = int_or(shl64(int_and(first, 63u8) as u64, 8u32), buf[pos + 1usize] as u64);
+        Some((v, pos + 2usize))
+    } else if(prefix == 2u8) {
+        if(pos + 4usize > buf.len()) { return(None, @decode_quic_varint) };
+        let mut v = int_and(first, 63u8) as u64;
+        v = int_or(shl64(v, 8u32), buf[pos + 1usize] as u64);
+        v = int_or(shl64(v, 8u32), buf[pos + 2usize] as u64);
+        v = int_or(shl64(v, 8u32), buf[pos + 3usize] as u64);
+        Some((v, pos + 4usize))
+    } else {
+        if(pos + 8usize > buf.len()) { return(None, @decode_quic_varint) };
+        let mut v = int_and(first, 63u8) as u64;
+        for(1usize..8usize) { i => v = int_or(shl64(v, 8u32), buf[pos + i] as u64) };
+        Some((v, pos + 8usize))
+    }
+}
+
+// Decode an unsigned LEB128 varint (used by postcard for `String` / `serde_bytes` lengths).
+fn decode_leb128(buf: &Vec<u8>, pos: usize) -> Option<(usize, usize)> {
+    let mut result: usize = 0usize;
+    let mut shift: u32 = 0u32;
+    let mut idx = pos;
+    while({ idx < buf.len() and { shift < 32u32 } }) {
+        let b = buf[idx];
+        idx = idx + 1usize;
+        let low = int_and(b, 127u8) as u32;
+        result = result + (shl32(low, shift) as usize);
+        if(int_and(b, 128u8) == 0u8) {
+            return(Some((result, idx)), @decode_leb128)
+        };
+        shift = shift + 7u32;
+    };
+    None
+}
+
+// Compute the 32-byte BLAKE3 derived challenge message to sign for `ClientAuth`.
+pub fn challenge_message_to_sign(
+    challenge16: &Vec<u8>,
+    version: &RelayProtocolVersion,
+    canonical_url: &str
+) -> Vec<u8> {
+    match(version) {
+        RelayProtocolVersion::V3 => {
+            let url_bs = canonical_url.as_bytes();
+            let mut material: Vec<u8> = Vec::with_capacity(challenge16.len() + url_bs.len());
+            push_bytes(&mut material, challenge16);
+            for(0..url_bs.len()) { i => Vec::push(&mut material, url_bs[i]) };
+            blake3_derive_key(DOMAIN_SEP_CHALLENGE_V3, &material)
+        },
+        _ => blake3_derive_key(DOMAIN_SEP_CHALLENGE_V1, challenge16)
+    }
+}
+
+// Encode exact `ClientAuth` wire frame (98 bytes) from precomputed Ed25519 pubkey & signature:
+//   [0x01][public_key: 32B][0x40 (postcard len 64)][ed25519_sig: 64B]
+pub fn encode_client_auth_raw(pub_key32: &Vec<u8>, sig64: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(98usize);
+    Vec::push(&mut out, WS_FRAME_CLIENT_AUTH);
+    push_bytes(&mut out, pub_key32);
+    Vec::push(
+        &mut out,
+        64u8
+    ); // postcard varint length for `#[serde(with = "serde_bytes")] [u8; 64]`
+    push_bytes(&mut out, sig64);
+    out
+}
+
+// Decode a 98-byte `ClientAuth` wire frame into `(pub_key32, sig64)`.
+pub fn decode_client_auth_raw(frame: &Vec<u8>) -> Option<(Vec<u8>, Vec<u8>)> {
+    if(frame.len() != 98usize) { return(None, @decode_client_auth_raw) };
+    if(frame[0usize] != WS_FRAME_CLIENT_AUTH or { frame[33usize] != 64u8 }) {
+        return(None, @decode_client_auth_raw)
+    };
+    Some((slice_bytes(frame, 1usize, 32usize), slice_bytes(frame, 34usize, 64usize)))
+}
+
+// Encode exact `ClientToRelayDatagram` wire frame:
+//   [0x04][dst_node_id: 32B][ecn: 1B (0x00)][payload...]
+pub fn encode_send_datagram_frame(dst_node_id: &Vec<u8>, payload: &Vec<u8>) -> Option<Vec<u8>> {
+    if(dst_node_id.len() != 32usize) { return(None, @encode_send_datagram_frame) };
+    if(payload.len() > PUBLIC_RELAY_MAX_PACKET_SIZE) { return(None, @encode_send_datagram_frame) };
+    let mut out: Vec<u8> = Vec::with_capacity(34usize + payload.len());
+    Vec::push(&mut out, WS_FRAME_CLIENT_TO_RELAY_DATAGRAM);
+    push_bytes(&mut out, dst_node_id);
+    Vec::push(&mut out, 0u8); // ECN = None
+    push_bytes(&mut out, payload);
+    Some(out)
+}
+
+// Encode exact `ClientToRelayDatagramBatch` wire frame:
+//   [0x05][dst_node_id: 32B][ecn: 1B][segment_size: be16][payload...]
+pub fn encode_send_datagram_batch_frame(
+    dst_node_id: &Vec<u8>,
+    segment_size: u16,
+    payload: &Vec<u8>
+) -> Option<Vec<u8>> {
+    if(dst_node_id.len() != 32usize or { segment_size == 0u16 }) {
+        return(None, @encode_send_datagram_batch_frame)
+    };
+    if(payload.len() > PUBLIC_RELAY_MAX_PACKET_SIZE) {
+        return(None, @encode_send_datagram_batch_frame)
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(36usize + payload.len());
+    Vec::push(&mut out, WS_FRAME_CLIENT_TO_RELAY_DATAGRAM_BATCH);
+    push_bytes(&mut out, dst_node_id);
+    Vec::push(&mut out, 0u8); // ECN = None
+    push_be16(&mut out, segment_size);
+    push_bytes(&mut out, payload);
+    Some(out)
+}
+
+// Encode exact `Ping` wire frame: [0x09][payload: 8B]
+pub fn encode_ping_frame(payload8: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(9usize);
+    Vec::push(&mut out, WS_FRAME_PING);
+    for(0..8usize) {
+        i => Vec::push(&mut out, if(i < payload8.len()) { payload8[i] } else { 0u8 })
+    };
+    out
+}
+
+// Encode exact `Pong` wire frame: [0x0a][payload: 8B]
+pub fn encode_pong_frame(payload8: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(9usize);
+    Vec::push(&mut out, WS_FRAME_PONG);
+    for(0..8usize) {
+        i => Vec::push(&mut out, if(i < payload8.len()) { payload8[i] } else { 0u8 })
+    };
+    out
+}
+
+// Decode `RelayToClientDatagram` (6) or `RelayToClientDatagramBatch` (7) into
+// `(src_node_id, Vec<datagram_payload>)`.
+pub fn decode_recv_datagram_frame(frame: &Vec<u8>) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
+    let (tag, off) = decode_quic_varint(frame, 0usize) else {
+        return(None, @decode_recv_datagram_frame)
+    };
+    if(tag == (WS_FRAME_RELAY_TO_CLIENT_DATAGRAM as u64)) {
+        if(frame.len() < off + 33usize) { return(None, @decode_recv_datagram_frame) };
+        let src = slice_bytes(frame, off, 32usize);
+        let data = slice_bytes(frame, off + 33usize, frame.len() - (off + 33usize));
+        let mut dgrams: Vec<Vec<u8>> = Vec::with_capacity(1usize);
+        Vec::push(&mut dgrams, data);
+        Some((src, dgrams))
+    } else if(tag == (WS_FRAME_RELAY_TO_CLIENT_DATAGRAM_BATCH as u64)) {
+        if(frame.len() < off + 35usize) { return(None, @decode_recv_datagram_frame) };
+        let src = slice_bytes(frame, off, 32usize);
+        let seg_sz = int_or(
+            shl16(frame[off + 33usize] as u16, 8u32),
+            frame[off + 34usize] as u16
+        ) as usize;
+        let payload_off = off + 35usize;
+        let payload_len = frame.len() - payload_off;
+        let mut dgrams: Vec<Vec<u8>> = Vec::new();
+        if(seg_sz == 0usize or { payload_len <= seg_sz }) {
+            Vec::push(&mut dgrams, slice_bytes(frame, payload_off, payload_len));
+        } else {
+            let mut cursor = payload_off;
+            while({ cursor < frame.len() }) {
+                let rem = frame.len() - cursor;
+                let take = if(rem > seg_sz) { seg_sz } else { rem };
+                Vec::push(&mut dgrams, slice_bytes(frame, cursor, take));
+                cursor = cursor + take;
+            };
+        };
+        Some((src, dgrams))
+    } else {
+        None
+    }
+}
+
+// ---------------------------------------------------------------- Transport-Agnostic Client FSM
+
+pub struct PublicRelayClient {
+    secret_seed: Vec<u8>,
+    sign_fn: fn(&Vec<u8>, &Vec<u8>) -> Vec<u8>,
+    pub node_id: Vec<u8>,
+    pub relay_url: String,
+    pub canonical_url: String,
+    pub protocol_version: RelayProtocolVersion,
+    pub state: PublicRelayState,
+    pub auth_error: String,
+    pub tx_dropped: u64,
+    pub rx_dropped: u64,
+    pub pings_received: u64,
+    pub pongs_received: u64,
+    pub packets_sent: u64,
+    pub packets_received: u64,
+    keepalive_seq: u64,
+    pub max_tx_queue: usize,
+    pub max_rx_queue: usize,
+    pub max_events: usize,
+    ws_tx_queue: Vec<Vec<u8>>,
+    rx_packets: Vec<(Vec<u8>, Vec<u8>)>,
+    events: Vec<PublicRelayEvent>
+}
+
+impl PublicRelayClient {
+    pub fn with_signer(
+        secret_seed32: Vec<u8>,
+        node_id32: Vec<u8>,
+        relay_url: &str,
+        protocol_version: RelayProtocolVersion,
+        sign_fn: fn(&Vec<u8>, &Vec<u8>) -> Vec<u8>
+    ) -> PublicRelayClient {
+        let canon = canonical_relay_url(relay_url);
+        let ws_url = relay_ws_url(relay_url);
+        PublicRelayClient {
+            secret_seed: secret_seed32,
+            sign_fn: sign_fn,
+            node_id: node_id32,
+            relay_url: ws_url,
+            canonical_url: canon,
+            protocol_version: protocol_version,
+            state: PublicRelayState::Handshaking,
+            auth_error: String::new(),
+            tx_dropped: 0u64,
+            rx_dropped: 0u64,
+            pings_received: 0u64,
+            pongs_received: 0u64,
+            packets_sent: 0u64,
+            packets_received: 0u64,
+            keepalive_seq: 1u64,
+            max_tx_queue: PUBLIC_RELAY_MAX_TX_QUEUE,
+            max_rx_queue: PUBLIC_RELAY_MAX_RX_QUEUE,
+            max_events: PUBLIC_RELAY_MAX_EVENTS,
+            ws_tx_queue: Vec::new(),
+            rx_packets: Vec::new(),
+            events: Vec::new()
+        }
+    }
+
+    // Update negotiated WebSocket subprotocol upon `ws.onopen` (before first frame arrives).
+    pub fn set_negotiated_protocol(self: &mut Self, negotiated_subproto: &str) {
+        self.protocol_version = parse_relay_protocol_version(negotiated_subproto);
+    }
+
+    pub fn is_connected(self: &Self) -> Bool {
+        match(&self.state) { PublicRelayState::Connected => true, _ => false }
+    }
+
+    pub fn is_auth_denied(self: &Self) -> Bool {
+        match(&self.state) { PublicRelayState::AuthDenied => true, _ => false }
+    }
+
+    pub fn tx_queue_len(self: &Self) -> usize { self.ws_tx_queue.len() }
+    pub fn rx_queue_len(self: &Self) -> usize { self.rx_packets.len() }
+    pub fn event_queue_len(self: &Self) -> usize { self.events.len() }
+
+    fn enqueue_ws_tx(self: &mut Self, frame: Vec<u8>) {
+        if(self.max_tx_queue == 0usize) {
+            self.tx_dropped = self.tx_dropped + 1u64;
+            return((), @enqueue_ws_tx)
+        };
+        if(self.ws_tx_queue.len() >= self.max_tx_queue) {
+            discard(Vec::remove(&mut self.ws_tx_queue, 0usize));
+            self.tx_dropped = self.tx_dropped + 1u64;
+        };
+        Vec::push(&mut self.ws_tx_queue, frame);
+    }
+
+    fn enqueue_rx_packet(self: &mut Self, src_node_id: Vec<u8>, payload: Vec<u8>) {
+        if(self.max_rx_queue == 0usize) {
+            self.rx_dropped = self.rx_dropped + 1u64;
+            return((), @enqueue_rx_packet)
+        };
+        if(self.rx_packets.len() >= self.max_rx_queue) {
+            discard(Vec::remove(&mut self.rx_packets, 0usize));
+            self.rx_dropped = self.rx_dropped + 1u64;
+        };
+        Vec::push(&mut self.rx_packets, (src_node_id, payload));
+        self.packets_received = self.packets_received + 1u64;
+    }
+
+    fn push_event(self: &mut Self, ev: PublicRelayEvent) {
+        if(self.max_events == 0usize) { return((), @push_event) };
+        if(self.events.len() >= self.max_events) {
+            discard(Vec::remove(&mut self.events, 0usize));
+        };
+        Vec::push(&mut self.events, ev);
+    }
+
+    // Feed an incoming binary WebSocket frame from native TLS/WS or browser `WebSocket`.
+    // Returns `true` if the frame was valid and processed, `false` if malformed/rejected.
+    pub fn on_ws_frame(self: &mut Self, frame: &Vec<u8>) -> Bool {
+        let (tag, off) = decode_quic_varint(frame, 0usize) else {
+            return(false, @on_ws_frame)
+        };
+        let body_len = frame.len() - off;
+        if(body_len > PUBLIC_RELAY_MAX_PACKET_SIZE + 64usize) {
+            return(false, @on_ws_frame)
+        };
+
+        // Handshake phase
+        let in_handshake = match(&self.state) {
+            PublicRelayState::Handshaking => true,
+            PublicRelayState::AwaitingAuthConfirm => true,
+            _ => false
+        };
+        if(in_handshake) {
+            if(tag == (WS_FRAME_SERVER_CHALLENGE as u64)) {
+                if(body_len != 16usize) { return(false, @on_ws_frame) };
+                let challenge = slice_bytes(frame, off, 16usize);
+                let msg32 = challenge_message_to_sign(
+                    &challenge,
+                    &self.protocol_version,
+                    String::as_str(&self.canonical_url)
+                );
+                let signer = self.sign_fn;
+                let sig64 = signer(&self.secret_seed, &msg32);
+                let auth_frame = encode_client_auth_raw(&self.node_id, &sig64);
+                self.enqueue_ws_tx(auth_frame);
+                self.state = PublicRelayState::AwaitingAuthConfirm;
+                return(true, @on_ws_frame)
+            } else if(tag == (WS_FRAME_SERVER_CONFIRMS_AUTH as u64)) {
+                self.state = PublicRelayState::Connected;
+                self.push_event(PublicRelayEvent::Authenticated);
+                return(true, @on_ws_frame)
+            } else if(tag == (WS_FRAME_SERVER_DENIES_AUTH as u64)) {
+                let reason = match(decode_leb128(frame, off)) {
+                    Some((slen, sstart)) => {
+                        if(sstart + slen <= frame.len()) {
+                            let sbytes = slice_bytes(frame, sstart, slen);
+                            String::from_utf8(sbytes) else { String::from("auth denied") }
+                        } else {
+                            String::from("auth denied")
+                        }
+                    },
+                    None => String::from("auth denied")
+                };
+                self.auth_error = String::from(String::as_str(&reason));
+                self.state = PublicRelayState::AuthDenied;
+                self.push_event(PublicRelayEvent::AuthDenied(reason));
+                return(true, @on_ws_frame)
+            } else {
+                return(false, @on_ws_frame)
+            };
+        };
+
+        // Connected phase
+        if(not(self.is_connected())) { return(false, @on_ws_frame) };
+
+        if(tag == (WS_FRAME_RELAY_TO_CLIENT_DATAGRAM as u64)
+            or { tag == (WS_FRAME_RELAY_TO_CLIENT_DATAGRAM_BATCH as u64) }) {
+            match(decode_recv_datagram_frame(frame)) {
+                Some((src, dgrams)) => {
+                    for(0..dgrams.len()) {
+                        i => {
+                            let d = &dgrams[i];
+                            self.enqueue_rx_packet(
+                                slice_bytes(&src, 0usize, 32usize),
+                                slice_bytes(d, 0usize, d.len())
+                            );
+                        }
+                    };
+                    true
+                },
+                None => false
+            }
+        } else if(tag == (WS_FRAME_PING as u64)) {
+            if(body_len != 8usize) { return(false, @on_ws_frame) };
+            let ping_data = slice_bytes(frame, off, 8usize);
+            self.pings_received = self.pings_received + 1u64;
+            self.enqueue_ws_tx(encode_pong_frame(&ping_data));
+            true
+        } else if(tag == (WS_FRAME_PONG as u64)) {
+            if(body_len != 8usize) { return(false, @on_ws_frame) };
+            let pong_data = slice_bytes(frame, off, 8usize);
+            self.pongs_received = self.pongs_received + 1u64;
+            self.push_event(PublicRelayEvent::Pong(pong_data));
+            true
+        } else if(tag == (WS_FRAME_ENDPOINT_GONE as u64)) {
+            if(body_len != 32usize) { return(false, @on_ws_frame) };
+            let nid = slice_bytes(frame, off, 32usize);
+            self.push_event(PublicRelayEvent::EndpointGone(nid));
+            true
+        } else if(tag == (WS_FRAME_STATUS as u64)) {
+            if(body_len < 1usize) { return(false, @on_ws_frame) };
+            let code = frame[off];
+            let st = if(code == 0u8) { RelayHealthStatus::Healthy }
+            else if(code == 1u8) { RelayHealthStatus::SameEndpointIdConnected }
+            else if(code == 2u8) { RelayHealthStatus::RateLimited }
+            else { RelayHealthStatus::Unknown(code) };
+            self.push_event(PublicRelayEvent::Status(st));
+            true
+        } else if(tag == (WS_FRAME_HEALTH as u64)) {
+            let pbytes = slice_bytes(frame, off, body_len);
+            let problem = String::from_utf8(pbytes) else { String::new() };
+            self.push_event(PublicRelayEvent::Health(problem));
+            true
+        } else if(tag == (WS_FRAME_RESTARTING as u64)) {
+            if(body_len != 8usize) { return(false, @on_ws_frame) };
+            let reconnect_in = load_be32(frame, off);
+            let try_for = load_be32(frame, off + 4usize);
+            self.push_event(PublicRelayEvent::Restarting(reconnect_in, try_for));
+            true
+        } else {
+            false
+        }
+    }
+
+    // Queue an outgoing encrypted/application datagram to `dst_node_id` over the relay.
+    pub fn send_packet(self: &mut Self, dst_node_id: &Vec<u8>, payload: &Vec<u8>) -> Bool {
+        if(not(self.is_connected())) { return(false, @send_packet) };
+        let frame = encode_send_datagram_frame(dst_node_id, payload) else {
+            return(false, @send_packet)
+        };
+        self.enqueue_ws_tx(frame);
+        self.packets_sent = self.packets_sent + 1u64;
+        true
+    }
+
+    // Queue a keepalive `Ping` frame (iroh-relay uses 8-byte `Ping`/`Pong` for keepalive).
+    // Returns the 8-byte ping nonce so the caller can correlate the server's `Pong`.
+    pub fn send_keepalive_ping(self: &mut Self) -> Vec<u8> {
+        let mut nonce: Vec<u8> = Vec::with_capacity(8usize);
+        push_be64(&mut nonce, self.keepalive_seq);
+        self.keepalive_seq = self.keepalive_seq + 1u64;
+        if(self.is_connected()) {
+            self.enqueue_ws_tx(encode_ping_frame(&nonce));
+        };
+        nonce
+    }
+
+    // Pop the next outgoing binary WebSocket frame to write to the underlying WS socket.
+    pub fn poll_ws_tx(self: &mut Self) -> Option<Vec<u8>> {
+        if(self.ws_tx_queue.len() == 0usize) { return(None, @poll_ws_tx) };
+        Vec::remove(&mut self.ws_tx_queue, 0usize)
+    }
+
+    // Drain all queued outgoing binary WebSocket frames in FIFO order.
+    pub fn drain_ws_tx(self: &mut Self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(self.ws_tx_queue.len());
+        for(0..self.ws_tx_queue.len()) {
+            i => {
+                let f = &self.ws_tx_queue[i];
+                Vec::push(&mut out, slice_bytes(f, 0usize, f.len()));
+            }
+        };
+        Vec::clear(&mut self.ws_tx_queue);
+        out
+    }
+
+    // Pop the next incoming `(src_node_id, payload)` datagram delivered by the relay.
+    pub fn poll_rx_packet(self: &mut Self) -> Option<(Vec<u8>, Vec<u8>)> {
+        if(self.rx_packets.len() == 0usize) { return(None, @poll_rx_packet) };
+        Vec::remove(&mut self.rx_packets, 0usize)
+    }
+
+    // Pop the next relay control event (`Authenticated`, `EndpointGone`, `Status`, `Pong`, etc.).
+    pub fn poll_event(self: &mut Self) -> Option<PublicRelayEvent> {
+        if(self.events.len() == 0usize) { return(None, @poll_event) };
+        Vec::remove(&mut self.events, 0usize)
+    }
+
+    pub fn close(self: &mut Self) {
+        self.state = PublicRelayState::Closed;
+    }
+}
+
+// ---------------------------------------------------------------- In-Memory Wire-Exact Mock Relay
+// Speaks the exact `iroh-relay-v3`/`v2`/`v1` WebSocket binary wire protocol for deterministic
+// offline testing of `PublicRelayClient` (real challenge, Ed25519 verify, datagram forwarding).
+
+struct MockPublicRelayPeer {
+    node_id: Vec<u8>,
+    challenge: Vec<u8>,
+    authed: Bool,
+    version: RelayProtocolVersion,
+    outbox: Vec<Vec<u8>>
+}
+
+pub struct PublicRelayMockServer {
+    pub canonical_url: String,
+    verify_fn: fn(&Vec<u8>, &Vec<u8>, &Vec<u8>) -> Bool,
+    peers: Vec<MockPublicRelayPeer>,
+    pub forwarded_packets: u64,
+    challenge_seq: u64
+}
+
+impl PublicRelayMockServer {
+    pub fn with_verifier(
+        relay_url: &str,
+        verify_fn: fn(&Vec<u8>, &Vec<u8>, &Vec<u8>) -> Bool
+    ) -> PublicRelayMockServer {
+        PublicRelayMockServer {
+            canonical_url: canonical_relay_url(relay_url),
+            verify_fn: verify_fn,
+            peers: Vec::new(),
+            forwarded_packets: 0u64,
+            challenge_seq: 1u64
+        }
+    }
+
+    // Accept a new peer connection; returns `(peer_slot, ServerChallenge WS frame)`.
+    pub fn accept_peer(
+        self: &mut Self,
+        version: RelayProtocolVersion
+    ) -> (usize, Vec<u8>) {
+        let mut ch: Vec<u8> = Vec::with_capacity(16usize);
+        push_be64(&mut ch, 0x69726f6872656c61u64);
+        push_be64(&mut ch, self.challenge_seq);
+        self.challenge_seq = self.challenge_seq + 1u64;
+
+        let mut frame: Vec<u8> = Vec::with_capacity(17usize);
+        Vec::push(&mut frame, WS_FRAME_SERVER_CHALLENGE);
+        push_bytes(&mut frame, &ch);
+
+        let slot = self.peers.len();
+        Vec::push(&mut self.peers, MockPublicRelayPeer {
+            node_id: Vec::new(),
+            challenge: ch,
+            authed: false,
+            version: version,
+            outbox: Vec::new()
+        });
+        (slot, frame)
+    }
+
+    // Feed a binary WS frame from `peer_slot` into the mock relay server.
+    pub fn on_client_frame(self: &mut Self, peer_slot: usize, frame: &Vec<u8>) {
+        if(peer_slot >= self.peers.len() or { frame.len() == 0usize }) {
+            return((), @on_client_frame)
+        };
+        let tag = frame[0usize];
+        if(not(self.peers[peer_slot].authed)) {
+            if(tag == WS_FRAME_CLIENT_AUTH) {
+                let p_challenge = slice_bytes(
+                    &self.peers[peer_slot].challenge,
+                    0usize,
+                    self.peers[peer_slot].challenge.len()
+                );
+                let p_ver_str = relay_protocol_version_str(&self.peers[peer_slot].version);
+                let p_ver = parse_relay_protocol_version(p_ver_str);
+                let c_url = String::as_str(&self.canonical_url);
+                let verifier = self.verify_fn;
+                let verified = match(decode_client_auth_raw(frame)) {
+                    Some((pk, sig)) => {
+                        let msg32 = challenge_message_to_sign(&p_challenge, &p_ver, c_url);
+                        if(verifier(&pk, &msg32, &sig)) { Some(pk) } else { None }
+                    },
+                    None => None
+                };
+                match(verified) {
+                    Some(pk) => {
+                        self.peers[peer_slot].node_id = pk;
+                        self.peers[peer_slot].authed = true;
+                        let mut ok_f: Vec<u8> = Vec::with_capacity(1usize);
+                        Vec::push(&mut ok_f, WS_FRAME_SERVER_CONFIRMS_AUTH);
+                        Vec::push(&mut self.peers[peer_slot].outbox, ok_f);
+                    },
+                    None => {
+                        let reason = "invalid ed25519 challenge signature";
+                        let rbs = reason.as_bytes();
+                        let mut deny_f: Vec<u8> = Vec::with_capacity(2usize + rbs.len());
+                        Vec::push(&mut deny_f, WS_FRAME_SERVER_DENIES_AUTH);
+                        Vec::push(&mut deny_f, rbs.len() as u8);
+                        for(0..rbs.len()) { i => Vec::push(&mut deny_f, rbs[i]) };
+                        Vec::push(&mut self.peers[peer_slot].outbox, deny_f);
+                    }
+                };
+            };
+            return((), @on_client_frame)
+        };
+
+        if(tag == WS_FRAME_CLIENT_TO_RELAY_DATAGRAM and { frame.len() >= 34usize }) {
+            let dst = slice_bytes(frame, 1usize, 32usize);
+            let ecn = frame[33usize];
+            let payload = slice_bytes(frame, 34usize, frame.len() - 34usize);
+            let src = slice_bytes(&self.peers[peer_slot].node_id, 0usize, 32usize);
+            for(0..self.peers.len()) {
+                i => {
+                    if(self.peers[i].authed and { ct_eq(&self.peers[i].node_id, &dst) }) {
+                        let mut fwd: Vec<u8> = Vec::with_capacity(34usize + payload.len());
+                        Vec::push(&mut fwd, WS_FRAME_RELAY_TO_CLIENT_DATAGRAM);
+                        push_bytes(&mut fwd, &src);
+                        Vec::push(&mut fwd, ecn);
+                        push_bytes(&mut fwd, &payload);
+                        Vec::push(&mut self.peers[i].outbox, fwd);
+                        self.forwarded_packets = self.forwarded_packets + 1u64;
+                    };
+                }
+            };
+        } else if(tag == WS_FRAME_PING and { frame.len() == 9usize }) {
+            let data8 = slice_bytes(frame, 1usize, 8usize);
+            Vec::push(&mut self.peers[peer_slot].outbox, encode_pong_frame(&data8));
+        } else {};
+    }
+
+    pub fn poll_server_tx(self: &mut Self, peer_slot: usize) -> Option<Vec<u8>> {
+        if(peer_slot >= self.peers.len() or { self.peers[peer_slot].outbox.len() == 0usize }) {
+            return(None, @poll_server_tx)
+        };
+        Vec::remove(&mut self.peers[peer_slot].outbox, 0usize)
+    }
+}

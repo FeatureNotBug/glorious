@@ -1,0 +1,981 @@
+// `nexus_net::discovery` — Zero-Server Room & Peer Discovery for Nexus over Public Iroh Relays.
+//
+// Pure Glorious, zero `unsafe`, Native (LLVM) + WebAssembly compatible.
+// Supports two complementary zero-server discovery paths:
+//   1. Direct Host Invite Ticket (`?join=<host_node_id_hex64>&relay=<url>&room=<slug>`) +
+//      Mesh Peer-Gossip (`GossipMsg::{Hello, PeerList, Heartbeat}`) so joining peers
+//      immediately learn all active peers (NodeId, avatar hash, display name) from the host
+//      and form a full mesh over the public n0 Iroh relay.
+//   2. Public `pkarr` (`https://dns.iroh.link/pkarr/<z32_pubkey>`) short-URL `?room=<slug>`
+//      resolution: derives a deterministic Ed25519 keypair from
+//      `BLAKE3("nexus-room-v1:" + normalized_slug)`, encodes/decodes `z-base-32` (`z32`), and
+//      signs/verifies BEP 44 / RFC 1035 DNS TXT records (`v=nexus1;host=<hex64>;relay=<url>`)
+//      compatible byte-for-byte with n0's `dns.iroh.link` pkarr HTTP relay (CORS `*` GET/PUT).
+
+use std::intrinsics::{int_and, int_or};
+use std::vec::{Vec};
+use iroh::crypto::{shl16, shr16, shl32, shr32, load_be32, load_be64, push_be16, push_be32,
+    push_be64, push_bytes, slice_bytes, ct_eq, to_hex, from_hex, ed25519_public, ed25519_sign,
+    ed25519_verify};
+use iroh::relay::{DEFAULT_PUBLIC_IROH_RELAY_NA_EAST};
+use super::assets::{blake3};
+use super::room::{normalize_room_slug, DEFAULT_ROOM_SLUG};
+
+pub const DEFAULT_PKARR_RELAY_URL: &str = "https://dns.iroh.link/pkarr";
+pub const PKARR_RECORD_NAME: &str = "_nexus";
+pub const PKARR_TXT_VERSION_PREFIX: &str = "v=nexus1;";
+pub const PKARR_MAX_DNS_BYTES: usize = 1000usize;
+pub const PKARR_RELAY_HEADER_BYTES: usize = 72usize; // 64B Ed25519 sig + 8B BE timestamp_us
+
+pub const GOSSIP_MAGIC_0: u8 = 0x47u8; // 'G'
+pub const GOSSIP_MAGIC_1: u8 = 0x01u8; // v1
+pub const GOSSIP_TAG_HELLO: u8 = 1u8;
+pub const GOSSIP_TAG_PEER_LIST: u8 = 2u8;
+pub const GOSSIP_TAG_HEARTBEAT: u8 = 3u8;
+
+pub const MAX_DISPLAY_NAME_BYTES: usize = 64usize;
+pub const MAX_GOSSIP_PEERS: usize = 64usize;
+
+// ---------------------------------------------------------------- URL Percent-Encoding & Tickets
+
+fn hex_nibble(v: u8) -> u8 {
+    if(v < 10u8) { 48u8 + v } else { 55u8 + v } // '0'-'9', 'A'-'F'
+}
+
+fn parse_hex_nibble(c: u8) -> Option<u8> {
+    if(c >= 48u8 and { c <= 57u8 }) { Some(c - 48u8) }
+    else if(c >= 97u8 and { c <= 102u8 }) { Some(c - 87u8) }
+    else if(c >= 65u8 and { c <= 70u8 }) { Some(c - 55u8) }
+    else { None }
+}
+
+fn is_unreserved_url_byte(c: u8) -> Bool {
+    (c >= 65u8 and { c <= 90u8 }) or { c >= 97u8 and { c <= 122u8 } }
+        or { c >= 48u8 and { c <= 57u8 } } or { c == 45u8 } or { c == 46u8 } or { c == 95u8 }
+        or { c == 126u8 }
+}
+
+pub fn url_encode_component(raw: &str) -> String {
+    let bs = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bs.len() + 16usize);
+    for(0..bs.len()) {
+        i => {
+            let c = bs[i];
+            if(is_unreserved_url_byte(c)) {
+                Vec::push(&mut out, c);
+            } else {
+                Vec::push(&mut out, 37u8); // '%'
+                Vec::push(&mut out, hex_nibble(int_and(c >> 4u8, 15u8)));
+                Vec::push(&mut out, hex_nibble(int_and(c, 15u8)));
+            };
+        }
+    };
+    String::from_utf8(out) else { String::new() }
+}
+
+pub fn url_decode_component(raw: &str) -> String {
+    let bs = raw.as_bytes();
+    let n = bs.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    let mut i: usize = 0usize;
+    while({ i < n }) {
+        let c = bs[i];
+        if(c == 37u8 and { i + 2usize < n }) {
+            match((parse_hex_nibble(bs[i + 1usize]), parse_hex_nibble(bs[i + 2usize]))) {
+                (Some(hi), Some(lo)) => {
+                    Vec::push(&mut out, int_or((hi << 4u8), lo));
+                    i = i + 3usize;
+                },
+                _ => {
+                    Vec::push(&mut out, c);
+                    i = i + 1usize;
+                }
+            };
+        } else if(c == 43u8) {
+            Vec::push(&mut out, 32u8); // '+' -> space
+            i = i + 1usize;
+        } else {
+            Vec::push(&mut out, c);
+            i = i + 1usize;
+        };
+    };
+    String::from_utf8(out) else { String::new() }
+}
+
+// Parse a 64-character hex string strictly into a 32-byte NodeId (returns None on invalid hex/len).
+pub fn parse_node_id_hex(hex: &str) -> Option<Vec<u8>> {
+    let bs = hex.as_bytes();
+    if(bs.len() != 64usize) { return(None, @parse_node_id_hex) };
+    let mut out: Vec<u8> = Vec::with_capacity(32usize);
+    for(0..32usize) {
+        i => {
+            let hi = parse_hex_nibble(bs[i * 2usize]) else { return(None, @parse_node_id_hex) };
+            let lo = parse_hex_nibble(bs[i * 2usize + 1usize]) else {
+                return(None, @parse_node_id_hex)
+            };
+            Vec::push(&mut out, int_or((hi << 4u8), lo));
+        }
+    };
+    Some(out)
+}
+
+pub struct JoinParams {
+    pub host_node_id: Option<Vec<u8>>,
+    pub room_slug: String,
+    pub has_explicit_room: Bool,
+    pub relay_url: String
+}
+
+// Encode a direct zero-server host invite URL:
+//   `<base_url>?join=<host_node_id_hex64>&relay=<encoded_relay>[&room=<normalized_slug>]`
+pub fn encode_join_url(
+    base_url: &str,
+    host_node_id: &Vec<u8>,
+    relay_url: &str,
+    room_slug: &str
+) -> String {
+    let mut out = String::from(base_url);
+    let sep = if(base_url.contains("?")) { "&" } else { "?" };
+    String::push_str(&mut out, sep);
+    String::push_str(&mut out, "join=");
+    let hex = to_hex(host_node_id);
+    String::push_string(&mut out, &hex);
+
+    let rurl = if(relay_url.len() > 0usize) { relay_url }
+    else { DEFAULT_PUBLIC_IROH_RELAY_NA_EAST };
+    let enc_relay = url_encode_component(rurl);
+    String::push_str(&mut out, "&relay=");
+    String::push_string(&mut out, &enc_relay);
+
+    if(room_slug.len() > 0usize) {
+        let norm = normalize_room_slug(room_slug);
+        String::push_str(&mut out, "&room=");
+        String::push_string(&mut out, &norm);
+    };
+    out
+}
+
+fn extract_query_param(url_or_query: &str, key: &str) -> Option<String> {
+    let bs = url_or_query.as_bytes();
+    let kbs = key.as_bytes();
+    let n = bs.len();
+    let kn = kbs.len();
+    if(kn == 0usize) { return(None, @extract_query_param) };
+
+    // Trim fragment `#...`
+    let mut end_all = n;
+    for(0..n) {
+        i => {
+            if(end_all == n and { bs[i] == 35u8 }) { end_all = i };
+        }
+    };
+
+    // Start after '?' if present, else start at 0 (pure query string `join=...&room=...`).
+    let mut qstart: usize = 0usize;
+    let mut found_q = false;
+    for(0..end_all) {
+        i => {
+            if(not(found_q) and { bs[i] == 63u8 }) {
+                qstart = i + 1usize;
+                found_q = true;
+            };
+        }
+    };
+
+    let mut pos = qstart;
+    while({ pos < end_all }) {
+        let mut amp = end_all;
+        for(pos..end_all) {
+            i => {
+                if(amp == end_all and { bs[i] == 38u8 }) { amp = i };
+            }
+        };
+        // Check if `bs[pos..amp]` starts with `<key>=`
+        if(pos + kn + 1usize <= amp and { bs[pos + kn] == 61u8 }) {
+            let mut matched = true;
+            for(0..kn) {
+                j => {
+                    if(bs[pos + j] != kbs[j]) { matched = false };
+                }
+            };
+            if(matched) {
+                let vstart = pos + kn + 1usize;
+                let mut raw: Vec<u8> = Vec::with_capacity(amp - vstart);
+                for(vstart..amp) { k => Vec::push(&mut raw, bs[k]) };
+                let s = String::from_utf8(raw) else { String::new() };
+                return(Some(url_decode_component(String::as_str(&s))), @extract_query_param)
+            };
+        };
+        pos = if(amp < end_all) { amp + 1usize } else { end_all };
+    };
+    None
+}
+
+// Parse `?join=<hex64>`, `?room=<slug>`, and `?relay=<url>` from a full URL or query string.
+pub fn parse_join_params(query_or_url: &str) -> JoinParams {
+    let host_node_id = match(extract_query_param(query_or_url, "join")) {
+        Some(hex) => parse_node_id_hex(String::as_str(&hex)),
+        None => None
+    };
+    let (room_slug, has_explicit_room) = match(extract_query_param(query_or_url, "room")) {
+        Some(raw) => {
+            if(String::len(&raw) > 0usize) {
+                (normalize_room_slug(String::as_str(&raw)), true)
+            } else {
+                (String::from(DEFAULT_ROOM_SLUG), false)
+            }
+        },
+        None => (String::from(DEFAULT_ROOM_SLUG), false)
+    };
+    let relay_url = match(extract_query_param(query_or_url, "relay")) {
+        Some(r) => {
+            if(String::len(&r) > 0usize) { r }
+            else { String::from(DEFAULT_PUBLIC_IROH_RELAY_NA_EAST) }
+        },
+        None => String::from(DEFAULT_PUBLIC_IROH_RELAY_NA_EAST)
+    };
+    JoinParams {
+        host_node_id: host_node_id,
+        room_slug: room_slug,
+        has_explicit_room: has_explicit_room,
+        relay_url: relay_url
+    }
+}
+
+// ---------------------------------------------------------------- Mesh Peer-Gossip Protocol
+
+pub struct PeerInfo {
+    pub node_id: Vec<u8>,
+    pub avatar_hash: Vec<u8>,
+    pub display_name: String,
+    pub last_seen_ms: u64
+}
+
+pub enum GossipMsg {
+    Hello(PeerInfo, Vec<u8>),
+    PeerList(Vec<u8>, Vec<PeerInfo>),
+    Heartbeat(Vec<u8>, Vec<u8>, u64)
+}
+
+fn clone_peer_info(p: &PeerInfo) -> PeerInfo {
+    PeerInfo {
+        node_id: slice_bytes(&p.node_id, 0usize, p.node_id.len()),
+        avatar_hash: slice_bytes(&p.avatar_hash, 0usize, p.avatar_hash.len()),
+        display_name: String::from(String::as_str(&p.display_name)),
+        last_seen_ms: p.last_seen_ms
+    }
+}
+
+fn push_fixed32(out: &mut Vec<u8>, src: &Vec<u8>) {
+    for(0..32usize) {
+        i => Vec::push(out, if(i < src.len()) { src[i] } else { 0u8 })
+    };
+}
+
+fn push_peer_info(out: &mut Vec<u8>, p: &PeerInfo) {
+    push_fixed32(out, &p.node_id);
+    push_fixed32(out, &p.avatar_hash);
+    let nbs = String::as_bytes(&p.display_name);
+    let nlen = if(nbs.len() > MAX_DISPLAY_NAME_BYTES) { MAX_DISPLAY_NAME_BYTES } else { nbs.len() };
+    Vec::push(out, nlen as u8);
+    for(0..nlen) { i => Vec::push(out, nbs[i]) };
+}
+
+fn decode_peer_info(buf: &Vec<u8>, pos: usize) -> Option<(PeerInfo, usize)> {
+    if(pos + 65usize > buf.len()) { return(None, @decode_peer_info) };
+    let nid = slice_bytes(buf, pos, 32usize);
+    let ahash = slice_bytes(buf, pos + 32usize, 32usize);
+    let nlen = buf[pos + 64usize] as usize;
+    if(nlen > MAX_DISPLAY_NAME_BYTES or { pos + 65usize + nlen > buf.len() }) {
+        return(None, @decode_peer_info)
+    };
+    let nbytes = slice_bytes(buf, pos + 65usize, nlen);
+    let name = String::from_utf8(nbytes) else { String::new() };
+    Some((
+        PeerInfo { node_id: nid, avatar_hash: ahash, display_name: name, last_seen_ms: 0u64 },
+        pos + 65usize + nlen
+    ))
+}
+
+pub fn is_gossip_msg(buf: &Vec<u8>) -> Bool {
+    buf.len() >= 3usize and { buf[0usize] == GOSSIP_MAGIC_0 } and { buf[1usize] == GOSSIP_MAGIC_1 }
+}
+
+pub fn encode_gossip_msg(msg: &GossipMsg) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(128usize);
+    Vec::push(&mut out, GOSSIP_MAGIC_0);
+    Vec::push(&mut out, GOSSIP_MAGIC_1);
+    match(msg) {
+        GossipMsg::Hello(info, room_topic) => {
+            Vec::push(&mut out, GOSSIP_TAG_HELLO);
+            push_fixed32(&mut out, room_topic);
+            push_peer_info(&mut out, info);
+        },
+        GossipMsg::PeerList(room_topic, peers) => {
+            Vec::push(&mut out, GOSSIP_TAG_PEER_LIST);
+            push_fixed32(&mut out, room_topic);
+            let count = if(peers.len() > MAX_GOSSIP_PEERS) { MAX_GOSSIP_PEERS }
+            else { peers.len() };
+            push_be16(&mut out, count as u16);
+            for(0..count) { i => push_peer_info(&mut out, &peers[i]) };
+        },
+        GossipMsg::Heartbeat(room_topic, node_id, seq) => {
+            Vec::push(&mut out, GOSSIP_TAG_HEARTBEAT);
+            push_fixed32(&mut out, room_topic);
+            push_fixed32(&mut out, node_id);
+            push_be64(&mut out, *seq);
+        }
+    };
+    out
+}
+
+pub fn decode_gossip_msg(buf: &Vec<u8>) -> Option<GossipMsg> {
+    if(not(is_gossip_msg(buf))) { return(None, @decode_gossip_msg) };
+    let tag = buf[2usize];
+    if(tag == GOSSIP_TAG_HELLO) {
+        if(buf.len() < 35usize) { return(None, @decode_gossip_msg) };
+        let topic = slice_bytes(buf, 3usize, 32usize);
+        let (info, next) = decode_peer_info(buf, 35usize) else {
+            return(None, @decode_gossip_msg)
+        };
+        if(next != buf.len()) { return(None, @decode_gossip_msg) };
+        Some(GossipMsg::Hello(info, topic))
+    } else if(tag == GOSSIP_TAG_PEER_LIST) {
+        if(buf.len() < 37usize) { return(None, @decode_gossip_msg) };
+        let topic = slice_bytes(buf, 3usize, 32usize);
+        let count = int_or(shl16(buf[35usize] as u16, 8u32), buf[36usize] as u16) as usize;
+        if(count > MAX_GOSSIP_PEERS) { return(None, @decode_gossip_msg) };
+        let mut peers: Vec<PeerInfo> = Vec::with_capacity(count);
+        let mut pos: usize = 37usize;
+        for(0..count) {
+            _ => {
+                let (p, next) = decode_peer_info(buf, pos) else {
+                    return(None, @decode_gossip_msg)
+                };
+                Vec::push(&mut peers, p);
+                pos = next;
+            }
+        };
+        if(pos != buf.len()) { return(None, @decode_gossip_msg) };
+        Some(GossipMsg::PeerList(topic, peers))
+    } else if(tag == GOSSIP_TAG_HEARTBEAT) {
+        if(buf.len() != 75usize) { return(None, @decode_gossip_msg) };
+        let topic = slice_bytes(buf, 3usize, 32usize);
+        let nid = slice_bytes(buf, 35usize, 32usize);
+        let seq = load_be64(buf, 67usize);
+        Some(GossipMsg::Heartbeat(topic, nid, seq))
+    } else {
+        None
+    }
+}
+
+pub struct RoomGossipState {
+    pub self_info: PeerInfo,
+    pub room_topic: Vec<u8>,
+    pub max_peers: usize,
+    pub heartbeat_seq: u64,
+    peers: Vec<PeerInfo>
+}
+
+impl RoomGossipState {
+    pub fn new(self_info: PeerInfo, room_topic: Vec<u8>) -> RoomGossipState {
+        RoomGossipState {
+            self_info: self_info,
+            room_topic: room_topic,
+            max_peers: MAX_GOSSIP_PEERS,
+            heartbeat_seq: 0u64,
+            peers: Vec::new()
+        }
+    }
+
+    pub fn peer_count(self: &Self) -> usize { self.peers.len() }
+    pub fn peers(self: &Self) -> &Vec<PeerInfo> { &self.peers }
+
+    pub fn has_peer(self: &Self, node_id: &Vec<u8>) -> Bool {
+        for(0..self.peers.len()) {
+            i => {
+                if(ct_eq(&self.peers[i].node_id, node_id)) { return(true, @has_peer) };
+            }
+        };
+        false
+    }
+
+    pub fn make_hello(self: &Self) -> Vec<u8> {
+        encode_gossip_msg(
+            &GossipMsg::Hello(
+                clone_peer_info(&self.self_info),
+                slice_bytes(&self.room_topic, 0usize, self.room_topic.len())
+            )
+        )
+    }
+
+    pub fn make_peer_list(self: &Self) -> Vec<u8> {
+        let mut list: Vec<PeerInfo> = Vec::with_capacity(self.peers.len() + 1usize);
+        Vec::push(&mut list, clone_peer_info(&self.self_info));
+        for(0..self.peers.len()) {
+            i => {
+                if(list.len() < self.max_peers) {
+                    Vec::push(&mut list, clone_peer_info(&self.peers[i]));
+                };
+            }
+        };
+        encode_gossip_msg(
+            &GossipMsg::PeerList(
+                slice_bytes(&self.room_topic, 0usize, self.room_topic.len()),
+                list
+            )
+        )
+    }
+
+    pub fn make_heartbeat(self: &mut Self) -> Vec<u8> {
+        self.heartbeat_seq = self.heartbeat_seq + 1u64;
+        encode_gossip_msg(
+            &GossipMsg::Heartbeat(
+                slice_bytes(&self.room_topic, 0usize, self.room_topic.len()),
+                slice_bytes(&self.self_info.node_id, 0usize, self.self_info.node_id.len()),
+                self.heartbeat_seq
+            )
+        )
+    }
+
+    // Upsert a peer (ignoring self). Returns `true` if newly added.
+    fn upsert_peer(self: &mut Self, info: &PeerInfo, now_ms: u64) -> Bool {
+        if(ct_eq(&info.node_id, &self.self_info.node_id)) { return(false, @upsert_peer) };
+        let mut existing: Option<usize> = None;
+        for(0..self.peers.len()) {
+            i => {
+                if(existing.is_none() and { ct_eq(&self.peers[i].node_id, &info.node_id) }) {
+                    existing = Some(i);
+                };
+            }
+        };
+        if(existing) {
+            idx => {
+                self.peers[idx].avatar_hash = slice_bytes(
+                    &info.avatar_hash,
+                    0usize,
+                    info.avatar_hash.len()
+                );
+                self.peers[idx].display_name = String::from(String::as_str(&info.display_name));
+                self.peers[idx].last_seen_ms = now_ms;
+                return(false, @upsert_peer)
+            }
+        };
+        if(self.max_peers == 0usize) { return(false, @upsert_peer) };
+        if(self.peers.len() >= self.max_peers) {
+            // Evict stalest peer to keep memory strictly O(1).
+            let mut oldest_idx: usize = 0usize;
+            for(1usize..self.peers.len()) {
+                i => {
+                    if(self.peers[i].last_seen_ms < self.peers[oldest_idx].last_seen_ms) {
+                        oldest_idx = i;
+                    };
+                }
+            };
+            discard(Vec::remove(&mut self.peers, oldest_idx));
+        };
+        Vec::push(&mut self.peers, PeerInfo {
+            node_id: slice_bytes(&info.node_id, 0usize, info.node_id.len()),
+            avatar_hash: slice_bytes(&info.avatar_hash, 0usize, info.avatar_hash.len()),
+            display_name: String::from(String::as_str(&info.display_name)),
+            last_seen_ms: now_ms
+        });
+        true
+    }
+
+    // Handle an incoming gossip datagram from `src_node_id` (authenticated by Iroh relay).
+    // Returns outgoing `(dst_node_id, encoded_gossip_msg)` packets to send via `PublicRelayClient`.
+    pub fn on_gossip_packet(
+        self: &mut Self,
+        src_node_id: &Vec<u8>,
+        payload: &Vec<u8>,
+        now_ms: u64
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+        let msg = decode_gossip_msg(payload) else { return(out, @on_gossip_packet) };
+        match(msg) {
+            GossipMsg::Hello(info, topic) => {
+                if(not(ct_eq(&topic, &self.room_topic))
+                    or { not(ct_eq(&info.node_id, src_node_id)) }) {
+                    return(out, @on_gossip_packet)
+                };
+                discard(self.upsert_peer(&info, now_ms));
+                // Reply directly with active PeerList so the joining peer learns the whole room.
+                Vec::push(&mut out, (
+                    slice_bytes(src_node_id, 0usize, 32usize),
+                    self.make_peer_list()
+                ));
+            },
+            GossipMsg::PeerList(topic, list) => {
+                if(not(ct_eq(&topic, &self.room_topic))) {
+                    return(out, @on_gossip_packet)
+                };
+                let hello_wire = self.make_hello();
+                for(0..list.len()) {
+                    i => {
+                        let p = clone_peer_info(&list[i]);
+                        let target_id = slice_bytes(&p.node_id, 0usize, 32usize);
+                        let is_new = self.upsert_peer(&p, now_ms);
+                        if(is_new and { not(ct_eq(&target_id, src_node_id)) }) {
+                            Vec::push(&mut out, (
+                                target_id,
+                                slice_bytes(&hello_wire, 0usize, hello_wire.len())
+                            ));
+                        };
+                    }
+                };
+            },
+            GossipMsg::Heartbeat(topic, nid, _) => {
+                if(ct_eq(&topic, &self.room_topic) and { ct_eq(&nid, src_node_id) }) {
+                    for(0..self.peers.len()) {
+                        i => {
+                            if(ct_eq(&self.peers[i].node_id, src_node_id)) {
+                                self.peers[i].last_seen_ms = now_ms;
+                            };
+                        }
+                    };
+                };
+            }
+        };
+        out
+    }
+
+    pub fn prune_stale(self: &mut Self, now_ms: u64, timeout_ms: u64) -> usize {
+        let mut kept: Vec<PeerInfo> = Vec::with_capacity(self.peers.len());
+        let mut removed: usize = 0usize;
+        for(0..self.peers.len()) {
+            i => {
+                let last = self.peers[i].last_seen_ms;
+                let stale = now_ms > last and { (now_ms - last) > timeout_ms };
+                if(stale) {
+                    removed = removed + 1usize;
+                } else {
+                    Vec::push(&mut kept, clone_peer_info(&self.peers[i]));
+                };
+            }
+        };
+        self.peers = kept;
+        removed
+    }
+}
+
+// ---------------------------------------------------------------- Pure-Glorious z-base-32 (`z32`)
+
+// Phil Zimmermann's z-base-32 alphabet (matches `z32` crate used by `iroh` & `pkarr`).
+const Z32_ALPHABET: &str = "ybndrfg8ejkmcpqxot1uwisza345h769";
+
+fn z32_char_value(c: u8) -> Option<u8> {
+    let lower = if(c >= 65u8 and { c <= 90u8 }) { c + 32u8 } else { c };
+    let alpha = Z32_ALPHABET.as_bytes();
+    for(0..32usize) {
+        i => {
+            if(alpha[i] == lower) { return(Some(i as u8), @z32_char_value) };
+        }
+    };
+    None
+}
+
+pub fn z32_encode(data: &Vec<u8>) -> String {
+    let alpha = Z32_ALPHABET.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity((data.len() * 8usize + 4usize) / 5usize);
+    let mut value: u32 = 0u32;
+    let mut bits: u32 = 0u32;
+    for(0..data.len()) {
+        i => {
+            value = int_or(shl32(value, 8u32), data[i] as u32);
+            bits = bits + 8u32;
+            while({ bits >= 5u32 }) {
+                bits = bits - 5u32;
+                let idx = int_and(shr32(value, bits), 31u32) as usize;
+                Vec::push(&mut out, alpha[idx]);
+            };
+        }
+    };
+    if(bits > 0u32) {
+        let idx = int_and(shl32(value, 5u32 - bits), 31u32) as usize;
+        Vec::push(&mut out, alpha[idx]);
+    };
+    String::from_utf8(out) else { String::new() }
+}
+
+pub fn z32_decode(encoded: &str) -> Option<Vec<u8>> {
+    let bs = encoded.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity((bs.len() * 5usize) / 8usize);
+    let mut value: u32 = 0u32;
+    let mut bits: u32 = 0u32;
+    for(0..bs.len()) {
+        i => {
+            let v = z32_char_value(bs[i]) else { return(None, @z32_decode) };
+            value = int_or(shl32(value, 5u32), v as u32);
+            bits = bits + 5u32;
+            if(bits >= 8u32) {
+                bits = bits - 8u32;
+                Vec::push(&mut out, int_and(shr32(value, bits), 255u32) as u8);
+            };
+        }
+    };
+    if(bits > 0u32) {
+        // Remaining padding bits must be zero (canonical z-base-32).
+        let mask = shl32(1u32, bits) - 1u32;
+        if(int_and(value, mask) != 0u32) { return(None, @z32_decode) };
+    };
+    Some(out)
+}
+
+// ---------------------------------------------------------------- Public pkarr (`dns.iroh.link`)
+
+// Deterministic 32-byte Ed25519 seed derived from `BLAKE3("nexus-room-v1:" + normalized_slug)`.
+pub fn room_pkarr_seed(slug: &str) -> Vec<u8> {
+    let norm = normalize_room_slug(slug);
+    let mut pre = String::from("nexus-room-v1:");
+    String::push_string(&mut pre, &norm);
+    let bs = String::as_bytes(&pre);
+    let mut buf: Vec<u8> = Vec::with_capacity(bs.len());
+    for(0..bs.len()) { i => Vec::push(&mut buf, bs[i]) };
+    blake3(&buf)
+}
+
+pub fn room_pkarr_public_key(slug: &str) -> Vec<u8> {
+    let seed = room_pkarr_seed(slug);
+    ed25519_public(&seed)
+}
+
+pub fn room_pkarr_z32(slug: &str) -> String {
+    let pk = room_pkarr_public_key(slug);
+    z32_encode(&pk)
+}
+
+pub fn room_pkarr_url(slug: &str) -> String {
+    let z32 = room_pkarr_z32(slug);
+    let mut out = String::from(DEFAULT_PKARR_RELAY_URL);
+    String::push_str(&mut out, "/");
+    String::push_string(&mut out, &z32);
+    out
+}
+
+pub struct RoomPkarrRecord {
+    pub host_node_id: Vec<u8>,
+    pub relay_url: String,
+    pub timestamp_us: u64
+}
+
+// Format Nexus room TXT record value: `v=nexus1;host=<hex64>;relay=<url>`
+pub fn format_room_txt(host_node_id: &Vec<u8>, relay_url: &str) -> String {
+    let mut out = String::from(PKARR_TXT_VERSION_PREFIX);
+    String::push_str(&mut out, "host=");
+    let hex = to_hex(host_node_id);
+    String::push_string(&mut out, &hex);
+    String::push_str(&mut out, ";relay=");
+    let rurl = if(relay_url.len() > 0usize) { relay_url }
+    else { DEFAULT_PUBLIC_IROH_RELAY_NA_EAST };
+    String::push_str(&mut out, rurl);
+    out
+}
+
+// Parse `v=nexus1;host=<hex64>;relay=<url>` into `(host_node_id32, relay_url)`.
+pub fn parse_room_txt(txt: &str) -> Option<(Vec<u8>, String)> {
+    if(not(txt.starts_with(PKARR_TXT_VERSION_PREFIX))) { return(None, @parse_room_txt) };
+    let bs = txt.as_bytes();
+    let n = bs.len();
+    let mut host_opt: Option<Vec<u8>> = None;
+    let mut relay_opt: Option<String> = None;
+
+    let mut pos: usize = 0usize;
+    while({ pos < n }) {
+        let mut semi = n;
+        for(pos..n) {
+            i => {
+                if(semi == n and { bs[i] == 59u8 }) { semi = i }; // ';'
+            }
+        };
+        let mut part_bytes: Vec<u8> = Vec::with_capacity(semi - pos);
+        for(pos..semi) { k => Vec::push(&mut part_bytes, bs[k]) };
+        let part = String::from_utf8(part_bytes) else { String::new() };
+        let pstr = String::as_str(&part);
+        if(pstr.starts_with("host=")) {
+            let pbs = String::as_bytes(&part);
+            let mut val: Vec<u8> = Vec::with_capacity(pbs.len() - 5usize);
+            for(5usize..pbs.len()) { k => Vec::push(&mut val, pbs[k]) };
+            let vstr = String::from_utf8(val) else { String::new() };
+            host_opt = parse_node_id_hex(String::as_str(&vstr));
+        } else if(pstr.starts_with("relay=")) {
+            let pbs = String::as_bytes(&part);
+            let mut val: Vec<u8> = Vec::with_capacity(pbs.len() - 6usize);
+            for(6usize..pbs.len()) { k => Vec::push(&mut val, pbs[k]) };
+            let vstr = String::from_utf8(val) else { String::new() };
+            if(String::len(&vstr) > 0usize) { relay_opt = Some(vstr) };
+        } else {};
+        pos = if(semi < n) { semi + 1usize } else { n };
+    };
+
+    match((host_opt, relay_opt)) {
+        (Some(host), Some(relay)) => Some((host, relay)),
+        _ => None
+    }
+}
+
+fn push_u64_decimal(out: &mut Vec<u8>, v: u64) {
+    if(v == 0u64) {
+        Vec::push(out, 48u8);
+        return((), @push_u64_decimal)
+    };
+    let mut rev: Vec<u8> = Vec::with_capacity(20usize);
+    let mut cur = v;
+    while({ cur > 0u64 }) {
+        Vec::push(&mut rev, (48u64 + (cur % 10u64)) as u8);
+        cur = cur / 10u64;
+    };
+    let mut idx = rev.len();
+    while({ idx > 0usize }) {
+        idx = idx - 1usize;
+        Vec::push(out, rev[idx]);
+    };
+}
+
+// Construct exact BEP 44 signable bytes: `3:seqi<timestamp_us>e1:v<len>:<dns_pkt>`
+pub fn pkarr_bep44_signable(timestamp_us: u64, dns_pkt: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(32usize + dns_pkt.len());
+    let p1 = "3:seqi".as_bytes();
+    for(0..p1.len()) { i => Vec::push(&mut out, p1[i]) };
+    push_u64_decimal(&mut out, timestamp_us);
+    let p2 = "e1:v".as_bytes();
+    for(0..p2.len()) { i => Vec::push(&mut out, p2[i]) };
+    push_u64_decimal(&mut out, dns_pkt.len() as u64);
+    Vec::push(&mut out, 58u8); // ':'
+    push_bytes(&mut out, dns_pkt);
+    out
+}
+
+// Encode a standards-compliant RFC 1035 DNS reply packet carrying a single TXT answer record.
+pub fn encode_dns_txt_packet(owner_name: &str, txt_value: &str, ttl: u32) -> Option<Vec<u8>> {
+    let mut out: Vec<u8> = Vec::with_capacity(128usize + owner_name.len() + txt_value.len());
+    // 12-byte RFC 1035 header: ID=0, QR=1 + AA=1 (0x8400), QD=0, AN=1, NS=0, AR=0
+    push_be16(&mut out, 0u16);
+    push_be16(&mut out, 0x8400u16);
+    push_be16(&mut out, 0u16);
+    push_be16(&mut out, 1u16);
+    push_be16(&mut out, 0u16);
+    push_be16(&mut out, 0u16);
+
+    // Encode dot-separated DNS owner labels
+    let obs = owner_name.as_bytes();
+    let on = obs.len();
+    let mut pos: usize = 0usize;
+    while({ pos < on }) {
+        let mut dot = on;
+        for(pos..on) {
+            i => {
+                if(dot == on and { obs[i] == 46u8 }) { dot = i };
+            }
+        };
+        let llen = dot - pos;
+        if(llen > 63usize) { return(None, @encode_dns_txt_packet) };
+        if(llen > 0usize) {
+            Vec::push(&mut out, llen as u8);
+            for(pos..dot) { k => Vec::push(&mut out, obs[k]) };
+        };
+        pos = if(dot < on) { dot + 1usize } else { on };
+    };
+    Vec::push(&mut out, 0u8); // root label terminator
+
+    // Build TXT RDATA (1-byte length prefix per <=255B character-string chunk)
+    let tbs = txt_value.as_bytes();
+    let mut rdata: Vec<u8> = Vec::with_capacity(tbs.len() + 4usize);
+    if(tbs.len() == 0usize) {
+        Vec::push(&mut rdata, 0u8);
+    } else {
+        let mut cur: usize = 0usize;
+        while({ cur < tbs.len() }) {
+            let rem = tbs.len() - cur;
+            let chunk = if(rem > 255usize) { 255usize } else { rem };
+            Vec::push(&mut rdata, chunk as u8);
+            for(0..chunk) { i => Vec::push(&mut rdata, tbs[cur + i]) };
+            cur = cur + chunk;
+        };
+    };
+
+    push_be16(&mut out, 16u16); // TYPE = TXT
+    push_be16(&mut out, 1u16); // CLASS = IN
+    push_be32(&mut out, ttl);
+    push_be16(&mut out, rdata.len() as u16);
+    push_bytes(&mut out, &rdata);
+
+    if(out.len() > PKARR_MAX_DNS_BYTES) { return(None, @encode_dns_txt_packet) };
+    Some(out)
+}
+
+fn skip_dns_name(pkt: &Vec<u8>, start: usize) -> Option<usize> {
+    let mut pos = start;
+    let mut steps: usize = 0usize;
+    while({ pos < pkt.len() and { steps < 128usize } }) {
+        let len = pkt[pos];
+        if(len == 0u8) { return(Some(pos + 1usize), @skip_dns_name) };
+        if(int_and(len, 0xc0u8) == 0xc0u8) {
+            // Compression pointer (2 bytes)
+            if(pos + 2usize > pkt.len()) { return(None, @skip_dns_name) };
+            return(Some(pos + 2usize), @skip_dns_name)
+        };
+        let llen = len as usize;
+        if(pos + 1usize + llen > pkt.len()) { return(None, @skip_dns_name) };
+        pos = pos + 1usize + llen;
+        steps = steps + 1usize;
+    };
+    None
+}
+
+// Decode all TXT answer strings from an RFC 1035 DNS packet (supports compression pointers).
+pub fn decode_dns_txt_records(dns_pkt: &Vec<u8>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if(dns_pkt.len() < 12usize) { return(out, @decode_dns_txt_records) };
+    let qdcount = int_or(shl16(dns_pkt[4usize] as u16, 8u32), dns_pkt[5usize] as u16) as usize;
+    let ancount = int_or(shl16(dns_pkt[6usize] as u16, 8u32), dns_pkt[7usize] as u16) as usize;
+
+    let mut pos: usize = 12usize;
+    let mut ok = true;
+    for(0..qdcount) {
+        _ => {
+            if(ok) {
+                match(skip_dns_name(dns_pkt, pos)) {
+                    Some(next) => {
+                        if(next + 4usize > dns_pkt.len()) { ok = false }
+                        else { pos = next + 4usize };
+                    },
+                    None => { ok = false }
+                };
+            };
+        }
+    };
+
+    for(0..ancount) {
+        _ => {
+            if(ok) {
+                match(skip_dns_name(dns_pkt, pos)) {
+                    Some(next) => {
+                        if(next + 10usize > dns_pkt.len()) {
+                            ok = false;
+                        } else {
+                            let rtype = int_or(
+                                shl16(dns_pkt[next] as u16, 8u32),
+                                dns_pkt[next + 1usize] as u16
+                            );
+                            let rdlen = int_or(
+                                shl16(dns_pkt[next + 8usize] as u16, 8u32),
+                                dns_pkt[next + 9usize] as u16
+                            ) as usize;
+                            let rstart = next + 10usize;
+                            if(rstart + rdlen > dns_pkt.len()) {
+                                ok = false;
+                            } else {
+                                if(rtype == 16u16) {
+                                    let mut txt_bytes: Vec<u8> = Vec::with_capacity(rdlen);
+                                    let mut rpos = rstart;
+                                    let rend = rstart + rdlen;
+                                    let mut txt_ok = true;
+                                    while({ txt_ok and { rpos < rend } }) {
+                                        let slen = dns_pkt[rpos] as usize;
+                                        rpos = rpos + 1usize;
+                                        if(rpos + slen > rend) {
+                                            txt_ok = false;
+                                        } else {
+                                            for(0..slen) {
+                                                k => Vec::push(&mut txt_bytes, dns_pkt[rpos + k])
+                                            };
+                                            rpos = rpos + slen;
+                                        };
+                                    };
+                                    if(txt_ok) {
+                                        match(String::from_utf8(txt_bytes)) {
+                                            Ok(s) => Vec::push(&mut out, s),
+                                            Err(_) => {}
+                                        };
+                                    } else {
+                                        ok = false;
+                                    };
+                                };
+                                pos = rstart + rdlen;
+                            };
+                        };
+                    },
+                    None => { ok = false }
+                };
+            };
+        }
+    };
+    out
+}
+
+// Encode a signed pkarr relay HTTP PUT payload (`<64B sig><8B BE timestamp_us><DNS packet>`)
+// ready to `PUT https://dns.iroh.link/pkarr/<room_pkarr_z32(slug)>`.
+pub fn encode_room_pkarr_payload(
+    slug: &str,
+    host_node_id: &Vec<u8>,
+    relay_url: &str,
+    timestamp_us: u64,
+    ttl: u32
+) -> Option<Vec<u8>> {
+    if(host_node_id.len() != 32usize) { return(None, @encode_room_pkarr_payload) };
+    let seed = room_pkarr_seed(slug);
+    let pk = ed25519_public(&seed);
+    let z32 = z32_encode(&pk);
+
+    let mut owner = String::from(PKARR_RECORD_NAME);
+    String::push_str(&mut owner, ".");
+    String::push_string(&mut owner, &z32);
+
+    let txt = format_room_txt(host_node_id, relay_url);
+    let dns_pkt = encode_dns_txt_packet(String::as_str(&owner), String::as_str(&txt), ttl) else {
+        return(None, @encode_room_pkarr_payload)
+    };
+    let signable = pkarr_bep44_signable(timestamp_us, &dns_pkt);
+    let sig64 = ed25519_sign(&seed, &signable);
+
+    let mut payload: Vec<u8> = Vec::with_capacity(PKARR_RELAY_HEADER_BYTES + dns_pkt.len());
+    push_bytes(&mut payload, &sig64);
+    push_be64(&mut payload, timestamp_us);
+    push_bytes(&mut payload, &dns_pkt);
+    Some(payload)
+}
+
+// Verify a pkarr relay HTTP GET payload (`<64B sig><8B BE timestamp_us><DNS packet>`) for `slug`.
+// Verifies Ed25519 signature over exact BEP 44 signable bytes, parses RFC 1035 DNS TXT records,
+// and returns the authenticated `RoomPkarrRecord` (`host_node_id`, `relay_url`, `timestamp_us`).
+pub fn verify_room_pkarr_payload(slug: &str, payload: &Vec<u8>) -> Option<RoomPkarrRecord> {
+    if(payload.len() < PKARR_RELAY_HEADER_BYTES + 12usize) {
+        return(None, @verify_room_pkarr_payload)
+    };
+    if(payload.len() > PKARR_RELAY_HEADER_BYTES + PKARR_MAX_DNS_BYTES) {
+        return(None, @verify_room_pkarr_payload)
+    };
+    let pub_key = room_pkarr_public_key(slug);
+    let sig64 = slice_bytes(payload, 0usize, 64usize);
+    let timestamp_us = load_be64(payload, 64usize);
+    let dns_pkt = slice_bytes(
+        payload,
+        PKARR_RELAY_HEADER_BYTES,
+        payload.len() - PKARR_RELAY_HEADER_BYTES
+    );
+
+    let signable = pkarr_bep44_signable(timestamp_us, &dns_pkt);
+    if(not(ed25519_verify(&pub_key, &signable, &sig64))) {
+        return(None, @verify_room_pkarr_payload)
+    };
+
+    let txts = decode_dns_txt_records(&dns_pkt);
+    for(0..txts.len()) {
+        i => {
+            if(parse_room_txt(String::as_str(&txts[i]))) {
+                (host, relay) => {
+                    return(
+                        Some(RoomPkarrRecord {
+                            host_node_id: host,
+                            relay_url: relay,
+                            timestamp_us: timestamp_us
+                        }),
+                        @verify_room_pkarr_payload
+                    )
+                }
+            };
+        }
+    };
+    None
+}

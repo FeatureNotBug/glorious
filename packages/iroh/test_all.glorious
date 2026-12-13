@@ -23,7 +23,14 @@ use quic::{new_quic_client, new_quic_server, quic_open_bidi, quic_open_uni, quic
     quic_stream_recv, quic_send_datagram, quic_recv_datagram, quic_start_path_challenge,
     quic_close};
 use relay::{stun_encode_request, stun_encode_response, stun_decode_response, RelayFrame,
-    encode_relay_frame, decode_relay_frame};
+    encode_relay_frame, decode_relay_frame, DEFAULT_PUBLIC_IROH_RELAYS,
+    DEFAULT_PUBLIC_IROH_RELAY_NA_EAST, IROH_RELAY_SUBPROTO_V3, IROH_RELAY_SUBPROTO_V2,
+    WS_FRAME_SERVER_CHALLENGE, WS_FRAME_RELAY_TO_CLIENT_DATAGRAM_BATCH, WS_FRAME_PING,
+    WS_FRAME_ENDPOINT_GONE, WS_FRAME_STATUS, WS_FRAME_RESTARTING, RelayProtocolVersion,
+    PublicRelayClient, PublicRelayMockServer, PublicRelayEvent, RelayHealthStatus,
+    new_public_relay_client_str, new_public_relay_mock_server, canonical_relay_url, relay_ws_url,
+    challenge_message_to_sign, encode_client_auth_frame, verify_client_auth_frame,
+    decode_recv_datagram_frame};
 use endpoint::{NodeAddr, secret_from_seed, secret_node_id, node_id_hex, node_id_eq,
     encode_node_ticket, decode_node_ticket, LinearConn, linear_open_bidi, linear_stream_write,
     linear_stream_finish, linear_conn_close, drive_handshake, pump_once, run_live_udp_pair,
@@ -481,6 +488,187 @@ fn test_nat_relay_stun_disco_ticket_linear() / {std::host::Console, std::host::P
     assert_ok("tls13_alpn_mismatch_rejected", not(alpn_est) and { bad_srv.closed })
 }
 
+fn test_public_iroh_relay_protocol() / {std::host::Console, std::host::Process} {
+    // 1. Default public n0 relay list & URL canonicalization
+    assert_ok(
+        "public_relay_defaults_nonempty",
+        DEFAULT_PUBLIC_IROH_RELAYS[0usize] == DEFAULT_PUBLIC_IROH_RELAY_NA_EAST
+    );
+    let canon1 = canonical_relay_url("wss://use1-1.relay.n0.iroh.link/relay");
+    let canon2 = canonical_relay_url("https://USE1-1.relay.n0.iroh.link.:443");
+    let ws1 = relay_ws_url("https://use1-1.relay.n0.iroh.link");
+    assert_ok(
+        "public_relay_canonical_url",
+        String::as_str(&canon1) == "https://use1-1.relay.n0.iroh.link/"
+            and { String::as_str(&canon2) == "https://use1-1.relay.n0.iroh.link/" }
+            and { String::as_str(&ws1) == "wss://use1-1.relay.n0.iroh.link/relay" }
+    );
+
+    // 2. Exact BLAKE3 derive_key challenge vectors (matching live n0 iroh-relay v2 & v3)
+    let ch16 = from_hex("000102030405060708090a0b0c0d0e0f");
+    let v2_msg = challenge_message_to_sign(&ch16, &RelayProtocolVersion::V2, "");
+    check_hex(
+        "public_relay_v2_blake3_derive_key",
+        &v2_msg,
+        "b7b16e505d2cb5dbaf494800092c3b05a6c45d8d3fd4f1b888c6a77240b876c0"
+    );
+    let v3_msg = challenge_message_to_sign(
+        &ch16,
+        &RelayProtocolVersion::V3,
+        "https://use1-1.relay.n0.iroh.link/"
+    );
+    check_hex(
+        "public_relay_v3_blake3_derive_key",
+        &v3_msg,
+        "539dafd1ee1900ebca0b81e0b4ef2b05c173dc90cc116619b8e0c74f9c295e61"
+    );
+
+    // 3. Full 2-peer v3 handshake + bidirectional datagram forwarding via PublicRelayMockServer
+    let seed_a = derive_seed("public-relay-peer-a");
+    let seed_b = derive_seed("public-relay-peer-b");
+    let mut srv = new_public_relay_mock_server(DEFAULT_PUBLIC_IROH_RELAY_NA_EAST);
+    let mut cli_a = new_public_relay_client_str(
+        slice_bytes(&seed_a, 0usize, 32usize),
+        DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
+        IROH_RELAY_SUBPROTO_V3
+    );
+    let mut cli_b = new_public_relay_client_str(
+        slice_bytes(&seed_b, 0usize, 32usize),
+        DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
+        IROH_RELAY_SUBPROTO_V3
+    );
+
+    let (slot_a, ch_a) = srv.accept_peer(RelayProtocolVersion::V3);
+    let (slot_b, ch_b) = srv.accept_peer(RelayProtocolVersion::V3);
+    assert_ok("public_relay_a_accepts_challenge", cli_a.on_ws_frame(&ch_a));
+    assert_ok("public_relay_b_accepts_challenge", cli_b.on_ws_frame(&ch_b));
+
+    let auth_a = cli_a.poll_ws_tx() else { Vec::new() };
+    let auth_b = cli_b.poll_ws_tx() else { Vec::new() };
+    assert_ok(
+        "public_relay_client_auth_98_bytes",
+        auth_a.len() == 98usize and { auth_b.len() == 98usize }
+    );
+
+    srv.on_client_frame(slot_a, &auth_a);
+    srv.on_client_frame(slot_b, &auth_b);
+    let conf_a = srv.poll_server_tx(slot_a) else { Vec::new() };
+    let conf_b = srv.poll_server_tx(slot_b) else { Vec::new() };
+    assert_ok(
+        "public_relay_v3_handshake_confirmed",
+        cli_a.on_ws_frame(&conf_a) and { cli_b.on_ws_frame(&conf_b) } and { cli_a.is_connected() }
+            and { cli_b.is_connected() }
+    );
+
+    // Peer A -> Public Relay -> Peer B
+    let msg_ab = str_bytes("nexus-hello-over-public-iroh-relay-v3");
+    assert_ok("public_relay_send_a_to_b", cli_a.send_packet(&cli_b.node_id, &msg_ab));
+    let tx_ab = cli_a.poll_ws_tx() else { Vec::new() };
+    srv.on_client_frame(slot_a, &tx_ab);
+    let fwd_ab = srv.poll_server_tx(slot_b) else { Vec::new() };
+    assert_ok("public_relay_b_on_ws_frame", cli_b.on_ws_frame(&fwd_ab));
+    let rx_ok = match(cli_b.poll_rx_packet()) {
+        Some((src, data)) => ct_eq(&src, &cli_a.node_id) and { ct_eq(&data, &msg_ab) },
+        None => false
+    };
+    assert_ok("public_relay_a_to_b_roundtrip", rx_ok and { srv.forwarded_packets == 1u64 });
+
+    // 4. V3 URL binding rejects signature minted for a different relay URL
+    let evil_auth = encode_client_auth_frame(
+        &seed_a,
+        &ch16,
+        &RelayProtocolVersion::V3,
+        "https://evil.example.com/"
+    );
+    let reject_wrong_url = verify_client_auth_frame(
+        &evil_auth,
+        &ch16,
+        &RelayProtocolVersion::V3,
+        "https://use1-1.relay.n0.iroh.link/"
+    ).is_none();
+    assert_ok("public_relay_v3_rejects_wrong_url", reject_wrong_url);
+
+    // 5. V2 unbound handshake also succeeds cleanly
+    let mut cli_v2 = new_public_relay_client_str(
+        slice_bytes(&seed_a, 0usize, 32usize),
+        DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
+        IROH_RELAY_SUBPROTO_V2
+    );
+    let (slot_v2, ch_v2) = srv.accept_peer(RelayProtocolVersion::V2);
+    assert_ok("public_relay_v2_challenge", cli_v2.on_ws_frame(&ch_v2));
+    let auth_v2 = cli_v2.poll_ws_tx() else { Vec::new() };
+    srv.on_client_frame(slot_v2, &auth_v2);
+    let conf_v2 = srv.poll_server_tx(slot_v2) else { Vec::new() };
+    assert_ok(
+        "public_relay_v2_handshake_confirmed",
+        cli_v2.on_ws_frame(&conf_v2) and { cli_v2.is_connected() }
+    );
+
+    // 6. Automatic Ping -> Pong + KeepAlive + Control Events + Batch Datagram decode
+    let mut ping_f: Vec<u8> = Vec::with_capacity(9usize);
+    Vec::push(&mut ping_f, WS_FRAME_PING);
+    for(0..8usize) { i => Vec::push(&mut ping_f, (i + 10usize) as u8) };
+    assert_ok("public_relay_auto_pong_on_ping", cli_a.on_ws_frame(&ping_f));
+    let pong_tx = cli_a.poll_ws_tx() else { Vec::new() };
+    assert_ok(
+        "public_relay_pong_echoes_8_bytes",
+        pong_tx.len() == 9usize and { pong_tx[0usize] == 10u8 } and { pong_tx[1usize] == 10u8 }
+            and { pong_tx[8usize] == 17u8 }
+    );
+
+    let ka_nonce = cli_a.send_keepalive_ping();
+    let ka_frame = cli_a.poll_ws_tx() else { Vec::new() };
+    srv.on_client_frame(slot_a, &ka_frame);
+    let ka_pong = srv.poll_server_tx(slot_a) else { Vec::new() };
+    assert_ok(
+        "public_relay_keepalive_ping_pong",
+        ka_nonce.len() == 8usize and { cli_a.on_ws_frame(&ka_pong) }
+            and { cli_a.pongs_received == 1u64 }
+    );
+
+    // Batch datagram frame (2 segments of 4 bytes each)
+    let mut batch_f: Vec<u8> = Vec::new();
+    Vec::push(&mut batch_f, WS_FRAME_RELAY_TO_CLIENT_DATAGRAM_BATCH);
+    for(0..32usize) { i => Vec::push(&mut batch_f, cli_b.node_id[i]) };
+    Vec::push(&mut batch_f, 0u8); // ECN
+    Vec::push(&mut batch_f, 0u8);
+    Vec::push(&mut batch_f, 4u8); // segment_size = 4
+    for(0..8usize) { i => Vec::push(&mut batch_f, (65usize + i) as u8) };
+    let batch_ok = match(decode_recv_datagram_frame(&batch_f)) {
+        Some((src, segs)) =>
+            ct_eq(&src, &cli_b.node_id) and { segs.len() == 2usize }
+                and { segs[0usize].len() == 4usize } and { segs[1usize].len() == 4usize },
+        None => false
+    };
+    assert_ok("public_relay_batch_datagram_decode", batch_ok);
+
+    // EndpointGone / Status / Restarting events
+    let mut gone_f: Vec<u8> = Vec::with_capacity(33usize);
+    Vec::push(&mut gone_f, WS_FRAME_ENDPOINT_GONE);
+    for(0..32usize) { i => Vec::push(&mut gone_f, cli_b.node_id[i]) };
+    let stat_f: Vec<u8> = Vec::from_array([WS_FRAME_STATUS, 2u8]); // RateLimited
+    let rst_f: Vec<u8> = Vec::from_array([
+        WS_FRAME_RESTARTING, 0u8, 0u8, 0u8, 100u8, 0u8, 0u8, 1u8, 244u8
+    ]);
+    assert_ok(
+        "public_relay_control_events",
+        cli_a.on_ws_frame(&gone_f) and { cli_a.on_ws_frame(&stat_f) }
+            and { cli_a.on_ws_frame(&rst_f) }
+    );
+    let _ = WS_FRAME_SERVER_CHALLENGE;
+    let _ = RelayHealthStatus::Healthy;
+    let _ = PublicRelayEvent::Authenticated;
+
+    // 7. Bounded queues under 500-packet flood (O(1) memory, zero leaks)
+    cli_a.max_tx_queue = 32usize;
+    let small = str_bytes("pkt");
+    for(0..500usize) { _ => discard(cli_a.send_packet(&cli_b.node_id, &small)) };
+    assert_ok(
+        "public_relay_tx_queue_strictly_bounded",
+        cli_a.tx_queue_len() == 32usize and { cli_a.tx_dropped == 468u64 }
+    );
+}
+
 fn main() -> i64 {
     run_host(fn() {
         run_net(fn() {
@@ -489,6 +677,7 @@ fn main() -> i64 {
             test_live_udp_quic_v1_end_to_end();
             test_lossy_20pct_drop_and_reordering();
             test_nat_relay_stun_disco_ticket_linear();
+            test_public_iroh_relay_protocol();
             println("ALL_IROH_QUIC_TESTS_PASSED")
         })
     });
