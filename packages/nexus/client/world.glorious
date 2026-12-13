@@ -21,7 +21,7 @@ use nexus_vrm::{VrmModel, VrmVersion, HumanoidRig, SpringBoneSystem, Locomotion,
     compute_world_trs, compute_skin_matrices, copy_transforms, EmoteKind, EmoteState,
     get_hand_socket_from_world, AvatarPoseTarget, apply_vr_pose_targets, VisemeWeights,
     analyze_pcm_visemes, LipSyncSmoother};
-use nexus_physics::{PhysicsWorld, TerrainFloor, RigidBody, Shape, CharacterController,
+use nexus_physics::{PhysicsWorld, TerrainFloor, RigidBody, BodyKind, Shape, CharacterController,
     CharacterInput, CameraRig, CameraPose, JointKind, WORLD_BODY, raycast_world,
     ray_intersect_aabb_hit};
 use nexus_render::{RenderVertex, Texture2D, Material, MeshData, DirectionalLight, PointLight,
@@ -33,9 +33,9 @@ use nexus_terrain::{TerrainStreamer, NEAR_CHUNK_COUNT, HORIZON_RING_COUNT, prop_
     build_all_prop_meshes};
 use nexus_net::{CellCoord, CellOpKind, NodeKeypair, MockRelayNet, NexusNetSession, NetTransport,
     world_to_cell, AssetStore, AssetHash, RoomConfig, DEFAULT_IROH_RELAY_URL, normalize_room_slug,
-    DataModelSync, JoinParams, PeerInfo, is_gossip_msg, RoomGossipState, parse_join_params,
-    encode_join_url, parse_node_id_hex, room_pkarr_url, encode_room_pkarr_payload,
-    verify_room_pkarr_payload, RoomPkarrRecord};
+    DataModelSync, JoinParams, PeerInfo, GossipMsg, is_gossip_msg, decode_gossip_msg,
+    RoomGossipState, parse_join_params, encode_join_url, parse_node_id_hex, room_pkarr_url,
+    encode_room_pkarr_payload, verify_room_pkarr_payload, RoomPkarrRecord};
 use iroh::relay::{PublicRelayClient, new_public_relay_client_str, DEFAULT_PUBLIC_IROH_RELAY_NA_EAST,
     canonical_relay_url, relay_ws_url};
 use nexus_portals::{SpacePresence, CommonsDirectory, DockPlacement, PortalSpec, PRESENCE_WIRE_MAGIC,
@@ -44,8 +44,8 @@ use nexus_portals::{SpacePresence, CommonsDirectory, DockPlacement, PortalSpec, 
     DEFAULT_PORTAL_HEIGHT, zero_bytes32};
 use nexus_tools::{PersonalInventory, InventoryItem, capture_slot_subtree_with_meta,
     spawn_from_inventory, hash_to_hex, GizmoMode, GizmoAxis, GizmoState, build_gizmo_visuals,
-    pick_gizmo_axis, GIZMO_DEFAULT_SNAP_GRID, GIZMO_DEFAULT_SNAP_DEG, RibbonBrush, build_brush_mesh,
-    build_brush_material, SeatAnchor, VehicleInput, SeatController};
+    pick_gizmo_axis, GIZMO_DEFAULT_SNAP_GRID, GIZMO_DEFAULT_SNAP_DEG, StrokePoint, RibbonStroke,
+    RibbonBrush, build_brush_mesh, build_brush_material, SeatAnchor, VehicleInput, SeatController};
 use nexus_creative::{compile_live_material_shader_str, CompiledMaterialShader, ShaderDiagnostic,
     shader_preset_by_name, SignalPort, SignalAction, SignalGraph, wire_curves_to_debug_lines,
     MediaControlKind, MediaControlHit, MediaScreenState, hit_test_media_controls,
@@ -173,6 +173,70 @@ pub fn bytes_to_hex(src: &Vec<u8>) -> String {
     out
 }
 
+// Compact Live P2P Relay Wire Protocol (`['N', 'X', msg_type, ...]`)
+const NX_MSG_POSE: u8 = 1u8;
+const NX_MSG_PROP_STATE: u8 = 2u8;
+const NX_MSG_PROP_BATCH: u8 = 3u8;
+const NX_MSG_WORLD_OP: u8 = 4u8;
+const NX_MSG_STATE_SYNC: u8 = 5u8;
+
+const NX_OP_SPAWN_PROP: u8 = 1u8;
+const NX_OP_SET_TRANSFORM: u8 = 2u8;
+const NX_OP_ADD_JOINT: u8 = 3u8;
+const NX_OP_SCRIPT_RELOAD: u8 = 4u8;
+const NX_OP_SHADER_APPLY: u8 = 5u8;
+const NX_OP_TIME_OF_DAY: u8 = 6u8;
+const NX_OP_MIRROR_TOGGLE: u8 = 7u8;
+const NX_OP_EMOTE: u8 = 8u8;
+const NX_OP_AVATAR_PRESET: u8 = 9u8;
+const NX_OP_RIBBON_STROKE: u8 = 10u8;
+const NX_OP_RIBBON_CLEAR: u8 = 11u8;
+
+const PROP_REC_BYTES: usize = 72usize;
+const MAX_PROP_BATCH_COUNT: usize = 15usize;
+const MAX_SYNC_PROPS: usize = 96usize;
+const MAX_SYNC_JOINTS: usize = 128usize;
+
+fn peer_id_from_node(node_id: &Vec<u8>) -> u64 {
+    let h = hash_bytes_u64(node_id);
+    if(h == 0u64) { 1u64 } else { h }
+}
+
+fn push_u16_le(out: &mut Vec<u8>, v: u16) {
+    Vec::push(out, (v & 255u16) as u8);
+    Vec::push(out, ((v >> 8u16) & 255u16) as u8)
+}
+
+fn read_u16_le_buf(buf: &Vec<u8>, off: usize) -> u16 {
+    if(off + 2usize > buf.len()) { return(0u16, @read_u16_le_buf) };
+    (buf[off] as u16) | ((buf[off + 1usize] as u16) << 8u16)
+}
+
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, (v & 255u32) as u8);
+    Vec::push(out, ((v >> 8u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 24u32) & 255u32) as u8)
+}
+
+fn read_u32_le_buf(buf: &Vec<u8>, off: usize) -> u32 {
+    if(off + 4usize > buf.len()) { return(0u32, @read_u32_le_buf) };
+    (buf[off] as u32) | ((buf[off + 1usize] as u32) << 8u32) | ((buf[off + 2usize] as u32) << 16u32)
+        | ((buf[off + 3usize] as u32) << 24u32)
+}
+
+fn push_u64_le(out: &mut Vec<u8>, v: u64) {
+    push_u32_le(out, (v & 4294967295u64) as u32);
+    push_u32_le(out, ((v >> 32u64) & 4294967295u64) as u32)
+}
+
+fn read_u64_le_buf(buf: &Vec<u8>, off: usize) -> u64 {
+    if(off + 8usize > buf.len()) { return(0u64, @read_u64_le_buf) };
+    let lo = read_u32_le_buf(buf, off) as u64;
+    let hi = read_u32_le_buf(buf, off + 4usize) as u64;
+    lo | (hi << 32u64)
+}
+
 fn push_f32_le(out: &mut Vec<u8>, v: f32) {
     let b = f32::to_bits(v);
     Vec::push(out, (b & 255u32) as u8);
@@ -186,6 +250,44 @@ fn read_f32_le_buf(buf: &Vec<u8>, off: usize) -> f32 {
     let b = (buf[off] as u32) | ((buf[off + 1usize] as u32) << 8u32)
         | ((buf[off + 2usize] as u32) << 16u32) | ((buf[off + 3usize] as u32) << 24u32);
     f32::from_bits(b)
+}
+
+fn push_vec3_le(out: &mut Vec<u8>, v: Vec3) {
+    push_f32_le(out, v.x);
+    push_f32_le(out, v.y);
+    push_f32_le(out, v.z)
+}
+
+fn read_vec3_le_buf(buf: &Vec<u8>, off: usize, fallback: Vec3) -> Vec3 {
+    Vec3::new(
+        sanitize_f32(read_f32_le_buf(buf, off), fallback.x),
+        sanitize_f32(read_f32_le_buf(buf, off + 4usize), fallback.y),
+        sanitize_f32(read_f32_le_buf(buf, off + 8usize), fallback.z)
+    )
+}
+
+fn push_quat_le(out: &mut Vec<u8>, q: Quat) {
+    push_f32_le(out, q.x);
+    push_f32_le(out, q.y);
+    push_f32_le(out, q.z);
+    push_f32_le(out, q.w)
+}
+
+fn read_quat_le_buf(buf: &Vec<u8>, off: usize) -> Quat {
+    let qx = sanitize_f32(read_f32_le_buf(buf, off), 0.0f32);
+    let qy = sanitize_f32(read_f32_le_buf(buf, off + 4usize), 0.0f32);
+    let qz = sanitize_f32(read_f32_le_buf(buf, off + 8usize), 0.0f32);
+    let qw = sanitize_f32(read_f32_le_buf(buf, off + 12usize), 1.0f32);
+    let len2 = qx * qx + qy * qy + qz * qz + qw * qw;
+    if(len2 < 0.00001f32) { Quat::IDENTITY }
+    else { Quat::from_xyzw(qx, qy, qz, qw).normalize() }
+}
+
+fn read_utf8_slice(buf: &Vec<u8>, off: usize, len: usize) -> String {
+    if(len == 0usize or { off + len > buf.len() }) { return(String::new(), @read_utf8_slice) };
+    let mut raw: Vec<u8> = Vec::with_capacity(len);
+    for(0usize..len) { i => Vec::push(&mut raw, buf[off + i]) };
+    String::from_utf8(raw) else { _ => String::new() }
 }
 
 fn make_portal_vortex_mesh(width: f32, height: f32, bridge_length: f32) -> MeshData {
@@ -996,7 +1098,16 @@ pub struct PropVisual {
     pub light_intensity: f32,
     pub light_range: f32,
     pub name: String,
-    pub extra_meshes: Vec<(usize, usize)>
+    pub extra_meshes: Vec<(usize, usize)>,
+    pub owner_peer: u64,
+    pub owner_seq: u32,
+    pub held_by_peer: u64,
+    pub settle_timer: f32,
+    pub remote_target_pos: Vec3,
+    pub remote_target_rot: Quat,
+    pub remote_has_target: Bool,
+    pub remote_last_rx_s: f32,
+    pub spawn_shape: u8
 }
 
 pub struct ScriptBinding {
@@ -1159,7 +1270,10 @@ pub struct NexusApp {
     pub gossip: RoomGossipState,
     pub live_peers: Vec<LiveRelayPeer>,
     pub relay_pose_accum: f32,
+    pub relay_prop_accum: f32,
+    pub relay_gizmo_accum: f32,
     pub relay_presence_accum: f32,
+    pub pending_remote_shaders: Vec<usize>,
     pub peer_marker_mesh_id: usize,
     pub peer_marker_mat_id: usize,
     // Stage 3B: Docked Spaces & Seamless Walk-Through Portals
@@ -1551,7 +1665,16 @@ impl NexusApp {
                     light_intensity: 0.0f32,
                     light_range: 0.0f32,
                     name: clone(&dp.name),
-                    extra_meshes: Vec::new()
+                    extra_meshes: Vec::new(),
+                    owner_peer: 0u64,
+                    owner_seq: 0u32,
+                    held_by_peer: 0u64,
+                    settle_timer: 0.0f32,
+                    remote_target_pos: dp.position,
+                    remote_target_rot: dp.rotation,
+                    remote_has_target: false,
+                    remote_last_rx_s: 0.0f32,
+                    spawn_shape: 255u8
                 })
         };
 
@@ -1810,7 +1933,16 @@ impl NexusApp {
             light_intensity: 1.4f32,
             light_range: 6.5f32,
             name: String::from("Hovercraft#1"),
-            extra_meshes: Vec::new()
+            extra_meshes: Vec::new(),
+            owner_peer: 0u64,
+            owner_seq: 0u32,
+            held_by_peer: 0u64,
+            settle_timer: 0.0f32,
+            remote_target_pos: hc_pos,
+            remote_target_rot: Quat::IDENTITY,
+            remote_has_target: false,
+            remote_last_rx_s: 0.0f32,
+            spawn_shape: 255u8
         });
         Vec::push(&mut seats, SeatSpot {
             anchor: SeatAnchor::hovercraft_driver(
@@ -2027,7 +2159,10 @@ impl NexusApp {
             gossip: gossip,
             live_peers: Vec::with_capacity(16),
             relay_pose_accum: 0.0f32,
+            relay_prop_accum: 0.0f32,
+            relay_gizmo_accum: 0.0f32,
             relay_presence_accum: 0.0f32,
+            pending_remote_shaders: Vec::with_capacity(16),
             peer_marker_mesh_id: peer_marker_mesh_id,
             peer_marker_mat_id: peer_marker_mat_id,
             commons: commons,
@@ -2265,7 +2400,756 @@ impl NexusApp {
     }
 
     pub fn set_avatar_preset_id(self: &mut Self, preset_id: u8) {
-        self.local_avatar_preset = preset_id
+        self.local_avatar_preset = preset_id;
+        self.broadcast_world_op_avatar_preset(preset_id)
+    }
+
+    pub fn local_peer_id(self: &Self) -> u64 {
+        peer_id_from_node(&self.public_relay.node_id)
+    }
+
+    fn alloc_network_prop_id(self: &mut Self) -> u64 {
+        let seq = self.next_prop_id;
+        self.next_prop_id = self.next_prop_id + 1u64;
+        let hi = 1u64 << 56u64;
+        let pid_part = (self.local_peer_id() & 4294967295u64) << 24u64;
+        let seq_part = seq & 16777215u64;
+        hi | pid_part | seq_part
+    }
+
+    pub fn find_prop_by_id(self: &Self, prop_id: u64) -> Option<usize> {
+        for(0usize..self.props.len()) {
+            i => if(self.props[i].prop_id == prop_id) { return(Some(i), @find_prop_by_id) };
+        };
+        None
+    }
+
+    fn find_prop_by_slot(self: &Self, slot_id: u64) -> Option<usize> {
+        for(0usize..self.props.len()) {
+            i => if(self.props[i].slot_id.raw == slot_id) {
+                return(Some(i), @find_prop_by_slot)
+            };
+        };
+        None
+    }
+
+    fn find_live_peer_idx(self: &Self, node_id: &Vec<u8>) -> Option<usize> {
+        for(0usize..self.live_peers.len()) {
+            i =>
+                if(self.live_peers[i].node_id.len() == node_id.len()) {
+                    let mut eq = true;
+                    for(0usize..node_id.len()) {
+                        k => if(self.live_peers[i].node_id[k] != node_id[k]) { eq = false };
+                    };
+                    if(eq) { return(Some(i), @find_live_peer_idx) };
+                };
+        };
+        None
+    }
+
+    fn broadcast_to_gossip_peers(self: &mut Self, pkt: &Vec<u8>) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_to_gossip_peers)
+        };
+        let gpeers = self.gossip.peers();
+        for(0usize..gpeers.len()) {
+            pi => let _ = self.public_relay.send_packet(&gpeers[pi].node_id, pkt);
+        };
+        self.drain_public_relay_tx()
+    }
+
+    fn push_prop_state_record(self: &Self, out: &mut Vec<u8>, pi: usize) {
+        if(pi >= self.props.len()) { return((), @push_prop_state_record) };
+        let pv = &self.props[pi];
+        let (pos, rot, vel, ang) = if(pv.body_idx < self.phys.bodies.len()) {
+            let b = self.phys.bodies[pv.body_idx];
+            (b.transform.translation, b.transform.rotation, b.linear_velocity, b.angular_velocity)
+        } else {
+            (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO)
+        };
+        push_u64_le(out, pv.prop_id);
+        push_u32_le(out, pv.owner_seq);
+        push_u64_le(out, pv.held_by_peer);
+        push_vec3_le(out, pos);
+        push_quat_le(out, rot);
+        push_vec3_le(out, vel);
+        push_vec3_le(out, ang)
+    }
+
+    fn make_prop_state_packet(self: &Self, pi: usize) -> Vec<u8> {
+        let mut pkt: Vec<u8> = Vec::with_capacity(3usize + PROP_REC_BYTES);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_PROP_STATE);
+        self.push_prop_state_record(&mut pkt, pi);
+        pkt
+    }
+
+    fn broadcast_prop_state(self: &mut Self, pi: usize) {
+        if(pi >= self.props.len() or { not(self.public_relay.is_connected()) }
+            or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_prop_state)
+        };
+        let pkt = self.make_prop_state_packet(pi);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn make_prop_batch_packet(
+        self: &Self,
+        indices: &Vec<usize>,
+        start: usize,
+        count: usize
+    ) -> Vec<u8> {
+        let n = if(count > MAX_PROP_BATCH_COUNT) { MAX_PROP_BATCH_COUNT } else { count };
+        let mut pkt: Vec<u8> = Vec::with_capacity(4usize + n * PROP_REC_BYTES);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_PROP_BATCH);
+        Vec::push(&mut pkt, n as u8);
+        for(0usize..n) { k => self.push_prop_state_record(&mut pkt, indices[start + k]) };
+        pkt
+    }
+
+    fn claim_prop_grab(self: &mut Self, body_idx: usize) {
+        if(body_idx < self.phys.bodies.len()) {
+            self.phys.bodies[body_idx].kind = BodyKind::Dynamic;
+            self.phys.bodies[body_idx].sleeping = false;
+            self.phys.bodies[body_idx].sleep_timer = 0.0f32
+        };
+        if(self.find_prop_by_body(body_idx)) {
+            pi =>
+                let me = self.local_peer_id();
+                self.props[pi].owner_seq = self.props[pi].owner_seq + 1u32;
+                self.props[pi].owner_peer = me;
+                self.props[pi].held_by_peer = me;
+                self.props[pi].remote_has_target = false;
+                self.props[pi].settle_timer = 0.0f32;
+                self.broadcast_prop_state(pi)
+        };
+    }
+
+    fn release_prop_ownership(self: &mut Self, body_idx: usize, settle_secs: f32) {
+        if(body_idx < self.phys.bodies.len()) {
+            self.phys.bodies[body_idx].kind = BodyKind::Dynamic;
+            self.phys.bodies[body_idx].sleeping = false;
+            self.phys.bodies[body_idx].sleep_timer = 0.0f32
+        };
+        if(self.find_prop_by_body(body_idx)) {
+            pi =>
+                let me = self.local_peer_id();
+                self.props[pi].owner_seq = self.props[pi].owner_seq + 1u32;
+                self.props[pi].owner_peer = me;
+                self.props[pi].held_by_peer = 0u64;
+                self.props[pi].remote_has_target = false;
+                self.props[pi].settle_timer = settle_secs;
+                self.broadcast_prop_state(pi)
+        };
+    }
+
+    fn make_world_op_spawn_prop(
+        prop_id: u64,
+        shape_id: u8,
+        signed_t1: Bool,
+        pos: Vec3,
+        rot: Quat,
+        vel: Vec3
+    ) -> Vec<u8> {
+        let mut pkt: Vec<u8> = Vec::with_capacity(54);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_SPAWN_PROP);
+        push_u64_le(&mut pkt, prop_id);
+        Vec::push(&mut pkt, shape_id);
+        Vec::push(&mut pkt, if(signed_t1) { 1u8 } else { 0u8 });
+        push_vec3_le(&mut pkt, pos);
+        push_quat_le(&mut pkt, rot);
+        push_vec3_le(&mut pkt, vel);
+        pkt
+    }
+
+    fn broadcast_world_op_set_transform(self: &mut Self, slot_id: u64, tf: Transform) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_set_transform)
+        };
+        let (tkind, tid) = match(self.find_prop_by_slot(slot_id)) {
+            Some(pi) => (0u8, self.props[pi].prop_id),
+            None => (1u8, slot_id)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(53);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_SET_TRANSFORM);
+        Vec::push(&mut pkt, tkind);
+        push_u64_le(&mut pkt, tid);
+        push_vec3_le(&mut pkt, tf.translation);
+        push_quat_le(&mut pkt, tf.rotation);
+        push_vec3_le(&mut pkt, tf.scale);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn broadcast_world_op_add_joint(
+        self: &mut Self,
+        prop_a: u64,
+        prop_b: u64,
+        kind: JointKind,
+        local_a: Vec3,
+        local_b: Vec3
+    ) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_add_joint)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(61);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_ADD_JOINT);
+        push_u64_le(&mut pkt, prop_a);
+        push_u64_le(&mut pkt, prop_b);
+        match(kind) {
+            JointKind::Fixed(rel_q) => {
+                Vec::push(&mut pkt, 0u8);
+                push_vec3_le(&mut pkt, local_a);
+                push_vec3_le(&mut pkt, local_b);
+                push_quat_le(&mut pkt, rel_q)
+            },
+            JointKind::Spring(rest_len, stiff, damp) => {
+                Vec::push(&mut pkt, 1u8);
+                push_vec3_le(&mut pkt, local_a);
+                push_vec3_le(&mut pkt, local_b);
+                push_f32_le(&mut pkt, rest_len);
+                push_f32_le(&mut pkt, stiff);
+                push_f32_le(&mut pkt, damp);
+                push_f32_le(&mut pkt, 0.0f32)
+            },
+            JointKind::Hinge(ax_a, _ax_b) => {
+                Vec::push(&mut pkt, 2u8);
+                push_vec3_le(&mut pkt, local_a);
+                push_vec3_le(&mut pkt, local_b);
+                push_vec3_le(&mut pkt, ax_a);
+                push_f32_le(&mut pkt, 0.0f32)
+            }
+        };
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn make_world_op_code_packet(self: &Self, op_kind: u8, slot_id: u64, source: &str) -> Vec<u8> {
+        let src_b = source.as_bytes();
+        let slen = if(src_b.len() > 4096usize) { 4096usize } else { src_b.len() };
+        let (tkind, tid) = match(self.find_prop_by_slot(slot_id)) {
+            Some(pi) => (0u8, self.props[pi].prop_id),
+            None => (1u8, slot_id)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(15usize + slen);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, op_kind);
+        Vec::push(&mut pkt, tkind);
+        push_u64_le(&mut pkt, tid);
+        push_u16_le(&mut pkt, slen as u16);
+        for(0usize..slen) { i => Vec::push(&mut pkt, src_b[i]) };
+        pkt
+    }
+
+    fn broadcast_world_op_script_reload(self: &mut Self, slot_id: u64, source: &str) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_script_reload)
+        };
+        let pkt = self.make_world_op_code_packet(NX_OP_SCRIPT_RELOAD, slot_id, source);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn broadcast_world_op_shader_apply(self: &mut Self, slot_id: u64, source: &str) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_shader_apply)
+        };
+        let pkt = self.make_world_op_code_packet(NX_OP_SHADER_APPLY, slot_id, source);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn broadcast_world_op_time_of_day(self: &mut Self, tod: TimeOfDay) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_time_of_day)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(5);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_TIME_OF_DAY);
+        Vec::push(&mut pkt, time_of_day_id(tod) as u8);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn broadcast_world_op_mirror(self: &mut Self, enabled: Bool) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_mirror)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(5);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_MIRROR_TOGGLE);
+        Vec::push(&mut pkt, if(enabled) { 1u8 } else { 0u8 });
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn broadcast_world_op_emote(self: &mut Self, emote_id: u32) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_emote)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(5);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_EMOTE);
+        Vec::push(&mut pkt, (emote_id & 255u32) as u8);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn broadcast_world_op_avatar_preset(self: &mut Self, preset_id: u8) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_avatar_preset)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(5);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_AVATAR_PRESET);
+        Vec::push(&mut pkt, preset_id);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn make_world_op_ribbon_stroke(stroke: &RibbonStroke) -> Vec<u8> {
+        let total_pts = stroke.points.len();
+        let max_pts = 44usize;
+        let out_pts = if(total_pts <= max_pts) { total_pts } else { max_pts };
+        let mut pkt: Vec<u8> = Vec::with_capacity(30usize + out_pts * 24usize);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_RIBBON_STROKE);
+        push_f32_le(&mut pkt, stroke.color.r);
+        push_f32_le(&mut pkt, stroke.color.g);
+        push_f32_le(&mut pkt, stroke.color.b);
+        push_f32_le(&mut pkt, stroke.color.a);
+        push_f32_le(&mut pkt, stroke.width);
+        push_f32_le(&mut pkt, stroke.emissive);
+        push_u16_le(&mut pkt, out_pts as u16);
+        for(0usize..out_pts) {
+            i =>
+                let src_idx = if(out_pts == total_pts or { out_pts <= 1usize }) {
+                    i
+                } else {
+                    (i * (total_pts - 1usize)) / (out_pts - 1usize)
+                };
+                let sp = stroke.points[src_idx];
+                push_vec3_le(&mut pkt, sp.pos);
+                push_vec3_le(&mut pkt, sp.normal)
+        };
+        pkt
+    }
+
+    fn broadcast_world_op_ribbon_stroke(self: &mut Self, stroke_idx: usize) {
+        if(stroke_idx >= self.brush.strokes.len() or { not(self.public_relay.is_connected()) }
+            or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_ribbon_stroke)
+        };
+        let pkt = NexusApp::make_world_op_ribbon_stroke(&self.brush.strokes[stroke_idx]);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn broadcast_world_op_ribbon_clear(self: &mut Self) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_ribbon_clear)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(4);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_RIBBON_CLEAR);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn send_late_join_snapshot(self: &mut Self, dst_node_id: &Vec<u8>) {
+        if(not(self.public_relay.is_connected())) { return((), @send_late_join_snapshot) };
+        // 1. Replicate any dynamically spawned props (Toolgun cubes/spheres/crates/lights & hovercrafts)
+        let mut spawned_sent = 0usize;
+        for(0usize..self.props.len()) {
+            pi =>
+                if(self.props[pi].spawn_shape < 5u8 and { spawned_sent < 32usize }) {
+                    let pv = &self.props[pi];
+                    let (pos, rot, vel) = if(pv.body_idx < self.phys.bodies.len()) {
+                        let b = self.phys.bodies[pv.body_idx];
+                        (b.transform.translation, b.transform.rotation, b.linear_velocity)
+                    } else {
+                        (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO)
+                    };
+                    let spkt = NexusApp::make_world_op_spawn_prop(
+                        pv.prop_id,
+                        pv.spawn_shape,
+                        pv.is_tier1,
+                        pos,
+                        rot,
+                        vel
+                    );
+                    let _ = self.public_relay.send_packet(dst_node_id, &spkt);
+                    spawned_sent = spawned_sent + 1usize
+                };
+        };
+        // 2. Collect all modified / held / spawned dynamic prop indices
+        let mut sync_ids: Vec<usize> = Vec::with_capacity(16);
+        for(0usize..self.props.len()) {
+            pi =>
+                let pv = &self.props[pi];
+                if(pv.owner_seq > 0u32 or { pv.held_by_peer != 0u64 } or { pv.spawn_shape < 5u8 }) {
+                    Vec::push(&mut sync_ids, pi)
+                };
+        };
+        // 3. Send MSG_STATE_SYNC header (TimeOfDay + Mirror + first chunk of up to 14 props)
+        let first_n = if(sync_ids.len() > 14usize) { 14usize } else { sync_ids.len() };
+        let mut hdr: Vec<u8> = Vec::with_capacity(6usize + first_n * PROP_REC_BYTES);
+        Vec::push(&mut hdr, 78u8);
+        Vec::push(&mut hdr, 88u8);
+        Vec::push(&mut hdr, NX_MSG_STATE_SYNC);
+        Vec::push(&mut hdr, time_of_day_id(self.homeworld.time_of_day) as u8);
+        Vec::push(&mut hdr, if(self.homeworld.mirror.enabled) { 1u8 } else { 0u8 });
+        Vec::push(&mut hdr, first_n as u8);
+        for(0usize..first_n) { k => self.push_prop_state_record(&mut hdr, sync_ids[k]) };
+        let _ = self.public_relay.send_packet(dst_node_id, &hdr);
+        // 4. Send any remaining props in MSG_PROP_BATCH chunks
+        let mut off = first_n;
+        while({ off < sync_ids.len() }) {
+            let rem = sync_ids.len() - off;
+            let chunk = if(rem > MAX_PROP_BATCH_COUNT) { MAX_PROP_BATCH_COUNT } else { rem };
+            let bpkt = self.make_prop_batch_packet(&sync_ids, off, chunk);
+            let _ = self.public_relay.send_packet(dst_node_id, &bpkt);
+            off = off + chunk
+        };
+        // 5. Replicate active live `@gpu` shaders and up to 4 most recent ribbon strokes
+        let max_sh = if(self.live_shaders.len() > 4usize) { 4usize } else {
+            self.live_shaders.len()
+        };
+        for(0usize..max_sh) {
+            si =>
+                let pkt = self.make_world_op_code_packet(
+                    NX_OP_SHADER_APPLY,
+                    self.live_shaders[si].slot_id,
+                    self.live_shaders[si].source.as_str()
+                );
+                let _ = self.public_relay.send_packet(dst_node_id, &pkt);
+        };
+        let scnt = self.brush.strokes.len();
+        let sstart = if(scnt > 4usize) { scnt - 4usize } else { 0usize };
+        for(sstart..scnt) {
+            ri =>
+                let rpkt = NexusApp::make_world_op_ribbon_stroke(&self.brush.strokes[ri]);
+                let _ = self.public_relay.send_packet(dst_node_id, &rpkt);
+        };
+    }
+
+    fn apply_remote_prop_record(self: &mut Self, sender_id: u64, buf: &Vec<u8>, off: usize) {
+        if(off + PROP_REC_BYTES > buf.len()) { return((), @apply_remote_prop_record) };
+        let prop_id = read_u64_le_buf(buf, off);
+        let in_seq = read_u32_le_buf(buf, off + 8usize);
+        let in_held = read_u64_le_buf(buf, off + 12usize);
+        let pos = read_vec3_le_buf(buf, off + 20usize, Vec3::ZERO);
+        let rot = read_quat_le_buf(buf, off + 32usize);
+        let vel = read_vec3_le_buf(buf, off + 48usize, Vec3::ZERO);
+        let ang = read_vec3_le_buf(buf, off + 60usize, Vec3::ZERO);
+
+        let pi = self.find_prop_by_id(prop_id) else { return((), @apply_remote_prop_record) };
+        let bi = self.props[pi].body_idx;
+        if(bi >= self.phys.bodies.len()) { return((), @apply_remote_prop_record) };
+
+        let cur_seq = self.props[pi].owner_seq;
+        let cur_owner = self.props[pi].owner_peer;
+        let accept = in_seq > cur_seq or { in_seq == cur_seq and { sender_id == cur_owner } }
+            or { in_seq == cur_seq and { sender_id > cur_owner } };
+        if(not(accept)) { return((), @apply_remote_prop_record) };
+
+        let me = self.local_peer_id();
+        // If another peer stole or took ownership of a prop we were holding, release local grab cleanly!
+        if(sender_id != me) {
+            if(self.grabbed_body == Some(bi)) {
+                self.grabbed_body = None;
+                self.status_msg = String::from("Peer took ") + self.props[pi].name.as_str()
+            };
+            if(self.active_seat_idx) {
+                si =>
+                    if(si < self.seats.len() and { self.seats[si].prop_idx == Some(pi) }
+                        and { in_held != 0u64 } and { in_held != me }) {
+                        let _ = self.exit_active_seat_internal(false);
+                    };
+            };
+        };
+
+        self.props[pi].owner_peer = sender_id;
+        self.props[pi].owner_seq = in_seq;
+        self.props[pi].held_by_peer = in_held;
+        self.props[pi].settle_timer = 0.0f32;
+        self.props[pi].remote_last_rx_s = self.sim_time;
+
+        let mut b = self.phys.bodies[bi];
+        if(in_held != 0u64 and { in_held != me }) {
+            // Remotely held or driven: make kinematic so gravity/collisions cannot yank it away!
+            b.kind = BodyKind::Kinematic;
+            b.sleeping = false;
+            b.sleep_timer = 0.0f32;
+            self.props[pi].remote_target_pos = pos;
+            self.props[pi].remote_target_rot = rot;
+            self.props[pi].remote_has_target = true;
+            let dist_sq = (pos - b.transform.translation).length_sq();
+            if(dist_sq > 6.25f32) {
+                b.transform.translation = pos;
+                b.transform.rotation = rot;
+                b.linear_velocity = Vec3::ZERO;
+                b.angular_velocity = Vec3::ZERO
+            } else {
+                b.linear_velocity = vel;
+                b.angular_velocity = ang
+            };
+            self.phys.bodies[bi] = b
+        } else {
+            // Released / thrown / settling / resting: restore dynamic body simulation!
+            b.kind = BodyKind::Dynamic;
+            self.props[pi].remote_has_target = false;
+            let dist_sq = (pos - b.transform.translation).length_sq();
+            if(dist_sq < 0.64f32) {
+                b.transform.translation = b.transform.translation
+                    + (pos - b.transform.translation).scale(0.65f32);
+                b.transform.rotation = b.transform.rotation.slerp(rot, 0.65f32)
+            } else {
+                b.transform.translation = pos;
+                b.transform.rotation = rot
+            };
+            b.linear_velocity = vel;
+            b.angular_velocity = ang;
+            b.update_world_inertia();
+            if(vel.length_sq() > 0.0025f32 or { ang.length_sq() > 0.0025f32 }) {
+                b.sleeping = false;
+                b.sleep_timer = 0.0f32
+            };
+            self.phys.bodies[bi] = b
+        };
+    }
+
+    fn apply_remote_world_op(self: &mut Self, src_id: &Vec<u8>, payload: &Vec<u8>) {
+        if(payload.len() < 4usize) { return((), @apply_remote_world_op) };
+        let op = payload[3];
+        if(op == NX_OP_SPAWN_PROP) {
+            if(payload.len() < 54usize or { self.props.len() >= MAX_SYNC_PROPS }) {
+                return((), @apply_remote_world_op)
+            };
+            let prop_id = read_u64_le_buf(payload, 4usize);
+            if(self.find_prop_by_id(prop_id).is_some()) {
+                return((), @apply_remote_world_op)
+            };
+            let shape_id = payload[12] as u32;
+            let signed_t1 = payload[13] != 0u8;
+            let pos = read_vec3_le_buf(payload, 14usize, Vec3::new(0.0f32, 1.0f32, 0.0f32));
+            let rot = read_quat_le_buf(payload, 26usize);
+            let vel = read_vec3_le_buf(payload, 42usize, Vec3::ZERO);
+            let sender_id = peer_id_from_node(src_id);
+            if(shape_id == 4u32) {
+                let _ = self.spawn_hovercraft_internal(prop_id, pos, rot, vel, sender_id, false);
+            } else {
+                let _ = self.spawn_prop_internal(
+                    prop_id,
+                    pos,
+                    rot,
+                    vel,
+                    shape_id,
+                    signed_t1,
+                    sender_id,
+                    false
+                );
+            }
+        } else if(op == NX_OP_SET_TRANSFORM) {
+            if(payload.len() < 53usize) { return((), @apply_remote_world_op) };
+            let tkind = payload[4];
+            let tid = read_u64_le_buf(payload, 5usize);
+            let pos = read_vec3_le_buf(payload, 13usize, Vec3::ZERO);
+            let rot = read_quat_le_buf(payload, 25usize);
+            let scl = read_vec3_le_buf(payload, 41usize, Vec3::ONE);
+            let tf = Transform { translation: pos, rotation: rot, scale: scl };
+            if(tkind == 0u8) {
+                if(self.find_prop_by_id(tid)) {
+                    pi =>
+                        let sid = self.props[pi].slot_id.raw;
+                        self.apply_slot_transform(sid, tf)
+                };
+            } else {
+                self.apply_slot_transform(tid, tf)
+            }
+        } else if(op == NX_OP_ADD_JOINT) {
+            if(payload.len() < 61usize or { self.phys.joints.len() >= MAX_SYNC_JOINTS }) {
+                return((), @apply_remote_world_op)
+            };
+            let prop_a = read_u64_le_buf(payload, 4usize);
+            let prop_b = read_u64_le_buf(payload, 12usize);
+            let jkind_id = payload[20];
+            let local_a = read_vec3_le_buf(payload, 21usize, Vec3::ZERO);
+            let local_b = read_vec3_le_buf(payload, 33usize, Vec3::ZERO);
+            let pa_idx = self.find_prop_by_id(prop_a) else { return((), @apply_remote_world_op) };
+            let ba = self.props[pa_idx].body_idx;
+            let bb = if(prop_b == 0u64) {
+                WORLD_BODY
+            } else {
+                match(self.find_prop_by_id(prop_b)) {
+                    Some(pb_idx) => self.props[pb_idx].body_idx,
+                    None => return((), @apply_remote_world_op)
+                }
+            };
+            if(ba == bb) { return((), @apply_remote_world_op) };
+            let kind = if(jkind_id == 0u8) {
+                JointKind::Fixed(read_quat_le_buf(payload, 45usize))
+            } else if(jkind_id == 1u8) {
+                let rlen = max_f32(sanitize_f32(read_f32_le_buf(payload, 45usize), 1.0f32), 0.1f32);
+                let stiff = clamp_f32(
+                    sanitize_f32(read_f32_le_buf(payload, 49usize), 240.0f32),
+                    1.0f32,
+                    2000.0f32
+                );
+                let damp = clamp_f32(
+                    sanitize_f32(read_f32_le_buf(payload, 53usize), 12.0f32),
+                    0.0f32,
+                    200.0f32
+                );
+                JointKind::Spring(rlen, stiff, damp)
+            } else {
+                let ax = read_vec3_le_buf(payload, 45usize, Vec3::X).normalize_or(Vec3::X);
+                JointKind::Hinge(ax, ax)
+            };
+            let _ = self.phys.add_joint(ba, bb, local_a, local_b, kind);
+            if(bb != WORLD_BODY) {
+                if(self.find_prop_by_id(prop_b)) {
+                    pb_idx =>
+                        let _ = glue_slots(
+                            &mut self.datamodel,
+                            self.props[pa_idx].slot_id,
+                            self.props[pb_idx].slot_id
+                        );
+                };
+            };
+        } else if(op == NX_OP_SCRIPT_RELOAD) {
+            if(payload.len() < 15usize) { return((), @apply_remote_world_op) };
+            let tkind = payload[4];
+            let tid = read_u64_le_buf(payload, 5usize);
+            let slen = read_u16_le_buf(payload, 13usize) as usize;
+            if(slen == 0usize or { 15usize + slen > payload.len() }) {
+                return((), @apply_remote_world_op)
+            };
+            let src = read_utf8_slice(payload, 15usize, slen);
+            let sid = if(tkind == 0u8) {
+                match(self.find_prop_by_id(tid)) {
+                    Some(pi) => self.props[pi].slot_id.raw,
+                    None => return((), @apply_remote_world_op)
+                }
+            } else {
+                tid
+            };
+            let _ = self.reload_script_for_slot_internal(sid, src.as_str(), false);
+        } else if(op == NX_OP_SHADER_APPLY) {
+            if(payload.len() < 15usize) { return((), @apply_remote_world_op) };
+            let tkind = payload[4];
+            let tid = read_u64_le_buf(payload, 5usize);
+            let slen = read_u16_le_buf(payload, 13usize) as usize;
+            if(slen == 0usize or { 15usize + slen > payload.len() }) {
+                return((), @apply_remote_world_op)
+            };
+            let src = read_utf8_slice(payload, 15usize, slen);
+            let sid = if(tkind == 0u8) {
+                match(self.find_prop_by_id(tid)) {
+                    Some(pi) => self.props[pi].slot_id.raw,
+                    None => return((), @apply_remote_world_op)
+                }
+            } else {
+                tid
+            };
+            let _ = self.compile_live_shader_for_slot_internal(sid, src.as_str(), false, true);
+        } else if(op == NX_OP_TIME_OF_DAY) {
+            if(payload.len() >= 5usize) {
+                self.set_time_of_day_internal(time_of_day_from_u32(payload[4] as u32), false)
+            };
+        } else if(op == NX_OP_MIRROR_TOGGLE) {
+            if(payload.len() >= 5usize) {
+                self.set_mirror_enabled_internal(payload[4] != 0u8, false)
+            };
+        } else if(op == NX_OP_EMOTE) {
+            if(payload.len() >= 5usize) {
+                let em = payload[4] as u32;
+                if(self.find_live_peer_idx(src_id)) {
+                    lpi =>
+                        self.live_peers[lpi].emote_id = em;
+                        self.live_peers[lpi].emote.set_emote(emote_kind_from_u32(em));
+                        self.live_peers[lpi].last_seen_s = self.sim_time
+                };
+            };
+        } else if(op == NX_OP_AVATAR_PRESET) {
+            if(payload.len() >= 5usize) {
+                let pr = payload[4];
+                if(self.find_live_peer_idx(src_id)) {
+                    lpi =>
+                        self.live_peers[lpi].preset_id = pr;
+                        self.live_peers[lpi].last_seen_s = self.sim_time
+                };
+            };
+        } else if(op == NX_OP_RIBBON_STROKE) {
+            if(payload.len() < 30usize) { return((), @apply_remote_world_op) };
+            let cr = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 4usize), 0.3f32),
+                0.0f32,
+                1.0f32
+            );
+            let cg = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 8usize), 0.8f32),
+                0.0f32,
+                1.0f32
+            );
+            let cb = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 12usize), 1.0f32),
+                0.0f32,
+                1.0f32
+            );
+            let ca = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 16usize), 1.0f32),
+                0.0f32,
+                1.0f32
+            );
+            let w = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 20usize), 0.055f32),
+                0.002f32,
+                0.5f32
+            );
+            let em = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 24usize), 1.25f32),
+                0.0f32,
+                4.0f32
+            );
+            let pcnt = read_u16_le_buf(payload, 28usize) as usize;
+            if(pcnt < 2usize or { pcnt > 64usize }
+                or { 30usize + pcnt * 24usize > payload.len() }) {
+                return((), @apply_remote_world_op)
+            };
+            let mut stroke = RibbonStroke::new(Color::rgba(cr, cg, cb, ca), w, em);
+            for(0usize..pcnt) {
+                i =>
+                    let base = 30usize + i * 24usize;
+                    let p = read_vec3_le_buf(payload, base, Vec3::ZERO);
+                    let n = read_vec3_le_buf(payload, base + 12usize, Vec3::UP);
+                    Vec::push(&mut stroke.points, StrokePoint::new(p, n))
+            };
+            while({ self.brush.strokes.len() >= self.brush.max_strokes }) {
+                let _ = Vec::remove(&mut self.brush.strokes, 0usize);
+            };
+            Vec::push(&mut self.brush.strokes, stroke);
+            self.brush_dirty = true
+        } else if(op == NX_OP_RIBBON_CLEAR) {
+            self.brush.clear();
+            self.brush_dirty = true
+        } else {};
     }
 
     pub fn relay_set_url(self: &mut Self, raw_url: &str) {
@@ -2372,6 +3256,10 @@ impl NexusApp {
     ) {
         if(payload.len() == 0usize) { return((), @handle_public_relay_packet) };
         if(is_gossip_msg(payload)) {
+            let is_hello = match(decode_gossip_msg(payload)) {
+                Some(GossipMsg::Hello(_, _)) => true,
+                _ => false
+            };
             let replies = self.gossip.on_gossip_packet(src_id, payload, now_ms);
             for(0usize..replies.len()) {
                 i =>
@@ -2381,6 +3269,7 @@ impl NexusApp {
             // Immediately share our live avatar pose so new peers render us within <100ms!
             let pose_pkt = self.make_live_pose_packet();
             let _ = self.public_relay.send_packet(src_id, &pose_pkt);
+            if(is_hello) { self.send_late_join_snapshot(src_id) };
             return((), @handle_public_relay_packet)
         };
         if(payload[0] == PRESENCE_WIRE_MAGIC) {
@@ -2392,9 +3281,12 @@ impl NexusApp {
             };
             return((), @handle_public_relay_packet)
         };
+        if(payload.len() < 3usize or { payload[0] != 78u8 } or { payload[1] != 88u8 }) {
+            return((), @handle_public_relay_packet)
+        };
+        let msg_type = payload[2];
         // Compact Nexus Live Pose packet: ['N','X', 1, 8x f32, 1x u8 emote, optional 1x u8 preset] = 36-37 bytes
-        if(payload.len() >= 36usize and { payload[0] == 78u8 } and { payload[1] == 88u8 }
-            and { payload[2] == 1u8 }) {
+        if(msg_type == NX_MSG_POSE and { payload.len() >= 36usize }) {
             let px = sanitize_f32(read_f32_le_buf(payload, 3usize), 0.0f32);
             let py = sanitize_f32(read_f32_le_buf(payload, 7usize), 0.0f32);
             let pz = sanitize_f32(read_f32_le_buf(payload, 11usize), 0.0f32);
@@ -2406,27 +3298,19 @@ impl NexusApp {
             let emote = payload[35] as u32;
             let preset = if(payload.len() >= 37usize) { payload[36] } else { 1u8 };
             let mut found = false;
-            for(0usize..self.live_peers.len()) {
+            if(self.find_live_peer_idx(src_id)) {
                 i =>
-                    if(self.live_peers[i].node_id.len() == src_id.len()) {
-                        let mut eq = true;
-                        for(0usize..src_id.len()) {
-                            k => if(self.live_peers[i].node_id[k] != src_id[k]) { eq = false };
-                        };
-                        if(eq) {
-                            self.live_peers[i].pos = Vec3::new(px, py, pz);
-                            self.live_peers[i].vel = Vec3::new(vx, vy, vz);
-                            self.live_peers[i].yaw = yaw;
-                            self.live_peers[i].pitch = pitch;
-                            if(self.live_peers[i].emote_id != emote) {
-                                self.live_peers[i].emote_id = emote;
-                                self.live_peers[i].emote.set_emote(emote_kind_from_u32(emote))
-                            };
-                            self.live_peers[i].preset_id = preset;
-                            self.live_peers[i].last_seen_s = self.sim_time;
-                            found = true
-                        };
+                    self.live_peers[i].pos = Vec3::new(px, py, pz);
+                    self.live_peers[i].vel = Vec3::new(vx, vy, vz);
+                    self.live_peers[i].yaw = yaw;
+                    self.live_peers[i].pitch = pitch;
+                    if(self.live_peers[i].emote_id != emote) {
+                        self.live_peers[i].emote_id = emote;
+                        self.live_peers[i].emote.set_emote(emote_kind_from_u32(emote))
                     };
+                    self.live_peers[i].preset_id = preset;
+                    self.live_peers[i].last_seen_s = self.sim_time;
+                    found = true
             };
             if(not(found) and { self.live_peers.len() < 16usize }) {
                 let mut em_st = EmoteState::new();
@@ -2447,7 +3331,42 @@ impl NexusApp {
                     last_seen_s: self.sim_time
                 })
             };
-        };
+        } else if(msg_type == NX_MSG_PROP_STATE) {
+            let sender_id = peer_id_from_node(src_id);
+            self.apply_remote_prop_record(sender_id, payload, 3usize)
+        } else if(msg_type == NX_MSG_PROP_BATCH) {
+            if(payload.len() >= 4usize) {
+                let sender_id = peer_id_from_node(src_id);
+                let cnt = payload[3] as usize;
+                let max_cnt = if(cnt > MAX_PROP_BATCH_COUNT) { MAX_PROP_BATCH_COUNT } else { cnt };
+                for(0usize..max_cnt) {
+                    k =>
+                        self.apply_remote_prop_record(
+                            sender_id,
+                            payload,
+                            4usize + k * PROP_REC_BYTES
+                        )
+                };
+            };
+        } else if(msg_type == NX_MSG_WORLD_OP) {
+            self.apply_remote_world_op(src_id, payload)
+        } else if(msg_type == NX_MSG_STATE_SYNC) {
+            if(payload.len() >= 6usize) {
+                let sender_id = peer_id_from_node(src_id);
+                self.set_time_of_day_internal(time_of_day_from_u32(payload[3] as u32), false);
+                self.set_mirror_enabled_internal(payload[4] != 0u8, false);
+                let cnt = payload[5] as usize;
+                let max_cnt = if(cnt > MAX_PROP_BATCH_COUNT) { MAX_PROP_BATCH_COUNT } else { cnt };
+                for(0usize..max_cnt) {
+                    k =>
+                        self.apply_remote_prop_record(
+                            sender_id,
+                            payload,
+                            6usize + k * PROP_REC_BYTES
+                        )
+                };
+            };
+        } else {};
     }
 
     pub fn share_join_url(self: &Self, base_url: &str) -> String {
@@ -2568,6 +3487,7 @@ impl NexusApp {
                     .with_restitution(0.24f32)
                     .with_entity(prop_id);
                 let bi = self.phys.add_body(body);
+                let me = self.local_peer_id();
                 Vec::push(&mut self.props, PropVisual {
                     slot_id: new_sid,
                     body_idx: bi,
@@ -2581,7 +3501,16 @@ impl NexusApp {
                     light_intensity: 0.0f32,
                     light_range: 0.0f32,
                     name: clone(&item.name),
-                    extra_meshes: Vec::new()
+                    extra_meshes: Vec::new(),
+                    owner_peer: me,
+                    owner_seq: 1u32,
+                    held_by_peer: 0u64,
+                    settle_timer: 1.5f32,
+                    remote_target_pos: spawn_pos,
+                    remote_target_rot: Quat::IDENTITY,
+                    remote_has_target: false,
+                    remote_last_rx_s: 0.0f32,
+                    spawn_shape: 2u8
                 });
                 let _ = self.select_slot(new_sid.raw);
                 self.particles.emit_spawn_burst(
@@ -2726,6 +3655,10 @@ impl NexusApp {
         let next_tf = self.gizmo.update_drag(ray, sg, sd);
         let sid = self.selected_slot_id;
         self.apply_slot_transform(sid, next_tf);
+        if(self.relay_gizmo_accum >= 0.066f32) {
+            self.relay_gizmo_accum = 0.0f32;
+            self.broadcast_world_op_set_transform(sid, next_tf)
+        };
         true
     }
 
@@ -2733,7 +3666,10 @@ impl NexusApp {
         if(self.gizmo.dragging) {
             let final_tf = self.gizmo.end_drag();
             let sid = self.selected_slot_id;
-            if(sid != 0u64) { self.apply_slot_transform(sid, final_tf) };
+            if(sid != 0u64) {
+                self.apply_slot_transform(sid, final_tf);
+                self.broadcast_world_op_set_transform(sid, final_tf)
+            };
         };
     }
 
@@ -2755,8 +3691,9 @@ impl NexusApp {
     pub fn brush_end(self: &mut Self) {
         if(self.brush.end_stroke()) {
             self.brush_dirty = true;
-            self.status_msg = String::from("Ribbon strokes: ")
-                + self.brush.stroke_count().to_string().as_str()
+            let sc = self.brush.stroke_count();
+            if(sc > 0usize) { self.broadcast_world_op_ribbon_stroke(sc - 1usize) };
+            self.status_msg = String::from("Ribbon strokes: ") + sc.to_string().as_str()
         };
     }
 
@@ -2773,6 +3710,7 @@ impl NexusApp {
     pub fn brush_clear(self: &mut Self) {
         self.brush.clear();
         self.brush_dirty = true;
+        self.broadcast_world_op_ribbon_clear();
         self.status_msg = String::from("Cleared ribbon strokes")
     }
 
@@ -2791,22 +3729,37 @@ impl NexusApp {
     }
 
     pub fn spawn_hovercraft_at(self: &mut Self, pos: Vec3) -> Bool {
-        let prop_id = self.next_prop_id;
-        self.next_prop_id = self.next_prop_id + 1u64;
+        let prop_id = self.alloc_network_prop_id();
         let ground_y = self.terrain_floor.sample_height(pos.x, pos.z);
         let spawn_p = Vec3::new(pos.x, max_f32(pos.y, ground_y + 1.35f32), pos.z);
+        let me = self.local_peer_id();
+        self.spawn_hovercraft_internal(prop_id, spawn_p, Quat::IDENTITY, Vec3::ZERO, me, true)
+    }
+
+    fn spawn_hovercraft_internal(
+        self: &mut Self,
+        prop_id: u64,
+        spawn_p: Vec3,
+        rot: Quat,
+        vel: Vec3,
+        owner_peer: u64,
+        broadcast: Bool
+    ) -> Bool {
+        if(self.props.len() >= MAX_SYNC_PROPS) { return(false, @spawn_hovercraft_internal) };
         let body = RigidBody::dynamic(
                 Shape::Box(Vec3::new(1.05f32, 0.25f32, 1.45f32)),
                 spawn_p,
                 12.0f32
             )
+            .with_rotation(rot)
+            .with_velocity(vel)
             .with_friction(0.35f32)
             .with_restitution(0.15f32)
             .with_entity(prop_id);
         let bi = self.phys.add_body(body);
         let hname = String::from("Hovercraft#") + prop_id.to_string().as_str();
         let sid = self.datamodel.create_slot(hname.as_str(), None, true, 1u64);
-        let _ = self.datamodel.set_transform(sid, spawn_p, Quat::IDENTITY, Vec3::ONE);
+        let _ = self.datamodel.set_transform(sid, spawn_p, rot, Vec3::ONE);
         let p_idx = self.props.len();
         Vec::push(&mut self.props, PropVisual {
             slot_id: sid,
@@ -2821,7 +3774,16 @@ impl NexusApp {
             light_intensity: 1.4f32,
             light_range: 6.5f32,
             name: clone(&hname),
-            extra_meshes: Vec::new()
+            extra_meshes: Vec::new(),
+            owner_peer: owner_peer,
+            owner_seq: 1u32,
+            held_by_peer: 0u64,
+            settle_timer: if(broadcast) { 2.0f32 } else { 0.0f32 },
+            remote_target_pos: spawn_p,
+            remote_target_rot: rot,
+            remote_has_target: false,
+            remote_last_rx_s: self.sim_time,
+            spawn_shape: 4u8
         });
         Vec::push(&mut self.seats, SeatSpot {
             anchor: SeatAnchor::hovercraft_driver(
@@ -2834,7 +3796,7 @@ impl NexusApp {
                 1.35f32
             ),
             world_pos: spawn_p,
-            world_rot: Quat::IDENTITY,
+            world_rot: rot,
             prop_idx: Some(p_idx),
             bounds_half: Vec3::new(1.25f32, 0.75f32, 1.65f32),
             label: clone(&hname)
@@ -2842,14 +3804,30 @@ impl NexusApp {
         self.particles.emit_spawn_burst(spawn_p, Color::rgb(0.28f32, 0.86f32, 1.0f32), 22usize);
         self.push_tone(440.0f32, 0.14f32, 0.32f32, spawn_p);
         self.status_msg = String::from("Spawned ") + hname.as_str();
+        if(broadcast) {
+            let spkt = NexusApp::make_world_op_spawn_prop(prop_id, 4u8, false, spawn_p, rot, vel);
+            self.broadcast_to_gossip_peers(&spkt)
+        };
         true
     }
 
     pub fn exit_active_seat(self: &mut Self) -> Bool {
+        self.exit_active_seat_internal(true)
+    }
+
+    fn exit_active_seat_internal(self: &mut Self, broadcast_release: Bool) -> Bool {
         match(self.active_seat_idx) {
             None => false,
             Some(si) => {
+                let mut rel_body: Option<usize> = None;
                 let seat_tf = if(si < self.seats.len()) {
+                    if(self.seats[si].anchor.is_vehicle_driver) {
+                        if(self.seats[si].prop_idx) {
+                            pi => if(pi < self.props.len()) {
+                                rel_body = Some(self.props[pi].body_idx)
+                            };
+                        };
+                    };
                     Transform {
                         translation: self.seats[si].world_pos,
                         rotation: self.seats[si].world_rot,
@@ -2864,9 +3842,13 @@ impl NexusApp {
                 };
                 let dismount = self.seat_ctrl.exit_seat(seat_tf);
                 self.active_seat_idx = None;
+                if(broadcast_release) {
+                    if(rel_body) { bi => self.release_prop_ownership(bi, 3.0f32) };
+                };
                 self.character.position = dismount.translation;
                 self.character.velocity = Vec3::ZERO;
                 self.local_avatar.emote.set_emote(EmoteKind::None);
+                self.broadcast_world_op_emote(0u32);
                 self.status_msg = String::from("Stood up");
                 true
             }
@@ -2881,8 +3863,6 @@ impl NexusApp {
         self: &mut Self,
         source: &str
     ) -> Result<(usize, CompiledMaterialShader), ShaderDiagnostic> {
-        let compiled = compile_live_material_shader_str(source)
-        else { d => return(Err(d), @compile_live_shader_for_selected) };
         let sid = if(self.selected_slot_id != 0u64) {
             self.selected_slot_id
         } else if(self.script_bindings.len() > 0usize) {
@@ -2896,6 +3876,18 @@ impl NexusApp {
             )
         };
         self.selected_slot_id = sid;
+        self.compile_live_shader_for_slot_internal(sid, source, true, false)
+    }
+
+    fn compile_live_shader_for_slot_internal(
+        self: &mut Self,
+        sid: u64,
+        source: &str,
+        broadcast: Bool,
+        queue_for_gpu: Bool
+    ) -> Result<(usize, CompiledMaterialShader), ShaderDiagnostic> {
+        let compiled = compile_live_material_shader_str(source)
+        else { d => return(Err(d), @compile_live_shader_for_slot_internal) };
 
         // Reuse existing dedicated material if already compiled for this slot, else allocate one!
         let mut target_mat: Option<usize> = None;
@@ -2930,15 +3922,17 @@ impl NexusApp {
         for(0usize..self.live_shaders.len()) {
             i => if(self.live_shaders[i].slot_id == sid) { existing_idx = Some(i) };
         };
-        match(existing_idx) {
+        let sh_idx = match(existing_idx) {
             Some(idx) => {
                 self.live_shaders[idx].material_id = mat_id;
                 self.live_shaders[idx].source = String::from(source);
                 self.live_shaders[idx].wgsl_body = clone(&compiled.wgsl_body);
                 self.live_shaders[idx].glsl_body = clone(&compiled.glsl_body);
-                self.live_shaders[idx].has_alpha = compiled.has_alpha
+                self.live_shaders[idx].has_alpha = compiled.has_alpha;
+                idx
             },
             None => {
+                let idx = self.live_shaders.len();
                 Vec::push(&mut self.live_shaders, LiveShaderBinding {
                     slot_id: sid,
                     material_id: mat_id,
@@ -2946,9 +3940,14 @@ impl NexusApp {
                     wgsl_body: clone(&compiled.wgsl_body),
                     glsl_body: clone(&compiled.glsl_body),
                     has_alpha: compiled.has_alpha
-                })
+                });
+                idx
             }
         };
+        if(queue_for_gpu and { self.pending_remote_shaders.len() < 16usize }) {
+            Vec::push(&mut self.pending_remote_shaders, sh_idx)
+        };
+        if(broadcast) { self.broadcast_world_op_shader_apply(sid, source) };
         self.status_msg = String::from("Compiled live @gpu shader!");
         Ok((mat_id, compiled))
     }
@@ -3060,28 +4059,48 @@ impl NexusApp {
     }
 
     pub fn set_time_of_day(self: &mut Self, tod: TimeOfDay) {
+        self.set_time_of_day_internal(tod, true)
+    }
+
+    fn set_time_of_day_internal(self: &mut Self, tod: TimeOfDay, broadcast: Bool) {
         apply_time_of_day(&mut self.homeworld, tod);
         SceneDrawList::set_sky(&mut self.scene, self.homeworld.sky);
         SceneDrawList::set_sun(&mut self.scene, self.homeworld.sun);
         self.sync_screen_texture_to_scene(0usize);
-        self.status_msg = String::from("Sky: ") + time_of_day_label(tod)
+        self.status_msg = String::from("Sky: ") + time_of_day_label(tod);
+        if(broadcast) { self.broadcast_world_op_time_of_day(tod) };
     }
 
     pub fn toggle_mirror(self: &mut Self) {
-        apply_ui_action(&mut self.homeworld, &UiAction::ToggleMirror);
-        self.sync_screen_texture_to_scene(0usize);
+        let next_on = not(self.homeworld.mirror.enabled);
+        self.set_mirror_enabled_internal(next_on, true)
+    }
+
+    fn set_mirror_enabled_internal(self: &mut Self, enabled: Bool, broadcast: Bool) {
+        if(self.homeworld.mirror.enabled != enabled) {
+            apply_ui_action(&mut self.homeworld, &UiAction::ToggleMirror);
+            self.sync_screen_texture_to_scene(0usize)
+        };
         self.status_msg = if(self.homeworld.mirror.enabled) {
             String::from("Mirror: ON")
         } else {
             String::from("Mirror: OFF")
-        }
+        };
+        let cur_mirror = self.homeworld.mirror.enabled;
+        if(broadcast) { self.broadcast_world_op_mirror(cur_mirror) };
     }
 
     pub fn set_tool(self: &mut Self, mode: ToolMode) {
         self.extra_tool_mode = tool_mode_id(mode);
         if(self.active_tool != mode) {
             self.active_tool = mode;
-            if(mode != ToolMode::Grab) { self.grabbed_body = None };
+            if(mode != ToolMode::Grab) {
+                if(self.grabbed_body) {
+                    bi =>
+                        self.grabbed_body = None;
+                        self.release_prop_ownership(bi, 2.5f32)
+                };
+            };
             if(mode != ToolMode::GlueJoint) {
                 self.glue_first_body = None;
                 self.glue_first_slot = None
@@ -3106,6 +4125,7 @@ impl NexusApp {
     pub fn set_emote(self: &mut Self, emote_id: u32) {
         let kind = emote_kind_from_u32(emote_id);
         self.local_avatar.emote.set_emote(kind);
+        self.broadcast_world_op_emote(emote_kind_id(kind));
         self.status_msg = if(kind == EmoteKind::None) {
             String::from("Emote stopped")
         } else {
@@ -3213,7 +4233,15 @@ impl NexusApp {
             )
         };
         self.selected_slot_id = sid;
+        self.reload_script_for_slot_internal(sid, source, true)
+    }
 
+    fn reload_script_for_slot_internal(
+        self: &mut Self,
+        sid: u64,
+        source: &str,
+        broadcast: Bool
+    ) -> Result<usize, ScriptDiagnostic> {
         match(self.find_script_binding_idx(sid)) {
             Some(bi) => {
                 match(self.script_engine.reload_script(sid, source)) {
@@ -3224,6 +4252,7 @@ impl NexusApp {
                         self.homeworld.inspector_state.script_running = true;
                         refresh_devtip_tablet(&mut self.homeworld);
                         self.sync_screen_texture_to_scene(1usize);
+                        if(broadcast) { self.broadcast_world_op_script_reload(sid, source) };
                         self.status_msg = String::from("Hot-reloaded script (")
                             + preserved.to_string().as_str() + " vars kept)";
                         Ok(preserved)
@@ -3237,7 +4266,7 @@ impl NexusApp {
                 }
             },
             None => {
-                // Attach a brand-new live script to the selected dynamic prop slot!
+                // Attach a brand-new live script to the target dynamic prop slot!
                 let load_res = self.script_engine.load_script(sid, source);
                 match(load_res) {
                     Ok(_) => {
@@ -3256,7 +4285,8 @@ impl NexusApp {
                                     self.props[pi].material_id = mat_id
                                 };
                         };
-                        let sname = self.selected_slot_name();
+                        let sname = self.datamodel.slot_name(SlotId::new(sid))
+                        else { String::from("Slot#") + sid.to_string().as_str() };
                         let _ = self.datamodel.attach_component(
                             SlotId::new(sid),
                             ComponentKind::ScriptRunner(
@@ -3289,6 +4319,7 @@ impl NexusApp {
                         self.homeworld.inspector_state.script_running = true;
                         refresh_devtip_tablet(&mut self.homeworld);
                         self.sync_screen_texture_to_scene(1usize);
+                        if(broadcast) { self.broadcast_world_op_script_reload(sid, source) };
                         self.status_msg = String::from("Attached Glorious script!");
                         Ok(0usize)
                     },
@@ -3481,6 +4512,7 @@ impl NexusApp {
         let primary = parts[0];
         let mut extras: Vec<(usize, usize)> = Vec::new();
         for(1..parts.len()) { k => Vec::push(&mut extras, parts[k]) };
+        let me = self.local_peer_id();
         Vec::push(&mut self.props, PropVisual {
             slot_id: sid,
             body_idx: bi,
@@ -3494,7 +4526,16 @@ impl NexusApp {
             light_intensity: 0.0f32,
             light_range: 0.0f32,
             name: clone(&prop_name),
-            extra_meshes: extras
+            extra_meshes: extras,
+            owner_peer: me,
+            owner_seq: 1u32,
+            held_by_peer: 0u64,
+            settle_timer: 1.5f32,
+            remote_target_pos: pos,
+            remote_target_rot: Quat::IDENTITY,
+            remote_has_target: false,
+            remote_last_rx_s: 0.0f32,
+            spawn_shape: 255u8
         });
         self.particles.emit_spawn_burst(pos, Color::rgb(0.32f32, 0.90f32, 0.64f32), 20usize);
         self.push_tone(587.0f32, 0.12f32, 0.35f32, pos);
@@ -3581,16 +4622,40 @@ impl NexusApp {
     }
 
     pub fn spawn_prop_at(self: &mut Self, pos: Vec3, shape_id: u32, signed_t1: Bool) -> Bool {
-        if(signed_t1) { self.ensure_parcel_for_pos(pos) };
-        let prop_id = self.next_prop_id;
-        self.next_prop_id = self.next_prop_id + 1u64;
-        if(signed_t1) {
+        let prop_id = self.alloc_network_prop_id();
+        let me = self.local_peer_id();
+        self.spawn_prop_internal(
+            prop_id,
+            pos,
+            Quat::IDENTITY,
+            Vec3::ZERO,
+            shape_id,
+            signed_t1,
+            me,
+            true
+        )
+    }
+
+    fn spawn_prop_internal(
+        self: &mut Self,
+        prop_id: u64,
+        pos: Vec3,
+        rot: Quat,
+        vel: Vec3,
+        shape_id: u32,
+        signed_t1: Bool,
+        owner_peer: u64,
+        broadcast: Bool
+    ) -> Bool {
+        if(self.props.len() >= MAX_SYNC_PROPS) { return(false, @spawn_prop_internal) };
+        if(signed_t1 and { broadcast }) {
+            self.ensure_parcel_for_pos(pos);
             let asset_hash = hash_bytes_32(prop_id);
-            match(self.local_session.place_prop(1u32, prop_id, &asset_hash, pos, Quat::IDENTITY)) {
+            match(self.local_session.place_prop(1u32, prop_id, &asset_hash, pos, rot)) {
                 Ok(_) => (),
                 Err(rej) => {
                     self.status_msg = String::from("Prop err: ") + rej.describe().as_str();
-                    return(false, @spawn_prop_at)
+                    return(false, @spawn_prop_internal)
                 }
             }
         };
@@ -3630,13 +4695,15 @@ impl NexusApp {
         };
 
         let body = RigidBody::dynamic(shape, pos, 3.2f32)
+            .with_rotation(rot)
+            .with_velocity(vel)
             .with_friction(0.62f32)
             .with_restitution(if(shape_id == 1u32) { 0.65f32 } else { 0.22f32 })
             .with_entity(prop_id);
         let bi = self.phys.add_body(body);
         let full_name = pname + "#" + prop_id.to_string().as_str();
         let sid = self.datamodel.create_slot(full_name.as_str(), None, true, 1u64);
-        let _ = self.datamodel.set_transform(sid, pos, Quat::IDENTITY, Vec3::ONE);
+        let _ = self.datamodel.set_transform(sid, pos, rot, Vec3::ONE);
         let _ = self.datamodel.attach_component(
             sid,
             ComponentKind::RigidBody(3.2f32, false, true, 0.05f32, 0.08f32, prop_id)
@@ -3662,11 +4729,31 @@ impl NexusApp {
             light_intensity: if(is_light) { 2.4f32 } else { 0.0f32 },
             light_range: 10.0f32,
             name: clone(&full_name),
-            extra_meshes: Vec::new()
+            extra_meshes: Vec::new(),
+            owner_peer: owner_peer,
+            owner_seq: 1u32,
+            held_by_peer: 0u64,
+            settle_timer: if(broadcast) { 2.0f32 } else { 0.0f32 },
+            remote_target_pos: pos,
+            remote_target_rot: rot,
+            remote_has_target: false,
+            remote_last_rx_s: self.sim_time,
+            spawn_shape: shape_id as u8
         });
         self.particles.emit_spawn_burst(pos, Color::rgb(0.32f32, 0.90f32, 0.64f32), 18usize);
         self.push_tone(523.0f32, 0.10f32, 0.30f32, pos);
         self.status_msg = String::from("Spawned ") + full_name.as_str();
+        if(broadcast) {
+            let spkt = NexusApp::make_world_op_spawn_prop(
+                prop_id,
+                shape_id as u8,
+                signed_t1,
+                pos,
+                rot,
+                vel
+            );
+            self.broadcast_to_gossip_peers(&spkt)
+        };
         true
     }
 
@@ -3829,7 +4916,16 @@ impl NexusApp {
                     let spos = self.seats[si].world_pos;
                     if(self.seat_ctrl.enter_seat(anchor)) {
                         self.active_seat_idx = Some(si);
+                        if(anchor.is_vehicle_driver) {
+                            if(self.seats[si].prop_idx) {
+                                pi => if(pi < self.props.len()) {
+                                    let vbi = self.props[pi].body_idx;
+                                    self.claim_prop_grab(vbi)
+                                };
+                            };
+                        };
                         self.local_avatar.emote.set_emote(EmoteKind::Sit);
+                        self.broadcast_world_op_emote(emote_kind_id(EmoteKind::Sit));
                         self.particles.emit_spawn_burst(
                             spos + Vec3::new(0.0f32, 0.4f32, 0.0f32),
                             Color::rgb(0.95f32, 0.78f32, 0.35f32),
@@ -3939,8 +5035,12 @@ impl NexusApp {
                         let imp = (self.camera_pose.forward + Vec3::UP.scale(0.28f32))
                             .normalize_or(Vec3::FORWARD)
                             .scale(30.0f32);
+                        if(bi < self.phys.bodies.len()) {
+                            self.phys.bodies[bi].kind = BodyKind::Dynamic
+                        };
                         self.phys.apply_impulse(bi, imp);
                         self.grabbed_body = None;
+                        self.release_prop_ownership(bi, 3.0f32);
                         self.status_msg = String::from("Tossed prop #") + bi.to_string().as_str();
                         let cpos = self.character.position;
                         self.push_tone(340.0f32, 0.08f32, 0.25f32, cpos);
@@ -3951,6 +5051,7 @@ impl NexusApp {
                             if(not(hit.is_static)) {
                                 self.grabbed_body = Some(hit.body_id);
                                 self.grab_distance = clamp_f32(hit.t, 1.4f32, 3.6f32);
+                                self.claim_prop_grab(hit.body_id);
                                 self.status_msg = String::from("Grabbed prop #")
                                     + hit.body_id.to_string().as_str();
                                 self.push_tone(480.0f32, 0.07f32, 0.25f32, hit.point);
@@ -4062,6 +5163,25 @@ impl NexusApp {
                                         }
                                     };
                                     let _ = self.phys.add_joint(ba, bb, local_a, local_b, kind);
+                                    if(self.find_prop_by_body(ba)) {
+                                        pa =>
+                                            let prop_a = self.props[pa].prop_id;
+                                            let prop_b = if(bb == WORLD_BODY) {
+                                                0u64
+                                            } else {
+                                                match(self.find_prop_by_body(bb)) {
+                                                    Some(pb) => self.props[pb].prop_id,
+                                                    None => 0u64
+                                                }
+                                            };
+                                            self.broadcast_world_op_add_joint(
+                                                prop_a,
+                                                prop_b,
+                                                kind,
+                                                local_a,
+                                                local_b
+                                            )
+                                    };
                                     if(self.glue_first_slot) {
                                         sa =>
                                             if(bb != WORLD_BODY) {
@@ -4275,6 +5395,7 @@ impl NexusApp {
             .scale(38.0f32);
         match(self.phys.grab_and_throw(ray, 14.0f32, impulse)) {
             Some(bi) => {
+                self.release_prop_ownership(bi, 3.0f32);
                 self.status_msg = String::from("Threw prop #") + bi.to_string().as_str();
                 Some(bi)
             },
@@ -4300,6 +5421,7 @@ impl NexusApp {
                 };
                 if(found) {
                     self.phys.apply_impulse(best_i, impulse);
+                    self.release_prop_ownership(best_i, 3.0f32);
                     self.status_msg = String::from("Fling prop #") + best_i.to_string().as_str();
                     Some(best_i)
                 } else {
@@ -4520,6 +5642,39 @@ impl NexusApp {
         );
 
         // 3. Drive held Grab prop cleanly at VRM `RightHand` bone socket (or 1P hold point)
+        //    AND smoothly drive remotely-held kinematic props (with 6s disconnect timeout)!
+        let local_pid = self.local_peer_id();
+        let rem_blend = clamp_f32(dt * 20.0f32, 0.0f32, 1.0f32);
+        for(0usize..self.props.len()) {
+            pi =>
+                let hp = self.props[pi].held_by_peer;
+                if(hp != 0u64 and { hp != local_pid }) {
+                    let bi = self.props[pi].body_idx;
+                    if(bi < self.phys.bodies.len()) {
+                        if(self.sim_time - self.props[pi].remote_last_rx_s > 6.0f32) {
+                            self.props[pi].held_by_peer = 0u64;
+                            self.props[pi].remote_has_target = false;
+                            let mut b = self.phys.bodies[bi];
+                            b.kind = BodyKind::Dynamic;
+                            b.sleeping = false;
+                            b.sleep_timer = 0.0f32;
+                            self.phys.bodies[bi] = b
+                        } else if(self.props[pi].remote_has_target) {
+                            let mut b = self.phys.bodies[bi];
+                            b.kind = BodyKind::Kinematic;
+                            b.sleeping = false;
+                            let err = self.props[pi].remote_target_pos - b.transform.translation;
+                            b.linear_velocity = err.scale(rem_blend / dt);
+                            b.transform.rotation = b.transform.rotation.slerp(
+                                self.props[pi].remote_target_rot,
+                                rem_blend
+                            );
+                            b.angular_velocity = Vec3::ZERO;
+                            self.phys.bodies[bi] = b
+                        } else {};
+                    };
+                };
+        };
         if(self.grabbed_body) {
             bi =>
                 if(bi < self.phys.bodies.len()) {
@@ -4530,6 +5685,7 @@ impl NexusApp {
                             + self.camera.flat_forward().scale(0.32f32)
                     };
                     let mut b = self.phys.bodies[bi];
+                    b.kind = BodyKind::Dynamic;
                     let err = target - b.transform.translation;
                     b.linear_velocity = err.scale(14.0f32);
                     b.angular_velocity = b.angular_velocity.scale(0.82f32);
@@ -4607,7 +5763,18 @@ impl NexusApp {
         self.bot_session.set_local_pose(self.bot_pos, self.bot_vel, self.bot_yaw, 0.0f32);
         self.pump_net((dt * 1000.0f32 + 0.5f32) as i64);
 
-        // 9b. Stage 3A/3B: Public n0 Iroh Relay live pose/presence broadcast & Docked Portals
+        // 9b. Stage 3A/3B: Public n0 Iroh Relay live pose/prop/presence broadcast & Docked Portals
+        if(self.relay_gizmo_accum < 1.0f32) {
+            self.relay_gizmo_accum = self.relay_gizmo_accum + dt
+        };
+        let me_sync = self.local_peer_id();
+        for(0usize..self.props.len()) {
+            pi =>
+                if(self.props[pi].owner_peer == me_sync and { self.props[pi].held_by_peer == 0u64 }
+                    and { self.props[pi].settle_timer > 0.0f32 }) {
+                    self.props[pi].settle_timer = max_f32(0.0f32, self.props[pi].settle_timer - dt)
+                };
+        };
         if(self.public_relay.is_connected()) {
             self.relay_pose_accum = self.relay_pose_accum + dt;
             if(self.relay_pose_accum >= 0.066f32 and { self.gossip.peer_count() > 0usize }) {
@@ -4618,6 +5785,48 @@ impl NexusApp {
                     pi => let _ = self.public_relay.send_packet(&gpeers[pi].node_id, &pkt);
                 };
                 self.drain_public_relay_tx()
+            };
+            // Throttled ~22 Hz physics prop & hovercraft state batch (0 Hz for sleeping props!)
+            self.relay_prop_accum = self.relay_prop_accum + dt;
+            if(self.relay_prop_accum >= 0.045f32 and { self.gossip.peer_count() > 0usize }) {
+                self.relay_prop_accum = 0.0f32;
+                let mut active_props: Vec<usize> = Vec::with_capacity(8);
+                for(0usize..self.props.len()) {
+                    pi =>
+                        let pv = &self.props[pi];
+                        if(pv.owner_peer == me_sync and { pv.held_by_peer == me_sync }) {
+                            Vec::push(&mut active_props, pi)
+                        } else if(pv.owner_peer == me_sync and { pv.held_by_peer == 0u64 }
+                            and { pv.settle_timer > 0.0f32 }) {
+                            Vec::push(&mut active_props, pi);
+                            let bi = pv.body_idx;
+                            if(bi < self.phys.bodies.len() and { pv.settle_timer < 2.3f32 }) {
+                                let b = self.phys.bodies[bi];
+                                if(b.linear_velocity.length_sq() < 0.0025f32
+                                    and { b.angular_velocity.length_sq() < 0.0025f32 }) {
+                                    self.props[pi].settle_timer = 0.0f32
+                                };
+                            };
+                        } else {};
+                };
+                if(active_props.len() > 0usize) {
+                    let gpeers = self.gossip.peers();
+                    let mut off = 0usize;
+                    while({ off < active_props.len() }) {
+                        let rem = active_props.len() - off;
+                        let chunk = if(rem > MAX_PROP_BATCH_COUNT) {
+                            MAX_PROP_BATCH_COUNT
+                        } else {
+                            rem
+                        };
+                        let bpkt = self.make_prop_batch_packet(&active_props, off, chunk);
+                        for(0usize..gpeers.len()) {
+                            gi => let _ = self.public_relay.send_packet(&gpeers[gi].node_id, &bpkt);
+                        };
+                        off = off + chunk
+                    };
+                    self.drain_public_relay_tx()
+                };
             };
             self.relay_presence_accum = self.relay_presence_accum + dt;
             if(self.relay_presence_accum >= 3.0f32 and { self.public_dock_enabled }

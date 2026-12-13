@@ -446,6 +446,12 @@ export class NexusWasmHost {
     return this.readOutJson() || { ok: ok !== 0, error: "" };
   }
 
+  pollRemoteLiveShader() {
+    if (typeof this.ex.nexus_poll_remote_shader !== "function") return null;
+    if (this.ex.nexus_poll_remote_shader() === 0) return null;
+    return this.readOutJson();
+  }
+
   shaderPresetSource(name) {
     if (typeof this.ex.nexus_shader_preset_source !== "function") return "";
     this.withUtf8(name || "", (p, n) => this.ex.nexus_shader_preset_source(p, n));
@@ -4383,6 +4389,16 @@ async function bootBrowserApp() {
     renderer.render(wasm, currentEpoch);
 
     flushRelayTxQueue();
+
+    const remShader = wasm.pollRemoteLiveShader();
+    if (remShader && remShader.ok && typeof renderer.setLiveMaterialShader === "function") {
+      renderer.setLiveMaterialShader(
+        remShader.materialId,
+        remShader.wgsl,
+        remShader.glsl,
+        !!remShader.hasAlpha
+      ).catch(() => {});
+    }
 
     fpsAccum += dt;
     fpsFrames++;
