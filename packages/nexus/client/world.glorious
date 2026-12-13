@@ -20,7 +20,9 @@ use nexus_vrm::{VrmModel, VrmVersion, HumanoidRig, SpringBoneSystem, Locomotion,
     ALPHA_OPAQUE, ALPHA_MASK, ALPHA_BLEND, load_vrm, parse_glb, compute_world_transforms,
     compute_world_trs, compute_skin_matrices, copy_transforms, EmoteKind, EmoteState,
     get_hand_socket_from_world, AvatarPoseTarget, apply_vr_pose_targets, VisemeWeights,
-    analyze_pcm_visemes, LipSyncSmoother};
+    analyze_pcm_visemes, LipSyncSmoother, classify_first_person_head_nodes, step_locomotion_ex,
+    apply_head_look_at, HeadLookSmoother, apply_hand_reach_ik, EmbodiedOverlay,
+    apply_embodied_overlay};
 use nexus_physics::{PhysicsWorld, TerrainFloor, RigidBody, BodyKind, Shape, CharacterController,
     CharacterInput, CameraRig, CameraPose, JointKind, WORLD_BODY, raycast_world,
     ray_intersect_aabb_hit};
@@ -57,11 +59,21 @@ use nexus_homeworld::{HomeWorldSpec, SceneUploadMap, TimeOfDay, time_of_day_labe
     refresh_devtip_tablet, apply_time_of_day, apply_ui_action, ray_intersect_screen,
     hit_test_screen, tool_accent_color, tool_mode_from_id};
 use nexus_datamodel::{SlotId, DataModelWorld, ComponentKind, COLLIDER_BOX, COLLIDER_SPHERE,
-    JOINT_FIXED, JOINT_HINGE, JOINT_SPRING, DataModelSyncLog, glue_slots};
+    JOINT_FIXED, JOINT_HINGE, JOINT_SPRING, DataModelSyncLog, glue_slots, encode_stamped_op,
+    decode_stamped_op, apply_op_local, DataModelOp, StampedOp, clone_op};
 use nexus_script::{ScriptEngine, ScriptContext, ScriptCommand, ScriptStatus, ScriptDiagnostic,
-    example_by_name, DEFAULT_FUEL_LIMIT};
+    SlotCommand, example_by_name, DEFAULT_FUEL_LIMIT};
+use nexus_social::{PermissionAction, WorldRole};
+use nexus_tools::{HoverTarget};
 use super::synth_vrm::{synthesize_default_vrm_glb};
 use super::hud::{HudTelemetry, draw_hud_overlay};
+use super::archipelago_bridge::{ArchipelagoBridge};
+use super::social_bridge::{SocialBridge, role_label};
+use super::builder_bridge::{BuilderBridge, gadget_display_name, gadget_color};
+use super::world_life::{WorldLife};
+
+// Bit 10 of `Material.material_flags`: skip in 1st-person main pass only (still drawn in shadow & mirror).
+pub const MAT_HIDE_IN_MAIN: u32 = 1024u32;
 
 pub fn default_world_id() -> u64 { 20260401u64 }
 
@@ -180,6 +192,10 @@ const NX_MSG_PROP_STATE: u8 = 2u8;
 const NX_MSG_PROP_BATCH: u8 = 3u8;
 const NX_MSG_WORLD_OP: u8 = 4u8;
 const NX_MSG_STATE_SYNC: u8 = 5u8;
+const NX_MSG_CHAT: u8 = 6u8;
+const NX_MSG_IDENTITY: u8 = 7u8;
+const NX_MSG_DM_OP: u8 = 8u8;
+const NX_MSG_MOD_EVENT: u8 = 9u8;
 
 const NX_OP_SPAWN_PROP: u8 = 1u8;
 const NX_OP_SET_TRANSFORM: u8 = 2u8;
@@ -489,7 +505,10 @@ pub struct InputState {
     pub trigger_toggle_bot: Bool,
     pub trigger_interact: Bool,
     pub tool_select: i32,
-    pub emote_select: i32
+    pub emote_select: i32,
+    pub rotate_left: Bool,
+    pub rotate_right: Bool,
+    pub primary_held: Bool
 }
 impl Use<[0, *]> for InputState {}
 
@@ -512,7 +531,10 @@ impl InputState {
             trigger_toggle_bot: false,
             trigger_interact: false,
             tool_select: -1i32,
-            emote_select: -1i32
+            emote_select: -1i32,
+            rotate_left: false,
+            rotate_right: false,
+            primary_held: false
         }
     }
 
@@ -538,8 +560,10 @@ pub struct AvatarMeshBinding {
     pub node_idx: usize,
     pub mesh_id: usize,
     pub material_id: usize,
+    pub fp_head_material_id: usize,
     pub skin_idx: i64,
-    pub skinned: Bool
+    pub skinned: Bool,
+    pub is_head: Bool
 }
 impl Use<[0, *]> for AvatarMeshBinding {}
 
@@ -554,6 +578,10 @@ pub struct VrmAvatar {
     pub emote: EmoteState,
     pub lip_sync: LipSyncSmoother,
     pub vr_target: AvatarPoseTarget,
+    pub head_look: HeadLookSmoother,
+    pub reach_weight: f32,
+    pub prev_facing_yaw: f32,
+    pub has_prev_yaw: Bool,
     pub bindings: Vec<AvatarMeshBinding>,
     pub triangle_count: usize,
     pub spring_joint_count: usize,
@@ -850,6 +878,7 @@ impl VrmAvatar {
                 };
         };
 
+        let head_nodes = classify_first_person_head_nodes(&model);
         for(0..group_keys.len()) {
             gi =>
                 let gk = group_keys[gi];
@@ -858,12 +887,22 @@ impl VrmAvatar {
                 let mesh_id = SceneDrawList::add_mesh(scene, MeshData::new(rverts, rinds));
                 let tris = MeshData::triangle_count(&scene.meshes[mesh_id]);
                 total_tris = total_tris + tris;
+                let is_head = gk.0 < head_nodes.len() and { head_nodes[gk.0] };
+                let fp_head_mat_id = if(is_head) {
+                    let mut hm = scene.materials[gk.1];
+                    hm.material_flags = hm.material_flags | MAT_HIDE_IN_MAIN;
+                    SceneDrawList::add_material(scene, hm)
+                } else {
+                    gk.1
+                };
                 Vec::push(&mut bindings, AvatarMeshBinding {
                     node_idx: gk.0,
                     mesh_id: mesh_id,
                     material_id: gk.1,
+                    fp_head_material_id: fp_head_mat_id,
                     skin_idx: gk.2,
-                    skinned: gk.3
+                    skinned: gk.3,
+                    is_head: is_head
                 })
         };
 
@@ -886,6 +925,10 @@ impl VrmAvatar {
             emote: EmoteState::new(),
             lip_sync: LipSyncSmoother::new(),
             vr_target: AvatarPoseTarget::none(),
+            head_look: HeadLookSmoother::new(),
+            reach_weight: 0.0f32,
+            prev_facing_yaw: 0.0f32,
+            has_prev_yaw: false,
             bindings: bindings,
             triangle_count: total_tris,
             spring_joint_count: spring_cnt,
@@ -912,6 +955,45 @@ impl VrmAvatar {
         visible: Bool,
         compute_hands: Bool
     ) {
+        self.step_and_draw_embodied(
+            scene,
+            world_pos,
+            world_vel,
+            facing_yaw,
+            head_pitch,
+            grounded,
+            false,
+            sim_time,
+            dt,
+            visemes,
+            visible,
+            false,
+            compute_hands,
+            None,
+            None
+        )
+    }
+
+    // Embodied VRM runtime step: `step_locomotion_ex` (crouch, jump/fall/land, turn-in-place),
+    // head+eye look-at, right-arm hold/laser reach IK, calm SpringBones, and 1st-person head hiding.
+    pub fn step_and_draw_embodied(
+        self: &mut Self,
+        scene: &mut SceneDrawList,
+        world_pos: Vec3,
+        world_vel: Vec3,
+        facing_yaw: f32,
+        head_pitch: f32,
+        grounded: Bool,
+        crouching: Bool,
+        sim_time: f32,
+        dt: f32,
+        visemes: VisemeWeights,
+        visible: Bool,
+        hide_first_person_head: Bool,
+        compute_hands: Bool,
+        look_target: Option<Vec3>,
+        reach_target: Option<Vec3>
+    ) {
         let model_yaw = wrap_angle(facing_yaw + self.model.normalized_yaw_offset());
         let model_rot = Quat::from_rotation_y(model_yaw);
         let inv_rot = model_rot.conjugate();
@@ -922,6 +1004,13 @@ impl VrmAvatar {
         );
         let look_dir = look_pitch_q.mul_vec3(self.rig.forward());
         let step_dt = clamp_f32(dt, 0.001f32, 0.05f32);
+        let turn_rate = if(self.has_prev_yaw) {
+            clamp_f32(angle_diff(self.prev_facing_yaw, facing_yaw) / step_dt, -8.0f32, 8.0f32)
+        } else {
+            0.0f32
+        };
+        self.prev_facing_yaw = facing_yaw;
+        self.has_prev_yaw = true;
 
         // Cancel seated/wave emotes automatically if the player sprints away
         if(self.emote.active == EmoteKind::Sit and { local_vel.length_sq() > 0.35f32 }) {
@@ -930,39 +1019,89 @@ impl VrmAvatar {
         self.emote.step(step_dt);
         let _ = self.lip_sync.update(visemes, step_dt);
 
-        let mut pose = self.locomotion.update(&self.rig, local_vel, grounded, look_dir, sim_time);
+        let mut pose = step_locomotion_ex(
+            &mut self.locomotion,
+            &self.rig,
+            local_vel,
+            grounded,
+            look_dir,
+            sim_time,
+            crouching,
+            world_vel.y,
+            turn_rate
+        );
         self.emote.apply_to_pose(&self.rig, &mut pose);
         self.lip_sync.apply_to_pose(&mut pose);
         apply_vr_pose_targets(&self.rig, &self.vr_target, &mut pose);
+
+        let root_pos = Vec3::new(world_pos.x, world_pos.y + self.feet_offset_y, world_pos.z);
+        let (want_look, has_look) = match(look_target) {
+            Some(lt) => (lt, true),
+            None => (self.head_look.target, false)
+        };
+        let (sm_look, look_w) = self.head_look.step(want_look, has_look, step_dt);
+        let reach_goal = if(reach_target.is_some()) { 1.0f32 } else { 0.0f32 };
+        self.reach_weight = self.reach_weight
+            + (reach_goal - self.reach_weight) * clamp_f32(step_dt * 12.0f32, 0.0f32, 1.0f32);
+        let overlay = EmbodiedOverlay {
+            look_target: if(look_w > 0.005f32) { Some(sm_look) } else { None },
+            look_weight: look_w,
+            reach_target: if(self.reach_weight > 0.005f32) { reach_target } else { None },
+            reach_weight: self.reach_weight
+        };
+        apply_embodied_overlay(&self.rig, &mut pose, root_pos, facing_yaw, &overlay);
 
         let mut locals = self.rig.apply_pose(&pose);
         self.springs.step(&self.rig.parents, &mut locals, step_dt);
         let worlds = compute_world_transforms(&self.rig.parents, &locals);
 
-        let root_pos = Vec3::new(world_pos.x, world_pos.y + self.feet_offset_y, world_pos.z);
         if(compute_hands) {
-            let world_trs = compute_world_trs(&self.rig.parents, &locals);
             let avatar_world = Transform {
                 translation: root_pos,
                 rotation: model_rot,
                 scale: Vec3::ONE
             };
-            self.right_hand_world = get_hand_socket_from_world(
-                &self.rig,
-                &world_trs,
-                avatar_world,
-                true
-            );
-            self.left_hand_world = get_hand_socket_from_world(
-                &self.rig,
-                &world_trs,
-                avatar_world,
-                false
-            );
+            // Walk ONLY the ~8-node chain from RightHand/LeftHand to root (avoids full 180-node compute_world_trs!)
+            let r_node = self.rig.node(nexus_vrm::HumanoidBone::RightHand);
+            if(r_node >= 0i64 and { (r_node as usize) < locals.len() }) {
+                let mut chain: [usize; 32] = [0usize; 32];
+                let mut depth = 0usize;
+                let mut cur = r_node;
+                while({ cur >= 0i64 and { depth < 32usize } }) {
+                    chain[depth] = cur as usize;
+                    depth = depth + 1usize;
+                    cur = self.rig.parents[cur as usize]
+                };
+                let mut tf = avatar_world;
+                let mut ci = depth;
+                while({ ci > 0usize }) {
+                    ci = ci - 1usize;
+                    tf = tf * locals[chain[ci]]
+                };
+                self.right_hand_world = tf
+            };
+            let l_node = self.rig.node(nexus_vrm::HumanoidBone::LeftHand);
+            if(l_node >= 0i64 and { (l_node as usize) < locals.len() }) {
+                let mut chain: [usize; 32] = [0usize; 32];
+                let mut depth = 0usize;
+                let mut cur = l_node;
+                while({ cur >= 0i64 and { depth < 32usize } }) {
+                    chain[depth] = cur as usize;
+                    depth = depth + 1usize;
+                    cur = self.rig.parents[cur as usize]
+                };
+                let mut tf = avatar_world;
+                let mut ci = depth;
+                while({ ci > 0usize }) {
+                    ci = ci - 1usize;
+                    tf = tf * locals[chain[ci]]
+                };
+                self.left_hand_world = tf
+            };
         };
         self.last_locals = locals;
 
-        if(not(visible)) { return((), @step_and_draw) };
+        if(not(visible)) { return((), @step_and_draw_embodied) };
 
         let avatar_mat = Mat4::from_trs(root_pos, model_rot, Vec3::ONE);
         let mut skin_offsets: Vec<Option<(
@@ -979,12 +1118,17 @@ impl VrmAvatar {
         for(0..self.bindings.len()) {
             bi =>
                 let b = self.bindings[bi];
+                let mat_id = if(hide_first_person_head and { b.is_head }) {
+                    b.fp_head_material_id
+                } else {
+                    b.material_id
+                };
                 if(b.skinned and { b.skin_idx >= 0 }
                     and { (b.skin_idx as usize) < skin_offsets.len() }) {
                     SceneDrawList::draw_mesh(
                         scene,
                         b.mesh_id,
-                        b.material_id,
+                        mat_id,
                         avatar_mat,
                         skin_offsets[b.skin_idx as usize]
                     )
@@ -997,7 +1141,7 @@ impl VrmAvatar {
                     SceneDrawList::draw_mesh(
                         scene,
                         b.mesh_id,
-                        b.material_id,
+                        mat_id,
                         avatar_mat * node_world,
                         None
                     )
@@ -1019,6 +1163,38 @@ impl VrmAvatar {
         sim_time: f32,
         dt: f32
     ) {
+        self.draw_remote_peer_embodied(
+            scene,
+            locomotion,
+            emote,
+            world_pos,
+            world_vel,
+            facing_yaw,
+            head_pitch,
+            32u8,
+            0.0f32,
+            0.0f32,
+            sim_time,
+            dt
+        )
+    }
+
+    // Remote peer draw with embodied head look-at, right-arm hold/tool reach IK, voice lip-sync, crouch & turn-in-place.
+    pub fn draw_remote_peer_embodied(
+        self: &Self,
+        scene: &mut SceneDrawList,
+        locomotion: &mut Locomotion,
+        emote: &mut EmoteState,
+        world_pos: Vec3,
+        world_vel: Vec3,
+        facing_yaw: f32,
+        head_pitch: f32,
+        holding_tool: u8,
+        turn_rate: f32,
+        voice_level: f32,
+        sim_time: f32,
+        dt: f32
+    ) {
         let model_yaw = wrap_angle(facing_yaw + self.model.normalized_yaw_offset());
         let model_rot = Quat::from_rotation_y(model_yaw);
         let inv_rot = model_rot.conjugate();
@@ -1029,12 +1205,78 @@ impl VrmAvatar {
         );
         let look_dir = look_pitch_q.mul_vec3(self.rig.forward());
         let step_dt = clamp_f32(dt, 0.001f32, 0.05f32);
+        let holding = (holding_tool & 1u8) != 0u8;
+        let tool_id = (holding_tool >> 1u8) & 7u8;
+        let crouching = (holding_tool & 16u8) != 0u8;
+        let grounded = (holding_tool & 32u8) != 0u8;
         emote.step(step_dt);
-        let mut pose = locomotion.update(&self.rig, local_vel, true, look_dir, sim_time);
+        let mut pose = step_locomotion_ex(
+            locomotion,
+            &self.rig,
+            local_vel,
+            grounded,
+            look_dir,
+            sim_time,
+            crouching,
+            world_vel.y,
+            turn_rate
+        );
         emote.apply_to_pose(&self.rig, &mut pose);
+        if(voice_level > 0.02f32) {
+            let mut ls = LipSyncSmoother::new();
+            let v_aa = clamp_f32(voice_level * 1.6f32, 0.0f32, 1.0f32);
+            let v_oh = clamp_f32(voice_level * 0.7f32, 0.0f32, 0.7f32);
+            let vw = VisemeWeights {
+                aa: v_aa,
+                ih: v_aa * 0.35f32,
+                ou: v_oh * 0.5f32,
+                ee: v_aa * 0.25f32,
+                oh: v_oh,
+                rms: voice_level,
+                speaking: true
+            };
+            let _ = ls.update(vw, 0.25f32);
+            ls.apply_to_pose(&mut pose)
+        };
+        let root_pos = Vec3::new(world_pos.x, world_pos.y + self.feet_offset_y, world_pos.z);
+        let world_look_dir = model_rot
+            .mul_vec3(look_dir)
+            .normalize_or(Vec3::new(0.0f32, 0.0f32, -1.0f32));
+        let look_target = root_pos + Vec3::new(0.0f32, 1.50f32, 0.0f32)
+            + world_look_dir.scale(8.0f32);
+        let _hl = apply_head_look_at(
+            &self.rig,
+            &mut pose,
+            root_pos,
+            facing_yaw,
+            look_target,
+            0.90f32
+        );
+        if(holding) {
+            let hold_pt = root_pos + Vec3::new(0.0f32, 1.25f32, 0.0f32)
+                + world_look_dir.scale(0.95f32);
+            let _hr = apply_hand_reach_ik(
+                &self.rig,
+                &mut pose,
+                root_pos,
+                facing_yaw,
+                hold_pt,
+                0.90f32
+            );
+        } else if(tool_id != 0u8) {
+            let aim_pt = root_pos + Vec3::new(0.0f32, 1.38f32, 0.0f32)
+                + world_look_dir.scale(3.0f32);
+            let _hr = apply_hand_reach_ik(
+                &self.rig,
+                &mut pose,
+                root_pos,
+                facing_yaw,
+                aim_pt,
+                0.85f32
+            );
+        } else {};
         let locals = self.rig.apply_pose(&pose);
         let worlds = compute_world_transforms(&self.rig.parents, &locals);
-        let root_pos = Vec3::new(world_pos.x, world_pos.y + self.feet_offset_y, world_pos.z);
         let avatar_mat = Mat4::from_trs(root_pos, model_rot, Vec3::ONE);
         let mut skin_offsets: Vec<Option<(
             usize,
@@ -1151,6 +1393,7 @@ pub struct LiveRelayPeer {
     pub pitch: f32,
     pub emote_id: u32,
     pub preset_id: u8,
+    pub holding_tool: u8,
     pub locomotion: Locomotion,
     pub emote: EmoteState,
     pub last_seen_s: f32
@@ -1280,6 +1523,7 @@ pub struct NexusApp {
     pub pending_remote_shaders: Vec<usize>,
     pub peer_marker_mesh_id: usize,
     pub peer_marker_mat_id: usize,
+    pub world_life: WorldLife,
     // Stage 3B: Docked Spaces & Seamless Walk-Through Portals
     pub commons: CommonsDirectory,
     pub dock_placements: Vec<DockPlacement>,
@@ -1324,7 +1568,12 @@ pub struct NexusApp {
     pub pending_cinema_action: u32,
     pub ambient_tracker: AmbientTracker,
     pub last_ambient: AmbientMix,
-    pub xr_input: XrFrameInput
+    pub xr_input: XrFrameInput,
+    // Stage 2: Continuous Multi-World Archipelago, Social/Identity/WebRTC/Assets & Resonite Builder
+    pub archipelago: ArchipelagoBridge,
+    pub social: SocialBridge,
+    pub builder: BuilderBridge,
+    pub quality_level: u32
 }
 
 fn load_or_synth_avatar(
@@ -1833,6 +2082,7 @@ impl NexusApp {
                 Color::rgb(0.14f32, 0.48f32, 0.42f32)
             ).with_emissive(Vec3::new(0.24f32, 0.85f32, 0.68f32), 0.75f32)
         );
+        let world_life = WorldLife::new(&mut scene);
 
         // Stage 3C: Pre-allocated Gizmo, 3D Ribbon Brush, Seats (Lounge Cushions) & Hovercraft!
         let gizmo_mesh_id = SceneDrawList::add_mesh(
@@ -2069,6 +2319,41 @@ impl NexusApp {
         let vrm_tris = local_avatar.triangle_count;
         let vrm_springs = local_avatar.spring_joint_count;
         let init_char_pos = character.position;
+        let social = SocialBridge::new(&mut scene, &identity_seed, &public_relay.node_id);
+        let init_root_pk = social.root_pubkey();
+        let archipelago = ArchipelagoBridge::new(
+            &mut scene,
+            vec_to_bytes32(&public_relay.node_id),
+            init_root_pk,
+            room.slug.as_str(),
+            public_relay_url.as_str()
+        );
+        let builder = BuilderBridge::new();
+        let mut script_engine = script_engine;
+        for(0usize..script_bindings.len()) {
+            bi => {
+                let _ = script_engine.register_world_slot(
+                    script_bindings[bi].slot_id,
+                    script_bindings[bi].name.as_str(),
+                    script_bindings[bi].position
+                );
+            }
+        };
+        for(0usize..props.len()) {
+            pi => {
+                let bidx = props[pi].body_idx;
+                let ppos = if(bidx < phys.bodies.len()) {
+                    phys.bodies[bidx].transform.translation
+                } else {
+                    Vec3::ZERO
+                };
+                let _ = script_engine.register_world_slot(
+                    props[pi].slot_id.raw,
+                    props[pi].name.as_str(),
+                    ppos
+                );
+            }
+        };
 
         let mut app = NexusApp {
             width: w,
@@ -2171,6 +2456,7 @@ impl NexusApp {
             pending_remote_shaders: Vec::with_capacity(16),
             peer_marker_mesh_id: peer_marker_mesh_id,
             peer_marker_mat_id: peer_marker_mat_id,
+            world_life: world_life,
             commons: commons,
             dock_placements: Vec::with_capacity(8),
             active_portals: Vec::with_capacity(8),
@@ -2219,7 +2505,11 @@ impl NexusApp {
                 footstep_mat: GroundMaterial::Stone,
                 footstep_gain: 0.0f32
             },
-            xr_input: XrFrameInput::inactive()
+            xr_input: XrFrameInput::inactive(),
+            archipelago: archipelago,
+            social: social,
+            builder: builder,
+            quality_level: 2u32
         };
         app.hud.vrm_name = vrm_name;
         app.hud.vrm_tris = vrm_tris;
@@ -2365,6 +2655,11 @@ impl NexusApp {
         self.homeworld.welcome_state.room_code = clone(&self.room.slug);
         refresh_welcome_board(&mut self.homeworld);
         self.sync_screen_texture_to_scene(0usize);
+        self.archipelago.set_current_room(self.room.slug.as_str());
+        self.social.dash.set_current_world(
+            &self.room.slug,
+            &self.archipelago.current_manifest.title
+        );
         self.status_msg = String::from("Room: ?room=") + self.room.slug.as_str()
     }
 
@@ -2402,7 +2697,12 @@ impl NexusApp {
         self.relay_connected = false;
         Vec::truncate(&mut self.relay_tx_queue, 0usize);
         self.gossip.self_info.node_id = clone_rgba_bytes(&self.public_relay.node_id);
-        self.gossip.self_info.display_name = clone(&self.local_avatar.name);
+        self.gossip.self_info.display_name = clone(&self.social.profile.display_name);
+        self.social.set_local_node_id(&self.public_relay.node_id);
+        self.archipelago.set_identity(
+            vec_to_bytes32(&self.public_relay.node_id),
+            self.social.profile.root_pubkey
+        );
         // Apply a small deterministic spawn offset on the open plaza on initial boot so two
         // tabs opening simultaneously never overlap inside each other and immediately see each other!
         if(self.frame_count <= 2u64) {
@@ -2966,7 +3266,24 @@ impl NexusApp {
 
     fn apply_remote_world_op(self: &mut Self, src_id: &Vec<u8>, payload: &Vec<u8>) {
         if(payload.len() < 4usize) { return((), @apply_remote_world_op) };
+        if(self.social.is_peer_banned(src_id)) { return((), @apply_remote_world_op) };
         let op = payload[3];
+        if(op == NX_OP_SPAWN_PROP or { op == NX_OP_SET_TRANSFORM } or { op == NX_OP_ADD_JOINT }
+            or { op == NX_OP_SCRIPT_RELOAD } or { op == NX_OP_SHADER_APPLY }
+            or { op == NX_OP_RIBBON_STROKE } or { op == NX_OP_RIBBON_CLEAR }) {
+            let act = if(op == NX_OP_SPAWN_PROP) {
+                PermissionAction::SpawnProp
+            } else if(op == NX_OP_SCRIPT_RELOAD) {
+                PermissionAction::RunScript
+            } else if(op == NX_OP_SHADER_APPLY) {
+                PermissionAction::ApplyShader
+            } else {
+                PermissionAction::EditSlot
+            };
+            if(not(self.social.can_peer_perform(src_id, SlotId { raw: 0u64 }, act))) {
+                return((), @apply_remote_world_op)
+            };
+        };
         if(op == NX_OP_SPAWN_PROP) {
             if(payload.len() < 54usize or { self.props.len() >= MAX_SYNC_PROPS }) {
                 return((), @apply_remote_world_op)
@@ -3263,6 +3580,8 @@ impl NexusApp {
 
     fn handle_endpoint_gone(self: &mut Self, gone_id: &Vec<u8>) {
         let _ = self.gossip.remove_peer(gone_id);
+        self.social.on_peer_gone(gone_id);
+        self.archipelago.on_neighbor_gone(gone_id);
         if(self.find_live_peer_idx(gone_id)) {
             idx => let _ = Vec::remove(&mut self.live_peers, idx);
         };
@@ -3369,7 +3688,7 @@ impl NexusApp {
     }
 
     fn make_live_pose_packet(self: &Self) -> Vec<u8> {
-        let mut pkt: Vec<u8> = Vec::with_capacity(37);
+        let mut pkt: Vec<u8> = Vec::with_capacity(38);
         Vec::push(&mut pkt, 78u8); // 'N'
         Vec::push(&mut pkt, 88u8); // 'X'
         Vec::push(&mut pkt, 1u8); // Pose
@@ -3383,6 +3702,12 @@ impl NexusApp {
         push_f32_le(&mut pkt, self.camera.pitch);
         Vec::push(&mut pkt, emote_kind_id(self.local_avatar.emote.active) as u8);
         Vec::push(&mut pkt, self.local_avatar_preset);
+        // Optional trailing byte 37: bit0=holding_body, bits1..3=tool_id, bit4=crouching, bit5=grounded
+        let mut ht: u8 = ((tool_mode_id(self.active_tool) as u8) & 7u8) << 1u8;
+        if(self.grabbed_body.is_some()) { ht = ht | 1u8 };
+        if(self.character.crouching) { ht = ht | 16u8 };
+        if(self.character.grounded) { ht = ht | 32u8 };
+        Vec::push(&mut pkt, ht);
         pkt
     }
 
@@ -3404,10 +3729,30 @@ impl NexusApp {
                     let pair = &replies[i];
                     let _ = self.public_relay.send_packet(&pair.0, &pair.1);
             };
-            // Immediately share our live avatar pose so new peers render us within <100ms!
+            // Immediately share our live avatar pose & identity so new peers render us within <100ms!
             let pose_pkt = self.make_live_pose_packet();
             let _ = self.public_relay.send_packet(src_id, &pose_pkt);
-            if(is_hello) { self.send_late_join_snapshot(src_id) };
+            let id_pkt = self.make_identity_packet();
+            let _ = self.public_relay.send_packet(src_id, &id_pkt);
+            if(is_hello) {
+                self.send_late_join_snapshot(src_id);
+                self.social.asset_stream.on_peer_joined(src_id);
+                if(self.archipelago.encode_local_digest_opt()) {
+                    dpkt => let _ = self.public_relay.send_packet(src_id, &dpkt);
+                };
+            };
+            return((), @handle_public_relay_packet)
+        };
+        if(ArchipelagoBridge::is_digest_packet(payload)) {
+            let _ = self.archipelago.on_digest_packet(src_id, payload, now_ms);
+            return((), @handle_public_relay_packet)
+        };
+        if(SocialBridge::is_rtc_pkt(payload)) {
+            self.social.rtc_on_packet(src_id, payload, now_ms);
+            return((), @handle_public_relay_packet)
+        };
+        if(SocialBridge::is_asset_pkt(payload)) {
+            self.social.on_asset_packet(src_id, payload, now_ms);
             return((), @handle_public_relay_packet)
         };
         if(payload[0] == PRESENCE_WIRE_MAGIC) {
@@ -3435,6 +3780,7 @@ impl NexusApp {
             let pitch = sanitize_f32(read_f32_le_buf(payload, 31usize), 0.0f32);
             let emote = payload[35] as u32;
             let preset = if(payload.len() >= 37usize) { payload[36] } else { 1u8 };
+            let holding_tool = if(payload.len() >= 38usize) { payload[37] } else { 32u8 };
             let mut found = false;
             if(self.find_live_peer_idx(src_id)) {
                 i =>
@@ -3447,6 +3793,7 @@ impl NexusApp {
                         self.live_peers[i].emote.set_emote(emote_kind_from_u32(emote))
                     };
                     self.live_peers[i].preset_id = preset;
+                    self.live_peers[i].holding_tool = holding_tool;
                     self.live_peers[i].last_seen_s = self.sim_time;
                     found = true
             };
@@ -3464,6 +3811,7 @@ impl NexusApp {
                     pitch: pitch,
                     emote_id: emote,
                     preset_id: preset,
+                    holding_tool: holding_tool,
                     locomotion: Locomotion::new(),
                     emote: em_st,
                     last_seen_s: self.sim_time
@@ -3474,6 +3822,8 @@ impl NexusApp {
                 let hello = self.gossip.make_hello();
                 let _ = self.public_relay.send_packet(src_id, &hello);
             };
+            self.archipelago.on_neighbor_pose(src_id, Vec3::new(px, py, pz), now_ms);
+            let _ = self.social.ensure_peer(&mut self.scene, src_id, "");
         } else if(msg_type == NX_MSG_PROP_STATE) {
             let sender_id = peer_id_from_node(src_id);
             self.apply_remote_prop_record(sender_id, payload, 3usize)
@@ -3507,6 +3857,69 @@ impl NexusApp {
                             payload,
                             6usize + k * PROP_REC_BYTES
                         )
+                };
+            };
+        } else if(msg_type == NX_MSG_CHAT) {
+            if(payload.len() >= 5usize and { not(self.social.is_peer_banned(src_id)) }) {
+                let nlen = payload[3] as usize;
+                let tlen = payload[4] as usize;
+                if(payload.len() >= 5usize + nlen + tlen) {
+                    let sname = read_utf8_slice(payload, 5usize, nlen);
+                    let txt = read_utf8_slice(payload, 5usize + nlen, tlen);
+                    if(txt.len() > 0usize) {
+                        let _ = self.social.push_chat(sname.as_str(), txt.as_str());
+                    };
+                };
+            };
+        } else if(msg_type == NX_MSG_IDENTITY) {
+            if(payload.len() >= 36usize) {
+                let mut rpk: [u8; 32] = [0u8; 32];
+                for(0usize..32usize) { k => rpk[k] = payload[3usize + k] };
+                let nlen = payload[35] as usize;
+                let dname = if(payload.len() >= 36usize + nlen) {
+                    read_utf8_slice(payload, 36usize, nlen)
+                } else {
+                    String::from("Peer")
+                };
+                self.social.update_peer_identity(
+                    &mut self.scene,
+                    src_id,
+                    rpk,
+                    dname.as_str(),
+                    self.room.slug.as_str(),
+                    self.public_relay_url.as_str(),
+                    now_ms
+                )
+            };
+        } else if(msg_type == NX_MSG_DM_OP) {
+            if(payload.len() > 3usize
+                and {
+                    self.social.can_peer_perform(
+                        src_id,
+                        SlotId { raw: 0u64 },
+                        PermissionAction::EditSlot
+                    )
+                }) {
+                let mut op_bytes: Vec<u8> = Vec::with_capacity(payload.len() - 3usize);
+                for(3usize..payload.len()) { k => Vec::push(&mut op_bytes, payload[k]) };
+                if(decode_stamped_op(&op_bytes)) {
+                    sop => {
+                        let _ = apply_op_local(&mut self.datamodel, &sop.op);
+                        self.sync_datamodel_op_to_visuals(&sop.op)
+                    }
+                };
+            };
+        } else if(msg_type == NX_MSG_MOD_EVENT) {
+            if(payload.len() >= 37usize) {
+                let kind = payload[3];
+                let mut tgt: [u8; 32] = [0u8; 32];
+                for(0usize..32usize) { k => tgt[k] = payload[4usize + k] };
+                let arg = payload[36];
+                if(kind == 1u8) {
+                    let _ = self.social.permissions.set_peer_role(
+                        tgt,
+                        nexus_social::role_from_rank(arg)
+                    );
                 };
             };
         } else {};
@@ -4553,6 +4966,7 @@ impl NexusApp {
         let label = clone(&avatar.name);
         self.bot_session.vrm_hash = avatar.vrm_hash;
         self.bot_avatar = avatar;
+        self.social.bot_nametag_key = 0u64;
         Ok(label)
     }
 
@@ -5207,6 +5621,15 @@ impl NexusApp {
                             self.phys.bodies[bi].kind = BodyKind::Dynamic
                         };
                         self.phys.apply_impulse(bi, imp);
+                        let _ = self.builder.grab_rig.release();
+                        self.builder.charge_active = false;
+                        self.builder.charge_01 = 0.0f32;
+                        if(self.find_prop_by_body(bi)) {
+                            pi => {
+                                let sid = self.props[pi].slot_id.raw;
+                                self.trigger_script_grab_or_release(sid, false)
+                            }
+                        };
                         self.grabbed_body = None;
                         self.release_prop_ownership(bi, 3.0f32);
                         self.status_msg = String::from("Tossed prop #") + bi.to_string().as_str();
@@ -5218,7 +5641,25 @@ impl NexusApp {
                         Some(hit) => {
                             if(not(hit.is_static)) {
                                 self.grabbed_body = Some(hit.body_id);
-                                self.grab_distance = clamp_f32(hit.t, 1.4f32, 3.6f32);
+                                self.grab_distance = clamp_f32(hit.t, 1.4f32, 6.0f32);
+                                let bpos = if(hit.body_id < self.phys.bodies.len()) {
+                                    self.phys.bodies[hit.body_id].transform.translation
+                                } else {
+                                    hit.point
+                                };
+                                let slot_opt = match(self.find_prop_by_body(hit.body_id)) {
+                                    Some(pi) => Some(self.props[pi].slot_id),
+                                    None => None
+                                };
+                                self.builder.grab_rig.begin_grab(
+                                    slot_opt,
+                                    Some(hit.body_id),
+                                    self.grab_distance,
+                                    bpos
+                                );
+                                if(slot_opt) {
+                                    s => self.trigger_script_grab_or_release(s.raw, true)
+                                };
                                 self.claim_prop_grab(hit.body_id);
                                 self.status_msg = String::from("Grabbed prop #")
                                     + hit.body_id.to_string().as_str();
@@ -5623,7 +6064,11 @@ impl NexusApp {
             self.camera.apply_mouse(input.mouse_dx, input.mouse_dy)
         };
         if(input.scroll_delta != 0.0f32) {
-            self.camera.apply_scroll(input.scroll_delta)
+            if(self.grabbed_body.is_some()) {
+                self.grab_distance = self.builder.grab_rig.adjust_distance(input.scroll_delta)
+            } else {
+                self.camera.apply_scroll(input.scroll_delta)
+            }
         };
         if(input.tool_select >= 0i32 and { input.tool_select <= 5i32 }) {
             self.set_extra_tool(input.tool_select as u32)
@@ -5846,23 +6291,90 @@ impl NexusApp {
         if(self.grabbed_body) {
             bi =>
                 if(bi < self.phys.bodies.len()) {
-                    let target = if(self.camera_pose.is_first_person) {
-                        self.camera_pose.eye + self.camera_pose.forward.scale(self.grab_distance)
-                    } else {
-                        self.local_avatar.right_hand_world.translation
-                            + self.camera.flat_forward().scale(0.32f32)
+                    // Track 4 GrabRig: Q/E rotates held prop, scroll adjusts distance 1..8m,
+                    // holding primary charges throw and launches on release!
+                    if(input.rotate_left) {
+                        self.builder.grab_rig.rotate_held(2.2f32 * dt, 0.0f32)
                     };
-                    let mut b = self.phys.bodies[bi];
-                    b.kind = BodyKind::Dynamic;
-                    let err = target - b.transform.translation;
-                    b.linear_velocity = err.scale(14.0f32);
-                    b.angular_velocity = b.angular_velocity.scale(0.82f32);
-                    b.sleeping = false;
-                    self.phys.bodies[bi] = b
+                    if(input.rotate_right) {
+                        self.builder.grab_rig.rotate_held(-2.2f32 * dt, 0.0f32)
+                    };
+                    if(input.primary_held and { not(self.builder.primary_was_held) }
+                        and { not(input.trigger_throw) }) {
+                        self.builder.grab_rig.begin_charge();
+                        self.builder.charge_active = true
+                    };
+                    let mut threw_charged = false;
+                    if(self.builder.charge_active) {
+                        if(input.primary_held) {
+                            self.builder.charge_01 = self.builder.grab_rig.update_charge(dt)
+                        } else {
+                            self.builder.charge_active = false;
+                            if(self.builder.charge_01 > 0.12f32) {
+                                let tr = self.builder.grab_rig.throw_release(
+                                    self.camera_pose.forward
+                                );
+                                let slot_opt = tr.0;
+                                let vel = tr.2;
+                                self.builder.charge_01 = 0.0f32;
+                                let mut b = self.phys.bodies[bi];
+                                b.kind = BodyKind::Dynamic;
+                                b.linear_velocity = vel;
+                                b.sleeping = false;
+                                self.phys.bodies[bi] = b;
+                                if(slot_opt) {
+                                    s => self.trigger_script_grab_or_release(s.raw, false)
+                                };
+                                self.grabbed_body = None;
+                                self.release_prop_ownership(bi, 3.0f32);
+                                let throw_pos = self.character.position;
+                                self.push_tone(380.0f32, 0.09f32, 0.28f32, throw_pos);
+                                self.status_msg = String::from("Charged throw!");
+                                threw_charged = true
+                            } else {
+                                self.builder.charge_01 = 0.0f32
+                            }
+                        };
+                    };
+                    if(not(threw_charged)) {
+                        let cam_r = self.camera_pose.forward.cross(Vec3::UP).normalize_or(Vec3::X);
+                        let cam_u = cam_r.cross(self.camera_pose.forward).normalize_or(Vec3::UP);
+                        let target = if(self.camera_pose.is_first_person) {
+                            self.builder.grab_rig.compute_hold_target(
+                                self.camera_pose.eye,
+                                self.camera_pose.forward,
+                                cam_r,
+                                cam_u
+                            )
+                        } else {
+                            self.local_avatar.right_hand_world.translation
+                                + self
+                                    .camera
+                                    .flat_forward()
+                                    .scale(max_f32(0.32f32, self.grab_distance - 1.2f32))
+                        };
+                        let rig_pos = self.builder.grab_rig.step(dt, target);
+                        let mut b = self.phys.bodies[bi];
+                        b.kind = BodyKind::Dynamic;
+                        let err = rig_pos - b.transform.translation;
+                        b.linear_velocity = err.scale(14.0f32);
+                        if(input.rotate_left or { input.rotate_right }) {
+                            b.transform.rotation = self.builder.grab_rig.hold_rotation();
+                            b.angular_velocity = Vec3::ZERO
+                        } else {
+                            b.angular_velocity = b.angular_velocity.scale(0.82f32)
+                        };
+                        b.sleeping = false;
+                        self.phys.bodies[bi] = b
+                    };
                 } else {
-                    self.grabbed_body = None
+                    self.grabbed_body = None;
+                    let _ = self.builder.grab_rig.release();
+                    self.builder.charge_active = false;
+                    self.builder.charge_01 = 0.0f32
                 };
         };
+        self.builder.primary_was_held = input.primary_held;
 
         // 4. Step 3D Rigid-Body Physics + Joints
         self.phys.step(dt);
@@ -5885,19 +6397,38 @@ impl NexusApp {
         };
         if(input.trigger_spawn_prop) { let _ = self.spawn_signed_prop(); };
 
-        // 7. Tick Live Glorious Scripts (`ScriptEngine`) and apply commands to world
+        // 7. Tick Live Glorious Scripts (`ScriptEngine`) + cross-slot commands, signals & proximity
         let sb_count = self.script_bindings.len();
+        self.builder.prox_accum = self.builder.prox_accum + dt;
+        let run_prox = self.builder.prox_accum >= 0.25f32;
+        if(run_prox) { self.builder.prox_accum = 0.0f32 };
         for(0..sb_count) {
             bi =>
                 if(self.script_bindings[bi].running) {
                     let sid = self.script_bindings[bi].slot_id;
                     let pos = self.script_bindings[bi].position;
                     let pdist = (self.character.position - pos).length();
+                    let _ = self.script_engine.update_world_slot_pos(sid, pos);
                     let ctx = ScriptContext::new(self.sim_time, dt, pos, pdist, false, 1u64);
                     let res = self.script_engine.tick_slot(sid, &ctx);
-                    self.apply_script_result(bi, &res)
+                    self.apply_script_result(bi, &res);
+                    if(run_prox and { pdist < 3.5f32 }) {
+                        let pres = self.script_engine.trigger_proximity(sid, 1u64, pdist, &ctx);
+                        self.apply_script_result(bi, &pres)
+                    };
                 };
         };
+        self.drain_cross_slot_scripts(dt);
+
+        // 7b. Stage 2: HoverTarget raycast (~15 Hz), Social tick, Archipelago LOD + P2P Asset Stream
+        self.builder.hover_accum = self.builder.hover_accum + dt;
+        if(self.builder.hover_accum >= 0.066f32) {
+            self.builder.hover_accum = 0.0f32;
+            self.update_hover_target()
+        };
+        self.social.step(dt);
+        let now_ms_s2 = (self.sim_time * 1000.0f32) as u64;
+        self.step_archipelago_and_assets(dt, now_ms_s2);
 
         // 8. Step ambient fireflies/dust particles (bounded pool, zero heap growth!)
         self.particle_accum = self.particle_accum + dt;
@@ -6185,7 +6716,7 @@ impl NexusApp {
                                 let dz = pr.pos.z - pz;
                                 let in_front = (pr.pos.x - cam_ex) * cam_fx
                                     + (pr.pos.z - cam_ez) * cam_fz > -6.0f32;
-                                if(in_front and { dx * dx + dz * dz < 88.0f32 * 88.0f32 }) {
+                                if(in_front and { dx * dx + dz * dz < 48.0f32 * 48.0f32 }) {
                                     let ki = prop_kind_index(pr.kind);
                                     let model = Mat4::from_trs(
                                         pr.pos,
@@ -6222,6 +6753,22 @@ impl NexusApp {
             self.terrain_water_mat_id,
             self.terrain.water_plane.model_matrix(),
             None
+        );
+
+        // Track 5 World Life hook: meadow grass tufts, drifting sakura petals, water ripples, sun shafts
+        self.world_life.step_and_draw(
+            &mut self.scene,
+            &mut self.particles,
+            &self.terrain,
+            &self.terrain_near_mesh_ids,
+            self.character.position,
+            self.character.velocity,
+            self.character.in_water,
+            self.camera_pose.eye,
+            self.camera_pose.forward,
+            self.homeworld.time_of_day,
+            self.sim_time,
+            dt
         );
 
         // Home World warm point lights (hearth, lanterns, mirror alcove)
@@ -6307,6 +6854,8 @@ impl NexusApp {
         };
 
         // Stage 3B: Docked Public Spaces & Glowing Walk-Through Portal Archways (`r = 30m`)
+        // + Stage 2: Continuous Multi-World Spatial LOD Archipelago (LOD 0/1/2 Landmarks & Beacons!)
+        self.archipelago.draw(&mut self.scene, self.sim_time);
         for(0usize..self.dock_placements.len()) {
             di =>
                 let dp = self.dock_placements[di];
@@ -6448,12 +6997,16 @@ impl NexusApp {
                     self.live_peers[lpi].render_yaw = next_yaw;
                     let rvel = self.live_peers[lpi].vel;
                     let rpitch = self.live_peers[lpi].pitch;
+                    let rht = self.live_peers[lpi].holding_tool;
+                    let r_dt = clamp_f32(dt, 0.001f32, 0.05f32);
+                    let r_turn_rate = clamp_f32((dyaw * interp_a) / r_dt, -8.0f32, 8.0f32);
                     let use_local_vrm = self.live_peers[lpi].preset_id == 0u8;
                     let mut loc = self.live_peers[lpi].locomotion;
                     let mut em = self.live_peers[lpi].emote;
                     let sim_t = self.sim_time;
+                    let p_voice = self.social.peer_voice_level(&self.live_peers[lpi].node_id);
                     if(use_local_vrm) {
-                        self.local_avatar.draw_remote_peer(
+                        self.local_avatar.draw_remote_peer_embodied(
                             &mut self.scene,
                             &mut loc,
                             &mut em,
@@ -6461,11 +7014,14 @@ impl NexusApp {
                             rvel,
                             next_yaw,
                             rpitch,
+                            rht,
+                            r_turn_rate,
+                            p_voice,
                             sim_t,
                             dt
                         )
                     } else {
-                        self.bot_avatar.draw_remote_peer(
+                        self.bot_avatar.draw_remote_peer_embodied(
                             &mut self.scene,
                             &mut loc,
                             &mut em,
@@ -6473,12 +7029,23 @@ impl NexusApp {
                             rvel,
                             next_yaw,
                             rpitch,
+                            rht,
+                            r_turn_rate,
+                            p_voice,
                             sim_t,
                             dt
                         )
                     };
                     self.live_peers[lpi].locomotion = loc;
-                    self.live_peers[lpi].emote = em
+                    self.live_peers[lpi].emote = em;
+                    let p_nid = clone_rgba_bytes(&self.live_peers[lpi].node_id);
+                    self.social.draw_peer_nametag(
+                        &mut self.scene,
+                        &mut self.dirty_textures,
+                        self.camera_pose.eye,
+                        &p_nid,
+                        next_p
+                    )
                 };
         };
 
@@ -6585,24 +7152,48 @@ impl NexusApp {
             };
         };
 
-        // Local VRM Avatar (visible in 3P; in 1P hidden from main eye, still animated for hand socket)
-        self.local_avatar.step_and_draw(
+        // Local VRM Avatar: embodied head look-at, arm-IK grab/tool reach, crouch/jump/turn,
+        // and 1st-person head-only hiding (torso/hands visible in 1P; full head in shadow & mirror!)
+        let local_look_target = Some(self.camera_pose.eye
+            + self.camera_pose.forward.scale(10.0f32));
+        let local_reach_target: Option<Vec3> = match(self.grabbed_body) {
+            Some(bi) => if(bi < self.phys.bodies.len()) {
+                Some(self.phys.bodies[bi].transform.translation)
+            } else { None },
+            None => if(self.active_tool != ToolMode::Grab) {
+                Some(self.camera_pose.eye + self.camera_pose.forward.scale(6.0f32))
+            } else { None }
+        };
+        self.local_avatar.step_and_draw_embodied(
             &mut self.scene,
             self.character.position,
             self.character.velocity,
             self.avatar_yaw,
             self.camera.pitch,
             self.character.grounded,
+            self.character.crouching,
             self.sim_time,
             dt,
             self.latest_visemes,
-            not(self.camera_pose.is_first_person),
-            true
+            true,
+            self.camera_pose.is_first_person,
+            true,
+            local_look_target,
+            local_reach_target
         );
+        if(not(self.camera_pose.is_first_person)) {
+            self.social.draw_local_chat_bubble(
+                &mut self.scene,
+                &mut self.dirty_textures,
+                self.camera_pose.eye,
+                self.character.position,
+                self.latest_visemes.speaking
+            )
+        };
 
-        // Attach equipped 3D hand tool to the local VRM `RightHand` bone socket (in 3P)
+        // Attach equipped 3D hand tool to the local VRM `RightHand` bone socket (visible in 3P, 1P hands & mirror)
         let tidx = tool_mode_id(self.active_tool) as usize;
-        if(not(self.camera_pose.is_first_person) and { tidx < 4usize }) {
+        if(tidx < 4usize) {
             let ts = &self.homeworld.tools[tidx];
             let hand = self.local_avatar.right_hand_world;
             let tool_world = hand * Transform {
@@ -6639,19 +7230,38 @@ impl NexusApp {
             };
             let bdx = rpos.x - px;
             let bdz = rpos.z - pz;
-            if(bdx * bdx + bdz * bdz < 65.0f32 * 65.0f32) {
-                self.bot_avatar.step_and_draw(
+            let bd2 = bdx * bdx + bdz * bdz;
+            if(bd2 < 65.0f32 * 65.0f32) {
+                let bot_look = if(bd2 < 10.0f32 * 10.0f32) {
+                    Some(self.character.position + Vec3::new(0.0f32, 1.55f32, 0.0f32))
+                } else {
+                    let bm_rot = self.bot_avatar.rig.model_world_rotation(ryaw);
+                    let b_fwd = bm_rot.mul_vec3(self.bot_avatar.rig.forward());
+                    Some(rpos + Vec3::new(0.0f32, 1.50f32, 0.0f32) + b_fwd.scale(8.0f32))
+                };
+                self.bot_avatar.step_and_draw_embodied(
                     &mut self.scene,
                     rpos,
                     rvel,
                     ryaw,
                     rpitch,
                     true,
+                    false,
                     self.sim_time,
                     dt,
                     VisemeWeights::SILENT,
                     true,
-                    false
+                    false,
+                    false,
+                    bot_look,
+                    None
+                );
+                self.social.draw_bot_nametag(
+                    &mut self.scene,
+                    &mut self.dirty_textures,
+                    self.camera_pose.eye,
+                    rpos,
+                    self.bot_avatar.name.as_str()
                 )
             };
         };
@@ -6734,6 +7344,757 @@ impl NexusApp {
             mic_speaking: self.latest_visemes.speaking,
             status_msg: clone(&self.status_msg)
         };
+    }
+
+    // =========================================================================
+    // Stage 2 Integrated Methods: Archipelago, Social, WebRTC, Assets & Builder
+    // =========================================================================
+
+    fn make_identity_packet(self: &Self) -> Vec<u8> {
+        let nm = self.social.profile.display_name.as_bytes();
+        let nlen = if(nm.len() > 64usize) { 64usize } else { nm.len() };
+        let mut pkt: Vec<u8> = Vec::with_capacity(36usize + nlen);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_IDENTITY);
+        for(0usize..32usize) { i => Vec::push(&mut pkt, self.social.profile.root_pubkey[i]) };
+        Vec::push(&mut pkt, nlen as u8);
+        for(0usize..nlen) { i => Vec::push(&mut pkt, nm[i]) };
+        pkt
+    }
+
+    fn broadcast_dm_op(self: &mut Self, op: &DataModelOp) {
+        let sop = StampedOp {
+            stamp: self.dm_sync_log.next_stamp(),
+            op: clone_op(op)
+        };
+        let enc = encode_stamped_op(&sop);
+        let mut pkt: Vec<u8> = Vec::with_capacity(3usize + enc.len());
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_DM_OP);
+        for(0usize..enc.len()) { i => Vec::push(&mut pkt, enc[i]) };
+        self.broadcast_to_gossip_peers(&pkt);
+        self.archipelago.mark_world_mutated()
+    }
+
+    fn broadcast_dm_ops(self: &mut Self, ops: &Vec<DataModelOp>) {
+        for(0usize..ops.len()) { i => self.broadcast_dm_op(&ops[i]) };
+    }
+
+    fn sync_datamodel_op_to_visuals(self: &mut Self, op: &DataModelOp) {
+        match(op) {
+            DataModelOp::DeleteSlot(sid) => {
+                if(self.find_prop_by_slot(sid.raw)) {
+                    pi => {
+                        let bidx = self.props[pi].body_idx;
+                        if(bidx < self.phys.bodies.len()) {
+                            self.phys.bodies[bidx].transform.translation = Vec3::new(
+                                0.0f32,
+                                -500.0f32,
+                                0.0f32
+                            );
+                            self.phys.bodies[bidx].kind = BodyKind::Static
+                        };
+                        let _ = Vec::remove(&mut self.props, pi);
+                    }
+                };
+                if(self.selected_slot_id == sid.raw) { self.selected_slot_id = 0u64 };
+            },
+            DataModelOp::SetTransform(sid, pos, rot, _) => {
+                if(self.find_prop_by_slot(sid.raw)) {
+                    pi => {
+                        let bidx = self.props[pi].body_idx;
+                        if(bidx < self.phys.bodies.len()) {
+                            self.phys.bodies[bidx].transform.translation = *pos;
+                            self.phys.bodies[bidx].transform.rotation = *rot;
+                            self.phys.bodies[bidx].linear_velocity = Vec3::ZERO;
+                            self.phys.bodies[bidx].sleeping = false
+                        };
+                    }
+                };
+            },
+            DataModelOp::AttachComponent(_, sid, _, kind) => {
+                match(kind) {
+                    ComponentKind::PointLight(col, inten, rng) => {
+                        if(self.find_prop_by_slot(sid.raw)) {
+                            pi => {
+                                self.props[pi].has_light = true;
+                                self.props[pi].light_color = *col;
+                                self.props[pi].light_intensity = *inten;
+                                self.props[pi].light_range = *rng
+                            }
+                        };
+                    },
+                    _ => {}
+                }
+            },
+            _ => {}
+        }
+    }
+
+    fn trigger_script_grab_or_release(self: &mut Self, slot_id: u64, is_grab: Bool) {
+        if(self.find_script_binding_idx(slot_id)) {
+            bi => {
+                let pos = self.script_bindings[bi].position;
+                let pdist = (self.character.position - pos).length();
+                let ctx = ScriptContext::new(
+                    self.sim_time,
+                    1.0f32 / 60.0f32,
+                    pos,
+                    pdist,
+                    true,
+                    1u64
+                );
+                let res = if(is_grab) {
+                    self.script_engine.trigger_grab(slot_id, 1u64, &ctx)
+                } else {
+                    self.script_engine.trigger_release(slot_id, 1u64, &ctx)
+                };
+                self.apply_script_result(bi, &res)
+            }
+        };
+    }
+
+    fn drain_cross_slot_scripts(self: &mut Self, dt: f32) {
+        let cmds = self.script_engine.drain_slot_commands();
+        for(0usize..cmds.len()) {
+            ci => match(&cmds[ci]) {
+                SlotCommand::SetSlotPos(sid, p) => {
+                    if(self.find_script_binding_idx(*sid)) {
+                        bi => self.script_bindings[bi].position = *p
+                    };
+                    if(self.find_prop_by_slot(*sid)) {
+                        pi => {
+                            let bidx = self.props[pi].body_idx;
+                            if(bidx < self.phys.bodies.len()) {
+                                self.phys.bodies[bidx].transform.translation = *p;
+                                self.phys.bodies[bidx].linear_velocity = Vec3::ZERO
+                            };
+                        }
+                    };
+                },
+                SlotCommand::SetSlotColor(sid, r, g, b) => {
+                    let c = Color::rgb(
+                        clamp_f32(*r, 0.0f32, 1.0f32),
+                        clamp_f32(*g, 0.0f32, 1.0f32),
+                        clamp_f32(*b, 0.0f32, 1.0f32)
+                    );
+                    if(self.find_script_binding_idx(*sid)) {
+                        bi => {
+                            let mid = self.script_bindings[bi].material_id;
+                            if(mid < self.scene.materials.len()) {
+                                self.scene.materials[mid].base_color = c;
+                                self.materials_dirty = true
+                            };
+                        }
+                    };
+                },
+                SlotCommand::SetSlotActive(sid, active) => {
+                    if(self.find_script_binding_idx(*sid)) {
+                        bi => self.script_bindings[bi].running = *active
+                    };
+                },
+                SlotCommand::SendSignal(_, _, _) => {}
+            }
+        };
+        if(self.script_engine.pending_signal_count() > 0usize) {
+            let ctx = ScriptContext::new(
+                self.sim_time,
+                dt,
+                self.character.position,
+                0.0f32,
+                false,
+                1u64
+            );
+            let sig_res = self.script_engine.dispatch_signals(&ctx);
+            for(0usize..sig_res.len()) {
+                si => {
+                    let pair = &sig_res[si];
+                    if(self.find_script_binding_idx(pair.0)) {
+                        bi => self.apply_script_result(bi, &pair.1)
+                    };
+                }
+            };
+        };
+    }
+
+    fn update_hover_target(self: &mut Self) {
+        let ray = Ray::new(self.camera_pose.eye, self.camera_pose.forward);
+        // 1. Seats
+        let mut best_d = 12.0f32;
+        let mut best_ht = HoverTarget::none();
+        for(0usize..self.seats.len()) {
+            si => {
+                let s = &self.seats[si];
+                let sb = AABB::new(s.world_pos - s.bounds_half, s.world_pos + s.bounds_half);
+                if(ray_intersect_aabb_hit(ray, sb, best_d)) {
+                    h => {
+                        best_d = h.t;
+                        best_ht = HoverTarget::new(
+                            None,
+                            None,
+                            s.label.as_str(),
+                            h.point,
+                            h.t,
+                            false,
+                            true,
+                            false
+                        )
+                    }
+                };
+            }
+        };
+        // 2. Avatar Pedestals
+        for(0usize..self.homeworld.avatar_pedestals.len()) {
+            pi => {
+                let ped = &self.homeworld.avatar_pedestals[pi];
+                let pb = AABB::new(
+                    ped.position + Vec3::new(-0.65f32, 0.0f32, -0.65f32),
+                    ped.position + Vec3::new(0.65f32, 2.0f32, 0.65f32)
+                );
+                if(ray_intersect_aabb_hit(ray, pb, best_d)) {
+                    h => {
+                        best_d = h.t;
+                        best_ht = HoverTarget::new(
+                            None,
+                            None,
+                            ped.display_name.as_str(),
+                            h.point,
+                            h.t,
+                            false,
+                            false,
+                            true
+                        )
+                    }
+                };
+            }
+        };
+        // 3. Script Triggers
+        for(0usize..self.homeworld.script_triggers.len()) {
+            ti => {
+                let tr = &self.homeworld.script_triggers[ti];
+                if(ray_intersect_aabb_hit(ray, tr.bounds, best_d)) {
+                    h => {
+                        best_d = h.t;
+                        let mut nm = String::from("Interactive Script");
+                        let mut sid_opt: Option<SlotId> = None;
+                        for(0usize..self.script_bindings.len()) {
+                            bi => if(self.script_bindings[bi].trigger_idx == Some(ti)) {
+                                let sb_ref = &self.script_bindings[bi];
+                                nm = clone(&sb_ref.name);
+                                sid_opt = Some(SlotId { raw: sb_ref.slot_id })
+                            };
+                        };
+                        best_ht = HoverTarget::new(
+                            sid_opt,
+                            None,
+                            nm.as_str(),
+                            h.point,
+                            h.t,
+                            false,
+                            false,
+                            true
+                        )
+                    }
+                };
+            }
+        };
+        // 4. Dynamic Props
+        if(raycast_world(&self.phys, ray.origin, ray.dir, best_d)) {
+            hit => if(not(hit.is_static)) {
+                if(self.find_prop_by_body(hit.body_id)) {
+                    pi => {
+                        best_ht = HoverTarget::new(
+                            Some(self.props[pi].slot_id),
+                            Some(pi),
+                            self.props[pi].name.as_str(),
+                            hit.point,
+                            hit.t,
+                            self.props[pi].grabbable,
+                            false,
+                            self.find_script_binding_idx(self.props[pi].slot_id.raw).is_some()
+                        )
+                    }
+                };
+            }
+        };
+        self.builder.hover_target = best_ht
+    }
+
+    fn step_archipelago_and_assets(self: &mut Self, dt: f32, now_ms: u64) {
+        let peer_cnt = (1usize + self.gossip.peer_count()) as u32;
+        let mut lp_tuples: Vec<(u32, Vec3, Bool)> = Vec::with_capacity(self.live_peers.len());
+        for(0usize..self.live_peers.len()) {
+            i => {
+                let sid = (peer_id_from_node(&self.live_peers[i].node_id) & 4294967295u64) as u32;
+                let spk = self.social.peer_is_speaking(&self.live_peers[i].node_id);
+                Vec::push(&mut lp_tuples, (sid, self.live_peers[i].pos, spk))
+            }
+        };
+        let forwards = self.archipelago.step(
+            self.character.position,
+            peer_cnt,
+            self.public_relay_url.as_str(),
+            &lp_tuples,
+            dt,
+            now_ms
+        );
+        if(forwards.len() > 0usize and { self.public_relay.is_connected() }) {
+            for(0usize..forwards.len()) {
+                fi => {
+                    let mut dst: Vec<u8> = Vec::with_capacity(32);
+                    for(0usize..32usize) { k => Vec::push(&mut dst, forwards[fi].to[k]) };
+                    let fwd_payload = &forwards[fi].bytes;
+                    let _ = self.public_relay.send_packet(&dst, fwd_payload);
+                }
+            };
+            self.drain_public_relay_tx()
+        };
+
+        // Drain outbound P2P asset streaming packets (~20 Hz)
+        self.social.asset_poll_accum = self.social.asset_poll_accum + dt;
+        if(self.social.asset_poll_accum >= 0.05f32 and { self.public_relay.is_connected() }) {
+            self.social.asset_poll_accum = 0.0f32;
+            let pkts = self.social.poll_asset_outbound(now_ms);
+            if(pkts.len() > 0usize) {
+                let gpeers = self.gossip.peers();
+                for(0usize..pkts.len()) {
+                    pi => {
+                        if(pkts[pi].to.len() == 32usize) {
+                            let _ = self.public_relay.send_packet(&pkts[pi].to, &pkts[pi].bytes);
+                        } else {
+                            for(0usize..gpeers.len()) {
+                                gi =>
+                                    let _ = self.public_relay.send_packet(
+                                        &gpeers[gi].node_id,
+                                        &pkts[pi].bytes
+                                    );
+                            };
+                        };
+                    }
+                };
+                self.drain_public_relay_tx()
+            };
+        };
+    }
+
+    // --- Track 2: Identity, Friends, People & Chat ---
+
+    pub fn profile_init(
+        self: &mut Self,
+        root_seed: &Vec<u8>,
+        tab_nonce: &Vec<u8>,
+        display_name: &str
+    ) -> String {
+        let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
+        let tab_seed = self.social.init_profile(root_seed, tab_nonce, display_name, now_ms);
+        self.set_identity_seed(&tab_seed);
+        let id_pkt = self.make_identity_packet();
+        self.broadcast_to_gossip_peers(&id_pkt);
+        self.social.profile_json(&self.public_relay.node_id)
+    }
+
+    pub fn profile_set_name(self: &mut Self, name: &str) -> Bool {
+        if(name.len() == 0usize) { return(false, @profile_set_name) };
+        self.social.set_display_name(name);
+        self.gossip.self_info.display_name = clone(&self.social.profile.display_name);
+        let id_pkt = self.make_identity_packet();
+        self.broadcast_to_gossip_peers(&id_pkt);
+        true
+    }
+
+    pub fn send_chat(self: &mut Self, text: &str) -> Bool {
+        if(text.len() == 0usize) { return(false, @send_chat) };
+        let sname = clone(&self.social.profile.display_name);
+        let ok = self.social.push_chat(sname.as_str(), text);
+        if(ok) {
+            let nb = sname.as_bytes();
+            let tb = text.as_bytes();
+            let nlen = if(nb.len() > 64usize) { 64usize } else { nb.len() };
+            let tlen = if(tb.len() > 180usize) { 180usize } else { tb.len() };
+            let mut pkt: Vec<u8> = Vec::with_capacity(5usize + nlen + tlen);
+            Vec::push(&mut pkt, 78u8);
+            Vec::push(&mut pkt, 88u8);
+            Vec::push(&mut pkt, NX_MSG_CHAT);
+            Vec::push(&mut pkt, nlen as u8);
+            Vec::push(&mut pkt, tlen as u8);
+            for(0usize..nlen) { i => Vec::push(&mut pkt, nb[i]) };
+            for(0usize..tlen) { i => Vec::push(&mut pkt, tb[i]) };
+            self.broadcast_to_gossip_peers(&pkt)
+        };
+        ok
+    }
+
+    pub fn people_json(self: &Self) -> String {
+        let mut nodes: Vec<Vec<u8>> = Vec::with_capacity(self.live_peers.len());
+        let mut poss: Vec<Vec3> = Vec::with_capacity(self.live_peers.len());
+        for(0usize..self.live_peers.len()) {
+            i => if(self.sim_time - self.live_peers[i].last_seen_s < LIVE_PEER_TIMEOUT_S) {
+                let lp_ref = &self.live_peers[i];
+                let nid_copy = clone_rgba_bytes(&lp_ref.node_id);
+                Vec::push(&mut nodes, nid_copy);
+                Vec::push(&mut poss, lp_ref.render_pos)
+            };
+        };
+        self.social.people_json(
+            &self.public_relay.node_id,
+            self.camera_pose.eye,
+            self.camera_pose.forward,
+            &nodes,
+            &poss
+        )
+    }
+
+    pub fn set_peer_role_hex(self: &mut Self, node_hex: &str, rank: i32) -> Bool {
+        let ok = self.social.set_peer_role_by_hex(node_hex, rank);
+        if(ok) {
+            if(parse_node_id_hex(node_hex)) {
+                nid => {
+                    let rpk = match(self.social.find_peer(&nid)) {
+                        Some(pi) => self.social.peers[pi].root_pubkey,
+                        None => vec_to_bytes32(&nid)
+                    };
+                    let mut pkt: Vec<u8> = Vec::with_capacity(37);
+                    Vec::push(&mut pkt, 78u8);
+                    Vec::push(&mut pkt, 88u8);
+                    Vec::push(&mut pkt, NX_MSG_MOD_EVENT);
+                    Vec::push(&mut pkt, 1u8);
+                    for(0usize..32usize) { k => Vec::push(&mut pkt, rpk[k]) };
+                    Vec::push(
+                        &mut pkt,
+                        (if(rank < 0i32) { 0i32 } else if(rank > 2i32) { 2i32 } else { rank }) as u8
+                    );
+                    self.broadcast_to_gossip_peers(&pkt)
+                }
+            };
+        };
+        ok
+    }
+
+    pub fn kick_peer_hex(self: &mut Self, node_hex: &str) -> Bool {
+        let now_ms = (self.sim_time * 1000.0f32) as u64;
+        let ok = self.social.kick_peer_by_hex(node_hex, now_ms);
+        if(ok) {
+            if(parse_node_id_hex(node_hex)) {
+                nid => self.handle_endpoint_gone(&nid)
+            };
+        };
+        ok
+    }
+
+    // --- Track 3: WebRTC Signaling + P2P Assets + Posters ---
+
+    pub fn rtc_send_signal(
+        self: &mut Self,
+        dst_hex: &str,
+        kind_code: i32,
+        payload: &Vec<u8>
+    ) -> Bool {
+        let dst = parse_node_id_hex(dst_hex) else { return(false, @rtc_send_signal) };
+        let frames = self.social.rtc_send_frames(kind_code, payload);
+        if(frames.len() == 0usize) { return(false, @rtc_send_signal) };
+        for(0usize..frames.len()) {
+            i => let _ = self.public_relay.send_packet(&dst, &frames[i]);
+        };
+        self.drain_public_relay_tx();
+        true
+    }
+
+    pub fn rtc_peers_json(self: &Self) -> String {
+        let gpeers = self.gossip.peers();
+        let mut j = String::with_capacity(256);
+        j.push('[');
+        for(0usize..gpeers.len()) {
+            i => {
+                if(i > 0usize) { j.push(',') };
+                j.push('"');
+                j.push_str(bytes_to_hex(&gpeers[i].node_id).as_str());
+                j.push('"')
+            }
+        };
+        j.push(']');
+        j
+    }
+
+    pub fn spawn_poster_rgba(self: &mut Self, width: u32, height: u32, rgba: Vec<u8>) -> Bool {
+        if(width == 0u32 or { height == 0u32 }
+            or { rgba.len() < (width * height * 4u32) as usize }) {
+            return(false, @spawn_poster_rgba)
+        };
+        let tex_id = SceneDrawList::add_texture(
+            &mut self.scene,
+            Texture2D::new(width, height, rgba)
+        );
+        let mat_id = SceneDrawList::add_material(
+            &mut self.scene,
+            Material::unlit_color(Color::WHITE)
+                .with_texture(tex_id)
+                .with_double_sided(true)
+                .with_flags(MAT_UNLIT | MAT_DOUBLE_SIDED)
+        );
+        let fwd = self.camera.flat_forward();
+        let pos = self.character.position + fwd.scale(2.8f32) + Vec3::new(0.0f32, 0.7f32, 0.0f32);
+        let yaw = atan2(0.0f32 - fwd.x, 0.0f32 - fwd.z);
+        let mut body = RigidBody::dynamic(
+            Shape::Box(Vec3::new(0.8f32, 0.5f32, 0.05f32)),
+            pos,
+            1.0f32
+        );
+        body.kind = BodyKind::Kinematic;
+        let bidx = self.phys.add_body(body);
+        self.phys.bodies[bidx].transform.rotation = Quat::from_rotation_y(yaw);
+        let lpid = self.local_peer_id();
+        let sid = self.datamodel.create_slot("Poster", None, true, lpid);
+        let _ = self.datamodel.set_transform(sid, pos, Quat::from_rotation_y(yaw), Vec3::ONE);
+        let pid = self.alloc_network_prop_id();
+        let poster_mid = self.social.poster_mesh_id;
+        let sim_t = self.sim_time;
+        Vec::push(&mut self.props, PropVisual {
+            slot_id: sid,
+            body_idx: bidx,
+            mesh_id: poster_mid,
+            material_id: mat_id,
+            prop_id: pid,
+            is_tier1: false,
+            grabbable: true,
+            has_light: false,
+            light_color: Color::WHITE,
+            light_intensity: 0.0f32,
+            light_range: 0.0f32,
+            name: String::from("Poster"),
+            extra_meshes: Vec::new(),
+            owner_peer: lpid,
+            owner_seq: 1u32,
+            held_by_peer: 0u64,
+            settle_timer: 0.0f32,
+            remote_target_pos: pos,
+            remote_target_rot: Quat::from_rotation_y(yaw),
+            remote_has_target: false,
+            remote_last_rx_s: sim_t,
+            spawn_shape: 0u8
+        });
+        self.selected_slot_id = sid.raw;
+        self.status_msg = String::from("Spawned image poster!");
+        true
+    }
+
+    // --- Track 4: Resonite Slot+Component Builder, Undo/Redo, 6 Gadgets & Script Examples ---
+
+    pub fn builder_can_edit_selected(self: &Self) -> Bool {
+        self.social.can_local_perform(
+            SlotId { raw: self.selected_slot_id },
+            PermissionAction::EditSlot
+        )
+    }
+
+    pub fn builder_components_json(self: &Self) -> String {
+        let r_s = role_label(self.social.permissions.base_role(self.social.profile.root_pubkey));
+        let can_e = self.builder_can_edit_selected();
+        self.builder.components_json(&self.datamodel, self.selected_slot_id, r_s, can_e)
+    }
+
+    pub fn builder_add_component(self: &mut Self, kind_name: &str) -> Bool {
+        if(self.selected_slot_id == 0u64 or { not(self.builder_can_edit_selected()) }) {
+            return(false, @builder_add_component)
+        };
+        match(self.builder.add_component(&mut self.datamodel, self.selected_slot_id, kind_name)) {
+            Some(ops) => {
+                for(0usize..ops.len()) { i => self.sync_datamodel_op_to_visuals(&ops[i]) };
+                self.broadcast_dm_ops(&ops);
+                self.status_msg = String::from("Added component: ") + kind_name;
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn builder_remove_component(self: &mut Self, local_idx: usize) -> Bool {
+        if(self.selected_slot_id == 0u64 or { not(self.builder_can_edit_selected()) }) {
+            return(false, @builder_remove_component)
+        };
+        match(self.builder.remove_component_by_slot_index(
+            &mut self.datamodel,
+            self.selected_slot_id,
+            local_idx
+        )) {
+            Some(ops) => {
+                self.broadcast_dm_ops(&ops);
+                self.status_msg = String::from("Removed component");
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn builder_reparent(self: &mut Self, child_raw: u64, parent_raw: u64) -> Bool {
+        if(not(self.builder_can_edit_selected())) { return(false, @builder_reparent) };
+        match(self.builder.reparent(&mut self.datamodel, child_raw, parent_raw)) {
+            Some(ops) => {
+                self.broadcast_dm_ops(&ops);
+                self.status_msg = String::from("Reparented slot #")
+                    + (child_raw as i64).to_string().as_str();
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn builder_duplicate_selected(self: &mut Self) -> Bool {
+        if(self.selected_slot_id == 0u64 or { not(self.builder_can_edit_selected()) }) {
+            return(false, @builder_duplicate_selected)
+        };
+        let off = Vec3::new(0.85f32, 0.2f32, 0.0f32);
+        let lpid = self.local_peer_id();
+        match(self.builder.duplicate(&mut self.datamodel, self.selected_slot_id, lpid)) {
+            Some(dup_res) => {
+                let new_sid = dup_res.0;
+                let ops = dup_res.1;
+                self.broadcast_dm_ops(&ops);
+                // Also spawn a matching visual physics prop if duplicating a prop slot
+                let spawn_pos = match(self.slot_world_transform(self.selected_slot_id)) {
+                    Some(tf) => tf.translation + off,
+                    None =>
+                        self.character.position + self.camera.flat_forward().scale(2.5f32)
+                            + Vec3::new(0.0f32, 1.0f32, 0.0f32)
+                };
+                let _ = self.spawn_prop_at(spawn_pos, 0u32, false);
+                self.selected_slot_id = new_sid.raw;
+                self.status_msg = String::from("Duplicated slot -> #")
+                    + (new_sid.raw as i64).to_string().as_str();
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn builder_delete_selected(self: &mut Self) -> Bool {
+        if(self.selected_slot_id == 0u64 or { not(self.builder_can_edit_selected()) }) {
+            return(false, @builder_delete_selected)
+        };
+        let sid = self.selected_slot_id;
+        match(self.builder.delete(&mut self.datamodel, sid)) {
+            Some(ops) => {
+                for(0usize..ops.len()) { i => self.sync_datamodel_op_to_visuals(&ops[i]) };
+                self.broadcast_dm_ops(&ops);
+                self.status_msg = String::from("Deleted slot #")
+                    + (sid as i64).to_string().as_str();
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn builder_undo(self: &mut Self) -> Bool {
+        if(not(self.builder_can_edit_selected())) { return(false, @builder_undo) };
+        match(self.builder.undo(&mut self.datamodel)) {
+            Some(ops) => {
+                for(0usize..ops.len()) { i => self.sync_datamodel_op_to_visuals(&ops[i]) };
+                self.broadcast_dm_ops(&ops);
+                self.status_msg = String::from("Undo");
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn builder_redo(self: &mut Self) -> Bool {
+        if(not(self.builder_can_edit_selected())) { return(false, @builder_redo) };
+        match(self.builder.redo(&mut self.datamodel)) {
+            Some(ops) => {
+                for(0usize..ops.len()) { i => self.sync_datamodel_op_to_visuals(&ops[i]) };
+                self.broadcast_dm_ops(&ops);
+                self.status_msg = String::from("Redo");
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn spawn_gadget(self: &mut Self, kind_id: i32) -> Bool {
+        if(not(self.social.can_local_perform(SlotId { raw: 0u64 }, PermissionAction::SpawnProp))) {
+            return(false, @spawn_gadget)
+        };
+        let pos = self.character.position + self.camera.flat_forward().scale(2.8f32)
+            + Vec3::new(0.0f32, 0.9f32, 0.0f32);
+        let lpid = self.local_peer_id();
+        let gs = self.builder.spawn_gadget(&mut self.datamodel, kind_id, pos, lpid)
+        else { return(false, @spawn_gadget) };
+        self.broadcast_dm_ops(&gs.ops);
+        let col = gadget_color(kind_id);
+        let mat_id = SceneDrawList::add_material(
+            &mut self.scene,
+            Material::emissive_glow(col, Vec3::new(col.r, col.g, col.b), 0.75f32)
+        );
+        let mesh_id = if(kind_id == 0i32 or { kind_id == 5i32 }) {
+            self.sphere_mesh_id
+        } else {
+            self.crate_mesh_id
+        };
+        let body = RigidBody::dynamic(Shape::Box(Vec3::splat(0.38f32)), pos, 1.5f32);
+        let bidx = self.phys.add_body(body);
+        let pid = self.alloc_network_prop_id();
+        let gname = String::from(gadget_display_name(kind_id));
+        let sim_t = self.sim_time;
+        Vec::push(&mut self.props, PropVisual {
+            slot_id: gs.root,
+            body_idx: bidx,
+            mesh_id: mesh_id,
+            material_id: mat_id,
+            prop_id: pid,
+            is_tier1: false,
+            grabbable: true,
+            has_light: kind_id == 4i32 or { kind_id == 0i32 },
+            light_color: col,
+            light_intensity: 2.2f32,
+            light_range: 7.5f32,
+            name: clone(&gname),
+            extra_meshes: Vec::new(),
+            owner_peer: lpid,
+            owner_seq: 1u32,
+            held_by_peer: 0u64,
+            settle_timer: 2.5f32,
+            remote_target_pos: pos,
+            remote_target_rot: Quat::IDENTITY,
+            remote_has_target: false,
+            remote_last_rx_s: sim_t,
+            spawn_shape: 0u8
+        });
+        let _ = self.script_engine.register_world_slot(gs.root.raw, gname.as_str(), pos);
+        let preset_name = if(kind_id == 3i32) {
+            "bounce_pad"
+        } else if(kind_id == 5i32) {
+            "musical_synth_pad"
+        } else if(kind_id == 4i32) {
+            "rainbow_beacon"
+        } else {
+            "interactive_lamp"
+        };
+        self.selected_slot_id = gs.root.raw;
+        let _ = self.apply_script_preset(preset_name);
+        self.particles.emit_spawn_burst(pos, col, 20usize);
+        self.push_tone(620.0f32, 0.10f32, 0.28f32, pos);
+        self.status_msg = String::from("Spawned ") + gname.as_str();
+        true
+    }
+
+    pub fn fork_saved_world_app(self: &mut Self, wid: &str) -> Option<(String, String)> {
+        let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
+        let rseed = self.social.profile.root_seed;
+        let rpk = self.social.profile.root_pubkey;
+        self.archipelago.fork_saved_world(wid, &rseed, rpk, &self.datamodel, now_ms)
+    }
+
+    pub fn maybe_autosave_app(self: &mut Self) -> Option<String> {
+        let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
+        let rseed = self.social.profile.root_seed;
+        self.archipelago.maybe_autosave(&self.datamodel, &rseed, now_ms)
+    }
+
+    pub fn set_quality(self: &mut Self, level: u32) {
+        let q = if(level > 2u32) { 2u32 } else { level };
+        self.quality_level = q;
+        self.world_life.quality = q
     }
 
     pub fn render_software(self: &mut Self) {

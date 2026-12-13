@@ -25,6 +25,9 @@ export const ACT_CYCLE_DEBUG = 512;
 export const ACT_TOGGLE_BOT = 1024;
 export const ACT_RESET = 2048;
 export const ACT_INTERACT = 4096;
+export const KEY_ROT_LEFT = 8192;
+export const KEY_ROT_RIGHT = 16384;
+export const KEY_PRIMARY_HELD = 32768;
 
 const PACKET_WORDS = 11;
 const UNIFORM_STRIDE = 256;
@@ -32,6 +35,7 @@ const MAT_MIRROR_FLAG = 2;
 const MAT_WATER_FLAG = 4;
 const MAT_DOUBLE_SIDED_FLAG = 128;
 const MAT_ALPHA_BLEND_FLAG = 512;
+const MAT_HIDE_IN_MAIN_FLAG = 1024;
 const SHADOW_SIZE = 1024;
 const MIRROR_SIZE = 1024;
 
@@ -43,6 +47,9 @@ export const DEFAULT_PUBLIC_IROH_RELAYS = [
 ];
 const IROH_SUBPROTOCOLS = ["iroh-relay-v3", "iroh-relay-v2", "iroh-relay-v1"];
 const INV_STORAGE_KEY = "nexus_personal_inventory_v1";
+const PROFILE_STORAGE_KEY = "nexus.profile.v1";
+const FRIENDS_STORAGE_KEY = "nexus.friends.v1";
+const QUALITY_STORAGE_KEY = "nexus.quality.v1";
 
 const CC0_PRESETS = {
   "vita.vrm": {
@@ -505,6 +512,327 @@ export class NexusWasmHost {
       lPos[0], lPos[1], lPos[2], lRot[0], lRot[1], lRot[2], lRot[3], lTrig, lGrip, lTx, lTy,
       rPos[0], rPos[1], rPos[2], rRot[0], rRot[1], rRot[2], rRot[3], rTrig, rGrip, rTx, rTy, rBtn ? 1 : 0
     );
+  }
+
+  // ---- Stage 2 ABI (feature-detected so page works with older WASM) ----
+
+  // Identity / Profile / Friends
+  profileInit(seed32, nonce16, name) {
+    if (typeof this.ex.nexus_profile_init !== "function") return null;
+    const nameBytes = textEncoder.encode(name || "Traveler");
+    const pSeed = this.ex.nexus_alloc(32);
+    const pNonce = this.ex.nexus_alloc(16);
+    const pName = nameBytes.byteLength > 0 ? this.ex.nexus_alloc(nameBytes.byteLength) : 0;
+    try {
+      new Uint8Array(this.memory.buffer, pSeed >>> 0, 32).set(seed32.subarray(0, 32));
+      new Uint8Array(this.memory.buffer, pNonce >>> 0, 16).set(nonce16.subarray(0, 16));
+      if (pName) new Uint8Array(this.memory.buffer, pName >>> 0, nameBytes.byteLength).set(nameBytes);
+      const n = this.ex.nexus_profile_init(pSeed, 32, pNonce, 16, pName, nameBytes.byteLength);
+      return n > 0 ? this.readOutJson() : null;
+    } finally {
+      if (pName) this.ex.nexus_free(pName, nameBytes.byteLength);
+      this.ex.nexus_free(pNonce, 16);
+      this.ex.nexus_free(pSeed, 32);
+    }
+  }
+
+  profileSetName(name) {
+    if (typeof this.ex.nexus_profile_set_name !== "function") return false;
+    return this.withUtf8(name || "", (p, n) => this.ex.nexus_profile_set_name(p, n)) !== 0;
+  }
+
+  friendsLoadJson(jsonStr) {
+    if (typeof this.ex.nexus_friends_load_json !== "function" || !jsonStr) return false;
+    return this.withUtf8(jsonStr, (p, n) => this.ex.nexus_friends_load_json(p, n)) !== 0;
+  }
+
+  friendsJson() {
+    if (typeof this.ex.nexus_friends_json !== "function") return "";
+    const n = this.ex.nexus_friends_json();
+    return n > 0 ? this.readOutText() : "";
+  }
+
+  friendAdd(peerNodeHex) {
+    if (typeof this.ex.nexus_friend_add !== "function" || !peerNodeHex) return false;
+    return this.withUtf8(peerNodeHex, (p, n) => this.ex.nexus_friend_add(p, n)) !== 0;
+  }
+
+  friendRemove(rootPubkeyHex) {
+    if (typeof this.ex.nexus_friend_remove !== "function" || !rootPubkeyHex) return false;
+    return this.withUtf8(rootPubkeyHex, (p, n) => this.ex.nexus_friend_remove(p, n)) !== 0;
+  }
+
+  friendsListJson() {
+    if (typeof this.ex.nexus_friends_list_json !== "function") return [];
+    const n = this.ex.nexus_friends_list_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  friendJoin(rootPubkeyHex) {
+    if (typeof this.ex.nexus_friend_join !== "function" || !rootPubkeyHex) return null;
+    const n = this.withUtf8(rootPubkeyHex, (p, len) => this.ex.nexus_friend_join(p, len));
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  // People / Roles / Chat
+  peopleJson() {
+    if (typeof this.ex.nexus_people_json !== "function") return null;
+    const n = this.ex.nexus_people_json();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  peerSetRole(nodeHex, roleRank) {
+    if (typeof this.ex.nexus_peer_set_role !== "function" || !nodeHex) return false;
+    return this.withUtf8(nodeHex, (p, n) => this.ex.nexus_peer_set_role(p, n, roleRank | 0)) !== 0;
+  }
+
+  peerKick(nodeHex) {
+    if (typeof this.ex.nexus_peer_kick !== "function" || !nodeHex) return false;
+    return this.withUtf8(nodeHex, (p, n) => this.ex.nexus_peer_kick(p, n)) !== 0;
+  }
+
+  peerSetVoiceLevel(nodeHex, level) {
+    if (typeof this.ex.nexus_peer_set_voice_level !== "function" || !nodeHex) return;
+    this.withUtf8(nodeHex, (p, n) => this.ex.nexus_peer_set_voice_level(p, n, level));
+  }
+
+  chatSend(text) {
+    if (typeof this.ex.nexus_chat_send !== "function" || !text) return false;
+    return this.withUtf8(text, (p, n) => this.ex.nexus_chat_send(p, n)) !== 0;
+  }
+
+  chatJson() {
+    if (typeof this.ex.nexus_chat_json !== "function") return [];
+    const n = this.ex.nexus_chat_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  // Worlds
+  worldsCreate(title, template, visibility, defaultRole) {
+    if (typeof this.ex.nexus_worlds_create !== "function") return null;
+    const n = this.withUtf8(title || "Untitled World", (p, len) =>
+      this.ex.nexus_worlds_create(p, len, template | 0, visibility | 0, defaultRole | 0)
+    );
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  worldsTemplatesJson() {
+    if (typeof this.ex.nexus_worlds_templates_json !== "function") return [];
+    const n = this.ex.nexus_worlds_templates_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  worldsDirectoryJson(filter) {
+    if (typeof this.ex.nexus_worlds_directory_json !== "function") return [];
+    const f = filter || "";
+    const n = f.length > 0
+      ? this.withUtf8(f, (p, len) => this.ex.nexus_worlds_directory_json(p, len))
+      : this.ex.nexus_worlds_directory_json(0, 0);
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  worldsSavedJson() {
+    if (typeof this.ex.nexus_worlds_saved_json !== "function") return [];
+    const n = this.ex.nexus_worlds_saved_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  worldsExport(id) {
+    if (typeof this.ex.nexus_worlds_export !== "function" || !id) return new Uint8Array(0);
+    const n = this.withUtf8(id, (p, len) => this.ex.nexus_worlds_export(p, len));
+    return n > 0 ? this.readOutBytes() : new Uint8Array(0);
+  }
+
+  worldsImport(bytes) {
+    if (typeof this.ex.nexus_worlds_import !== "function" || !bytes || bytes.byteLength === 0) return null;
+    const n = this.withBytes(bytes, (p, len) => this.ex.nexus_worlds_import(p, len));
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  worldsFork(id) {
+    if (typeof this.ex.nexus_worlds_fork !== "function" || !id) return null;
+    const n = this.withUtf8(id, (p, len) => this.ex.nexus_worlds_fork(p, len));
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  worldsDelete(id) {
+    if (typeof this.ex.nexus_worlds_delete !== "function" || !id) return false;
+    return this.withUtf8(id, (p, len) => this.ex.nexus_worlds_delete(p, len)) !== 0;
+  }
+
+  worldsJoin(id) {
+    if (typeof this.ex.nexus_worlds_join !== "function" || !id) return null;
+    const n = this.withUtf8(id, (p, len) => this.ex.nexus_worlds_join(p, len));
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  worldsAutosave() {
+    if (typeof this.ex.nexus_worlds_autosave !== "function") return null;
+    const n = this.ex.nexus_worlds_autosave();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  archipelagoJson() {
+    if (typeof this.ex.nexus_archipelago_json !== "function") return [];
+    const n = this.ex.nexus_archipelago_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  // WebRTC Signaling
+  rtcSend(dstNodeHex, kind, payloadStr) {
+    if (typeof this.ex.nexus_rtc_send !== "function" || !dstNodeHex) return false;
+    const dstBytes = textEncoder.encode(dstNodeHex);
+    const payBytes = textEncoder.encode(payloadStr || "");
+    const pDst = this.ex.nexus_alloc(dstBytes.byteLength);
+    const pPay = payBytes.byteLength > 0 ? this.ex.nexus_alloc(payBytes.byteLength) : 0;
+    try {
+      new Uint8Array(this.memory.buffer, pDst >>> 0, dstBytes.byteLength).set(dstBytes);
+      if (pPay) new Uint8Array(this.memory.buffer, pPay >>> 0, payBytes.byteLength).set(payBytes);
+      return this.ex.nexus_rtc_send(pDst, dstBytes.byteLength, kind | 0, pPay, payBytes.byteLength) !== 0;
+    } finally {
+      if (pPay) this.ex.nexus_free(pPay, payBytes.byteLength);
+      this.ex.nexus_free(pDst, dstBytes.byteLength);
+    }
+  }
+
+  rtcPoll() {
+    if (typeof this.ex.nexus_rtc_poll !== "function") return null;
+    const n = this.ex.nexus_rtc_poll();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  rtcIsPolite(nodeHex) {
+    if (typeof this.ex.nexus_rtc_is_polite !== "function" || !nodeHex) return false;
+    return this.withUtf8(nodeHex, (p, len) => this.ex.nexus_rtc_is_polite(p, len)) !== 0;
+  }
+
+  rtcPeersJson() {
+    if (typeof this.ex.nexus_rtc_peers_json !== "function") return [];
+    const n = this.ex.nexus_rtc_peers_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  // P2P Asset Streaming
+  assetAdvertise(kind, bytes, name) {
+    if (typeof this.ex.nexus_asset_advertise !== "function" || !bytes || bytes.byteLength === 0) return "";
+    const nameBytes = textEncoder.encode(name || "asset");
+    const pData = this.ex.nexus_alloc(bytes.byteLength);
+    const pName = this.ex.nexus_alloc(nameBytes.byteLength);
+    try {
+      new Uint8Array(this.memory.buffer, pData >>> 0, bytes.byteLength).set(bytes);
+      new Uint8Array(this.memory.buffer, pName >>> 0, nameBytes.byteLength).set(nameBytes);
+      const n = this.ex.nexus_asset_advertise(kind | 0, pData, bytes.byteLength, pName, nameBytes.byteLength);
+      return n > 0 ? this.readOutText() : "";
+    } finally {
+      this.ex.nexus_free(pName, nameBytes.byteLength);
+      this.ex.nexus_free(pData, bytes.byteLength);
+    }
+  }
+
+  assetPollCompleted() {
+    if (typeof this.ex.nexus_asset_poll_completed !== "function") return null;
+    const n = this.ex.nexus_asset_poll_completed();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  assetTakeBytes() {
+    if (typeof this.ex.nexus_asset_take_bytes !== "function") return new Uint8Array(0);
+    const n = this.ex.nexus_asset_take_bytes();
+    return n > 0 ? this.readOutBytes() : new Uint8Array(0);
+  }
+
+  spawnPosterRgba(w, h, rgbaBytes) {
+    if (typeof this.ex.nexus_spawn_poster_rgba !== "function" || !rgbaBytes || rgbaBytes.byteLength === 0) return -1;
+    return this.withBytes(rgbaBytes, (p, len) => this.ex.nexus_spawn_poster_rgba(w | 0, h | 0, p, len));
+  }
+
+  assetProgressJson() {
+    if (typeof this.ex.nexus_asset_progress_json !== "function") return [];
+    const n = this.ex.nexus_asset_progress_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  // Builder / Inspector / Gadgets / Scripts / Hover
+  builderComponentsJson() {
+    if (typeof this.ex.nexus_builder_components_json !== "function") return null;
+    const n = this.ex.nexus_builder_components_json();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  builderComponentKindsJson() {
+    if (typeof this.ex.nexus_builder_component_kinds_json !== "function") return [];
+    const n = this.ex.nexus_builder_component_kinds_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  builderAddComponent(name) {
+    if (typeof this.ex.nexus_builder_add_component !== "function" || !name) return false;
+    return this.withUtf8(name, (p, len) => this.ex.nexus_builder_add_component(p, len)) !== 0;
+  }
+
+  builderRemoveComponent(index) {
+    if (typeof this.ex.nexus_builder_remove_component !== "function") return false;
+    return this.ex.nexus_builder_remove_component(index | 0) !== 0;
+  }
+
+  builderReparent(childSlot, parentSlot) {
+    if (typeof this.ex.nexus_builder_reparent !== "function") return false;
+    return this.ex.nexus_builder_reparent(childSlot | 0, parentSlot | 0) !== 0;
+  }
+
+  builderDuplicate() {
+    if (typeof this.ex.nexus_builder_duplicate !== "function") return false;
+    return this.ex.nexus_builder_duplicate() !== 0;
+  }
+
+  builderDelete() {
+    if (typeof this.ex.nexus_builder_delete !== "function") return false;
+    return this.ex.nexus_builder_delete() !== 0;
+  }
+
+  builderUndo() {
+    if (typeof this.ex.nexus_builder_undo !== "function") return false;
+    return this.ex.nexus_builder_undo() !== 0;
+  }
+
+  builderRedo() {
+    if (typeof this.ex.nexus_builder_redo !== "function") return false;
+    return this.ex.nexus_builder_redo() !== 0;
+  }
+
+  spawnGadget(kind) {
+    if (typeof this.ex.nexus_spawn_gadget !== "function") return false;
+    return this.ex.nexus_spawn_gadget(kind | 0) !== 0;
+  }
+
+  scriptExamplesJson() {
+    if (typeof this.ex.nexus_script_examples_json !== "function") return [];
+    const n = this.ex.nexus_script_examples_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  applyScriptExample(name) {
+    if (typeof this.ex.nexus_apply_script_example !== "function" || !name) return false;
+    return this.withUtf8(name, (p, len) => this.ex.nexus_apply_script_example(p, len)) !== 0;
+  }
+
+  scriptConsoleJson() {
+    if (typeof this.ex.nexus_script_console_json !== "function") return [];
+    const n = this.ex.nexus_script_console_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  hoverJson() {
+    if (typeof this.ex.nexus_hover_json !== "function") return null;
+    const n = this.ex.nexus_hover_json();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  // Settings
+  setQuality(level) {
+    if (typeof this.ex.nexus_set_quality === "function") {
+      this.ex.nexus_set_quality(level | 0);
+    }
   }
 
   renderSoftwareRgba() {
@@ -1450,6 +1778,7 @@ fn fs_live(in_v: VertexOutput) -> @location(0) vec4<f32> {
         const texId = packets[base + 8];
         const doubleSided = packets[base + 9];
         const matFlags = packets[base + 10];
+        if ((matFlags & MAT_HIDE_IN_MAIN_FLAG) !== 0) continue;
         const isBlend = (matFlags & MAT_ALPHA_BLEND_FLAG) !== 0;
         if ((blendPass === 1) !== isBlend) continue;
         const mesh = this.meshes[meshId];
@@ -2807,6 +3136,7 @@ class WebGl2Renderer {
         const matFlags = packets[base + 10];
         const isMirrorMat = (matFlags & MAT_MIRROR_FLAG) !== 0;
         if (isMirrorPass && isMirrorMat) continue;
+        if (!isMirrorPass && (matFlags & MAT_HIDE_IN_MAIN_FLAG) !== 0) continue;
         const isBlend = (matFlags & MAT_ALPHA_BLEND_FLAG) !== 0;
         if ((blendPass === 1) !== isBlend) continue;
 
@@ -3262,6 +3592,556 @@ class NexusAudio {
     this.analyser.getFloatTimeDomainData(this.pcmBuf);
     wasm.pushMicPcm(this.pcmBuf, this.ctx.sampleRate);
   }
+
+  updateListenerPose(listener) {
+    if (!this.ctx || !listener) return;
+    const l = this.ctx.listener;
+    if (l.positionX) {
+      l.positionX.value = listener.x || 0;
+      l.positionY.value = listener.y || 1.5;
+      l.positionZ.value = listener.z || 0;
+    }
+    if (l.forwardX && typeof listener.fx === "number") {
+      l.forwardX.value = listener.fx;
+      l.forwardY.value = listener.fy || 0;
+      l.forwardZ.value = listener.fz || -1;
+      l.upX.value = 0;
+      l.upY.value = 1;
+      l.upZ.value = 0;
+    }
+  }
+}
+
+// =========================================================================
+// Stage 2 Helpers: Hex/Profile, PNG Decode, IndexedDB Worlds, WebRTC Voice/Screen
+// =========================================================================
+
+function bytesToHex(u8) {
+  let s = "";
+  for (let i = 0; i < u8.length; i++) s += u8[i].toString(16).padStart(2, "0");
+  return s;
+}
+
+function hexToBytes(hex) {
+  if (typeof hex !== "string" || (hex.length & 1) !== 0) return null;
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    const v = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+    if (!Number.isFinite(v)) return null;
+    out[i] = v;
+  }
+  return out;
+}
+
+function loadOrCreateProfile() {
+  let stored = null;
+  try {
+    const raw = localStorage.getItem(PROFILE_STORAGE_KEY);
+    if (raw) stored = JSON.parse(raw);
+  } catch (_err) {}
+  let seedBytes = stored && typeof stored.seedHex === "string" && stored.seedHex.length === 64
+    ? hexToBytes(stored.seedHex)
+    : null;
+  if (!seedBytes || seedBytes.byteLength !== 32) {
+    seedBytes = new Uint8Array(32);
+    crypto.getRandomValues(seedBytes);
+    stored = null;
+  }
+  const seedHex = bytesToHex(seedBytes);
+  const profile = {
+    seedHex,
+    name: (stored && typeof stored.name === "string" && stored.name.trim())
+      ? stored.name.trim().slice(0, 32)
+      : `Traveler-${seedHex.slice(0, 4)}`,
+    avatar: (stored && typeof stored.avatar === "string") ? stored.avatar : "vita.vrm"
+  };
+  try {
+    localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
+  } catch (_err) {}
+  return { profile, seedBytes };
+}
+
+function saveProfileToStorage(profile) {
+  try {
+    localStorage.setItem(PROFILE_STORAGE_KEY, JSON.stringify(profile));
+  } catch (_err) {}
+}
+
+async function decodePngToRgba(bytes) {
+  const blob = new Blob([bytes], { type: "image/png" });
+  const bmp = await createImageBitmap(blob);
+  try {
+    const w = bmp.width;
+    const h = bmp.height;
+    let ctx;
+    if (typeof OffscreenCanvas !== "undefined") {
+      const c = new OffscreenCanvas(w, h);
+      ctx = c.getContext("2d");
+    } else {
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      ctx = c.getContext("2d");
+    }
+    ctx.drawImage(bmp, 0, 0);
+    const img = ctx.getImageData(0, 0, w, h);
+    return { w, h, rgba: new Uint8Array(img.data.buffer) };
+  } finally {
+    if (typeof bmp.close === "function") bmp.close();
+  }
+}
+
+class NexusWorldsDB {
+  constructor() {
+    this.db = null;
+  }
+
+  async open() {
+    if (this.db) return this.db;
+    if (typeof indexedDB === "undefined") return null;
+    try {
+      this.db = await new Promise((resolve, reject) => {
+        const req = indexedDB.open("nexus", 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("worlds")) {
+            db.createObjectStore("worlds", { keyPath: "worldId" });
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+      return this.db;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  async getAll() {
+    const db = await this.open();
+    if (!db) return [];
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction("worlds", "readonly");
+        const req = tx.objectStore("worlds").getAll();
+        req.onsuccess = () => resolve(req.result || []);
+        req.onerror = () => reject(req.error);
+      });
+    } catch (_err) {
+      return [];
+    }
+  }
+
+  async put(worldId, bytes, title = "") {
+    const db = await this.open();
+    if (!db || !worldId || !bytes || bytes.byteLength === 0) return false;
+    try {
+      const copy = bytes instanceof Uint8Array ? bytes.slice() : new Uint8Array(bytes);
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("worlds", "readwrite");
+        tx.objectStore("worlds").put({
+          worldId,
+          title,
+          bytes: copy,
+          updatedMs: Date.now()
+        });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error);
+      });
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  async delete(worldId) {
+    const db = await this.open();
+    if (!db || !worldId) return false;
+    try {
+      await new Promise((resolve, reject) => {
+        const tx = db.transaction("worlds", "readwrite");
+        tx.objectStore("worlds").delete(worldId);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error);
+      });
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+}
+
+class NexusRtcManager {
+  constructor(wasm, audio, flushRelayFn, onRemoteScreenFn) {
+    this.wasm = wasm;
+    this.audio = audio;
+    this.flushRelay = flushRelayFn;
+    this.onRemoteScreen = onRemoteScreenFn;
+    this.peers = new Map(); // peerHex -> { pc, polite, makingOffer, ignoreOffer, isSettingRemoteAnswerPending, audioSender, videoSender, remoteAudio, remoteScreenStream }
+    this.peerMix = new Map(); // peerHex -> { muted, volume }
+    this.localAudioStream = null;
+    this.localScreenStream = null;
+    this.iceConfig = { iceServers: [{ urls: "stun:stun.l.google.com:19302" }] };
+  }
+
+  getPeerMix(peerHex) {
+    let m = this.peerMix.get(peerHex);
+    if (!m) {
+      m = { muted: false, volume: 1.0 };
+      this.peerMix.set(peerHex, m);
+    }
+    return m;
+  }
+
+  setPeerMuted(peerHex, muted) {
+    const m = this.getPeerMix(peerHex);
+    m.muted = !!muted;
+    const p = this.peers.get(peerHex);
+    if (p && p.remoteAudio && p.remoteAudio.gain) {
+      p.remoteAudio.gain.gain.value = m.muted ? 0 : m.volume;
+    }
+  }
+
+  setPeerVolume(peerHex, volume) {
+    const m = this.getPeerMix(peerHex);
+    m.volume = Math.max(0, Math.min(2, Number(volume) || 0));
+    const p = this.peers.get(peerHex);
+    if (p && p.remoteAudio && p.remoteAudio.gain) {
+      p.remoteAudio.gain.gain.value = m.muted ? 0 : m.volume;
+    }
+  }
+
+  hasActiveMediaOrPeers() {
+    return this.peers.size > 0 || !!this.localAudioStream || !!this.localScreenStream;
+  }
+
+  hasRemoteAudio() {
+    for (const p of this.peers.values()) {
+      if (p.remoteAudio) return true;
+    }
+    return false;
+  }
+
+  ensurePeer(peerHex) {
+    if (!peerHex || typeof RTCPeerConnection === "undefined") return null;
+    const existing = this.peers.get(peerHex);
+    if (existing) return existing;
+
+    const pc = new RTCPeerConnection(this.iceConfig);
+    const state = {
+      peerHex,
+      pc,
+      polite: this.wasm.rtcIsPolite(peerHex),
+      makingOffer: false,
+      ignoreOffer: false,
+      isSettingRemoteAnswerPending: false,
+      audioSender: null,
+      videoSender: null,
+      remoteAudio: null,
+      remoteScreenStream: null
+    };
+    this.peers.set(peerHex, state);
+
+    pc.onnegotiationneeded = async () => {
+      try {
+        state.makingOffer = true;
+        await pc.setLocalDescription();
+        if (pc.localDescription) {
+          const kind = pc.localDescription.type === "offer" ? 1 : 2;
+          this.wasm.rtcSend(peerHex, kind, JSON.stringify({
+            type: pc.localDescription.type,
+            sdp: pc.localDescription.sdp
+          }));
+          this.flushRelay();
+        }
+      } catch (_err) {
+      } finally {
+        state.makingOffer = false;
+      }
+    };
+
+    pc.onicecandidate = (ev) => {
+      if (!ev.candidate) return;
+      this.wasm.rtcSend(peerHex, 3, JSON.stringify({
+        candidate: ev.candidate.candidate,
+        sdpMid: ev.candidate.sdpMid,
+        sdpMLineIndex: ev.candidate.sdpMLineIndex
+      }));
+      this.flushRelay();
+    };
+
+    pc.ontrack = (ev) => {
+      const track = ev.track;
+      const stream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([track]);
+      if (track.kind === "audio") {
+        this._attachRemoteAudio(state, stream);
+        track.onended = () => this._detachRemoteAudio(state);
+      } else if (track.kind === "video") {
+        state.remoteScreenStream = stream;
+        if (this.onRemoteScreen) this.onRemoteScreen(peerHex, stream);
+        track.onended = () => {
+          state.remoteScreenStream = null;
+          if (this.onRemoteScreen) this.onRemoteScreen(peerHex, null);
+        };
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed" || pc.connectionState === "closed") {
+        this.closePeer(peerHex, false);
+      }
+    };
+
+    // Attach current local tracks if active
+    if (this.localAudioStream) {
+      const t = this.localAudioStream.getAudioTracks()[0];
+      if (t) {
+        try { state.audioSender = pc.addTrack(t, this.localAudioStream); } catch (_err) {}
+      }
+    }
+    if (this.localScreenStream) {
+      const t = this.localScreenStream.getVideoTracks()[0];
+      if (t) {
+        try { state.videoSender = pc.addTrack(t, this.localScreenStream); } catch (_err) {}
+      }
+    }
+
+    return state;
+  }
+
+  _attachRemoteAudio(state, stream) {
+    this._detachRemoteAudio(state);
+    try {
+      // Hidden muted <audio> element ensures Chromium pumps WebRTC audio into Web Audio API
+      const audioEl = document.createElement("audio");
+      audioEl.srcObject = stream;
+      audioEl.muted = true;
+      audioEl.autoplay = true;
+      audioEl.playsInline = true;
+      audioEl.play().catch(() => {});
+
+      const ctx = this.audio.ensureContext();
+      const source = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      const gain = ctx.createGain();
+      const mix = this.getPeerMix(state.peerHex);
+      gain.gain.value = mix.muted ? 0 : mix.volume;
+
+      const panner = ctx.createPanner();
+      panner.panningModel = "HRTF";
+      panner.distanceModel = "inverse";
+      panner.refDistance = 1.5;
+      panner.maxDistance = 30;
+      panner.rolloffFactor = 1.1;
+
+      source.connect(analyser);
+      analyser.connect(gain);
+      gain.connect(panner);
+      panner.connect(ctx.destination);
+
+      state.remoteAudio = {
+        audioEl,
+        source,
+        analyser,
+        gain,
+        panner,
+        rmsBuf: new Float32Array(analyser.fftSize)
+      };
+    } catch (_err) {}
+  }
+
+  _detachRemoteAudio(state) {
+    if (!state || !state.remoteAudio) return;
+    const ra = state.remoteAudio;
+    state.remoteAudio = null;
+    try { ra.source.disconnect(); } catch (_err) {}
+    try { ra.analyser.disconnect(); } catch (_err) {}
+    try { ra.gain.disconnect(); } catch (_err) {}
+    try { ra.panner.disconnect(); } catch (_err) {}
+    try { ra.audioEl.srcObject = null; } catch (_err) {}
+  }
+
+  async handleSignal(msg) {
+    if (!msg || !msg.from) return;
+    const peerHex = msg.from;
+    const kind = msg.kind | 0;
+    if (kind === 5) {
+      this.closePeer(peerHex, false);
+      return;
+    }
+    if (kind === 4) {
+      return; // track_meta informational
+    }
+    const state = this.ensurePeer(peerHex);
+    if (!state) return;
+    const pc = state.pc;
+
+    let payload = null;
+    try {
+      payload = typeof msg.payload === "string" ? JSON.parse(msg.payload) : msg.payload;
+    } catch (_err) {
+      return;
+    }
+    if (!payload) return;
+
+    try {
+      if (kind === 1 || kind === 2) {
+        const desc = { type: payload.type || (kind === 1 ? "offer" : "answer"), sdp: payload.sdp || "" };
+        const readyForOffer = !state.makingOffer &&
+          (pc.signalingState === "stable" || state.isSettingRemoteAnswerPending);
+        const offerCollision = desc.type === "offer" && !readyForOffer;
+        state.ignoreOffer = !state.polite && offerCollision;
+        if (state.ignoreOffer) return;
+
+        state.isSettingRemoteAnswerPending = desc.type === "answer";
+        await pc.setRemoteDescription(desc);
+        state.isSettingRemoteAnswerPending = false;
+        if (desc.type === "offer") {
+          await pc.setLocalDescription();
+          if (pc.localDescription) {
+            this.wasm.rtcSend(peerHex, 2, JSON.stringify({
+              type: pc.localDescription.type,
+              sdp: pc.localDescription.sdp
+            }));
+            this.flushRelay();
+          }
+        }
+      } else if (kind === 3) {
+        try {
+          await pc.addIceCandidate(payload);
+        } catch (err) {
+          if (!state.ignoreOffer) {
+            // Ignore late/stale candidates quietly
+          }
+        }
+      }
+    } catch (_err) {
+      state.isSettingRemoteAnswerPending = false;
+    }
+  }
+
+  pollSignals() {
+    if (typeof this.wasm.ex.nexus_rtc_poll !== "function") return;
+    for (let i = 0; i < 16; i++) {
+      const msg = this.wasm.rtcPoll();
+      if (!msg) break;
+      this.handleSignal(msg);
+    }
+  }
+
+  syncPeers(peerHexList) {
+    if (!Array.isArray(peerHexList)) return;
+    const activeSet = new Set(peerHexList);
+    for (const peerHex of activeSet) {
+      if (peerHex && !this.peers.has(peerHex)) {
+        this.ensurePeer(peerHex);
+      }
+    }
+    for (const peerHex of Array.from(this.peers.keys())) {
+      if (!activeSet.has(peerHex)) {
+        this.closePeer(peerHex, false);
+      }
+    }
+  }
+
+  setLocalAudioStream(stream) {
+    this.localAudioStream = stream || null;
+    const track = stream ? stream.getAudioTracks()[0] || null : null;
+    for (const [peerHex, state] of this.peers.entries()) {
+      try {
+        if (track) {
+          if (state.audioSender) {
+            state.audioSender.replaceTrack(track).catch(() => {});
+          } else {
+            state.audioSender = state.pc.addTrack(track, stream);
+          }
+          this.wasm.rtcSend(peerHex, 4, JSON.stringify({ kind: "audio", active: true }));
+        } else if (state.audioSender) {
+          state.pc.removeTrack(state.audioSender);
+          state.audioSender = null;
+          this.wasm.rtcSend(peerHex, 4, JSON.stringify({ kind: "audio", active: false }));
+        }
+      } catch (_err) {}
+    }
+    this.flushRelay();
+  }
+
+  setLocalScreenStream(stream) {
+    this.localScreenStream = stream || null;
+    const track = stream ? stream.getVideoTracks()[0] || null : null;
+    for (const [peerHex, state] of this.peers.entries()) {
+      try {
+        if (track) {
+          if (state.videoSender) {
+            state.videoSender.replaceTrack(track).catch(() => {});
+          } else {
+            state.videoSender = state.pc.addTrack(track, stream);
+          }
+          this.wasm.rtcSend(peerHex, 4, JSON.stringify({ kind: "screen", active: true }));
+        } else if (state.videoSender) {
+          state.pc.removeTrack(state.videoSender);
+          state.videoSender = null;
+          this.wasm.rtcSend(peerHex, 4, JSON.stringify({ kind: "screen", active: false }));
+        }
+      } catch (_err) {}
+    }
+    this.flushRelay();
+  }
+
+  updateSpatialAudio(peopleData) {
+    if (!peopleData) return;
+    if (peopleData.listener) {
+      this.audio.updateListenerPose(peopleData.listener);
+    }
+    const peers = peopleData.peers || [];
+    for (const peer of peers) {
+      const state = this.peers.get(peer.nodeId);
+      if (!state || !state.remoteAudio || !state.remoteAudio.panner) continue;
+      const pan = state.remoteAudio.panner;
+      if (pan.positionX) {
+        pan.positionX.value = peer.x || 0;
+        pan.positionY.value = typeof peer.headY === "number" ? peer.headY : ((peer.y || 0) + 1.5);
+        pan.positionZ.value = peer.z || 0;
+      }
+    }
+  }
+
+  sampleVoiceLevels() {
+    for (const [peerHex, state] of this.peers.entries()) {
+      const ra = state.remoteAudio;
+      if (!ra || !ra.analyser) continue;
+      ra.analyser.getFloatTimeDomainData(ra.rmsBuf);
+      let sum = 0;
+      for (let i = 0; i < ra.rmsBuf.length; i++) {
+        const v = ra.rmsBuf[i];
+        sum += v * v;
+      }
+      const rms = Math.min(1, Math.sqrt(sum / ra.rmsBuf.length) * 3.2);
+      this.wasm.peerSetVoiceLevel(peerHex, rms);
+    }
+  }
+
+  closePeer(peerHex, sendHangup = false) {
+    const state = this.peers.get(peerHex);
+    if (!state) return;
+    this.peers.delete(peerHex);
+    if (sendHangup) {
+      this.wasm.rtcSend(peerHex, 5, "{}");
+      this.flushRelay();
+    }
+    this._detachRemoteAudio(state);
+    if (state.remoteScreenStream && this.onRemoteScreen) {
+      this.onRemoteScreen(peerHex, null);
+    }
+    try { state.pc.close(); } catch (_err) {}
+  }
+
+  hangupAll() {
+    for (const peerHex of Array.from(this.peers.keys())) {
+      this.closePeer(peerHex, true);
+    }
+  }
 }
 
 // =========================================================================
@@ -3289,35 +4169,112 @@ async function bootBrowserApp() {
   if (typeof document === "undefined") return;
 
   const canvas = document.getElementById("nexus-canvas");
+  const crosshairEl = document.getElementById("crosshair");
+  const reticleChargeEl = document.getElementById("reticle-charge");
+  const hoverHudEl = document.getElementById("hover-hud");
+  const hoverLabelEl = document.getElementById("hover-label");
+  const hoverHintEl = document.getElementById("hover-hint");
+  const quickChatWrap = document.getElementById("quick-chat-wrap");
+  const quickChatInput = document.getElementById("quick-chat-input");
+  const toastEl = document.getElementById("toast");
+  const dropOverlay = document.getElementById("drop-overlay");
+
+  // Dash Shell & Navigation
+  const dashBackdrop = document.getElementById("dash-backdrop");
+  const btnDashClose = document.getElementById("btn-dash-close");
+  const dashTabBtns = Array.from(document.querySelectorAll("[data-dash-tab]"));
+  const dashPanes = {
+    worlds: document.getElementById("dash-tab-worlds"),
+    inventory: document.getElementById("dash-tab-inventory"),
+    inspector: document.getElementById("dash-tab-inspector"),
+    avatar: document.getElementById("dash-tab-avatar"),
+    people: document.getElementById("dash-tab-people"),
+    settings: document.getElementById("dash-tab-settings")
+  };
+
+  // Telemetry & Footer
   const hudFps = document.getElementById("hud-fps");
   const hudBackend = document.getElementById("hud-backend");
   const hudCam = document.getElementById("hud-cam");
   const relayDot = document.getElementById("relay-dot");
   const btnCopyRoom = document.getElementById("btn-copy-room");
-  const hudAvatarLabel = document.getElementById("hud-avatar-label");
-  const statusDot = document.getElementById("status-dot");
+  const btnCopyRoomSettings = document.getElementById("btn-copy-room-settings");
   const btnVr = document.getElementById("btn-vr");
-  const btnMenu = document.getElementById("btn-menu");
-  const menuDrawer = document.getElementById("menu-drawer");
-  const btnInspectorTop = document.getElementById("btn-inspector-top");
-  const inspectorDrawer = document.getElementById("inspector-drawer");
+  const btnMic = document.getElementById("btn-mic");
+  const btnFooterScreen = document.getElementById("btn-footer-screen");
+
+  // Worlds Tab
+  const worldsCurrentRoom = document.getElementById("worlds-current-room");
+  const worldCreateTitle = document.getElementById("world-create-title");
+  const worldCreateTemplate = document.getElementById("world-create-template");
+  const worldCreateVis = document.getElementById("world-create-vis");
+  const worldCreateRole = document.getElementById("world-create-role");
+  const btnWorldCreate = document.getElementById("btn-world-create");
+  const btnWorldsRefresh = document.getElementById("btn-worlds-refresh");
+  const worldDirFilter = document.getElementById("world-dir-filter");
+  const worldDirList = document.getElementById("world-dir-list");
+  const btnWorldImport = document.getElementById("btn-world-import");
+  const worldImportInput = document.getElementById("world-import-input");
+  const worldSavedList = document.getElementById("world-saved-list");
+
+  // Inspector / Builder Tab
   const inspSlotSelect = document.getElementById("insp-slot-select");
   const inspFuel = document.getElementById("insp-fuel");
+  const btnBuilderUndo = document.getElementById("btn-builder-undo");
+  const btnBuilderRedo = document.getElementById("btn-builder-redo");
+  const btnBuilderDup = document.getElementById("btn-builder-dup");
+  const btnBuilderDel = document.getElementById("btn-builder-del");
+  const inspReparentSelect = document.getElementById("insp-reparent-select");
+  const btnBuilderReparent = document.getElementById("btn-builder-reparent");
+  const inspRoleBadge = document.getElementById("insp-role-badge");
+  const inspCompKind = document.getElementById("insp-comp-kind");
+  const btnCompAdd = document.getElementById("btn-comp-add");
+  const inspCompList = document.getElementById("insp-comp-list");
+  const inspSubBtns = Array.from(document.querySelectorAll("[data-insp-sub]"));
+  const inspSubPanes = {
+    script: document.getElementById("insp-sub-script"),
+    shader: document.getElementById("insp-sub-shader"),
+    console: document.getElementById("insp-sub-console")
+  };
+  const scriptExamplesRow = document.getElementById("script-examples-row");
   const scriptSourceEl = document.getElementById("script-source");
   const scriptStatusEl = document.getElementById("script-status");
   const btnReloadScript = document.getElementById("btn-reload-script");
   const shaderSourceEl = document.getElementById("shader-source");
   const shaderStatusEl = document.getElementById("shader-status");
   const btnCompileShader = document.getElementById("btn-compile-shader");
+  const btnConsoleRefresh = document.getElementById("btn-console-refresh");
+  const inspConsoleLog = document.getElementById("insp-console-log");
+
+  // Inventory Tab
   const invSaveName = document.getElementById("inv-save-name");
   const btnInvSave = document.getElementById("btn-inv-save");
   const invListEl = document.getElementById("inv-list");
   const invCountEl = document.getElementById("inv-count");
   const btnBrushUndo = document.getElementById("btn-brush-undo");
   const btnBrushClear = document.getElementById("btn-brush-clear");
+
+  // Avatar & Profile Tab
+  const hudAvatarLabel = document.getElementById("hud-avatar-label");
+  const statusDot = document.getElementById("status-dot");
+  const drawerTris = document.getElementById("drawer-tris");
   const presetSelect = document.getElementById("vrm-preset");
   const btnUploadVrm = document.getElementById("btn-upload-vrm");
   const fileInput = document.getElementById("vrm-file-input");
+  const profileNameInput = document.getElementById("profile-name-input");
+  const btnProfileSave = document.getElementById("btn-profile-save");
+  const profileIdMeta = document.getElementById("profile-id-meta");
+
+  // People Tab
+  const peopleSelfRole = document.getElementById("people-self-role");
+  const peoplePeersList = document.getElementById("people-peers-list");
+  const friendsCount = document.getElementById("friends-count");
+  const peopleFriendsList = document.getElementById("people-friends-list");
+  const peopleChatLog = document.getElementById("people-chat-log");
+  const peopleChatInput = document.getElementById("people-chat-input");
+  const btnPeopleChatSend = document.getElementById("btn-people-chat-send");
+
+  // World Controls, Cinema, Relay, Settings
   const btnMirror = document.getElementById("btn-mirror");
   const btnPublicDock = document.getElementById("btn-public-dock");
   const btnHovercraft = document.getElementById("btn-hovercraft");
@@ -3332,48 +4289,42 @@ async function bootBrowserApp() {
   const btnRelay = document.getElementById("btn-relay");
   const btnShareRoom = document.getElementById("btn-share-room");
   const relayStatus = document.getElementById("relay-status");
-  const drawerTris = document.getElementById("drawer-tris");
   const statBodies = document.getElementById("stat-bodies");
   const statScripts = document.getElementById("stat-scripts");
   const statPeers = document.getElementById("stat-peers");
   const statStep = document.getElementById("stat-step");
-  const btnMic = document.getElementById("btn-mic");
-  const toastEl = document.getElementById("toast");
-  const dropOverlay = document.getElementById("drop-overlay");
-  const crosshairEl = document.getElementById("crosshair");
+  const assetProgressBox = document.getElementById("asset-progress-box");
 
   const toolBtns = Array.from(document.querySelectorAll("[data-tool]"));
   const emoteBtns = Array.from(document.querySelectorAll("[data-emote]"));
   const todBtns = Array.from(document.querySelectorAll("[data-tod]"));
   const shapeBtns = Array.from(document.querySelectorAll("[data-shape]"));
-  const presetChips = Array.from(document.querySelectorAll("[data-preset]"));
   const shaderPresetChips = Array.from(document.querySelectorAll("[data-shader-preset]"));
   const gizmoBtns = Array.from(document.querySelectorAll("[data-gizmo]"));
-  const tabBtns = Array.from(document.querySelectorAll("[data-tab]"));
-  const tabPanes = {
-    script: document.getElementById("tab-script"),
-    shader: document.getElementById("tab-shader"),
-    inventory: document.getElementById("tab-inventory")
-  };
+  const gadgetBtns = Array.from(document.querySelectorAll("[data-gadget]"));
+  const qualityBtns = Array.from(document.querySelectorAll("[data-quality]"));
 
   const audio = new NexusAudio();
+  const worldsDb = new NexusWorldsDB();
   let toastTimer = null;
   function showToast(msg) {
     toastEl.textContent = msg;
     toastEl.classList.add("show");
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2400);
+    toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
   }
 
-  function setMenuOpen(open) {
-    menuDrawer.hidden = !open;
-    btnMenu.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) { inspectorDrawer.hidden = true; btnInspectorTop.classList.remove("active"); }
+  let dashOpen = false;
+  let activeDashTab = "worlds";
+  let activeInspSub = "script";
+  let quickChatOpen = false;
+
+  function isTextInputFocused() {
+    const el = document.activeElement;
+    if (!el) return false;
+    const tag = el.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
   }
-  btnMenu.addEventListener("click", (e) => {
-    e.stopPropagation();
-    setMenuOpen(menuDrawer.hidden);
-  });
 
   // 1. Fetch & instantiate persistent WASM module ONCE
   let wasm;
@@ -3386,8 +4337,8 @@ async function bootBrowserApp() {
       onError: (s) => console.error("[nexus-web]", s.trim())
     });
   } catch (err) {
-    statusDot.className = "menu-avatar-dot err";
-    hudAvatarLabel.textContent = "WASM Error";
+    if (statusDot) statusDot.className = "menu-avatar-dot err";
+    if (hudAvatarLabel) hudAvatarLabel.textContent = "WASM Error";
     showToast(`Failed to load WASM: ${err.message}`);
     return;
   }
@@ -3410,15 +4361,38 @@ async function bootBrowserApp() {
   canvas.height = initH;
   let currentEpoch = wasm.init(initW, initH);
 
-  // Generate fresh ephemeral Ed25519 identity seed per browser session for real n0 Iroh Relays
+  // Persistent root identity (localStorage) + fresh per-tab 16-byte nonce BEFORE relay connects
+  const { profile, seedBytes } = loadOrCreateProfile();
+  const tabNonce = new Uint8Array(16);
+  try { crypto.getRandomValues(tabNonce); } catch (_err) {}
+  let profileInfo = null;
+  if (typeof wasm.ex.nexus_profile_init === "function") {
+    profileInfo = wasm.profileInit(seedBytes, tabNonce, profile.name);
+  } else {
+    try { wasm.setIdentitySeed(seedBytes); } catch (_err) {}
+  }
+  if (profileNameInput) profileNameInput.value = profile.name;
+  if (profileIdMeta) {
+    const rid = (profileInfo && profileInfo.rootPubkey) ? profileInfo.rootPubkey.slice(0, 16) : profile.seedHex.slice(0, 16);
+    profileIdMeta.textContent = `Root ID: ${rid}…`;
+  }
+
+  // Load persisted friends list into WASM
   try {
-    const idSeed = new Uint8Array(32);
-    crypto.getRandomValues(idSeed);
-    wasm.setIdentitySeed(idSeed);
+    const rawFriends = localStorage.getItem(FRIENDS_STORAGE_KEY);
+    if (rawFriends) wasm.friendsLoadJson(rawFriends);
   } catch (_err) {}
 
+  // Restore saved quality setting
+  let currentQuality = 1;
+  try {
+    const savedQ = localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (savedQ !== null && savedQ !== "") currentQuality = Math.max(0, Math.min(2, Number(savedQ) | 0));
+  } catch (_err) {}
+  wasm.setQuality(currentQuality);
+  qualityBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.quality) === currentQuality));
+
   // Parse `?join=<host>&relay=<url>&room=<slug>` or `?room=<slug>` via pure-Glorious parser
-  // Default room when opening bare URL with NO query string is `"lobby"` so two tabs auto-meet!
   const urlParams = new URLSearchParams(window.location.search);
   const joinParams = wasm.parseJoinUrl(window.location.search || "") || {};
   const initialRoom = joinParams.hasExplicitRoom
@@ -3451,9 +4425,11 @@ async function bootBrowserApp() {
     renderer = new SoftwareCanvasRenderer(canvas);
   }
 
-  hudBackend.textContent = renderer.kind;
-  hudBackend.className = "hud-badge " + (renderer.kind === "WebGPU" ? "webgpu" : renderer.kind === "WebGL2" ? "webgl2" : "sw");
-  statusDot.className = "menu-avatar-dot";
+  if (hudBackend) {
+    hudBackend.textContent = renderer.kind;
+    hudBackend.className = "hud-badge " + (renderer.kind === "WebGPU" ? "webgpu" : renderer.kind === "WebGL2" ? "webgl2" : "sw");
+  }
+  if (statusDot) statusDot.className = "menu-avatar-dot";
 
   // 3. Responsive full-viewport ResizeObserver
   const syncCanvasSize = () => {
@@ -3467,80 +4443,9 @@ async function bootBrowserApp() {
   if (typeof ResizeObserver !== "undefined") new ResizeObserver(syncCanvasSize).observe(canvas);
   window.addEventListener("resize", syncCanvasSize);
 
-  // 4. Inspector & Live Glorious Script Drawer helpers
-  let lastSelectedSlotId = -1;
-  function refreshInspectorUi(forceText) {
-    const data = wasm.inspectorJson();
-    if (!data) return;
-    inspSlotSelect.innerHTML = "";
-    for (const s of data.slots || []) {
-      const opt = document.createElement("option");
-      opt.value = String(s.id);
-      opt.textContent = s.script ? `${s.name} [${s.script}]` : s.name;
-      if (s.id === data.selectedId) opt.selected = true;
-      inspSlotSelect.appendChild(opt);
-    }
-    inspFuel.textContent = `Fuel ${data.fuel || 0}`;
-    if (forceText || data.selectedId !== lastSelectedSlotId) {
-      scriptSourceEl.value = data.source || "";
-      lastSelectedSlotId = data.selectedId;
-    }
-    if (data.error) {
-      scriptStatusEl.textContent = data.error;
-      scriptStatusEl.className = "script-status err";
-    } else {
-      scriptStatusEl.textContent = `OK • Slot #${data.selectedId} (${data.name})`;
-      scriptStatusEl.className = "script-status";
-    }
-  }
-
-  function setInspectorOpen(open) {
-    inspectorDrawer.hidden = !open;
-    btnInspectorTop.classList.toggle("active", open);
-    if (open) {
-      setMenuOpen(false);
-      refreshInspectorUi(true);
-    }
-  }
-  btnInspectorTop.addEventListener("click", (e) => {
-    e.stopPropagation();
-    setInspectorOpen(inspectorDrawer.hidden);
-  });
-
-  function hotReloadScript() {
-    const res = wasm.reloadScript(scriptSourceEl.value);
-    if (res.ok) {
-      scriptStatusEl.textContent = `Hot-reloaded! (${res.preserved || 0} state vars preserved)`;
-      scriptStatusEl.className = "script-status";
-      showToast("Glorious script hot-reloaded");
-    } else {
-      scriptStatusEl.textContent = res.error || "Compile error";
-      scriptStatusEl.className = "script-status err";
-    }
-  }
-  btnReloadScript.addEventListener("click", hotReloadScript);
-  scriptSourceEl.addEventListener("keydown", (e) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-      e.preventDefault();
-      hotReloadScript();
-    }
-  });
-  inspSlotSelect.addEventListener("change", () => {
-    wasm.selectSlot(Number(inspSlotSelect.value));
-    refreshInspectorUi(true);
-  });
-  for (const chip of presetChips) {
-    chip.addEventListener("click", () => {
-      const name = chip.dataset.preset;
-      if (wasm.applyScriptPreset(name)) {
-        refreshInspectorUi(true);
-        showToast(`Applied ${name} script`);
-      }
-    });
-  }
-
-  // 5. Tools, Emotes, Gizmos, Inventory, Live @gpu Shaders, Cinema, Public n0 Relay & WebXR
+  // 4. Shared Runtime State
   let heldKeys = 0;
+  let primaryMouseHeld = false;
   let pendingActions = 0;
   let accumDx = 0;
   let accumDy = 0;
@@ -3574,19 +4479,610 @@ async function bootBrowserApp() {
   let activeRelayUrl = initialRelayUrl;
   let cinemaVideo = null;
   let cinemaStream = null;
+  let remoteScreenStreams = new Map();
   let xrSession = null;
   let xrRefSpace = null;
+  let lastSelectedSlotId = -1;
   const presetCache = new Map();
 
-  // Inspector Tab Switching (`Script` | `@gpu Shader` | `Inventory`)
-  function selectInspectorTab(tabName) {
-    tabBtns.forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
-    for (const [k, el] of Object.entries(tabPanes)) {
+  // ---- Dash & Quick Chat Open/Close ----
+  function setQuickChatOpen(open) {
+    quickChatOpen = !!open;
+    if (quickChatWrap) quickChatWrap.hidden = !quickChatOpen;
+    if (quickChatOpen) {
+      if (document.pointerLockElement && document.exitPointerLock) {
+        try { document.exitPointerLock(); } catch (_err) {}
+      }
+      heldKeys = 0;
+      primaryMouseHeld = false;
+      if (quickChatInput) {
+        quickChatInput.value = "";
+        quickChatInput.focus();
+      }
+    } else if (quickChatInput) {
+      quickChatInput.blur();
+      canvas.focus();
+    }
+  }
+
+  function selectDashTab(tabName) {
+    if (!dashPanes[tabName]) return;
+    activeDashTab = tabName;
+    dashTabBtns.forEach((b) => b.classList.toggle("active", b.dataset.dashTab === tabName));
+    for (const [k, el] of Object.entries(dashPanes)) {
       if (el) el.hidden = k !== tabName;
     }
-    if (tabName === "inventory") refreshInventoryUi();
+    if (tabName === "worlds") refreshWorldsUi();
+    else if (tabName === "inventory") refreshInventoryUi();
+    else if (tabName === "inspector") refreshInspectorUi(true);
+    else if (tabName === "people") refreshPeopleUi();
   }
-  tabBtns.forEach((b) => b.addEventListener("click", () => selectInspectorTab(b.dataset.tab)));
+
+  function setDashOpen(open, tabName) {
+    dashOpen = !!open;
+    if (dashBackdrop) dashBackdrop.hidden = !dashOpen;
+    document.body.classList.toggle("dash-open", dashOpen);
+    if (dashOpen) {
+      if (quickChatOpen) setQuickChatOpen(false);
+      if (document.pointerLockElement && document.exitPointerLock) {
+        try { document.exitPointerLock(); } catch (_err) {}
+      }
+      heldKeys = 0;
+      primaryMouseHeld = false;
+      dragging = false;
+      selectDashTab(tabName || activeDashTab);
+    } else {
+      canvas.focus();
+    }
+  }
+
+  dashTabBtns.forEach((b) => b.addEventListener("click", () => selectDashTab(b.dataset.dashTab)));
+  if (btnDashClose) btnDashClose.addEventListener("click", () => setDashOpen(false));
+  if (dashBackdrop) {
+    dashBackdrop.addEventListener("mousedown", (e) => {
+      if (e.target === dashBackdrop) setDashOpen(false);
+    });
+  }
+
+  if (quickChatInput) {
+    quickChatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        const txt = quickChatInput.value.trim();
+        if (txt) {
+          wasm.chatSend(txt);
+          flushRelayTxQueue();
+        }
+        setQuickChatOpen(false);
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        setQuickChatOpen(false);
+      }
+    });
+  }
+
+  // ---- Room Switching Helper ----
+  function switchRoom(slug, explicitHostHex = "") {
+    const norm = (slug || "lobby").trim() || "lobby";
+    activeRoomSlug = norm;
+    wasm.setRoom(norm);
+    if (worldsCurrentRoom) worldsCurrentRoom.textContent = `?room=${norm}`;
+    if (btnCopyRoom) btnCopyRoom.textContent = `?room=${norm}`;
+    if (rtc) rtc.hangupAll();
+    discoverOrHostRoom(norm, explicitHostHex || "");
+    showToast(`Joined room ?room=${norm}`);
+  }
+
+  // ---- Worlds Tab (Create, Live Directory, IndexedDB Saved Worlds, Import/Export/Fork) ----
+  const FALLBACK_TEMPLATES = [
+    { id: 0, name: "Meadow Sanctuary" },
+    { id: 1, name: "Sky Archipelago" },
+    { id: 2, name: "Neon Studio" },
+    { id: 3, name: "Zen Courtyard" },
+    { id: 4, name: "Sandbox Grid" }
+  ];
+  function populateWorldTemplates() {
+    if (!worldCreateTemplate) return;
+    const tpls = wasm.worldsTemplatesJson();
+    const list = tpls.length > 0 ? tpls : FALLBACK_TEMPLATES;
+    worldCreateTemplate.innerHTML = "";
+    for (const t of list) {
+      const opt = document.createElement("option");
+      opt.value = String(t.id);
+      opt.textContent = t.name || `Template ${t.id}`;
+      worldCreateTemplate.appendChild(opt);
+    }
+  }
+  populateWorldTemplates();
+
+  function refreshWorldsDirectoryUi() {
+    if (!worldDirList) return;
+    const filter = worldDirFilter ? worldDirFilter.value.trim() : "";
+    const list = wasm.worldsDirectoryJson(filter);
+    worldDirList.innerHTML = "";
+    if (!list || list.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "list-row-meta";
+      empty.textContent = "No live public worlds found right now.";
+      worldDirList.appendChild(empty);
+      return;
+    }
+    for (const w of list) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      const main = document.createElement("div");
+      main.className = "list-row-main";
+      const title = document.createElement("div");
+      title.className = "list-row-title";
+      title.textContent = w.title || w.room || w.worldId;
+      const meta = document.createElement("div");
+      meta.className = "list-row-meta";
+      meta.textContent = `${w.template || "World"} • ${w.peers || 0} peers • ?room=${w.room || ""}`;
+      main.appendChild(title);
+      main.appendChild(meta);
+
+      const bJoin = document.createElement("button");
+      bJoin.type = "button";
+      bJoin.className = "drawer-btn accent sm";
+      bJoin.textContent = "Join";
+      bJoin.addEventListener("click", () => {
+        if (w.room) {
+          switchRoom(w.room, w.hostNodeId || "");
+          setDashOpen(false);
+        }
+      });
+      row.appendChild(main);
+      row.appendChild(bJoin);
+      worldDirList.appendChild(row);
+    }
+  }
+
+  function downloadBytes(bytes, filename) {
+    const blob = new Blob([bytes], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
+  function refreshSavedWorldsUi() {
+    if (!worldSavedList) return;
+    const saved = wasm.worldsSavedJson();
+    worldSavedList.innerHTML = "";
+    if (!saved || saved.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "list-row-meta";
+      empty.textContent = "No saved worlds yet. Create one above or import a .nxworld file.";
+      worldSavedList.appendChild(empty);
+      return;
+    }
+    for (const w of saved) {
+      const row = document.createElement("div");
+      row.className = "list-row";
+      const main = document.createElement("div");
+      main.className = "list-row-main";
+      const title = document.createElement("div");
+      title.className = "list-row-title";
+      title.textContent = w.title || w.worldId;
+      const meta = document.createElement("div");
+      meta.className = "list-row-meta";
+      const kb = ((w.bytes || 0) / 1024).toFixed(1);
+      meta.textContent = `${w.template || "World"} • ${kb} KB${w.owned ? " • Owned" : ""}`;
+      main.appendChild(title);
+      main.appendChild(meta);
+
+      const actions = document.createElement("div");
+      actions.className = "drawer-row";
+
+      const bJoin = document.createElement("button");
+      bJoin.type = "button";
+      bJoin.className = "preset-chip";
+      bJoin.textContent = "Join";
+      bJoin.addEventListener("click", () => {
+        const res = wasm.worldsJoin(w.worldId);
+        if (res && res.room) {
+          switchRoom(res.room);
+          setDashOpen(false);
+        }
+      });
+
+      const bFork = document.createElement("button");
+      bFork.type = "button";
+      bFork.className = "preset-chip";
+      bFork.textContent = "Fork";
+      bFork.addEventListener("click", async () => {
+        const forked = wasm.worldsFork(w.worldId);
+        if (forked && forked.worldId) {
+          const raw = wasm.worldsExport(forked.worldId);
+          if (raw.byteLength > 0) await worldsDb.put(forked.worldId, raw, forked.title || "");
+          refreshSavedWorldsUi();
+          showToast(`Forked "${forked.title || forked.worldId}"`);
+        }
+      });
+
+      const bExp = document.createElement("button");
+      bExp.type = "button";
+      bExp.className = "preset-chip";
+      bExp.textContent = "Export";
+      bExp.addEventListener("click", () => {
+        const raw = wasm.worldsExport(w.worldId);
+        if (raw.byteLength > 0) {
+          const safe = (w.title || w.worldId).replace(/[^a-z0-9_-]+/gi, "_");
+          downloadBytes(raw, `${safe}.nxworld`);
+          showToast(`Exported ${safe}.nxworld`);
+        }
+      });
+
+      const bDel = document.createElement("button");
+      bDel.type = "button";
+      bDel.className = "preset-chip";
+      bDel.textContent = "×";
+      bDel.title = "Delete saved world";
+      bDel.addEventListener("click", async () => {
+        wasm.worldsDelete(w.worldId);
+        await worldsDb.delete(w.worldId);
+        refreshSavedWorldsUi();
+        showToast("Deleted saved world");
+      });
+
+      actions.appendChild(bJoin);
+      actions.appendChild(bFork);
+      actions.appendChild(bExp);
+      actions.appendChild(bDel);
+      row.appendChild(main);
+      row.appendChild(actions);
+      worldSavedList.appendChild(row);
+    }
+  }
+
+  function refreshWorldsUi() {
+    if (worldsCurrentRoom) worldsCurrentRoom.textContent = `?room=${activeRoomSlug}`;
+    refreshWorldsDirectoryUi();
+    refreshSavedWorldsUi();
+  }
+
+  if (btnWorldCreate) {
+    btnWorldCreate.addEventListener("click", async () => {
+      const title = (worldCreateTitle ? worldCreateTitle.value.trim() : "") || "New Nexus World";
+      const tpl = worldCreateTemplate ? Number(worldCreateTemplate.value) | 0 : 0;
+      const vis = worldCreateVis ? Number(worldCreateVis.value) | 0 : 0;
+      const role = worldCreateRole ? Number(worldCreateRole.value) | 0 : 1;
+      const res = wasm.worldsCreate(title, tpl, vis, role);
+      if (res && res.worldId) {
+        const raw = wasm.worldsExport(res.worldId);
+        if (raw.byteLength > 0) await worldsDb.put(res.worldId, raw, res.title || title);
+        if (worldCreateTitle) worldCreateTitle.value = "";
+        refreshSavedWorldsUi();
+        if (res.room) switchRoom(res.room);
+        setDashOpen(false);
+      } else {
+        showToast("World creation requires Stage 2 WASM");
+      }
+    });
+  }
+  if (btnWorldsRefresh) btnWorldsRefresh.addEventListener("click", refreshWorldsUi);
+  if (worldDirFilter) worldDirFilter.addEventListener("input", refreshWorldsDirectoryUi);
+  if (btnWorldImport && worldImportInput) {
+    btnWorldImport.addEventListener("click", () => worldImportInput.click());
+    worldImportInput.addEventListener("change", async () => {
+      const f = worldImportInput.files && worldImportInput.files[0];
+      worldImportInput.value = "";
+      if (!f) return;
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      const res = wasm.worldsImport(bytes);
+      if (res && res.worldId) {
+        await worldsDb.put(res.worldId, bytes, res.title || f.name);
+        refreshSavedWorldsUi();
+        showToast(`Imported world "${res.title || res.worldId}"`);
+      } else {
+        showToast("Invalid or unsigned .nxworld file");
+      }
+    });
+  }
+
+  // Boot-time IndexedDB saved worlds load + 10s autosave poll
+  worldsDb.getAll().then((records) => {
+    let imported = 0;
+    for (const rec of records) {
+      if (rec && rec.bytes && rec.bytes.byteLength > 0) {
+        if (wasm.worldsImport(rec.bytes)) imported++;
+      }
+    }
+    if (imported > 0 && dashOpen && activeDashTab === "worlds") refreshSavedWorldsUi();
+  }).catch(() => {});
+
+  setInterval(async () => {
+    const dirty = wasm.worldsAutosave();
+    if (dirty && dirty.worldId) {
+      const bytes = wasm.worldsExport(dirty.worldId);
+      if (bytes.byteLength > 0) {
+        await worldsDb.put(dirty.worldId, bytes, dirty.title || "");
+        if (dashOpen && activeDashTab === "worlds") refreshSavedWorldsUi();
+      }
+    }
+  }, 10000);
+
+  // ---- Inspector / Builder / Gadgets / Scripts / @gpu Shader / Console ----
+  const FALLBACK_COMP_KINDS = [
+    "Transform", "MeshRenderer", "Light", "Collider", "RigidBody", "Grabbable",
+    "Script", "AudioSource", "ParticleEmitter", "Seat", "Portal", "CanvasUI", "Interactable"
+  ];
+  function populateComponentKinds() {
+    if (!inspCompKind) return;
+    const kinds = wasm.builderComponentKindsJson();
+    const list = kinds.length > 0 ? kinds : FALLBACK_COMP_KINDS;
+    inspCompKind.innerHTML = "";
+    for (const k of list) {
+      const opt = document.createElement("option");
+      opt.value = k;
+      opt.textContent = k;
+      inspCompKind.appendChild(opt);
+    }
+  }
+  populateComponentKinds();
+
+  function populateScriptExamples() {
+    if (!scriptExamplesRow) return;
+    const examples = wasm.scriptExamplesJson();
+    if (examples.length > 0) {
+      scriptExamplesRow.innerHTML = "";
+      for (const ex of examples) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "preset-chip";
+        btn.textContent = ex.name;
+        if (ex.description) btn.title = ex.description;
+        btn.addEventListener("click", () => {
+          if (wasm.applyScriptExample(ex.name) || wasm.applyScriptPreset(ex.name)) {
+            refreshInspectorUi(true);
+            showToast(`Applied ${ex.name} script`);
+          }
+        });
+        scriptExamplesRow.appendChild(btn);
+      }
+    } else {
+      for (const chip of Array.from(scriptExamplesRow.querySelectorAll("[data-preset]"))) {
+        chip.addEventListener("click", () => {
+          const name = chip.dataset.preset;
+          if (wasm.applyScriptPreset(name)) {
+            refreshInspectorUi(true);
+            showToast(`Applied ${name} script`);
+          }
+        });
+      }
+    }
+  }
+  populateScriptExamples();
+
+  function selectInspectorSubTab(subName) {
+    activeInspSub = subName;
+    inspSubBtns.forEach((b) => b.classList.toggle("active", b.dataset.inspSub === subName));
+    for (const [k, el] of Object.entries(inspSubPanes)) {
+      if (el) el.hidden = k !== subName;
+    }
+    if (subName === "console") refreshConsoleUi();
+  }
+  inspSubBtns.forEach((b) => b.addEventListener("click", () => selectInspectorSubTab(b.dataset.inspSub)));
+
+  function refreshConsoleUi() {
+    if (!inspConsoleLog) return;
+    const lines = wasm.scriptConsoleJson();
+    inspConsoleLog.innerHTML = "";
+    if (!lines || lines.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "list-row-meta";
+      empty.textContent = "No script console output yet.";
+      inspConsoleLog.appendChild(empty);
+      return;
+    }
+    for (const entry of lines) {
+      const div = document.createElement("div");
+      const lvl = (entry.level || "info").toLowerCase();
+      div.className = "console-line" + (lvl === "error" ? " error" : lvl === "warn" ? " warn" : "");
+      div.textContent = `[#${entry.slot ?? 0}] ${entry.text || ""}`;
+      inspConsoleLog.appendChild(div);
+    }
+    inspConsoleLog.scrollTop = inspConsoleLog.scrollHeight;
+  }
+  if (btnConsoleRefresh) btnConsoleRefresh.addEventListener("click", refreshConsoleUi);
+
+  function refreshInspectorUi(forceText) {
+    const data = wasm.inspectorJson();
+    if (data) {
+      if (inspSlotSelect) {
+        inspSlotSelect.innerHTML = "";
+        for (const s of data.slots || []) {
+          const opt = document.createElement("option");
+          opt.value = String(s.id);
+          opt.textContent = s.script ? `${s.name} [${s.script}]` : s.name;
+          if (s.id === data.selectedId) opt.selected = true;
+          inspSlotSelect.appendChild(opt);
+        }
+      }
+      if (inspReparentSelect) {
+        inspReparentSelect.innerHTML = `<option value="0">Root (0)</option>`;
+        for (const s of data.slots || []) {
+          if (s.id === data.selectedId) continue;
+          const opt = document.createElement("option");
+          opt.value = String(s.id);
+          opt.textContent = `${s.name} (#${s.id})`;
+          inspReparentSelect.appendChild(opt);
+        }
+      }
+      if (inspFuel) inspFuel.textContent = `Fuel ${data.fuel || 0}`;
+      if (scriptSourceEl && (forceText || data.selectedId !== lastSelectedSlotId)) {
+        scriptSourceEl.value = data.source || "";
+        lastSelectedSlotId = data.selectedId;
+      }
+      if (scriptStatusEl) {
+        if (data.error) {
+          scriptStatusEl.textContent = data.error;
+          scriptStatusEl.className = "script-status err";
+        } else {
+          scriptStatusEl.textContent = `OK • Slot #${data.selectedId} (${data.name})`;
+          scriptStatusEl.className = "script-status";
+        }
+      }
+    }
+
+    const bcomp = wasm.builderComponentsJson();
+    if (bcomp) {
+      if (inspRoleBadge) {
+        const r = bcomp.role || "Builder";
+        inspRoleBadge.textContent = r;
+        inspRoleBadge.className = `role-badge ${r}`;
+      }
+      if (btnBuilderUndo) {
+        btnBuilderUndo.disabled = !bcomp.canUndo;
+        btnBuilderUndo.title = bcomp.undoLabel ? `Undo: ${bcomp.undoLabel} (Ctrl+Z)` : "Undo (Ctrl+Z)";
+      }
+      if (btnBuilderRedo) btnBuilderRedo.disabled = !bcomp.canRedo;
+      if (inspReparentSelect && typeof bcomp.parent === "number") {
+        inspReparentSelect.value = String(bcomp.parent);
+      }
+      if (inspCompList) {
+        inspCompList.innerHTML = "";
+        const comps = bcomp.components || [];
+        if (comps.length === 0) {
+          const empty = document.createElement("div");
+          empty.className = "list-row-meta";
+          empty.textContent = "No components on selected slot.";
+          inspCompList.appendChild(empty);
+        } else {
+          for (const c of comps) {
+            const row = document.createElement("div");
+            row.className = "list-row";
+            const main = document.createElement("div");
+            main.className = "list-row-main";
+            const t = document.createElement("div");
+            t.className = "list-row-title";
+            t.textContent = c.kind || "Component";
+            const m = document.createElement("div");
+            m.className = "list-row-meta";
+            m.textContent = c.summary || "";
+            main.appendChild(t);
+            if (c.summary) main.appendChild(m);
+            const bRem = document.createElement("button");
+            bRem.type = "button";
+            bRem.className = "preset-chip";
+            bRem.textContent = "×";
+            bRem.disabled = bcomp.canEdit === false;
+            bRem.addEventListener("click", () => {
+              if (wasm.builderRemoveComponent(c.index)) {
+                currentEpoch = wasm.ex.nexus_asset_epoch();
+                refreshInspectorUi(false);
+              }
+            });
+            row.appendChild(main);
+            row.appendChild(bRem);
+            inspCompList.appendChild(row);
+          }
+        }
+      }
+    }
+    if (activeInspSub === "console") refreshConsoleUi();
+  }
+
+  function hotReloadScript() {
+    if (!scriptSourceEl) return;
+    const res = wasm.reloadScript(scriptSourceEl.value);
+    if (res.ok) {
+      if (scriptStatusEl) {
+        scriptStatusEl.textContent = `Hot-reloaded! (${res.preserved || 0} state vars preserved)`;
+        scriptStatusEl.className = "script-status";
+      }
+      showToast("Glorious script hot-reloaded");
+    } else if (scriptStatusEl) {
+      scriptStatusEl.textContent = res.error || "Compile error";
+      scriptStatusEl.className = "script-status err";
+    }
+  }
+  if (btnReloadScript) btnReloadScript.addEventListener("click", hotReloadScript);
+  if (scriptSourceEl) {
+    scriptSourceEl.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        hotReloadScript();
+      }
+    });
+  }
+  if (inspSlotSelect) {
+    inspSlotSelect.addEventListener("change", () => {
+      wasm.selectSlot(Number(inspSlotSelect.value));
+      refreshInspectorUi(true);
+    });
+  }
+  if (btnCompAdd) {
+    btnCompAdd.addEventListener("click", () => {
+      const kind = inspCompKind ? inspCompKind.value : "";
+      if (kind && wasm.builderAddComponent(kind)) {
+        currentEpoch = wasm.ex.nexus_asset_epoch();
+        refreshInspectorUi(false);
+        showToast(`Added ${kind}`);
+      }
+    });
+  }
+  if (btnBuilderReparent) {
+    btnBuilderReparent.addEventListener("click", () => {
+      const childId = inspSlotSelect ? Number(inspSlotSelect.value) : 0;
+      const parentId = inspReparentSelect ? Number(inspReparentSelect.value) : 0;
+      if (childId > 0 && wasm.builderReparent(childId, parentId)) {
+        refreshInspectorUi(false);
+        showToast(`Reparented slot #${childId} -> #${parentId}`);
+      }
+    });
+  }
+  if (btnBuilderDup) {
+    btnBuilderDup.addEventListener("click", () => {
+      if (wasm.builderDuplicate()) {
+        currentEpoch = wasm.ex.nexus_asset_epoch();
+        refreshInspectorUi(true);
+        showToast("Duplicated slot");
+      }
+    });
+  }
+  if (btnBuilderDel) {
+    btnBuilderDel.addEventListener("click", () => {
+      if (wasm.builderDelete()) {
+        currentEpoch = wasm.ex.nexus_asset_epoch();
+        refreshInspectorUi(true);
+        showToast("Deleted slot");
+      }
+    });
+  }
+  if (btnBuilderUndo) {
+    btnBuilderUndo.addEventListener("click", () => {
+      if (wasm.builderUndo()) {
+        currentEpoch = wasm.ex.nexus_asset_epoch();
+        refreshInspectorUi(true);
+        showToast("Undo");
+      }
+    });
+  }
+  if (btnBuilderRedo) {
+    btnBuilderRedo.addEventListener("click", () => {
+      if (wasm.builderRedo()) {
+        currentEpoch = wasm.ex.nexus_asset_epoch();
+        refreshInspectorUi(true);
+        showToast("Redo");
+      }
+    });
+  }
+  const GADGET_NAMES = ["Button", "Slider", "Door", "JumpPad", "NeonSign", "SynthPad"];
+  gadgetBtns.forEach((b) => {
+    b.addEventListener("click", () => {
+      const kind = Number(b.dataset.gadget) | 0;
+      if (wasm.spawnGadget(kind)) {
+        currentEpoch = wasm.ex.nexus_asset_epoch();
+        showToast(`Spawned ${GADGET_NAMES[kind] || "Gadget"}`);
+        if (dashOpen && activeDashTab === "inspector") refreshInspectorUi(true);
+      }
+    });
+  });
 
   // Live `@gpu` Material Shader Editor & Presets
   if (shaderSourceEl) {
@@ -3641,7 +5137,7 @@ async function bootBrowserApp() {
     });
   }
 
-  // Personal Inventory (`.nxslot` / `.nxho` base64 persisted in `localStorage`)
+  // ---- Personal Inventory (`.nxslot` / `.nxho` base64 persisted in `localStorage`) ----
   function u8ToBase64(u8) {
     let bin = "";
     for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
@@ -3685,22 +5181,21 @@ async function bootBrowserApp() {
     invListEl.innerHTML = "";
     if (items.length === 0) {
       const empty = document.createElement("div");
-      empty.className = "inv-meta";
+      empty.className = "list-row-meta";
       empty.textContent = "No saved slots yet. Select a Slot & click Save Selected.";
       invListEl.appendChild(empty);
       return;
     }
     for (const it of items) {
       const row = document.createElement("div");
-      row.className = "inv-row";
+      row.className = "list-row";
       const left = document.createElement("div");
-      left.style.minWidth = "0";
-      left.style.flex = "1";
+      left.className = "list-row-main";
       const nm = document.createElement("div");
-      nm.className = "inv-name";
+      nm.className = "list-row-title";
       nm.textContent = it.name;
       const meta = document.createElement("div");
-      meta.className = "inv-meta";
+      meta.className = "list-row-meta";
       meta.textContent = `${it.hash.slice(0, 8)} • ${it.slots}s • ${it.bytes}B`;
       left.appendChild(nm);
       left.appendChild(meta);
@@ -3747,7 +5242,270 @@ async function bootBrowserApp() {
   if (btnBrushUndo) btnBrushUndo.addEventListener("click", () => { if (wasm.brushEvent(3)) showToast("Undid ribbon stroke"); });
   if (btnBrushClear) btnBrushClear.addEventListener("click", () => { wasm.brushEvent(4); showToast("Cleared ribbon strokes"); });
 
-  // 3D Transform Gizmos (`G` Move, `R` Rotate, `X` Scale)
+  // ---- Profile Name, People Tab, Friends, Roles, Kick, Chat ----
+  if (btnProfileSave) {
+    btnProfileSave.addEventListener("click", () => {
+      const nextName = profileNameInput ? profileNameInput.value.trim().slice(0, 32) : "";
+      if (!nextName) return;
+      profile.name = nextName;
+      saveProfileToStorage(profile);
+      wasm.profileSetName(nextName);
+      flushRelayTxQueue();
+      showToast(`Display name set to ${nextName}`);
+    });
+  }
+
+  function persistFriendsToStorage() {
+    try {
+      const raw = wasm.friendsJson();
+      if (raw) localStorage.setItem(FRIENDS_STORAGE_KEY, raw);
+    } catch (_err) {}
+  }
+
+  const ROLE_RANK_MAP = { Visitor: 0, Builder: 1, Admin: 2, Owner: 3 };
+  function refreshPeopleUi(peopleDataOpt) {
+    const people = peopleDataOpt || wasm.peopleJson();
+    if (people && people.self && peopleSelfRole) {
+      const r = people.self.role || "Visitor";
+      peopleSelfRole.textContent = r;
+      peopleSelfRole.className = `role-badge ${r}`;
+    }
+    const selfRole = (people && people.self && people.self.role) || "Visitor";
+    const canModerate = selfRole === "Owner" || selfRole === "Admin";
+
+    if (peoplePeersList) {
+      peoplePeersList.innerHTML = "";
+      const peers = (people && people.peers) ? people.peers : [];
+      if (peers.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "list-row-meta";
+        empty.textContent = "No other peers in this room yet.";
+        peoplePeersList.appendChild(empty);
+      } else {
+        for (const p of peers) {
+          const row = document.createElement("div");
+          row.className = "list-row";
+          row.style.flexWrap = "wrap";
+
+          const main = document.createElement("div");
+          main.className = "list-row-main";
+          const title = document.createElement("div");
+          title.className = "list-row-title";
+          const spk = document.createElement("span");
+          spk.className = "speak-dot" + (p.speaking ? " speaking" : "");
+          title.appendChild(spk);
+          title.appendChild(document.createTextNode(p.name || p.nodeId.slice(0, 8)));
+          const badge = document.createElement("span");
+          const role = p.role || "Visitor";
+          badge.className = `role-badge ${role}`;
+          badge.textContent = role;
+          title.appendChild(badge);
+          const meta = document.createElement("div");
+          meta.className = "list-row-meta";
+          const distStr = typeof p.dist === "number" ? `${p.dist.toFixed(1)}m` : "";
+          meta.textContent = `${p.nodeId.slice(0, 10)}…${distStr ? " • " + distStr : ""}`;
+          main.appendChild(title);
+          main.appendChild(meta);
+
+          const controls = document.createElement("div");
+          controls.className = "drawer-row";
+
+          const mix = rtc.getPeerMix(p.nodeId);
+          const bMute = document.createElement("button");
+          bMute.type = "button";
+          bMute.className = "preset-chip" + (mix.muted ? " active" : "");
+          bMute.textContent = mix.muted ? "Unmute" : "Mute";
+          bMute.addEventListener("click", () => {
+            const cur = rtc.getPeerMix(p.nodeId);
+            rtc.setPeerMuted(p.nodeId, !cur.muted);
+            bMute.textContent = cur.muted ? "Unmute" : "Mute";
+            bMute.classList.toggle("active", cur.muted);
+          });
+
+          const vol = document.createElement("input");
+          vol.type = "range";
+          vol.className = "vol-slider";
+          vol.min = "0";
+          vol.max = "2";
+          vol.step = "0.05";
+          vol.value = String(mix.volume);
+          vol.title = "Peer Voice Volume";
+          vol.addEventListener("input", () => {
+            rtc.setPeerVolume(p.nodeId, Number(vol.value));
+          });
+
+          controls.appendChild(bMute);
+          controls.appendChild(vol);
+
+          if (!p.friend) {
+            const bAddF = document.createElement("button");
+            bAddF.type = "button";
+            bAddF.className = "preset-chip";
+            bAddF.textContent = "+ Friend";
+            bAddF.addEventListener("click", () => {
+              if (wasm.friendAdd(p.nodeId)) {
+                persistFriendsToStorage();
+                refreshPeopleUi();
+                showToast(`Added ${p.name || "peer"} as friend`);
+              }
+            });
+            controls.appendChild(bAddF);
+          }
+
+          if (canModerate && role !== "Owner") {
+            const roleSel = document.createElement("select");
+            roleSel.className = "drawer-select";
+            roleSel.style.width = "auto";
+            roleSel.style.padding = "3px 6px";
+            roleSel.style.fontSize = "10.5px";
+            for (const [rName, rRank] of [["Visitor", 0], ["Builder", 1], ["Admin", 2]]) {
+              const opt = document.createElement("option");
+              opt.value = String(rRank);
+              opt.textContent = rName;
+              if (ROLE_RANK_MAP[role] === rRank) opt.selected = true;
+              roleSel.appendChild(opt);
+            }
+            roleSel.addEventListener("change", () => {
+              const rank = Number(roleSel.value) | 0;
+              if (wasm.peerSetRole(p.nodeId, rank)) {
+                flushRelayTxQueue();
+                refreshPeopleUi();
+              }
+            });
+            const bKick = document.createElement("button");
+            bKick.type = "button";
+            bKick.className = "drawer-btn danger sm";
+            bKick.textContent = "Kick";
+            bKick.addEventListener("click", () => {
+              if (wasm.peerKick(p.nodeId)) {
+                flushRelayTxQueue();
+                showToast(`Kicked ${p.name || p.nodeId.slice(0, 8)}`);
+                refreshPeopleUi();
+              }
+            });
+            controls.appendChild(roleSel);
+            controls.appendChild(bKick);
+          }
+
+          row.appendChild(main);
+          row.appendChild(controls);
+          peoplePeersList.appendChild(row);
+        }
+      }
+    }
+
+    if (peopleFriendsList) {
+      const friends = wasm.friendsListJson();
+      if (friendsCount) friendsCount.textContent = String(friends.length);
+      peopleFriendsList.innerHTML = "";
+      if (friends.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "list-row-meta";
+        empty.textContent = "No friends added yet.";
+        peopleFriendsList.appendChild(empty);
+      } else {
+        for (const f of friends) {
+          const row = document.createElement("div");
+          row.className = "list-row";
+          const main = document.createElement("div");
+          main.className = "list-row-main";
+          const title = document.createElement("div");
+          title.className = "list-row-title";
+          const dot = document.createElement("span");
+          dot.className = "speak-dot" + (f.online ? " speaking" : "");
+          title.appendChild(dot);
+          title.appendChild(document.createTextNode(f.name || f.rootPubkey.slice(0, 10)));
+          const meta = document.createElement("div");
+          meta.className = "list-row-meta";
+          meta.textContent = f.online ? `Online • ?room=${f.room || "lobby"}` : "Offline";
+          main.appendChild(title);
+          main.appendChild(meta);
+
+          const actions = document.createElement("div");
+          actions.className = "drawer-row";
+          if (f.online) {
+            const bJoin = document.createElement("button");
+            bJoin.type = "button";
+            bJoin.className = "preset-chip";
+            bJoin.textContent = "Join";
+            bJoin.addEventListener("click", () => {
+              const res = wasm.friendJoin(f.rootPubkey);
+              if (res && res.room) {
+                switchRoom(res.room, res.hostNodeId || "");
+                setDashOpen(false);
+              } else if (f.room) {
+                switchRoom(f.room, f.nodeId || "");
+                setDashOpen(false);
+              }
+            });
+            actions.appendChild(bJoin);
+          }
+          const bRem = document.createElement("button");
+          bRem.type = "button";
+          bRem.className = "preset-chip";
+          bRem.textContent = "×";
+          bRem.addEventListener("click", () => {
+            wasm.friendRemove(f.rootPubkey);
+            persistFriendsToStorage();
+            refreshPeopleUi();
+          });
+          actions.appendChild(bRem);
+          row.appendChild(main);
+          row.appendChild(actions);
+          peopleFriendsList.appendChild(row);
+        }
+      }
+    }
+
+    if (peopleChatLog) {
+      const msgs = wasm.chatJson();
+      peopleChatLog.innerHTML = "";
+      if (!msgs || msgs.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "list-row-meta";
+        empty.textContent = "No messages yet. Press Enter in-world or type below.";
+        peopleChatLog.appendChild(empty);
+      } else {
+        for (const m of msgs) {
+          const line = document.createElement("div");
+          const s = document.createElement("span");
+          s.className = "chat-msg-sender";
+          s.textContent = `${m.sender || "Peer"}:`;
+          line.appendChild(s);
+          line.appendChild(document.createTextNode(m.text || ""));
+          if (typeof m.age === "number") {
+            const a = document.createElement("span");
+            a.className = "chat-msg-age";
+            a.textContent = m.age < 60 ? `${Math.round(m.age)}s` : `${Math.round(m.age / 60)}m`;
+            line.appendChild(a);
+          }
+          peopleChatLog.appendChild(line);
+        }
+        peopleChatLog.scrollTop = peopleChatLog.scrollHeight;
+      }
+    }
+  }
+
+  function sendPeopleChat() {
+    if (!peopleChatInput) return;
+    const txt = peopleChatInput.value.trim();
+    if (!txt) return;
+    wasm.chatSend(txt);
+    flushRelayTxQueue();
+    peopleChatInput.value = "";
+    refreshPeopleUi();
+  }
+  if (btnPeopleChatSend) btnPeopleChatSend.addEventListener("click", sendPeopleChat);
+  if (peopleChatInput) {
+    peopleChatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        sendPeopleChat();
+      }
+    });
+  }
+
+  // ---- 3D Transform Gizmos (`G` Move, `R` Rotate, `X` Scale) ----
   function setGizmoUi(modeId) {
     activeGizmoMode = activeGizmoMode === modeId ? -1 : modeId;
     wasm.gizmoSetMode(activeGizmoMode);
@@ -3757,33 +5515,90 @@ async function bootBrowserApp() {
   }
   gizmoBtns.forEach((b) => b.addEventListener("click", () => setGizmoUi(Number(b.dataset.gizmo))));
 
-  // Sunken Lounge Cinema / Live Screen-Share (`getDisplayMedia`)
+  // ---- Sunken Lounge Cinema + WebRTC Screen Share (`getDisplayMedia`) ----
+  function attachCinemaVideoStream(stream) {
+    if (!stream) {
+      if (cinemaVideo) {
+        cinemaVideo.srcObject = null;
+      }
+      return;
+    }
+    if (!cinemaVideo) {
+      cinemaVideo = document.createElement("video");
+      cinemaVideo.muted = true;
+      cinemaVideo.playsInline = true;
+      cinemaVideo.autoplay = true;
+    }
+    cinemaVideo.srcObject = stream;
+    cinemaVideo.play().catch(() => {});
+  }
+
+  function handleRemoteScreenStream(peerHex, stream) {
+    if (stream) {
+      remoteScreenStreams.set(peerHex, stream);
+      if (!cinemaStream) {
+        attachCinemaVideoStream(stream);
+        wasm.cinemaControl(3, 0);
+        showToast("Receiving remote screen share on Lounge Cinema");
+      }
+    } else {
+      remoteScreenStreams.delete(peerHex);
+      if (!cinemaStream) {
+        const next = remoteScreenStreams.values().next().value || null;
+        attachCinemaVideoStream(next);
+      }
+    }
+  }
+
+  function updateScreenShareButtons() {
+    const active = !!cinemaStream;
+    if (btnCinemaShare) {
+      btnCinemaShare.textContent = active ? "Stop Sharing" : "Share Screen";
+      btnCinemaShare.classList.toggle("active", active);
+    }
+    if (btnFooterScreen) {
+      btnFooterScreen.textContent = active ? "Screen: Live" : "Share Screen";
+      btnFooterScreen.classList.toggle("mic-on", active);
+    }
+  }
+
+  function stopLocalScreenShare() {
+    if (cinemaStream) {
+      for (const tr of cinemaStream.getTracks()) tr.stop();
+      cinemaStream = null;
+    }
+    rtc.setLocalScreenStream(null);
+    const nextRemote = remoteScreenStreams.values().next().value || null;
+    attachCinemaVideoStream(nextRemote);
+    updateScreenShareButtons();
+  }
+
   async function startCinemaScreenShare() {
+    if (cinemaStream) {
+      stopLocalScreenShare();
+      showToast("Stopped screen share");
+      return;
+    }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getDisplayMedia) {
       showToast("Screen share unavailable in this browser");
       return;
     }
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false });
-      if (cinemaStream) {
-        for (const tr of cinemaStream.getTracks()) tr.stop();
-      }
       cinemaStream = stream;
-      if (!cinemaVideo) {
-        cinemaVideo = document.createElement("video");
-        cinemaVideo.muted = true;
-        cinemaVideo.playsInline = true;
-        cinemaVideo.autoplay = true;
-      }
-      cinemaVideo.srcObject = stream;
-      await cinemaVideo.play();
+      attachCinemaVideoStream(stream);
       wasm.cinemaControl(3, 0);
-      showToast("Streaming screen to Lounge Cinema!");
+      rtc.setLocalScreenStream(stream);
+      const vTrack = stream.getVideoTracks()[0];
+      if (vTrack) vTrack.onended = () => stopLocalScreenShare();
+      updateScreenShareButtons();
+      showToast("Streaming screen to Lounge Cinema & peers!");
     } catch (_err) {
       showToast("Screen share cancelled");
     }
   }
   if (btnCinemaShare) btnCinemaShare.addEventListener("click", startCinemaScreenShare);
+  if (btnFooterScreen) btnFooterScreen.addEventListener("click", startCinemaScreenShare);
   if (btnCinemaPlay) {
     btnCinemaPlay.addEventListener("click", () => {
       wasm.cinemaControl(1, 0);
@@ -3805,8 +5620,7 @@ async function bootBrowserApp() {
     wasm.setTool(id);
     toolBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.tool) === id));
     const colors = ["#ffffff", "#38bdf8", "#4ade80", "#c084fc", "#f59e0b", "#22d3ee"];
-    crosshairEl.style.background = colors[id] || "#ffffff";
-    if (id === 1 && inspectorDrawer.hidden) setInspectorOpen(true);
+    if (crosshairEl) crosshairEl.style.background = colors[id] || "#ffffff";
   }
   toolBtns.forEach((b) => b.addEventListener("click", () => selectToolUi(Number(b.dataset.tool))));
   emoteBtns.forEach((b) => b.addEventListener("click", () => {
@@ -3824,7 +5638,15 @@ async function bootBrowserApp() {
     wasm.setToolgunShape(id);
     shapeBtns.forEach((sb) => sb.classList.toggle("active", Number(sb.dataset.shape) === id));
   }));
-  btnMirror.addEventListener("click", () => wasm.toggleMirror());
+  qualityBtns.forEach((b) => b.addEventListener("click", () => {
+    const q = Number(b.dataset.quality) | 0;
+    currentQuality = q;
+    wasm.setQuality(q);
+    try { localStorage.setItem(QUALITY_STORAGE_KEY, String(q)); } catch (_err) {}
+    qualityBtns.forEach((qb) => qb.classList.toggle("active", Number(qb.dataset.quality) === q));
+    showToast(`Quality set to ${["Low", "Medium", "High"][q] || q}`);
+  }));
+  if (btnMirror) btnMirror.addEventListener("click", () => wasm.toggleMirror());
   if (btnPublicDock) {
     btnPublicDock.addEventListener("click", () => {
       publicDockOn = !publicDockOn;
@@ -3855,8 +5677,9 @@ async function bootBrowserApp() {
       showToast(`Room: ?room=${activeRoomSlug}`);
     }
   }
-  btnCopyRoom.addEventListener("click", copyRoomLink);
-  btnShareRoom.addEventListener("click", copyRoomLink);
+  if (btnCopyRoom) btnCopyRoom.addEventListener("click", copyRoomLink);
+  if (btnCopyRoomSettings) btnCopyRoomSettings.addEventListener("click", copyRoomLink);
+  if (btnShareRoom) btnShareRoom.addEventListener("click", copyRoomLink);
 
   // Public n0 Iroh Relay (iroh-relay-v3/v2/v1) + Race-Free `dns.iroh.link/pkarr` Discovery
   function flushRelayTxQueue() {
@@ -3868,6 +5691,8 @@ async function bootBrowserApp() {
       }
     }
   }
+
+  const rtc = new NexusRtcManager(wasm, audio, flushRelayTxQueue, handleRemoteScreenStream);
 
   function markPeerDead(hex, durationMs = 20000) {
     if (!hex) return;
@@ -4313,25 +6138,30 @@ async function bootBrowserApp() {
     }).catch(() => {});
   }
 
-  btnMic.addEventListener("click", async () => {
-    try {
-      const on = await audio.toggleMic();
-      btnMic.textContent = on ? "Mic: Live" : "Mic: Off";
-      btnMic.classList.toggle("mic-on", on);
-      showToast(on ? "Voice lip-sync active" : "Microphone muted");
-    } catch (err) {
-      showToast(`Mic error: ${err.message}`);
-    }
-  });
+  if (btnMic) {
+    btnMic.addEventListener("click", async () => {
+      try {
+        const on = await audio.toggleMic();
+        btnMic.textContent = on ? "Mic: Live" : "Mic: Off";
+        btnMic.classList.toggle("mic-on", on);
+        rtc.setLocalAudioStream(on ? audio.micStream : null);
+        showToast(on ? "Voice & lip-sync active" : "Microphone muted");
+      } catch (err) {
+        showToast(`Mic error: ${err.message}`);
+      }
+    });
+  }
 
   async function applyPreset(key) {
+    profile.avatar = key;
+    saveProfileToStorage(profile);
     if (key === "builtin") {
       const ep = wasm.loadLocalVrm(null);
-      if (ep > 0) { currentEpoch = ep; statusDot.className = "menu-avatar-dot"; showToast("Equipped Built-in VRM 1.0"); }
+      if (ep > 0) { currentEpoch = ep; if (statusDot) statusDot.className = "menu-avatar-dot"; showToast("Equipped Built-in VRM 1.0"); }
       return;
     }
-    hudAvatarLabel.textContent = "Loading…";
-    statusDot.className = "menu-avatar-dot loading";
+    if (hudAvatarLabel) hudAvatarLabel.textContent = "Loading…";
+    if (statusDot) statusDot.className = "menu-avatar-dot loading";
     let bytes = presetCache.get(key);
     if (!bytes) {
       bytes = await fetchPresetBytes(key);
@@ -4341,17 +6171,17 @@ async function bootBrowserApp() {
       const ep = wasm.loadLocalVrm(bytes);
       if (ep > 0) {
         currentEpoch = ep;
-        presetSelect.value = key;
+        if (presetSelect) presetSelect.value = key;
         const pid = key === "vita.vrm" ? 0 : (key === "shino.vrm" ? 1 : 2);
         wasm.setAvatarPresetId(pid);
-        statusDot.className = "menu-avatar-dot";
+        if (statusDot) statusDot.className = "menu-avatar-dot";
         showToast(`Equipped ${key.replace(/\.vrm$/i, "")}`);
       } else {
-        statusDot.className = "menu-avatar-dot err";
+        if (statusDot) statusDot.className = "menu-avatar-dot err";
         showToast(`Failed to parse ${key}`);
       }
     } else {
-      statusDot.className = "menu-avatar-dot";
+      if (statusDot) statusDot.className = "menu-avatar-dot";
       showToast(`Using fallback VRM (${key} offline)`);
     }
   }
@@ -4361,26 +6191,80 @@ async function bootBrowserApp() {
     const ab = await file.arrayBuffer();
     const bytes = new Uint8Array(ab);
     const lower = file.name.toLowerCase();
+    if (lower.endsWith(".nxworld")) {
+      const res = wasm.worldsImport(bytes);
+      if (res && res.worldId) {
+        await worldsDb.put(res.worldId, bytes, res.title || file.name);
+        if (dashOpen && activeDashTab === "worlds") refreshSavedWorldsUi();
+        showToast(`Imported world "${res.title || res.worldId}"`);
+      } else {
+        showToast(`Invalid .nxworld: ${file.name}`);
+      }
+      return;
+    }
+    if (lower.endsWith(".png")) {
+      try {
+        const { w, h, rgba } = await decodePngToRgba(bytes);
+        const ep = wasm.spawnPosterRgba(w, h, rgba);
+        if (ep > 0) currentEpoch = ep;
+        wasm.assetAdvertise(3, bytes, file.name);
+        flushRelayTxQueue();
+        showToast(`Spawned PNG poster: ${file.name}`);
+      } catch (err) {
+        showToast(`Failed to decode PNG: ${err.message}`);
+      }
+      return;
+    }
     if (lower.endsWith(".glb")) {
       const ep = wasm.loadGlbProp(bytes, file.name.replace(/\.glb$/i, ""));
       if (ep > 0) {
         currentEpoch = ep;
+        wasm.assetAdvertise(2, bytes, file.name);
+        flushRelayTxQueue();
         showToast(`Spawned .glb prop: ${file.name}`);
       } else {
         showToast(`Failed to parse .glb: ${file.name}`);
       }
       return;
     }
-    hudAvatarLabel.textContent = "Parsing…";
-    statusDot.className = "menu-avatar-dot loading";
+    if (hudAvatarLabel) hudAvatarLabel.textContent = "Parsing…";
+    if (statusDot) statusDot.className = "menu-avatar-dot loading";
     const ep = wasm.loadLocalVrm(bytes);
     if (ep > 0) {
       currentEpoch = ep;
-      statusDot.className = "menu-avatar-dot";
+      if (statusDot) statusDot.className = "menu-avatar-dot";
+      wasm.assetAdvertise(1, bytes, file.name);
+      flushRelayTxQueue();
       showToast(`Equipped ${file.name}`);
     } else {
-      statusDot.className = "menu-avatar-dot err";
+      if (statusDot) statusDot.className = "menu-avatar-dot err";
       showToast(`Invalid VRM: ${file.name}`);
+    }
+  }
+
+  function pollIncomingAssets() {
+    if (typeof wasm.ex.nexus_asset_poll_completed !== "function") return;
+    for (let i = 0; i < 4; i++) {
+      const meta = wasm.assetPollCompleted();
+      if (!meta) break;
+      const bytes = wasm.assetTakeBytes();
+      if (!bytes || bytes.byteLength === 0) continue;
+      const kind = meta.kind | 0;
+      if (kind === 1) {
+        const ep = wasm.loadBotVrm(bytes);
+        if (ep > 0) currentEpoch = ep;
+        showToast(`Loaded peer avatar: ${meta.name || "avatar.vrm"}`);
+      } else if (kind === 2) {
+        const ep = wasm.loadGlbProp(bytes, (meta.name || "RemoteProp").replace(/\.glb$/i, ""));
+        if (ep > 0) currentEpoch = ep;
+        showToast(`Received .glb prop: ${meta.name || "prop"}`);
+      } else if (kind === 3) {
+        decodePngToRgba(bytes).then(({ w, h, rgba }) => {
+          const ep = wasm.spawnPosterRgba(w, h, rgba);
+          if (ep > 0) currentEpoch = ep;
+          showToast(`Received poster: ${meta.name || "poster.png"}`);
+        }).catch(() => {});
+      }
     }
   }
 
@@ -4391,12 +6275,65 @@ async function bootBrowserApp() {
     KeyD: KEY_D, ArrowRight: KEY_D,
     Space: KEY_JUMP,
     ShiftLeft: KEY_SPRINT, ShiftRight: KEY_SPRINT,
-    KeyC: KEY_CROUCH
+    KeyC: KEY_CROUCH,
+    KeyQ: KEY_ROT_LEFT,
+    KeyE: KEY_ROT_RIGHT
   };
 
   window.addEventListener("keydown", (e) => {
-    const tag = document.activeElement ? document.activeElement.tagName : "";
-    if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
+    // Tab toggles Resonite Dash
+    if (e.code === "Tab") {
+      e.preventDefault();
+      if (!e.repeat) setDashOpen(!dashOpen);
+      return;
+    }
+    // Escape closes Quick Chat or Dash
+    if (e.code === "Escape") {
+      if (quickChatOpen) {
+        e.preventDefault();
+        setQuickChatOpen(false);
+        return;
+      }
+      if (dashOpen) {
+        e.preventDefault();
+        setDashOpen(false);
+        return;
+      }
+    }
+
+    const inputFocused = isTextInputFocused();
+
+    // Global Builder Undo/Redo (`Ctrl+Z` / `Ctrl+Y` / `Ctrl+Shift+Z`) when not typing in a text field
+    if ((e.ctrlKey || e.metaKey) && !inputFocused) {
+      if (e.code === "KeyZ" && !e.shiftKey) {
+        e.preventDefault();
+        if (wasm.builderUndo()) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          if (dashOpen && activeDashTab === "inspector") refreshInspectorUi(true);
+          showToast("Undo");
+        }
+        return;
+      }
+      if (e.code === "KeyY" || (e.code === "KeyZ" && e.shiftKey)) {
+        e.preventDefault();
+        if (wasm.builderRedo()) {
+          currentEpoch = wasm.ex.nexus_asset_epoch();
+          if (dashOpen && activeDashTab === "inspector") refreshInspectorUi(true);
+          showToast("Redo");
+        }
+        return;
+      }
+    }
+
+    if (inputFocused || quickChatOpen || dashOpen) return;
+
+    // Enter opens Quick Chat
+    if (e.code === "Enter" && !e.repeat) {
+      e.preventDefault();
+      setQuickChatOpen(true);
+      return;
+    }
+
     const bit = keyMap[e.code];
     if (bit) {
       heldKeys |= bit;
@@ -4418,12 +6355,12 @@ async function bootBrowserApp() {
       else if (e.code === "KeyX") setGizmoUi(2);
       else if (e.code === "KeyZ") { if (wasm.brushEvent(3)) showToast("Undid ribbon stroke"); }
       else if (e.code === "KeyE") pendingActions |= ACT_INTERACT;
-      else if (e.code === "KeyI") setInspectorOpen(inspectorDrawer.hidden);
+      else if (e.code === "KeyI") setDashOpen(true, "inspector");
       else if (e.code === "KeyP") pendingActions |= ACT_SPAWN_PROP;
       else if (e.code === "KeyV") pendingActions |= ACT_CYCLE_DEBUG;
       else if (e.code === "KeyT") pendingActions |= ACT_TOGGLE_BOT;
-      else if (e.code === "KeyM") setMenuOpen(menuDrawer.hidden);
-      else if (e.code === "BracketLeft" || e.code === "BracketRight") {
+      else if (e.code === "KeyM") setDashOpen(true, "worlds");
+      else if ((e.code === "BracketLeft" || e.code === "BracketRight") && presetSelect) {
         const opts = Array.from(presetSelect.options).map((o) => o.value);
         const cur = opts.indexOf(presetSelect.value);
         const next = (cur + (e.code === "BracketRight" ? 1 : opts.length - 1)) % opts.length;
@@ -4439,6 +6376,7 @@ async function bootBrowserApp() {
   });
   window.addEventListener("blur", () => {
     heldKeys = 0;
+    primaryMouseHeld = false;
     dragging = false;
     if (gizmoDragging) { wasm.gizmoPointer(2, false); gizmoDragging = false; }
     if (brushDrawing) { wasm.brushEvent(2); brushDrawing = false; }
@@ -4446,7 +6384,7 @@ async function bootBrowserApp() {
 
   canvas.addEventListener("mousedown", (e) => {
     audio.ensureContext();
-    if (!menuDrawer.hidden) setMenuOpen(false);
+    if (dashOpen || quickChatOpen) return;
     canvas.focus();
     if (e.button === 0 && activeGizmoMode >= 0 && wasm.gizmoPointer(0, e.shiftKey)) {
       gizmoDragging = true;
@@ -4457,6 +6395,7 @@ async function bootBrowserApp() {
       wasm.brushEvent(0);
       return;
     }
+    if (e.button === 0) primaryMouseHeld = true;
     if (document.pointerLockElement === canvas) {
       if (e.button === 0) pendingActions |= ACT_THROW;
       return;
@@ -4470,6 +6409,7 @@ async function bootBrowserApp() {
   });
 
   window.addEventListener("mouseup", (e) => {
+    if (e.button === 0) primaryMouseHeld = false;
     if (gizmoDragging) {
       wasm.gizmoPointer(2, e.shiftKey);
       gizmoDragging = false;
@@ -4480,7 +6420,7 @@ async function bootBrowserApp() {
       brushDrawing = false;
       return;
     }
-    if (dragging && !dragMoved && e.target === canvas && document.pointerLockElement !== canvas) {
+    if (!dashOpen && !quickChatOpen && dragging && !dragMoved && e.target === canvas && document.pointerLockElement !== canvas) {
       pendingActions |= ACT_THROW;
       if (canvas.requestPointerLock) {
         try { canvas.requestPointerLock(); } catch (_err) {}
@@ -4490,6 +6430,7 @@ async function bootBrowserApp() {
   });
 
   window.addEventListener("mousemove", (e) => {
+    if (dashOpen || quickChatOpen) return;
     if (gizmoDragging) {
       accumDx += (e.movementX || 0) * 0.4;
       accumDy += (e.movementY || 0) * 0.4;
@@ -4521,65 +6462,72 @@ async function bootBrowserApp() {
   });
 
   canvas.addEventListener("wheel", (e) => {
+    if (dashOpen || quickChatOpen) return;
     e.preventDefault();
     accumScroll += e.deltaY > 0 ? -1 : 1;
   }, { passive: false });
 
-  presetSelect.addEventListener("change", () => applyPreset(presetSelect.value));
-  btnUploadVrm.addEventListener("click", () => fileInput.click());
-  fileInput.addEventListener("change", () => {
-    if (fileInput.files && fileInput.files[0]) handleAssetFile(fileInput.files[0]);
-    fileInput.value = "";
-  });
+  if (presetSelect) presetSelect.addEventListener("change", () => applyPreset(presetSelect.value));
+  if (btnUploadVrm && fileInput) btnUploadVrm.addEventListener("click", () => fileInput.click());
+  if (fileInput) {
+    fileInput.addEventListener("change", () => {
+      if (fileInput.files && fileInput.files[0]) handleAssetFile(fileInput.files[0]);
+      fileInput.value = "";
+    });
+  }
 
-  // Full-window `.vrm` & `.glb` drag-and-drop
+  // Full-window `.vrm`, `.glb`, `.png`, `.nxworld` drag-and-drop
   let dragDepth = 0;
   window.addEventListener("dragenter", (e) => {
     e.preventDefault();
     dragDepth++;
-    dropOverlay.classList.add("active");
+    if (dropOverlay) dropOverlay.classList.add("active");
   });
   window.addEventListener("dragover", (e) => { e.preventDefault(); });
   window.addEventListener("dragleave", () => {
     dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0) dropOverlay.classList.remove("active");
+    if (dragDepth === 0 && dropOverlay) dropOverlay.classList.remove("active");
   });
   window.addEventListener("drop", (e) => {
     e.preventDefault();
     dragDepth = 0;
-    dropOverlay.classList.remove("active");
+    if (dropOverlay) dropOverlay.classList.remove("active");
     if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0]) {
       handleAssetFile(e.dataTransfer.files[0]);
     }
   });
 
-  btnProp.addEventListener("click", () => { pendingActions |= ACT_SPAWN_PROP; });
-  btnBot.addEventListener("click", () => { pendingActions |= ACT_TOGGLE_BOT; });
-  btnDebug.addEventListener("click", () => { pendingActions |= ACT_CYCLE_DEBUG; });
-  btnReset.addEventListener("click", () => {
-    currentEpoch = wasm.reset();
-    showToast("Home World reset");
-  });
+  if (btnProp) btnProp.addEventListener("click", () => { pendingActions |= ACT_SPAWN_PROP; });
+  if (btnBot) btnBot.addEventListener("click", () => { pendingActions |= ACT_TOGGLE_BOT; });
+  if (btnDebug) btnDebug.addEventListener("click", () => { pendingActions |= ACT_CYCLE_DEBUG; });
+  if (btnReset) {
+    btnReset.addEventListener("click", () => {
+      currentEpoch = wasm.reset();
+      showToast("Home World reset");
+    });
+  }
 
-  btnRelay.addEventListener("click", () => {
-    if (relayWs && relayWs.readyState <= 1) {
-      closePublicRelay();
-      if (relayDot) relayDot.classList.remove("live");
-      relayStatus.textContent = "Disconnected";
-      btnRelay.textContent = "Reconnect";
-      return;
-    }
-    relayFallbackIdx = 0;
-    const url = (relayUrlInput ? relayUrlInput.value.trim() : "") || DEFAULT_PUBLIC_IROH_RELAYS[0];
-    connectPublicRelay(url, joinParams.hostNodeId || "", activeRoomSlug);
-  });
+  if (btnRelay) {
+    btnRelay.addEventListener("click", () => {
+      if (relayWs && relayWs.readyState <= 1) {
+        closePublicRelay();
+        if (relayDot) relayDot.classList.remove("live");
+        if (relayStatus) relayStatus.textContent = "Disconnected";
+        btnRelay.textContent = "Reconnect";
+        return;
+      }
+      relayFallbackIdx = 0;
+      const url = (relayUrlInput ? relayUrlInput.value.trim() : "") || DEFAULT_PUBLIC_IROH_RELAYS[0];
+      connectPublicRelay(url, joinParams.hostNodeId || "", activeRoomSlug);
+    });
+  }
 
   // Auto-connect to live public n0 Iroh Relay unless `?offline=1`
   if (urlParams.get("offline") !== "1") {
     connectPublicRelay(initialRelayUrl, joinParams.hostNodeId || "", activeRoomSlug);
   } else {
-    relayStatus.textContent = "Offline / Local P2P";
-    btnRelay.textContent = "Connect Relay";
+    if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
+    if (btnRelay) btnRelay.textContent = "Connect Relay";
   }
 
   // Optional deep-link `?pos=x,y,z,camYaw,camPitch[,avatarYaw]` for sharing viewpoints
@@ -4593,8 +6541,9 @@ async function bootBrowserApp() {
   }
 
   // Load default CC0 humanoid avatars asynchronously in background
+  const initialAvatar = profile.avatar || "vita.vrm";
   Promise.all([
-    applyPreset("vita.vrm"),
+    applyPreset(initialAvatar),
     fetchPresetBytes("shino.vrm").then((bytes) => {
       if (bytes) {
         presetCache.set("shino.vrm", bytes);
@@ -4611,6 +6560,10 @@ async function bootBrowserApp() {
   let hudTick = 0;
   let stepMsSmooth = 0;
   let lastStatusSeen = "";
+  let lastVoiceSampleMs = 0;
+  let lastPeoplePollMs = 0;
+  let lastPeopleDomMs = 0;
+  let lastConsolePollMs = 0;
 
   function frame(now) {
     lastFrameMs = now;
@@ -4619,17 +6572,19 @@ async function bootBrowserApp() {
 
     audio.sampleIntoWasm(wasm);
 
-    const dx = accumDx;
-    const dy = accumDy;
-    const wheel = accumScroll;
-    const acts = pendingActions;
+    const inputBlocked = dashOpen || quickChatOpen || isTextInputFocused();
+    const dx = inputBlocked ? 0 : accumDx;
+    const dy = inputBlocked ? 0 : accumDy;
+    const wheel = inputBlocked ? 0 : accumScroll;
+    const acts = inputBlocked ? 0 : pendingActions;
+    const effectiveKeys = inputBlocked ? 0 : (heldKeys | (primaryMouseHeld ? KEY_PRIMARY_HELD : 0));
     accumDx = 0;
     accumDy = 0;
     accumScroll = 0;
     pendingActions = 0;
 
     const t0 = performance.now();
-    currentEpoch = wasm.step(dt, heldKeys, dx, dy, wheel, acts);
+    currentEpoch = wasm.step(dt, effectiveKeys, dx, dy, wheel, acts);
     const stepMs = performance.now() - t0;
     stepMsSmooth = stepMsSmooth * 0.9 + stepMs * 0.1;
 
@@ -4639,6 +6594,9 @@ async function bootBrowserApp() {
 
     renderer.render(wasm, currentEpoch);
 
+    // Cheap per-frame drains (WebRTC signaling + completed P2P assets + relay TX)
+    rtc.pollSignals();
+    pollIncomingAssets();
     flushRelayTxQueue();
 
     const remShader = wasm.pollRemoteLiveShader();
@@ -4651,10 +6609,48 @@ async function bootBrowserApp() {
       ).catch(() => {});
     }
 
+    // ~25 Hz remote voice RMS -> WASM lip-sync & speaking halo
+    if (now - lastVoiceSampleMs >= 40 && rtc.hasRemoteAudio()) {
+      lastVoiceSampleMs = now;
+      rtc.sampleVoiceLevels();
+    }
+
+    // ~10 Hz RTC peer sync + spatial audio listener/panner update (only when needed)
+    if (now - lastPeoplePollMs >= 100) {
+      const peopleTabVisible = dashOpen && activeDashTab === "people";
+      if (rtc.hasActiveMediaOrPeers() || peopleTabVisible || (relayWs && relayWs.readyState === WebSocket.OPEN && (hudTick & 15) === 0)) {
+        lastPeoplePollMs = now;
+        const rtcPeers = wasm.rtcPeersJson();
+        if (rtcPeers.length > 0 || rtc.peers.size > 0) {
+          rtc.syncPeers(rtcPeers);
+        }
+        if (rtc.hasRemoteAudio() || peopleTabVisible) {
+          const people = wasm.peopleJson();
+          if (people) {
+            if (rtc.hasRemoteAudio()) rtc.updateSpatialAudio(people);
+            if (peopleTabVisible && now - lastPeopleDomMs >= 500) {
+              const ae = document.activeElement;
+              const adjustingControl = ae && (ae.type === "range" || ae.tagName === "SELECT");
+              if (!adjustingControl) {
+                lastPeopleDomMs = now;
+                refreshPeopleUi(people);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // ~2 Hz Inspector Console live refresh when Console sub-tab is visible
+    if (dashOpen && activeDashTab === "inspector" && activeInspSub === "console" && now - lastConsolePollMs >= 500) {
+      lastConsolePollMs = now;
+      refreshConsoleUi();
+    }
+
     fpsAccum += dt;
     fpsFrames++;
     if (fpsAccum >= 0.4) {
-      hudFps.textContent = `${Math.round(fpsFrames / fpsAccum)} FPS`;
+      if (hudFps) hudFps.textContent = `${Math.round(fpsFrames / fpsAccum)} FPS`;
       fpsAccum = 0;
       fpsFrames = 0;
     }
@@ -4665,26 +6661,82 @@ async function bootBrowserApp() {
       const hud = wasm.hudJson();
       if (hud) {
         activeRoomSlug = hud.room || activeRoomSlug;
-        btnCopyRoom.textContent = `?room=${activeRoomSlug}`;
-        hudCam.textContent = hud.firstPerson ? "1P" : "3P";
-        hudAvatarLabel.textContent = hud.vrmName;
-        drawerTris.textContent = `${hud.vrmTris} tris`;
-        statBodies.textContent = `B:${hud.bodies} J:${hud.joints}`;
-        statScripts.textContent = `S:${hud.scripts} P:${hud.particles}`;
-        statPeers.textContent = `Peers:${hud.peers}`;
-        statStep.textContent = `${stepMsSmooth.toFixed(1)} ms`;
-        btnMirror.textContent = hud.mirror ? "Mirror: ON" : "Mirror: OFF";
-        btnMirror.classList.toggle("active", !!hud.mirror);
+        window.__nexusState = {
+          backend: hudBackend ? hudBackend.textContent : "",
+          relayStatus: relayStatus ? relayStatus.textContent : "",
+          relayConnected: !!hud.relayConnected,
+          gossipPeers: Number(hud.gossipPeers || 0),
+          livePeers: Number(hud.livePeers || 0),
+          peers: Number(hud.peers || 0),
+          fps: Number(hud.fps || 0),
+          frame: Number(hud.frame || 0),
+          room: activeRoomSlug,
+          nodeId: String(hud.nodeId || ""),
+          hoverLabel: String(hud.hoverLabel || ""),
+          sendChat: (txt) => (typeof wasm.chatSend === "function" ? wasm.chatSend(txt) : false),
+        };
+        if (btnCopyRoom) btnCopyRoom.textContent = `?room=${activeRoomSlug}`;
+        if (worldsCurrentRoom) worldsCurrentRoom.textContent = `?room=${activeRoomSlug}`;
+        if (hudCam) hudCam.textContent = hud.firstPerson ? "1P" : "3P";
+        if (hudAvatarLabel) hudAvatarLabel.textContent = hud.vrmName;
+        if (drawerTris) drawerTris.textContent = `${hud.vrmTris} tris`;
+        if (statBodies) statBodies.textContent = `B:${hud.bodies} J:${hud.joints}`;
+        if (statScripts) statScripts.textContent = `S:${hud.scripts} P:${hud.particles}`;
+        if (statPeers) statPeers.textContent = `Peers:${hud.peers}`;
+        if (statStep) statStep.textContent = `${stepMsSmooth.toFixed(1)} ms`;
+        if (btnMirror) {
+          btnMirror.textContent = hud.mirror ? "Mirror: ON" : "Mirror: OFF";
+          btnMirror.classList.toggle("active", !!hud.mirror);
+        }
         if (relayDot) relayDot.classList.toggle("live", !!hud.relayConnected);
         todBtns.forEach((tb) => tb.classList.toggle("active", Number(tb.dataset.tod) === hud.todId));
         toolBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.tool) === hud.toolId));
+
+        // Minimal Hover HUD & Throw Charge Ring (only when Dash is closed)
+        if (!dashOpen) {
+          let hLabel = hud.hoverLabel || "";
+          let hHint = hud.hoverHint || "";
+          if (!hLabel && typeof wasm.ex.nexus_hover_json === "function") {
+            const hv = wasm.hoverJson();
+            if (hv) {
+              hLabel = hv.label || "";
+              hHint = hv.hint || "";
+            }
+          }
+          if (hoverHudEl) {
+            if (hLabel) {
+              if (hoverLabelEl) hoverLabelEl.textContent = hLabel;
+              if (hoverHintEl) hoverHintEl.textContent = hHint;
+              hoverHudEl.classList.add("show");
+            } else {
+              hoverHudEl.classList.remove("show");
+            }
+          }
+          if (reticleChargeEl) {
+            const charge = typeof hud.throwCharge === "number" ? hud.throwCharge : 0;
+            if (charge > 0.02) {
+              reticleChargeEl.style.opacity = String(Math.min(1, 0.3 + charge * 0.7));
+              reticleChargeEl.style.transform = `scale(${0.6 + charge * 0.85})`;
+            } else {
+              reticleChargeEl.style.opacity = "0";
+            }
+          }
+        }
+
+        if (dashOpen && activeDashTab === "settings" && assetProgressBox) {
+          const prog = wasm.assetProgressJson();
+          if (prog && prog.length > 0) {
+            assetProgressBox.textContent = prog.map((p) => `${p.name}: ${Math.round((p.progress || 0) * 100)}%`).join(" • ");
+          } else {
+            assetProgressBox.textContent = "";
+          }
+        }
 
         if (hud.avatarRequest) {
           applyPreset(hud.avatarRequest);
         }
         if (hud.portalRoom) {
-          showToast(`Portal transition -> ?room=${hud.portalRoom}`);
-          discoverOrHostRoom(hud.portalRoom, "");
+          switchRoom(hud.portalRoom, "");
         }
         if (hud.cinemaAction === 3) {
           startCinemaScreenShare();
@@ -4700,7 +6752,7 @@ async function bootBrowserApp() {
           lastStatusSeen = hud.status;
           showToast(hud.status);
         }
-        if (!inspectorDrawer.hidden && hud.selectedSlot !== lastSelectedSlotId) {
+        if (dashOpen && activeDashTab === "inspector" && hud.selectedSlot !== lastSelectedSlotId) {
           refreshInspectorUi(false);
         }
       }

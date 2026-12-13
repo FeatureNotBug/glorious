@@ -1,0 +1,280 @@
+// Living World Atmosphere (`nexus_client::world_life`), 100% safe (zero `unsafe`).
+// Owns shared procedural foliage & volumetric sun-shaft mesh/material IDs and drives
+// zero-allocation per-frame meadow grass tufts, drifting sakura petals, water wading
+// ripples, and daytime Sanctuary Pavilion sun shafts.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Color, Quat, Mat4, AABB, sin, cos};
+use nexus_render::{Material, SceneDrawList, ParticlePool, make_grass_tuft_cluster,
+    make_sun_shaft_quad, MAT_UNLIT, MAT_FOLIAGE, MAT_DOUBLE_SIDED, MAT_ALPHA_BLEND};
+use nexus_terrain::{TerrainStreamer, NEAR_CHUNK_COUNT, GRASS_VARIANT_COUNT, WATER_LEVEL, PropKind};
+use nexus_homeworld::{TimeOfDay};
+
+pub const GRASS_CULL_DIST_HIGH: f32 = 42.0f32;
+pub const GRASS_CULL_DIST_MED: f32 = 34.0f32;
+pub const GRASS_CULL_DIST_LOW: f32 = 26.0f32;
+
+pub struct WorldLife {
+    pub grass_mesh_ids: [usize; 4],
+    pub grass_mat_id: usize,
+    pub sun_shaft_mesh_id: usize,
+    pub sun_shaft_mat_id: usize,
+    pub quality: u32,
+    pub petal_accum: f32,
+    pub ripple_accum: f32,
+    pub petal_cycle: u32,
+    pub last_grass_drawn: u32,
+    pub last_shafts_drawn: u32
+}
+
+impl WorldLife {
+    pub fn new(scene: &mut SceneDrawList) -> WorldLife {
+        let g0 = SceneDrawList::add_mesh(scene, make_grass_tuft_cluster(3u32));
+        let g1 = SceneDrawList::add_mesh(scene, make_grass_tuft_cluster(20u32));
+        let g2 = SceneDrawList::add_mesh(scene, make_grass_tuft_cluster(37u32));
+        let g3 = SceneDrawList::add_mesh(scene, make_grass_tuft_cluster(54u32));
+
+        let grass_mat = Material::default_toon(
+                Color::WHITE,
+                Color::rgb(0.46f32, 0.58f32, 0.36f32)
+            )
+            .with_double_sided(true)
+            .with_flags(MAT_FOLIAGE | MAT_DOUBLE_SIDED);
+        let grass_mat_id = SceneDrawList::add_material(scene, grass_mat);
+
+        let sun_shaft_mesh_id = SceneDrawList::add_mesh(
+            scene,
+            make_sun_shaft_quad(2.8f32, 8.2f32)
+        );
+        let sun_shaft_mat = Material::unlit_color(Color::rgba(1.0f32, 0.94f32, 0.78f32, 0.85f32))
+            .with_emissive(Vec3::new(1.0f32, 0.92f32, 0.72f32), 1.35f32)
+            .with_double_sided(true)
+            .with_flags(MAT_UNLIT | MAT_DOUBLE_SIDED | MAT_ALPHA_BLEND);
+        let sun_shaft_mat_id = SceneDrawList::add_material(scene, sun_shaft_mat);
+
+        WorldLife {
+            grass_mesh_ids: [g0, g1, g2, g3],
+            grass_mat_id: grass_mat_id,
+            sun_shaft_mesh_id: sun_shaft_mesh_id,
+            sun_shaft_mat_id: sun_shaft_mat_id,
+            quality: 2u32,
+            petal_accum: 0.0f32,
+            ripple_accum: 0.0f32,
+            petal_cycle: 0u32,
+            last_grass_drawn: 0u32,
+            last_shafts_drawn: 0u32
+        }
+    }
+
+    // Per-frame zero-allocation world-life step:
+    //  1. Distance (<= 42m) + frustum culled meadow grass tufts & wildflowers from `terrain.near_slots[i].grass`
+    //  2. Rate-limited drifting sakura petals near sanctuary & canopy trees
+    //  3. Water wading ripples when the character is in water
+    //  4. Sanctuary Pavilion volumetric sun shafts (near sanctuary & daytime only)
+    pub fn step_and_draw(
+        self: &mut Self,
+        scene: &mut SceneDrawList,
+        particles: &mut ParticlePool,
+        terrain: &TerrainStreamer,
+        terrain_near_mesh_ids: &Vec<usize>,
+        char_pos: Vec3,
+        char_vel: Vec3,
+        in_water: Bool,
+        cam_eye: Vec3,
+        cam_fwd: Vec3,
+        time_of_day: TimeOfDay,
+        sim_time: f32,
+        dt: f32
+    ) {
+        let q = if(self.quality > 2u32) { 2u32 } else { self.quality };
+        let cull_dist = if(q == 0u32) {
+            GRASS_CULL_DIST_LOW
+        } else if(q == 1u32) {
+            GRASS_CULL_DIST_MED
+        } else {
+            GRASS_CULL_DIST_HIGH
+        };
+        let cull_dist_sq = cull_dist * cull_dist;
+        let stride = if(q == 0u32) { 6usize } else if(q == 1u32) { 4usize } else { 3usize };
+        let max_grass = if(q == 0u32) { 20u32 } else if(q == 1u32) { 36u32 } else { 48u32 };
+
+        let px = char_pos.x;
+        let pz = char_pos.z;
+        let ex = cam_eye.x;
+        let ez = cam_eye.z;
+        let fx = cam_fwd.x;
+        let fz = cam_fwd.z;
+        let frustum = scene.camera.frustum;
+
+        // 1. Meadow grass tufts & wildflowers (zero per-frame allocations)
+        let mut grass_drawn = 0u32;
+        let mut sakura_tree_pos = Vec3::new(-9.0f32, 4.4f32, 7.5f32);
+        let mut found_sakura_tree = false;
+        let mut best_tree_d2 = 34.0f32 * 34.0f32;
+
+        for(0usize..NEAR_CHUNK_COUNT) {
+            i =>
+                if(terrain.near_slots[i].initialized and { i < terrain_near_mesh_ids.len() }) {
+                    let mid = terrain_near_mesh_ids[i];
+                    let chunk_bounds = scene.meshes[mid].bounds;
+                    if(frustum.intersects_aabb(chunk_bounds)) {
+                        if(grass_drawn < max_grass) {
+                            let glen = terrain.near_slots[i].grass.len();
+                            let mut gi = 0usize;
+                            while({ gi < glen and { grass_drawn < max_grass } }) {
+                                let g = terrain.near_slots[i].grass[gi];
+                                let dx = g.pos.x - px;
+                                let dz = g.pos.z - pz;
+                                let d2 = dx * dx + dz * dz;
+                                if(d2 <= cull_dist_sq) {
+                                    let in_front = (g.pos.x - ex) * fx + (g.pos.z - ez) * fz
+                                        > -3.0f32;
+                                    if(in_front) {
+                                        let v_idx = g.variant % 4usize;
+                                        let mesh_id = self.grass_mesh_ids[v_idx];
+                                        let model = Mat4::from_trs(
+                                            g.pos,
+                                            Quat::from_rotation_y(g.rot_y),
+                                            Vec3::splat(g.scale)
+                                        );
+                                        SceneDrawList::draw_mesh(
+                                            scene,
+                                            mesh_id,
+                                            self.grass_mat_id,
+                                            model,
+                                            None
+                                        );
+                                        grass_drawn = grass_drawn + 1u32
+                                    };
+                                };
+                                gi = gi + stride
+                            };
+                        };
+
+                        // Locate nearest canopy tree in visible near chunks for drifting sakura petals
+                        let plen = terrain.near_slots[i].props.len();
+                        for(0usize..plen) {
+                            pi =>
+                                let pr = terrain.near_slots[i].props[pi];
+                                if(pr.kind == PropKind::TreeCanopy) {
+                                    let tdx = pr.pos.x - px;
+                                    let tdz = pr.pos.z - pz;
+                                    let td2 = tdx * tdx + tdz * tdz;
+                                    if(td2 < best_tree_d2) {
+                                        best_tree_d2 = td2;
+                                        sakura_tree_pos = Vec3::new(
+                                            pr.pos.x,
+                                            pr.pos.y + 3.8f32 * pr.scale,
+                                            pr.pos.z
+                                        );
+                                        found_sakura_tree = true
+                                    };
+                                };
+                        };
+                    };
+                };
+        };
+        self.last_grass_drawn = grass_drawn;
+
+        // 2. Drifting sakura petals near sanctuary or nearby canopy/sakura trees (rate-limited)
+        let petal_interval = if(q == 0u32) {
+            0.55f32
+        } else if(q == 1u32) {
+            0.34f32
+        } else {
+            0.20f32
+        };
+        self.petal_accum = self.petal_accum + dt;
+        let near_sanc_sq = px * px + pz * pz;
+        let in_sanc_zone = near_sanc_sq < 44.0f32 * 44.0f32;
+        if(self.petal_accum >= petal_interval) {
+            self.petal_accum = 0.0f32;
+            if(particles.active_count() < 160usize and { in_sanc_zone or { found_sakura_tree } }) {
+                let wind = Vec3::new(
+                    0.45f32 + 0.25f32 * sin(sim_time * 0.35f32),
+                    0.0f32,
+                    0.20f32 + 0.20f32 * cos(sim_time * 0.27f32)
+                );
+                let center = if(found_sakura_tree and { not(in_sanc_zone) }) {
+                    sakura_tree_pos
+                } else {
+                    let slot = self.petal_cycle % 3u32;
+                    self.petal_cycle = self.petal_cycle + 1u32;
+                    if(slot == 0u32) {
+                        Vec3::new(-8.5f32, 4.6f32, 6.5f32)
+                    } else if(slot == 1u32) {
+                        Vec3::new(9.0f32, 4.8f32, -5.0f32)
+                    } else if(found_sakura_tree) {
+                        sakura_tree_pos
+                    } else {
+                        Vec3::new(0.0f32, 5.2f32, 11.0f32)
+                    }
+                };
+                let burst = if(q == 2u32) { 2usize } else { 1usize };
+                particles.spawn_sakura_petals(center, 3.2f32, wind, burst)
+            };
+        };
+
+        // 3. Water wading ripples when the character is in water
+        let wading = in_water or { char_pos.y <= WATER_LEVEL + 0.12f32 };
+        if(wading) {
+            let horiz_speed_sq = char_vel.x * char_vel.x + char_vel.z * char_vel.z;
+            let ripple_interval = if(horiz_speed_sq > 0.25f32) { 0.22f32 } else { 0.65f32 };
+            self.ripple_accum = self.ripple_accum + dt;
+            if(self.ripple_accum >= ripple_interval) {
+                self.ripple_accum = 0.0f32;
+                if(particles.active_count() < 190usize) {
+                    let r_max = if(horiz_speed_sq > 1.5f32) { 1.45f32 } else { 0.95f32 };
+                    particles.spawn_water_ripple(
+                        Vec3::new(char_pos.x, WATER_LEVEL + 0.03f32, char_pos.z),
+                        r_max
+                    )
+                };
+            };
+        } else {
+            self.ripple_accum = 0.25f32
+        };
+
+        // 4. Sanctuary Pavilion volumetric sun shafts (near sanctuary & daytime only)
+        let mut shafts_drawn = 0u32;
+        let is_daytime = match(time_of_day) {
+            TimeOfDay::Twilight => false,
+            _ => true
+        };
+        if(is_daytime and { near_sanc_sq < 68.0f32 * 68.0f32 }) {
+            let shaft_box = AABB::new(
+                Vec3::new(-12.0f32, -1.0f32, -10.0f32),
+                Vec3::new(12.0f32, 10.0f32, 14.0f32)
+            );
+            if(near_sanc_sq < 22.0f32 * 22.0f32 or { frustum.intersects_aabb(shaft_box) }) {
+                let tilt_z = match(time_of_day) {
+                    TimeOfDay::GoldenHour => 0.34f32,
+                    _ => 0.16f32
+                };
+                let tilt_x = 0.14f32;
+                let rot_base = Quat::from_rotation_y(0.45f32) * Quat::from_rotation_z(tilt_z)
+                    * Quat::from_rotation_x(tilt_x);
+                let shaft_positions = [
+                    Vec3::new(0.0f32, 7.6f32, 2.0f32),
+                    Vec3::new(-4.8f32, 7.4f32, 5.2f32),
+                    Vec3::new(4.8f32, 7.4f32, -1.2f32)
+                ];
+                let shaft_count = if(q == 0u32) { 1usize }
+                else if(q == 1u32) { 2usize } else { 3usize };
+                for(0usize..shaft_count) {
+                    si =>
+                        let model = Mat4::from_trs(shaft_positions[si], rot_base, Vec3::ONE);
+                        SceneDrawList::draw_mesh(
+                            scene,
+                            self.sun_shaft_mesh_id,
+                            self.sun_shaft_mat_id,
+                            model,
+                            None
+                        );
+                        shafts_drawn = shafts_drawn + 1u32
+                };
+            };
+        };
+        self.last_shafts_drawn = shafts_drawn
+    }
+}

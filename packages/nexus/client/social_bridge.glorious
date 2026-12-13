@@ -1,0 +1,1059 @@
+// Persistent Identity, Per-Tab Session Keys, Friends, Roles & Moderation,
+// 3D Nametags / Speaking Halos / Chat Bubbles, WebRTC Signaling (`RtcSignalRouter`),
+// and MTU-safe P2P BLAKE3 Asset Streaming (`AssetStreamManager`) bridge
+// for `nexus_client` (100% safe, zero `unsafe`).
+
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Quat, Mat4, Color, atan2, abs_f32};
+use nexus_render::{RenderVertex, MeshData, Texture2D, Material, SceneDrawList, MAT_UNLIT,
+    MAT_DOUBLE_SIDED, MAT_ALPHA_BLEND};
+use nexus_datamodel::{SlotId};
+use nexus_social::{UserProfile, SessionAttestation, FriendsList, FriendEntry, PresenceUpdate,
+    WorldPermissions, WorldRole, PermissionAction, ModResult, ChatFeed, DashState,
+    NAMETAG_TEX_WIDTH, NAMETAG_TEX_HEIGHT, derive_tab_session_seed, root_pubkey_of,
+    sign_session_attestation, encode_friends_json, decode_friends_json, role_rank, role_from_rank,
+    nametag_cache_key, render_nametag_rgba};
+use nexus_net::{RtcSignalRouter, RtcSignalKind, RtcPerfectNegotiation, AssetStreamManager,
+    AssetKind, AssetHash, OutPacket, parse_node_id_hex, is_rtc_packet, is_asset_net_packet};
+
+pub struct PeerSocialMeta {
+    pub node_id: Vec<u8>,
+    pub root_pubkey: [u8; 32],
+    pub display_name: String,
+    pub voice_level: f32,
+    pub voice_hold_s: f32,
+    pub speaking: Bool,
+    pub nametag_tex_id: usize,
+    pub nametag_mat_id: usize,
+    pub nametag_key: u64
+}
+
+pub struct IncomingRtcSignal {
+    pub from_hex: String,
+    pub kind_code: u8,
+    pub payload_utf8: String
+}
+
+pub struct CompletedAssetInfo {
+    pub hash_hex: String,
+    pub hash: AssetHash,
+    pub kind_code: u8,
+    pub name: String,
+    pub from_hex: String,
+    pub byte_len: usize
+}
+
+pub struct SocialBridge {
+    pub profile: UserProfile,
+    pub tab_nonce: [u8; 16],
+    pub session_seed: [u8; 32],
+    pub attestation: SessionAttestation,
+    pub friends: FriendsList,
+    pub permissions: WorldPermissions,
+    pub chat_feed: ChatFeed,
+    pub dash: DashState,
+    pub peers: Vec<PeerSocialMeta>,
+    pub nametag_quad_mesh_id: usize,
+    pub local_nametag_tex_id: usize,
+    pub local_nametag_mat_id: usize,
+    pub local_nametag_key: u64,
+    pub bot_nametag_tex_id: usize,
+    pub bot_nametag_mat_id: usize,
+    pub bot_nametag_key: u64,
+    pub poster_mesh_id: usize,
+    pub rtc_router: RtcSignalRouter,
+    pub incoming_rtc: Vec<IncomingRtcSignal>,
+    pub asset_stream: AssetStreamManager,
+    pub completed_assets: Vec<CompletedAssetInfo>,
+    pub last_taken_asset_bytes: Vec<u8>,
+    pub asset_meta_hashes: Vec<Vec<u8>>,
+    pub asset_meta_kinds: Vec<u8>,
+    pub asset_meta_names: Vec<String>,
+    pub asset_meta_from: Vec<String>,
+    pub asset_poll_accum: f32
+}
+
+fn json_esc(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 8usize);
+    for(0usize..bytes.len()) {
+        i =>
+            let b = bytes[i];
+            if(b == 34u8) { out.push_str("\\\"") }
+            else if(b == 92u8) { out.push_str("\\\\") }
+            else if(b == 10u8) { out.push_str("\\n") }
+            else if(b == 13u8) { out.push_str("\\r") }
+            else if(b == 9u8) { out.push_str("\\t") }
+            else if(b < 32u8) { out.push(' ') }
+            else { out.push(b as char) }
+    };
+    out
+}
+
+fn bytes_hex(src: &Vec<u8>) -> String {
+    let digits = "0123456789abcdef".as_bytes();
+    let mut out = String::with_capacity(src.len() * 2usize);
+    for(0usize..src.len()) {
+        i =>
+            let b = src[i] as usize;
+            out.push(digits[(b >> 4usize) & 15usize] as char);
+            out.push(digits[b & 15usize] as char)
+    };
+    out
+}
+
+fn arr32_hex(src: &[u8; 32]) -> String {
+    let digits = "0123456789abcdef".as_bytes();
+    let mut out = String::with_capacity(64);
+    for(0usize..32usize) {
+        i =>
+            let b = src[i] as usize;
+            out.push(digits[(b >> 4usize) & 15usize] as char);
+            out.push(digits[b & 15usize] as char)
+    };
+    out
+}
+
+fn vec_to_arr32(src: &Vec<u8>) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    let n = if(src.len() < 32usize) { src.len() } else { 32usize };
+    for(0usize..n) { i => out[i] = src[i] };
+    out
+}
+
+fn vec_to_arr16(src: &Vec<u8>) -> [u8; 16] {
+    let mut out: [u8; 16] = [0u8; 16];
+    let n = if(src.len() < 16usize) { src.len() } else { 16usize };
+    for(0usize..n) { i => out[i] = src[i] };
+    out
+}
+
+fn arr32_to_vec(src: &[u8; 32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(32);
+    for(0usize..32usize) { i => Vec::push(&mut out, src[i]) };
+    out
+}
+
+fn clone_bytes(src: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(src.len());
+    for(0usize..src.len()) { i => Vec::push(&mut out, src[i]) };
+    out
+}
+
+fn bytes_eq(a: &Vec<u8>, b: &Vec<u8>) -> Bool {
+    if(a.len() != b.len()) { return(false, @bytes_eq) };
+    for(0usize..a.len()) { i => if(a[i] != b[i]) { return(false, @bytes_eq) }; };
+    true
+}
+
+fn fmt_f2(v: f32) -> String {
+    let neg = v < 0.0f32;
+    let av = if(neg) { 0.0f32 - v } else { v };
+    let cents = (av * 100.0f32 + 0.5f32) as i64;
+    let whole = cents / 100i64;
+    let frac = cents % 100i64;
+    let mut s = String::with_capacity(16);
+    if(neg and { cents > 0i64 }) { s.push('-') };
+    s.push_str(whole.to_string().as_str());
+    s.push('.');
+    if(frac < 10i64) { s.push('0') };
+    s.push_str(frac.to_string().as_str());
+    s
+}
+
+pub fn role_label(r: WorldRole) -> &'static str {
+    match(r) {
+        WorldRole::Owner => "Owner",
+        WorldRole::Admin => "Admin",
+        WorldRole::Builder => "Builder",
+        WorldRole::Visitor => "Visitor"
+    }
+}
+
+pub fn make_billboard_quad(width: f32, height: f32) -> MeshData {
+    let hw = width * 0.5f32;
+    let n = Vec3::new(0.0f32, 0.0f32, 1.0f32);
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(4);
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(
+            Vec3::new(0.0f32 - hw, 0.0f32, 0.0f32),
+            n,
+            Vec2::new(0.0f32, 1.0f32),
+            Color::WHITE
+        )
+    );
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(Vec3::new(hw, 0.0f32, 0.0f32), n, Vec2::new(1.0f32, 1.0f32), Color::WHITE)
+    );
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(Vec3::new(hw, height, 0.0f32), n, Vec2::new(1.0f32, 0.0f32), Color::WHITE)
+    );
+    Vec::push(
+        &mut verts,
+        RenderVertex::new(
+            Vec3::new(0.0f32 - hw, height, 0.0f32),
+            n,
+            Vec2::new(0.0f32, 0.0f32),
+            Color::WHITE
+        )
+    );
+    let mut idx: Vec<u32> = Vec::with_capacity(6);
+    Vec::push(&mut idx, 0u32);
+    Vec::push(&mut idx, 1u32);
+    Vec::push(&mut idx, 2u32);
+    Vec::push(&mut idx, 0u32);
+    Vec::push(&mut idx, 2u32);
+    Vec::push(&mut idx, 3u32);
+    MeshData::new(verts, idx)
+}
+
+fn alloc_nametag_slot(scene: &mut SceneDrawList) -> (usize, usize) {
+    let blank = Vec::filled((NAMETAG_TEX_WIDTH * NAMETAG_TEX_HEIGHT * 4u32) as usize, 0u8);
+    let tex_id = SceneDrawList::add_texture(
+        scene,
+        Texture2D::new(NAMETAG_TEX_WIDTH, NAMETAG_TEX_HEIGHT, blank)
+    );
+    let mat_id = SceneDrawList::add_material(
+        scene,
+        Material::unlit_color(Color::WHITE)
+            .with_texture(tex_id)
+            .with_double_sided(true)
+            .with_flags(MAT_UNLIT | MAT_DOUBLE_SIDED | MAT_ALPHA_BLEND)
+    );
+    (tex_id, mat_id)
+}
+
+impl SocialBridge {
+    pub fn new(
+        scene: &mut SceneDrawList,
+        initial_seed: &Vec<u8>,
+        local_node_id: &Vec<u8>
+    ) -> SocialBridge {
+        let root_seed = vec_to_arr32(initial_seed);
+        let tab_nonce: [u8; 16] = [
+            1u8,
+            2u8,
+            3u8,
+            4u8,
+            5u8,
+            6u8,
+            7u8,
+            8u8,
+            9u8,
+            10u8,
+            11u8,
+            12u8,
+            13u8,
+            14u8,
+            15u8,
+            16u8
+        ];
+        let default_name = String::from("Explorer");
+        let profile = UserProfile::new(root_seed, &default_name, 1u64);
+        let session_seed = derive_tab_session_seed(&root_seed, &tab_nonce);
+        let attestation = sign_session_attestation(&root_seed, &tab_nonce, 1u64);
+        let permissions = WorldPermissions::new(profile.root_pubkey, WorldRole::Builder);
+
+        let nametag_quad_mesh_id = SceneDrawList::add_mesh(
+            scene,
+            make_billboard_quad(0.84f32, 0.42f32)
+        );
+        let (local_nametag_tex_id, local_nametag_mat_id) = alloc_nametag_slot(scene);
+        let (bot_nametag_tex_id, bot_nametag_mat_id) = alloc_nametag_slot(scene);
+        let poster_mesh_id = SceneDrawList::add_mesh(scene, make_billboard_quad(1.6f32, 1.0f32));
+
+        let mut dash = DashState::new();
+        dash.set_identity(&profile.display_name, &String::from("Owner"));
+
+        SocialBridge {
+            profile: profile,
+            tab_nonce: tab_nonce,
+            session_seed: session_seed,
+            attestation: attestation,
+            friends: FriendsList::new(),
+            permissions: permissions,
+            chat_feed: ChatFeed::new(),
+            dash: dash,
+            peers: Vec::with_capacity(16),
+            nametag_quad_mesh_id: nametag_quad_mesh_id,
+            local_nametag_tex_id: local_nametag_tex_id,
+            local_nametag_mat_id: local_nametag_mat_id,
+            local_nametag_key: 0u64,
+            bot_nametag_tex_id: bot_nametag_tex_id,
+            bot_nametag_mat_id: bot_nametag_mat_id,
+            bot_nametag_key: 0u64,
+            poster_mesh_id: poster_mesh_id,
+            rtc_router: RtcSignalRouter::new(clone_bytes(local_node_id)),
+            incoming_rtc: Vec::with_capacity(16),
+            asset_stream: AssetStreamManager::new(32usize * 1024usize * 1024usize),
+            completed_assets: Vec::with_capacity(8),
+            last_taken_asset_bytes: Vec::new(),
+            asset_meta_hashes: Vec::with_capacity(16),
+            asset_meta_kinds: Vec::with_capacity(16),
+            asset_meta_names: Vec::with_capacity(16),
+            asset_meta_from: Vec::with_capacity(16),
+            asset_poll_accum: 0.0f32
+        }
+    }
+
+    // Initialize persistent root profile + fresh per-tab session seed (returns the 32-byte tab session seed!)
+    pub fn init_profile(
+        self: &mut Self,
+        root_seed_vec: &Vec<u8>,
+        nonce_vec: &Vec<u8>,
+        display_name: &str,
+        now_ms: u64
+    ) -> Vec<u8> {
+        let root_seed = vec_to_arr32(root_seed_vec);
+        let nonce = vec_to_arr16(nonce_vec);
+        let nm = if(display_name.len() == 0usize) {
+            String::from("Explorer")
+        } else {
+            String::from(display_name)
+        };
+        self.profile = UserProfile::new(root_seed, &nm, now_ms);
+        self.tab_nonce = nonce;
+        self.session_seed = derive_tab_session_seed(&root_seed, &nonce);
+        self.attestation = sign_session_attestation(&root_seed, &nonce, now_ms);
+        self.permissions = WorldPermissions::new(self.profile.root_pubkey, WorldRole::Builder);
+        self.dash.set_identity(&self.profile.display_name, &String::from("Owner"));
+        arr32_to_vec(&self.session_seed)
+    }
+
+    pub fn set_local_node_id(self: &mut Self, node_id: &Vec<u8>) {
+        self.rtc_router = RtcSignalRouter::new(clone_bytes(node_id));
+    }
+
+    pub fn root_pubkey(self: &Self) -> [u8; 32] {
+        self.profile.root_pubkey
+    }
+
+    pub fn set_display_name(self: &mut Self, name: &str) {
+        if(name.len() > 0usize) {
+            let s = String::from(name);
+            self.profile.set_display_name(&s);
+            self.dash.set_identity(
+                &self.profile.display_name,
+                &String::from(role_label(self.permissions.base_role(self.profile.root_pubkey)))
+            )
+        };
+    }
+
+    pub fn profile_json(self: &Self, local_node_id: &Vec<u8>) -> String {
+        let mut j = String::with_capacity(256);
+        j.push_str("{\"rootPubkey\":\"");
+        j.push_str(arr32_hex(&self.profile.root_pubkey).as_str());
+        j.push_str("\",\"nodeId\":\"");
+        j.push_str(bytes_hex(local_node_id).as_str());
+        j.push_str("\",\"name\":\"");
+        j.push_str(json_esc(self.profile.display_name.as_str()).as_str());
+        j.push_str("\"}");
+        j
+    }
+
+    // ---------------------------------------------------------------- Peer social metadata
+
+    pub fn find_peer(self: &Self, node_id: &Vec<u8>) -> Option<usize> {
+        for(0usize..self.peers.len()) {
+            i => if(bytes_eq(&self.peers[i].node_id, node_id)) { return(Some(i), @find_peer) };
+        };
+        None
+    }
+
+    pub fn ensure_peer(
+        self: &mut Self,
+        scene: &mut SceneDrawList,
+        node_id: &Vec<u8>,
+        fallback_name: &str
+    ) -> usize {
+        if(self.find_peer(node_id)) { i => return(i, @ensure_peer) };
+        let (tid, mid) = alloc_nametag_slot(scene);
+        let hx = bytes_hex(node_id);
+        let nm = if(fallback_name.len() > 0usize) {
+            String::from(fallback_name)
+        } else {
+            let mut short = String::from("Peer ");
+            let bs = hx.as_bytes();
+            let lim = if(bs.len() < 6usize) { bs.len() } else { 6usize };
+            for(0usize..lim) { k => short.push(bs[k] as char) };
+            short
+        };
+        let idx = self.peers.len();
+        Vec::push(&mut self.peers, PeerSocialMeta {
+            node_id: clone_bytes(node_id),
+            root_pubkey: vec_to_arr32(node_id),
+            display_name: nm,
+            voice_level: 0.0f32,
+            voice_hold_s: 0.0f32,
+            speaking: false,
+            nametag_tex_id: tid,
+            nametag_mat_id: mid,
+            nametag_key: 0u64
+        });
+        idx
+    }
+
+    pub fn update_peer_identity(
+        self: &mut Self,
+        scene: &mut SceneDrawList,
+        node_id: &Vec<u8>,
+        root_pubkey: [u8; 32],
+        display_name: &str,
+        room_slug: &str,
+        relay_url: &str,
+        now_ms: u64
+    ) {
+        let idx = self.ensure_peer(scene, node_id, display_name);
+        self.peers[idx].root_pubkey = root_pubkey;
+        if(display_name.len() > 0usize) {
+            self.peers[idx].display_name = String::from(display_name)
+        };
+        let up = PresenceUpdate {
+            world_slug: String::from(room_slug),
+            world_title: String::from(room_slug),
+            relay_url: String::from(relay_url),
+            session_node_id: vec_to_arr32(node_id),
+            now_ms: now_ms,
+            online: true
+        };
+        let _ = self.friends.update_presence(root_pubkey, &up);
+    }
+
+    pub fn set_peer_voice_level(self: &mut Self, node_hex: &str, level: f32) -> Bool {
+        let nid = parse_node_id_hex(node_hex) else { return(false, @set_peer_voice_level) };
+        let i = self.find_peer(&nid) else { return(false, @set_peer_voice_level) };
+        let lv = if(level < 0.0f32) { 0.0f32 } else if(level > 1.0f32) { 1.0f32 } else { level };
+        self.peers[i].voice_level = lv;
+        if(lv > 0.04f32) {
+            self.peers[i].speaking = true;
+            self.peers[i].voice_hold_s = 0.45f32
+        };
+        true
+    }
+
+    pub fn peer_voice_level(self: &Self, node_id: &Vec<u8>) -> f32 {
+        match(self.find_peer(node_id)) {
+            Some(i) => self.peers[i].voice_level,
+            None => 0.0f32
+        }
+    }
+
+    pub fn peer_is_speaking(self: &Self, node_id: &Vec<u8>) -> Bool {
+        match(self.find_peer(node_id)) {
+            Some(i) => self.peers[i].speaking,
+            None => false
+        }
+    }
+
+    pub fn on_peer_gone(self: &mut Self, node_id: &Vec<u8>) {
+        self.asset_stream.on_peer_gone(node_id);
+        if(self.find_peer(node_id)) {
+            i => {
+                self.peers[i].voice_level = 0.0f32;
+                self.peers[i].speaking = false
+            }
+        };
+    }
+
+    // ---------------------------------------------------------------- Permissions
+
+    pub fn can_local_perform(self: &Self, slot: SlotId, action: PermissionAction) -> Bool {
+        self.permissions.can_perform(self.profile.root_pubkey, slot, action)
+    }
+
+    pub fn can_peer_perform(
+        self: &Self,
+        node_id: &Vec<u8>,
+        slot: SlotId,
+        action: PermissionAction
+    ) -> Bool {
+        let actor = match(self.find_peer(node_id)) {
+            Some(i) => self.peers[i].root_pubkey,
+            None => vec_to_arr32(node_id)
+        };
+        self.permissions.can_perform(actor, slot, action)
+    }
+
+    pub fn set_peer_role_by_hex(self: &mut Self, node_hex: &str, rank: i32) -> Bool {
+        let nid = parse_node_id_hex(node_hex) else { return(false, @set_peer_role_by_hex) };
+        let target = match(self.find_peer(&nid)) {
+            Some(i) => self.peers[i].root_pubkey,
+            None => vec_to_arr32(&nid)
+        };
+        let r = role_from_rank(if(rank < 0i32) { 0u8 }
+        else if(rank > 2i32) { 2u8 } else { rank as u8 });
+        self.permissions.grant_role(self.profile.root_pubkey, target, r) == ModResult::Done
+    }
+
+    pub fn kick_peer_by_hex(self: &mut Self, node_hex: &str, now_ms: u64) -> Bool {
+        let nid = parse_node_id_hex(node_hex) else { return(false, @kick_peer_by_hex) };
+        let target = match(self.find_peer(&nid)) {
+            Some(i) => self.peers[i].root_pubkey,
+            None => vec_to_arr32(&nid)
+        };
+        self.permissions.ban_peer(self.profile.root_pubkey, target, now_ms + 300000u64)
+            == ModResult::Done
+    }
+
+    pub fn is_peer_banned(self: &Self, node_id: &Vec<u8>) -> Bool {
+        let pk = match(self.find_peer(node_id)) {
+            Some(i) => self.peers[i].root_pubkey,
+            None => vec_to_arr32(node_id)
+        };
+        self.permissions.is_banned(pk)
+    }
+
+    // ---------------------------------------------------------------- Friends
+
+    pub fn load_friends_json(self: &mut Self, text: &str) -> Bool {
+        match(decode_friends_json(text)) {
+            Some(fl) => {
+                self.friends = fl;
+                self.dash.set_friend_counts(
+                    self.friends.len() as u32,
+                    self.friends.online_count() as u32
+                );
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn save_friends_json(self: &Self) -> String {
+        encode_friends_json(&self.friends)
+    }
+
+    pub fn add_friend_by_node_hex(self: &mut Self, node_hex: &str) -> Bool {
+        let nid = parse_node_id_hex(node_hex) else { return(false, @add_friend_by_node_hex) };
+        let mut rpk = vec_to_arr32(&nid);
+        let mut name = String::from("Friend");
+        if(self.find_peer(&nid)) {
+            i => {
+                rpk = self.peers[i].root_pubkey;
+                name = String::from(self.peers[i].display_name.as_str())
+            }
+        };
+        let mut fe = FriendEntry::new(rpk, &name);
+        fe.online = true;
+        fe.last_session_node_id = vec_to_arr32(&nid);
+        let _ = self.friends.add_friend(fe);
+        self.dash.set_friend_counts(self.friends.len() as u32, self.friends.online_count() as u32);
+        true
+    }
+
+    pub fn remove_friend_by_pubkey_hex(self: &mut Self, pubkey_hex: &str) -> Bool {
+        let pk_v = parse_node_id_hex(pubkey_hex) else {
+            return(false, @remove_friend_by_pubkey_hex)
+        };
+        let ok = self.friends.remove_friend(vec_to_arr32(&pk_v));
+        self.dash.set_friend_counts(self.friends.len() as u32, self.friends.online_count() as u32);
+        ok
+    }
+
+    pub fn friends_list_json(self: &Self) -> String {
+        let all = self.friends.all_friends();
+        let mut j = String::with_capacity(512);
+        j.push('[');
+        for(0usize..all.len()) {
+            i => {
+                let f = &all[i];
+                if(i > 0usize) { j.push(',') };
+                j.push_str("{\"rootPubkey\":\"");
+                j.push_str(arr32_hex(&f.root_pubkey).as_str());
+                j.push_str("\",\"name\":\"");
+                j.push_str(json_esc(f.display_name.as_str()).as_str());
+                j.push_str("\",\"online\":");
+                j.push_str(if(f.online) { "true" } else { "false" });
+                j.push_str(",\"room\":\"");
+                j.push_str(json_esc(f.last_world_slug.as_str()).as_str());
+                j.push_str("\",\"nodeId\":\"");
+                j.push_str(arr32_hex(&f.last_session_node_id).as_str());
+                j.push_str("\"}");
+            }
+        };
+        j.push(']');
+        j
+    }
+
+    pub fn friend_join_json(self: &Self, pubkey_hex: &str) -> Option<String> {
+        let pk_v = parse_node_id_hex(pubkey_hex) else { return(None, @friend_join_json) };
+        let jt = self.friends.get_join_target(vec_to_arr32(&pk_v)) else {
+            return(None, @friend_join_json)
+        };
+        let mut j = String::with_capacity(192);
+        j.push_str("{\"room\":\"");
+        j.push_str(json_esc(jt.world_slug.as_str()).as_str());
+        j.push_str("\",\"hostNodeId\":\"");
+        j.push_str(arr32_hex(&jt.session_node_id).as_str());
+        j.push_str("\"}");
+        Some(j)
+    }
+
+    // ---------------------------------------------------------------- Chat
+
+    pub fn push_chat(self: &mut Self, sender: &str, text: &str) -> Bool {
+        let s = String::from(sender);
+        let t = String::from(text);
+        self.chat_feed.push_message(&s, &t, 7.5f32)
+    }
+
+    pub fn chat_json(self: &Self) -> String {
+        let rec = self.chat_feed.recent(30usize);
+        let mut j = String::with_capacity(512);
+        j.push('[');
+        for(0usize..rec.len()) {
+            i => {
+                let c = &rec[i];
+                if(i > 0usize) { j.push(',') };
+                let age = if(7.5f32 > c.remaining_s) { 7.5f32 - c.remaining_s } else { 0.0f32 };
+                j.push_str("{\"sender\":\"");
+                j.push_str(json_esc(c.sender_name.as_str()).as_str());
+                j.push_str("\",\"text\":\"");
+                j.push_str(json_esc(c.text.as_str()).as_str());
+                j.push_str("\",\"age\":");
+                j.push_str(fmt_f2(age).as_str());
+                j.push('}');
+            }
+        };
+        j.push(']');
+        j
+    }
+
+    // ---------------------------------------------------------------- Step + 3D Nametags
+
+    pub fn step(self: &mut Self, dt: f32) {
+        self.chat_feed.tick(dt);
+        self.dash.tick(dt);
+        for(0usize..self.peers.len()) {
+            i => {
+                if(self.peers[i].voice_hold_s > 0.0f32) {
+                    self.peers[i].voice_hold_s = self.peers[i].voice_hold_s - dt;
+                    if(self.peers[i].voice_hold_s <= 0.0f32) {
+                        self.peers[i].speaking = false;
+                        self.peers[i].voice_level = 0.0f32
+                    };
+                };
+            }
+        };
+    }
+
+    // Dirty-cached 3D billboard nametag + speaking halo + chat bubble renderer!
+    // ZERO per-frame rasterization when unchanged!
+    pub fn draw_nametag_for(
+        self: &mut Self,
+        scene: &mut SceneDrawList,
+        dirty_textures: &mut Vec<u32>,
+        cam_eye: Vec3,
+        head_pos: Vec3,
+        display_name: &String,
+        role_badge: &String,
+        speaking: Bool,
+        tex_id: usize,
+        mat_id: usize,
+        cached_key: &mut u64
+    ) {
+        let chat_text = match(self.chat_feed.active_bubble_for(display_name)) {
+            Some(b) => b.text,
+            None => String::new()
+        };
+        let key = nametag_cache_key(display_name, role_badge, speaking, &chat_text);
+        if(key != *cached_key) {
+            *cached_key = key;
+            let rgba = render_nametag_rgba(
+                display_name,
+                role_badge,
+                speaking,
+                &chat_text,
+                NAMETAG_TEX_WIDTH,
+                NAMETAG_TEX_HEIGHT
+            );
+            if(rgba.len() > 0usize and { tex_id < scene.textures.len() }) {
+                scene.textures[tex_id] = Texture2D::new(
+                    NAMETAG_TEX_WIDTH,
+                    NAMETAG_TEX_HEIGHT,
+                    rgba
+                );
+                let tid32 = tex_id as u32;
+                let mut dup = false;
+                for(0usize..dirty_textures.len()) {
+                    di => if(dirty_textures[di] == tid32) { dup = true };
+                };
+                if(not(dup)) { Vec::push(dirty_textures, tid32) };
+            };
+        };
+        let to_cam = cam_eye - head_pos;
+        let dist_sq = to_cam.x * to_cam.x + to_cam.z * to_cam.z;
+        if(dist_sq > 48.0f32 * 48.0f32) { return((), @draw_nametag_for) };
+        let yaw = atan2(to_cam.x, to_cam.z);
+        let pos = head_pos + Vec3::new(0.0f32, 0.34f32, 0.0f32);
+        let model = Mat4::from_trs(pos, Quat::from_rotation_y(yaw), Vec3::ONE);
+        SceneDrawList::draw_mesh(scene, self.nametag_quad_mesh_id, mat_id, model, None)
+    }
+
+    pub fn draw_peer_nametag(
+        self: &mut Self,
+        scene: &mut SceneDrawList,
+        dirty_textures: &mut Vec<u32>,
+        cam_eye: Vec3,
+        node_id: &Vec<u8>,
+        avatar_base_pos: Vec3
+    ) {
+        let idx = self.ensure_peer(scene, node_id, "");
+        let dn = String::from(self.peers[idx].display_name.as_str());
+        let r_str = String::from(role_label(self.permissions.base_role(
+            self.peers[idx].root_pubkey
+        )));
+        let spk = self.peers[idx].speaking;
+        let tid = self.peers[idx].nametag_tex_id;
+        let mid = self.peers[idx].nametag_mat_id;
+        let mut key = self.peers[idx].nametag_key;
+        self.draw_nametag_for(
+            scene,
+            dirty_textures,
+            cam_eye,
+            avatar_base_pos + Vec3::new(0.0f32, 1.72f32, 0.0f32),
+            &dn,
+            &r_str,
+            spk,
+            tid,
+            mid,
+            &mut key
+        );
+        self.peers[idx].nametag_key = key
+    }
+
+    pub fn draw_local_chat_bubble(
+        self: &mut Self,
+        scene: &mut SceneDrawList,
+        dirty_textures: &mut Vec<u32>,
+        cam_eye: Vec3,
+        avatar_base_pos: Vec3,
+        speaking: Bool
+    ) {
+        let dn = String::from(self.profile.display_name.as_str());
+        if(not(speaking) and { self.chat_feed.active_bubble_for(&dn).is_none() }) {
+            return((), @draw_local_chat_bubble)
+        };
+        let r_str = String::from(role_label(self.permissions.base_role(self.profile.root_pubkey)));
+        let tid = self.local_nametag_tex_id;
+        let mid = self.local_nametag_mat_id;
+        let mut key = self.local_nametag_key;
+        self.draw_nametag_for(
+            scene,
+            dirty_textures,
+            cam_eye,
+            avatar_base_pos + Vec3::new(0.0f32, 1.72f32, 0.0f32),
+            &dn,
+            &r_str,
+            speaking,
+            tid,
+            mid,
+            &mut key
+        );
+        self.local_nametag_key = key
+    }
+
+    pub fn draw_bot_nametag(
+        self: &mut Self,
+        scene: &mut SceneDrawList,
+        dirty_textures: &mut Vec<u32>,
+        cam_eye: Vec3,
+        bot_base_pos: Vec3,
+        bot_name: &str
+    ) {
+        let tid = self.bot_nametag_tex_id;
+        let mid = self.bot_nametag_mat_id;
+        let mut key = self.bot_nametag_key;
+        if(key == 0u64) {
+            let dn = String::from(bot_name);
+            let rb = String::from("Guide");
+            self.draw_nametag_for(
+                scene,
+                dirty_textures,
+                cam_eye,
+                bot_base_pos + Vec3::new(0.0f32, 1.72f32, 0.0f32),
+                &dn,
+                &rb,
+                false,
+                tid,
+                mid,
+                &mut key
+            );
+            self.bot_nametag_key = key
+        } else {
+            let head_pos = bot_base_pos + Vec3::new(0.0f32, 1.72f32, 0.0f32);
+            let to_cam = cam_eye - head_pos;
+            let dist_sq = to_cam.x * to_cam.x + to_cam.z * to_cam.z;
+            if(dist_sq <= 48.0f32 * 48.0f32) {
+                let yaw = atan2(to_cam.x, to_cam.z);
+                let pos = head_pos + Vec3::new(0.0f32, 0.34f32, 0.0f32);
+                let model = Mat4::from_trs(pos, Quat::from_rotation_y(yaw), Vec3::ONE);
+                SceneDrawList::draw_mesh(scene, self.nametag_quad_mesh_id, mid, model, None)
+            };
+        };
+    }
+
+    // ---------------------------------------------------------------- WebRTC Signaling (Track 3)
+
+    pub fn is_rtc_pkt(payload: &Vec<u8>) -> Bool { is_rtc_packet(payload) }
+
+    pub fn rtc_send_frames(
+        self: &mut Self,
+        kind_code: i32,
+        payload_bytes: &Vec<u8>
+    ) -> Vec<Vec<u8>> {
+        let kind = RtcSignalKind::from_code(kind_code as u8)
+        else { return(Vec::new(), @rtc_send_frames) };
+        self.rtc_router.send(kind, payload_bytes)
+    }
+
+    pub fn rtc_on_packet(
+        self: &mut Self,
+        src_node_id: &Vec<u8>,
+        payload: &Vec<u8>,
+        now_ms: u64
+    ) {
+        if(self.rtc_router.on_packet(src_node_id, payload, now_ms)) {
+            sig => {
+                if(self.incoming_rtc.len() < 32usize) {
+                    let s = String::from_utf8(sig.payload) else { _ => String::new() };
+                    Vec::push(&mut self.incoming_rtc, IncomingRtcSignal {
+                        from_hex: bytes_hex(&sig.from),
+                        kind_code: sig.kind.code(),
+                        payload_utf8: s
+                    })
+                };
+            }
+        };
+    }
+
+    pub fn rtc_poll_json(self: &mut Self) -> Option<String> {
+        if(self.incoming_rtc.len() == 0usize) { return(None, @rtc_poll_json) };
+        let sig = Vec::remove(&mut self.incoming_rtc, 0usize) else { return(None, @rtc_poll_json) };
+        let mut j = String::with_capacity(sig.payload_utf8.len() + 128usize);
+        j.push_str("{\"from\":\"");
+        j.push_str(sig.from_hex.as_str());
+        j.push_str("\",\"kind\":");
+        j.push_str((sig.kind_code as i64).to_string().as_str());
+        j.push_str(",\"payload\":\"");
+        j.push_str(json_esc(sig.payload_utf8.as_str()).as_str());
+        j.push_str("\"}");
+        Some(j)
+    }
+
+    pub fn rtc_is_polite(self: &Self, remote_hex: &str) -> Bool {
+        let rid = parse_node_id_hex(remote_hex) else { return(false, @rtc_is_polite) };
+        let pn = RtcPerfectNegotiation::new(&self.rtc_router.local_node_id, &rid);
+        pn.polite
+    }
+
+    // ---------------------------------------------------------------- P2P Asset Streaming (Track 3)
+
+    pub fn is_asset_pkt(payload: &Vec<u8>) -> Bool { is_asset_net_packet(payload) }
+
+    pub fn advertise_asset(
+        self: &mut Self,
+        kind_code: i32,
+        bytes: Vec<u8>,
+        name: &str
+    ) -> Option<String> {
+        let kind = AssetKind::from_code(kind_code as u8) else { AssetKind::GlbProp };
+        let h = self.asset_stream.advertise_local_asset(kind, name, bytes);
+        if(h.bytes.len() != 32usize) { return(None, @advertise_asset) };
+        Some(h.to_hex())
+    }
+
+    pub fn on_asset_packet(
+        self: &mut Self,
+        src_node_id: &Vec<u8>,
+        payload: &Vec<u8>,
+        now_ms: u64
+    ) {
+        // Record metadata when an Announce arrives so completed downloads know kind/name/from
+        if(nexus_net::decode_asset_net_msg(payload)) {
+            msg => match(msg) {
+                nexus_net::AssetNetMsg::Announce {
+                    hash,
+                    kind,
+                    total_bytes: _,
+                    chunk_size: _,
+                    label
+                } => {
+                    let mut found = false;
+                    for(0usize..self.asset_meta_hashes.len()) {
+                        i => if(bytes_eq(&self.asset_meta_hashes[i], &hash)) { found = true };
+                    };
+                    if(not(found) and { self.asset_meta_hashes.len() < 32usize }) {
+                        Vec::push(&mut self.asset_meta_hashes, hash);
+                        Vec::push(&mut self.asset_meta_kinds, kind.code());
+                        Vec::push(&mut self.asset_meta_names, label);
+                        Vec::push(&mut self.asset_meta_from, bytes_hex(src_node_id))
+                    };
+                },
+                _ => {}
+            }
+        };
+        self.asset_stream.now_ms = now_ms;
+        let _ = self.asset_stream.on_asset_packet(src_node_id, payload);
+        let done = self.asset_stream.take_completed();
+        for(0usize..done.len()) {
+            di => {
+                let h = done[di].clone_hash();
+                let mut kc = 1u8;
+                let mut nm = String::from("remote_asset");
+                let mut fh = bytes_hex(src_node_id);
+                for(0usize..self.asset_meta_hashes.len()) {
+                    mi => if(bytes_eq(&self.asset_meta_hashes[mi], &h.bytes)) {
+                        kc = self.asset_meta_kinds[mi];
+                        nm = String::from(self.asset_meta_names[mi].as_str());
+                        fh = String::from(self.asset_meta_from[mi].as_str())
+                    };
+                };
+                let blen = self.asset_stream.store.byte_len(&h) else { 0usize };
+                if(self.completed_assets.len() < 16usize) {
+                    Vec::push(&mut self.completed_assets, CompletedAssetInfo {
+                        hash_hex: h.to_hex(),
+                        hash: h,
+                        kind_code: kc,
+                        name: nm,
+                        from_hex: fh,
+                        byte_len: blen
+                    })
+                };
+            }
+        };
+    }
+
+    pub fn poll_asset_outbound(self: &mut Self, now_ms: u64) -> Vec<OutPacket> {
+        self.asset_stream.poll_outbound_packets(now_ms, 8usize)
+    }
+
+    pub fn poll_completed_asset_json(self: &mut Self) -> Option<String> {
+        if(self.completed_assets.len() == 0usize) { return(None, @poll_completed_asset_json) };
+        let info = Vec::remove(&mut self.completed_assets, 0usize) else {
+            return(None, @poll_completed_asset_json)
+        };
+        self.last_taken_asset_bytes = self.asset_stream.store.get(&info.hash) else { Vec::new() };
+        let mut j = String::with_capacity(256);
+        j.push_str("{\"hash\":\"");
+        j.push_str(info.hash_hex.as_str());
+        j.push_str("\",\"kind\":");
+        j.push_str((info.kind_code as i64).to_string().as_str());
+        j.push_str(",\"name\":\"");
+        j.push_str(json_esc(info.name.as_str()).as_str());
+        j.push_str("\",\"from\":\"");
+        j.push_str(info.from_hex.as_str());
+        j.push_str("\",\"bytes\":");
+        j.push_str((self.last_taken_asset_bytes.len() as i64).to_string().as_str());
+        j.push('}');
+        Some(j)
+    }
+
+    pub fn asset_progress_json(self: &Self) -> String {
+        let mut j = String::with_capacity(256);
+        j.push('[');
+        let mut first = true;
+        for(0usize..self.asset_meta_hashes.len()) {
+            i => {
+                if(AssetHash::from_bytes(clone_bytes(&self.asset_meta_hashes[i]))) {
+                    ah => if(self.asset_stream.is_downloading(&ah)) {
+                        if(not(first)) { j.push(',') };
+                        first = false;
+                        let pr = self.asset_stream.progress_ratio(&ah);
+                        j.push_str("{\"hash\":\"");
+                        j.push_str(ah.to_hex().as_str());
+                        j.push_str("\",\"name\":\"");
+                        j.push_str(json_esc(self.asset_meta_names[i].as_str()).as_str());
+                        j.push_str("\",\"progress\":");
+                        j.push_str(fmt_f2(pr).as_str());
+                        j.push('}')
+                    }
+                };
+            }
+        };
+        j.push(']');
+        j
+    }
+
+    // ---------------------------------------------------------------- People JSON (spatial voice + UI)
+
+    pub fn people_json(
+        self: &Self,
+        local_node_id: &Vec<u8>,
+        cam_eye: Vec3,
+        cam_fwd: Vec3,
+        live_peer_nodes: &Vec<Vec<u8>>,
+        live_peer_positions: &Vec<Vec3>
+    ) -> String {
+        let mut j = String::with_capacity(1024);
+        j.push_str("{\"self\":{\"nodeId\":\"");
+        j.push_str(bytes_hex(local_node_id).as_str());
+        j.push_str("\",\"rootPubkey\":\"");
+        j.push_str(arr32_hex(&self.profile.root_pubkey).as_str());
+        j.push_str("\",\"name\":\"");
+        j.push_str(json_esc(self.profile.display_name.as_str()).as_str());
+        j.push_str("\",\"role\":\"");
+        j.push_str(role_label(self.permissions.base_role(self.profile.root_pubkey)));
+        j.push_str("\"},\"listener\":{\"x\":");
+        j.push_str(fmt_f2(cam_eye.x).as_str());
+        j.push_str(",\"y\":");
+        j.push_str(fmt_f2(cam_eye.y).as_str());
+        j.push_str(",\"z\":");
+        j.push_str(fmt_f2(cam_eye.z).as_str());
+        j.push_str(",\"fx\":");
+        j.push_str(fmt_f2(cam_fwd.x).as_str());
+        j.push_str(",\"fy\":");
+        j.push_str(fmt_f2(cam_fwd.y).as_str());
+        j.push_str(",\"fz\":");
+        j.push_str(fmt_f2(cam_fwd.z).as_str());
+        j.push_str("},\"peers\":[");
+        for(0usize..live_peer_nodes.len()) {
+            i => {
+                if(i > 0usize) { j.push(',') };
+                let nid = &live_peer_nodes[i];
+                let ppos = live_peer_positions[i];
+                let mut rpk = vec_to_arr32(nid);
+                let mut dname = String::from("Peer");
+                let mut spk = false;
+                if(self.find_peer(nid)) {
+                    pi => {
+                        rpk = self.peers[pi].root_pubkey;
+                        dname = String::from(self.peers[pi].display_name.as_str());
+                        spk = self.peers[pi].speaking
+                    }
+                };
+                let role_s = role_label(self.permissions.base_role(rpk));
+                let is_fr = self.friends.contains(rpk);
+                let dist = (ppos - cam_eye).length();
+                j.push_str("{\"nodeId\":\"");
+                j.push_str(bytes_hex(nid).as_str());
+                j.push_str("\",\"rootPubkey\":\"");
+                j.push_str(arr32_hex(&rpk).as_str());
+                j.push_str("\",\"name\":\"");
+                j.push_str(json_esc(dname.as_str()).as_str());
+                j.push_str("\",\"role\":\"");
+                j.push_str(role_s);
+                j.push_str("\",\"friend\":");
+                j.push_str(if(is_fr) { "true" } else { "false" });
+                j.push_str(",\"speaking\":");
+                j.push_str(if(spk) { "true" } else { "false" });
+                j.push_str(",\"x\":");
+                j.push_str(fmt_f2(ppos.x).as_str());
+                j.push_str(",\"y\":");
+                j.push_str(fmt_f2(ppos.y).as_str());
+                j.push_str(",\"z\":");
+                j.push_str(fmt_f2(ppos.z).as_str());
+                j.push_str(",\"headY\":");
+                j.push_str(fmt_f2(ppos.y + 1.56f32).as_str());
+                j.push_str(",\"dist\":");
+                j.push_str(fmt_f2(dist).as_str());
+                j.push('}')
+            }
+        };
+        j.push_str("]}");
+        j
+    }
+}

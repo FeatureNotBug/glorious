@@ -1,0 +1,797 @@
+// Continuous Multi-World Spatial LOD Archipelago, Multi-Hop Peer Relaying,
+// World Creation / Signed `.nxworld` Persistence & Global Directory bridge
+// for `nexus_client` (100% safe, zero `unsafe`).
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Mat4, Color, abs_f32, sqrt_f32};
+use nexus_render::{SceneDrawList, Material, make_world_lod1_landmark, make_world_lod2_beacon,
+    make_uv_sphere, MAT_UNLIT, MAT_DOUBLE_SIDED};
+use nexus_datamodel::{DataModelWorld};
+use nexus_worlds::{WorldTemplate, WorldVisibility, DefaultRole, WorldManifest, WorldScript,
+    WorldShader, WorldSnapshot, WorldLod, ArchipelagoWorldInfo, ArchipelagoState, LodTransitionPlan,
+    WorldDigest, LandmarkBlip, AvatarBlip, RelayDatagram, SpatialRelayRouter, WorldDirectory,
+    WorldQuery, WorldListing, SavedWorldsLibrary, template_tag, template_from_tag, template_name,
+    template_landmark_id, template_footprint_radius, all_world_templates, visibility_from_tag,
+    role_from_tag, clone_manifest, clone_datamodel_world, create_world_from_template, fork_world,
+    refresh_merkle_root, encode_nxworld, decode_nxworld, nxworld_content_hash, lod_tag,
+    step_archipelago_lod, encode_digest, feed_archipelago, listing_from_manifest,
+    listing_from_digest, quantize_dm, zero_key, key_eq, blake3_32, DIGEST_WIRE_MAGIC,
+    LANDMARK_SPIRE, AVATAR_FLAG_SPEAKING};
+
+pub struct AmbientWorldMeta {
+    pub world_id: String,
+    pub title: String,
+    pub template: WorldTemplate
+}
+
+pub struct ArchipelagoBridge {
+    pub archipelago: ArchipelagoState,
+    pub relay_router: SpatialRelayRouter,
+    pub directory: WorldDirectory,
+    pub saved_library: SavedWorldsLibrary,
+    pub current_manifest: WorldManifest,
+    pub current_owned: Bool,
+    pub autosave_dirty: Bool,
+    pub last_autosave_hash: [u8; 32],
+    pub ambient_worlds: Vec<AmbientWorldMeta>,
+    pub lod1_mesh_ids: [usize; 4],
+    pub lod2_mesh_ids: [usize; 4],
+    pub lod1_mat_id: usize,
+    pub lod2_mat_id: usize,
+    pub blip_mesh_id: usize,
+    pub blip_mat_id: usize,
+    pub last_plan: LodTransitionPlan,
+    pub step_accum: f32,
+    pub digest_accum: f32,
+    pub digest_seq: u64,
+    pub last_step_pos: Vec3
+}
+
+fn json_esc(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(bytes.len() + 8usize);
+    for(0usize..bytes.len()) {
+        i =>
+            let b = bytes[i];
+            if(b == 34u8) { out.push_str("\\\"") }
+            else if(b == 92u8) { out.push_str("\\\\") }
+            else if(b == 10u8) { out.push_str("\\n") }
+            else if(b == 13u8) { out.push_str("\\r") }
+            else if(b == 9u8) { out.push_str("\\t") }
+            else if(b < 32u8) { out.push(' ') }
+            else { out.push(b as char) }
+    };
+    out
+}
+
+fn hex_of_32(k: &[u8; 32]) -> String {
+    let digits = "0123456789abcdef".as_bytes();
+    let mut out = String::with_capacity(64);
+    for(0usize..32usize) {
+        i =>
+            let b = k[i] as usize;
+            out.push(digits[(b >> 4usize) & 15usize] as char);
+            out.push(digits[b & 15usize] as char)
+    };
+    out
+}
+
+fn vec_to_key32(src: &Vec<u8>) -> [u8; 32] {
+    let mut out: [u8; 32] = [0u8; 32];
+    let n = if(src.len() < 32usize) { src.len() } else { 32usize };
+    for(0usize..n) { i => out[i] = src[i] };
+    out
+}
+
+fn key32_to_vec(k: &[u8; 32]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(32);
+    for(0usize..32usize) { i => Vec::push(&mut out, k[i]) };
+    out
+}
+
+fn fmt_f1(v: f32) -> String {
+    let neg = v < 0.0f32;
+    let av = if(neg) { 0.0f32 - v } else { v };
+    let tenths = (av * 10.0f32 + 0.5f32) as i64;
+    let whole = tenths / 10i64;
+    let frac = tenths % 10i64;
+    let mut s = String::with_capacity(16);
+    if(neg and { tenths > 0i64 }) { s.push('-') };
+    s.push_str(whole.to_string().as_str());
+    s.push('.');
+    s.push_str(frac.to_string().as_str());
+    s
+}
+
+impl ArchipelagoBridge {
+    pub fn new(
+        scene: &mut SceneDrawList,
+        self_node_id: [u8; 32],
+        owner_pubkey: [u8; 32],
+        room_slug: &str,
+        relay_url: &str
+    ) -> ArchipelagoBridge {
+        let lod1_0 = SceneDrawList::add_mesh(scene, make_world_lod1_landmark(0u32));
+        let lod1_1 = SceneDrawList::add_mesh(scene, make_world_lod1_landmark(1u32));
+        let lod1_2 = SceneDrawList::add_mesh(scene, make_world_lod1_landmark(2u32));
+        let lod1_3 = SceneDrawList::add_mesh(scene, make_world_lod1_landmark(3u32));
+        let lod2_0 = SceneDrawList::add_mesh(scene, make_world_lod2_beacon(0u32));
+        let lod2_1 = SceneDrawList::add_mesh(scene, make_world_lod2_beacon(1u32));
+        let lod2_2 = SceneDrawList::add_mesh(scene, make_world_lod2_beacon(2u32));
+        let lod2_3 = SceneDrawList::add_mesh(scene, make_world_lod2_beacon(3u32));
+
+        let lod1_mat_id = SceneDrawList::add_material(
+            scene,
+            Material::default_toon(Color::WHITE, Color::rgb(0.68f32, 0.72f32, 0.80f32))
+                .with_rim(Color::rgba(0.65f32, 0.88f32, 1.0f32, 0.28f32), 2.8f32)
+                .with_double_sided(true)
+        );
+        let lod2_mat_id = SceneDrawList::add_material(
+            scene,
+            Material::emissive_glow(
+                    Color::WHITE,
+                    Vec3::new(0.55f32, 0.78f32, 1.0f32),
+                    0.75f32
+                )
+                .with_double_sided(true)
+                .with_flags(MAT_UNLIT | MAT_DOUBLE_SIDED)
+        );
+        let blip_mesh_id = SceneDrawList::add_mesh(scene, make_uv_sphere(0.45f32, 8u32, 6u32));
+        let blip_mat_id = SceneDrawList::add_material(
+            scene,
+            Material::emissive_glow(
+                Color::rgb(0.32f32, 0.90f32, 1.0f32),
+                Vec3::new(0.32f32, 0.90f32, 1.0f32),
+                1.6f32
+            ).with_flags(MAT_UNLIT)
+        );
+
+        let mut archipelago = ArchipelagoState::new(self_node_id);
+        let relay_router = SpatialRelayRouter::new(self_node_id, Vec3::ZERO);
+        let mut directory = WorldDirectory::new();
+        let saved_library = SavedWorldsLibrary::new();
+
+        let current_manifest = WorldManifest {
+            world_id: String::from(room_slug),
+            title: String::from("Sanctuary Valley"),
+            owner_pubkey: owner_pubkey,
+            template: WorldTemplate::SanctuaryValley,
+            visibility: WorldVisibility::Public,
+            default_role: DefaultRole::Builder,
+            terrain_seed: 20260401u64,
+            sky_preset: 0u32,
+            allow_fork: true,
+            created_ms: 1u64,
+            updated_ms: 1u64,
+            merkle_root: zero_key()
+        };
+
+        // Seed 3 subtle ambient neighbor showcase worlds on the distant archipelago rings
+        // so the horizon already feels alive when solo; live hosted worlds seamlessly claim slots!
+        let mut ambient_worlds: Vec<AmbientWorldMeta> = Vec::with_capacity(3);
+        Vec::push(&mut ambient_worlds, AmbientWorldMeta {
+            world_id: String::from("ambient-sky-isles"),
+            title: String::from("Sky Isles Pavilion"),
+            template: WorldTemplate::FloatingSkyIslands
+        });
+        Vec::push(&mut ambient_worlds, AmbientWorldMeta {
+            world_id: String::from("ambient-alpine-lodge"),
+            title: String::from("Twilight Alpine Lodge"),
+            template: WorldTemplate::TwilightAlpineLake
+        });
+        Vec::push(&mut ambient_worlds, AmbientWorldMeta {
+            world_id: String::from("ambient-maker-studio"),
+            title: String::from("Commons Maker Studio"),
+            template: WorldTemplate::StudioBuildGrid
+        });
+
+        for(0usize..ambient_worlds.len()) {
+            i => {
+                let aw = &ambient_worlds[i];
+                let _ = archipelago.upsert_world(
+                    ArchipelagoWorldInfo {
+                        world_id: String::from(aw.world_id.as_str()),
+                        template: aw.template,
+                        peer_count: 1u32,
+                        host_node_id: zero_key()
+                    },
+                    1u64
+                );
+                let _ = directory.upsert(
+                    WorldListing {
+                        world_id: String::from(aw.world_id.as_str()),
+                        title: String::from(aw.title.as_str()),
+                        template: aw.template,
+                        visibility: WorldVisibility::Public,
+                        default_role: DefaultRole::Builder,
+                        owner_pubkey: zero_key(),
+                        host_node_id: zero_key(),
+                        peer_count: 1u32,
+                        anchor_x: 0.0f32,
+                        anchor_z: 0.0f32,
+                        relay_url: String::from(relay_url),
+                        created_ms: 1u64,
+                        last_seen_ms: 1u64,
+                        seq: 1u64
+                    },
+                    1u64
+                );
+            }
+        };
+
+        let last_plan = step_archipelago_lod(&mut archipelago, Vec3::ZERO, 1u64);
+        ArchipelagoBridge {
+            archipelago: archipelago,
+            relay_router: relay_router,
+            directory: directory,
+            saved_library: saved_library,
+            current_manifest: current_manifest,
+            current_owned: false,
+            autosave_dirty: false,
+            last_autosave_hash: zero_key(),
+            ambient_worlds: ambient_worlds,
+            lod1_mesh_ids: [lod1_0, lod1_1, lod1_2, lod1_3],
+            lod2_mesh_ids: [lod2_0, lod2_1, lod2_2, lod2_3],
+            lod1_mat_id: lod1_mat_id,
+            lod2_mat_id: lod2_mat_id,
+            blip_mesh_id: blip_mesh_id,
+            blip_mat_id: blip_mat_id,
+            last_plan: last_plan,
+            step_accum: 0.0f32,
+            digest_accum: 0.0f32,
+            digest_seq: 1u64,
+            last_step_pos: Vec3::ZERO
+        }
+    }
+
+    pub fn set_identity(self: &mut Self, node_id: [u8; 32], owner_pubkey: [u8; 32]) {
+        self.archipelago.self_node_id = node_id;
+        self.relay_router.self_node_id = node_id;
+        if(not(self.current_owned)) {
+            self.current_manifest.owner_pubkey = owner_pubkey
+        };
+    }
+
+    pub fn set_current_room(self: &mut Self, room_slug: &str) {
+        if(self.current_manifest.world_id.as_str() != room_slug) {
+            self.current_manifest.world_id = String::from(room_slug);
+            if(self.saved_library.find_saved(room_slug)) {
+                si =>
+                    self.current_manifest.title = String::from(
+                        self.saved_library.saved[si].title.as_str()
+                    );
+                    self.current_manifest.template = self.saved_library.saved[si].template;
+                    self.current_owned = true
+            } else {
+                self.current_manifest.title = String::from("World: ") + room_slug;
+                self.current_owned = false
+            };
+        };
+    }
+
+    pub fn mark_world_mutated(self: &mut Self) {
+        if(self.current_owned) { self.autosave_dirty = true };
+    }
+
+    pub fn on_neighbor_pose(self: &mut Self, node_id: &Vec<u8>, pos: Vec3, now_ms: u64) {
+        let k = vec_to_key32(node_id);
+        let _ = self.relay_router.upsert_neighbor(k, pos, now_ms);
+    }
+
+    pub fn on_neighbor_gone(self: &mut Self, node_id: &Vec<u8>) {
+        let k = vec_to_key32(node_id);
+        let _ = self.relay_router.remove_neighbor(&k);
+    }
+
+    pub fn is_digest_packet(payload: &Vec<u8>) -> Bool {
+        payload.len() >= 4usize and { payload[0] == DIGEST_WIRE_MAGIC }
+    }
+
+    pub fn on_digest_packet(
+        self: &mut Self,
+        src_node_id: &Vec<u8>,
+        payload: &Vec<u8>,
+        now_ms: u64
+    ) -> Bool {
+        let from_k = vec_to_key32(src_node_id);
+        let _ = self.relay_router.ingest_bytes(payload, from_k, now_ms);
+        let _ = feed_archipelago(&self.relay_router, &mut self.archipelago, now_ms);
+        for(0usize..self.relay_router.entries.len()) {
+            i => {
+                let d = &self.relay_router.entries[i].digest;
+                if(d.world_id.as_str() != self.current_manifest.world_id.as_str()) {
+                    let _ = self.directory.upsert(listing_from_digest(d, now_ms), now_ms);
+                };
+            }
+        };
+        true
+    }
+
+    // Advance archipelago LOD machine (~5 Hz or on movement) and collect multi-hop digest forwards.
+    pub fn step(
+        self: &mut Self,
+        player_pos: Vec3,
+        peer_count: u32,
+        relay_url: &str,
+        live_peer_positions: &Vec<(u32, Vec3, Bool)>,
+        dt: f32,
+        now_ms: u64
+    ) -> Vec<RelayDatagram> {
+        self.relay_router.set_self_pos(player_pos);
+        self.step_accum = self.step_accum + dt;
+        let moved_sq = (player_pos - self.last_step_pos).length_sq();
+        if(self.step_accum >= 0.25f32 or { moved_sq > 1.0f32 }) {
+            self.step_accum = 0.0f32;
+            self.last_step_pos = player_pos;
+            // Refresh subtle ambient showcase worlds so they never expire when solo
+            for(0usize..self.ambient_worlds.len()) {
+                i => {
+                    let aw = &self.ambient_worlds[i];
+                    if(aw.world_id.as_str() != self.current_manifest.world_id.as_str()) {
+                        let _ = self.archipelago.upsert_world(
+                            ArchipelagoWorldInfo {
+                                world_id: String::from(aw.world_id.as_str()),
+                                template: aw.template,
+                                peer_count: 1u32,
+                                host_node_id: zero_key()
+                            },
+                            now_ms
+                        );
+                    };
+                }
+            };
+            let _ = self.relay_router.expire(now_ms);
+            let _ = feed_archipelago(&self.relay_router, &mut self.archipelago, now_ms);
+            self.last_plan = step_archipelago_lod(&mut self.archipelago, player_pos, now_ms);
+            // Update directory listing anchors from the assigned archipelago slots
+            for(0usize..self.last_plan.anchors.len()) {
+                ai => {
+                    let a = &self.last_plan.anchors[ai];
+                    if(self.directory.find(a.world_id.as_str())) {
+                        di => {
+                            self.directory.listings[di].anchor_x = a.pos.x;
+                            self.directory.listings[di].anchor_z = a.pos.z
+                        }
+                    };
+                }
+            };
+        };
+
+        self.digest_accum = self.digest_accum + dt;
+        if(self.digest_accum >= 2.0f32) {
+            self.digest_accum = 0.0f32;
+            if(self.current_manifest.visibility == WorldVisibility::Public) {
+                self.digest_seq = self.digest_seq + 1u64;
+                let mut landmarks: Vec<LandmarkBlip> = Vec::with_capacity(1);
+                Vec::push(&mut landmarks, LandmarkBlip {
+                    kind: LANDMARK_SPIRE,
+                    dx_dm: 0i16,
+                    dy_dm: 40i16,
+                    dz_dm: 0i16,
+                    scale_dm: 20u16,
+                    color_rgb565: 0x67ffu16
+                });
+                let mut blips: Vec<AvatarBlip> = Vec::with_capacity(live_peer_positions.len()
+                    + 1usize);
+                Vec::push(&mut blips, AvatarBlip::at(
+                    1u32,
+                    player_pos,
+                    Vec3::ZERO,
+                    0u8,
+                    0u8
+                ));
+                for(0usize..live_peer_positions.len()) {
+                    pi => {
+                        let tp = live_peer_positions[pi];
+                        let fl = if(tp.2) { AVATAR_FLAG_SPEAKING } else { 0u8 };
+                        Vec::push(&mut blips, AvatarBlip::at(tp.0, tp.1, Vec3::ZERO, 0u8, fl))
+                    }
+                };
+                let digest = WorldDigest {
+                    world_id: String::from(self.current_manifest.world_id.as_str()),
+                    title: String::from(self.current_manifest.title.as_str()),
+                    template: self.current_manifest.template,
+                    anchor_x: 0.0f32,
+                    anchor_y: 0.0f32,
+                    anchor_z: 0.0f32,
+                    radius: template_footprint_radius(self.current_manifest.template),
+                    sky_preset: self.current_manifest.sky_preset,
+                    peer_count: peer_count,
+                    host_node_id: self.archipelago.self_node_id,
+                    relay_url: String::from(relay_url),
+                    merkle_root: self.current_manifest.merkle_root,
+                    landmarks: landmarks,
+                    avatar_blips: blips,
+                    hop_count: 0u8,
+                    seq: self.digest_seq,
+                    timestamp_ms: now_ms
+                };
+                let _ = self.relay_router.publish_local(digest, now_ms);
+                let _ = self.directory.upsert(
+                    listing_from_manifest(
+                        &self.current_manifest,
+                        self.archipelago.self_node_id,
+                        peer_count,
+                        relay_url,
+                        self.digest_seq,
+                        now_ms
+                    ),
+                    now_ms
+                );
+            };
+            return(self.relay_router.collect_forwards(now_ms), @step)
+        };
+        Vec::new()
+    }
+
+    // Encode our local digest right now (e.g. for newly connected peers).
+    pub fn encode_local_digest_opt(self: &Self) -> Option<Vec<u8>> {
+        if(self.relay_router.find(self.current_manifest.world_id.as_str())) {
+            i => Some(encode_digest(&self.relay_router.entries[i].digest))
+        } else {
+            None
+        }
+    }
+
+    // Draw all visible continuous-LOD neighbor worlds on the terrain horizon!
+    // Zero per-frame allocations!
+    pub fn draw(self: &Self, scene: &mut SceneDrawList, sim_time: f32) {
+        for(0usize..self.last_plan.anchors.len()) {
+            ai => {
+                let a = &self.last_plan.anchors[ai];
+                if(a.visible
+                    and { a.world_id.as_str() != self.current_manifest.world_id.as_str() }) {
+                    let mut tmpl = WorldTemplate::SanctuaryValley;
+                    if(self.archipelago.find(a.world_id.as_str())) {
+                        wi => tmpl = self.archipelago.worlds[wi].template
+                    };
+                    let lid = (template_landmark_id(tmpl) as usize) % 4usize;
+                    let model = Mat4::from_trs(a.pos, Quat::from_rotation_y(a.yaw), Vec3::ONE);
+                    match(a.lod) {
+                        WorldLod::FullLod0 => {
+                            SceneDrawList::draw_mesh(
+                                scene,
+                                self.lod1_mesh_ids[lid],
+                                self.lod1_mat_id,
+                                model,
+                                None
+                            );
+                            self.draw_world_blips(scene, a.world_id.as_str(), a.pos, sim_time)
+                        },
+                        WorldLod::NeighborLod1 => {
+                            SceneDrawList::draw_mesh(
+                                scene,
+                                self.lod1_mesh_ids[lid],
+                                self.lod1_mat_id,
+                                model,
+                                None
+                            );
+                            self.draw_world_blips(scene, a.world_id.as_str(), a.pos, sim_time)
+                        },
+                        WorldLod::HorizonLod2 => {
+                            SceneDrawList::draw_mesh(
+                                scene,
+                                self.lod2_mesh_ids[lid],
+                                self.lod2_mat_id,
+                                model,
+                                None
+                            )
+                        }
+                    };
+                };
+            }
+        };
+    }
+
+    fn draw_world_blips(
+        self: &Self,
+        scene: &mut SceneDrawList,
+        world_id: &str,
+        anchor: Vec3,
+        sim_time: f32
+    ) {
+        if(self.relay_router.find(world_id)) {
+            ei => {
+                let blips = &self.relay_router.entries[ei].digest.avatar_blips;
+                for(0usize..blips.len()) {
+                    bi => {
+                        let p = blips[bi].world_pos(anchor) + Vec3::new(0.0f32, 1.8f32, 0.0f32);
+                        let bm = Mat4::from_trs(p, Quat::IDENTITY, Vec3::ONE);
+                        SceneDrawList::draw_mesh(
+                            scene,
+                            self.blip_mesh_id,
+                            self.blip_mat_id,
+                            bm,
+                            None
+                        )
+                    }
+                };
+            }
+        } else {
+            // Gentle ambient presence orb above showcase islands
+            let bob = 5.5f32
+                + 0.5f32
+                    * abs_f32((sim_time * 0.6f32) - ((sim_time * 0.6f32) as i64 as f32) - 0.5f32);
+            let bm = Mat4::from_trs(
+                anchor + Vec3::new(0.0f32, bob, 0.0f32),
+                Quat::IDENTITY,
+                Vec3::splat(1.2f32)
+            );
+            SceneDrawList::draw_mesh(scene, self.blip_mesh_id, self.blip_mat_id, bm, None)
+        };
+    }
+
+    // ---------------------------------------------------------------- Creation / .nxworld / Fork
+
+    pub fn create_world(
+        self: &mut Self,
+        title: &str,
+        template_id: i32,
+        visibility_id: i32,
+        default_role_id: i32,
+        owner_seed: &[u8; 32],
+        owner_pubkey: [u8; 32],
+        now_ms: u64,
+        relay_url: &str
+    ) -> Option<(String, String)> {
+        let tmpl = template_from_tag(template_id as u8) else { WorldTemplate::SanctuaryValley };
+        let vis = visibility_from_tag(visibility_id as u8) else { WorldVisibility::Public };
+        let role = role_from_tag(default_role_id as u8) else { DefaultRole::Builder };
+        let clean_title = if(title.len() == 0usize) { template_name(tmpl) } else { title };
+        let seed = 20260401u64 ^ now_ms;
+        let snap = create_world_from_template(
+            tmpl,
+            clean_title,
+            owner_pubkey,
+            vis,
+            role,
+            seed,
+            now_ms
+        );
+        let bytes = encode_nxworld(&snap, owner_seed) else { return(None, @create_world) };
+        let _ = self.saved_library.save_world(&snap.manifest, &bytes, now_ms);
+        let wid = String::from(snap.manifest.world_id.as_str());
+        let ttl = String::from(snap.manifest.title.as_str());
+        self.current_manifest = clone_manifest(&snap.manifest);
+        self.current_owned = true;
+        self.autosave_dirty = false;
+        self.last_autosave_hash = blake3_32(&bytes);
+        if(vis == WorldVisibility::Public) {
+            let _ = self.directory.upsert(
+                listing_from_manifest(
+                    &snap.manifest,
+                    self.archipelago.self_node_id,
+                    1u32,
+                    relay_url,
+                    1u64,
+                    now_ms
+                ),
+                now_ms
+            );
+        };
+        Some((wid, ttl))
+    }
+
+    pub fn export_world_bytes(self: &Self, world_id: &str) -> Option<Vec<u8>> {
+        self.saved_library.load_world_bytes(world_id)
+    }
+
+    pub fn import_world_bytes(
+        self: &mut Self,
+        bytes: &Vec<u8>,
+        now_ms: u64
+    ) -> Option<(String, String)> {
+        let snap = decode_nxworld(bytes) else { return(None, @import_world_bytes) };
+        let _ = self.saved_library.save_world(&snap.manifest, bytes, now_ms);
+        Some((
+            String::from(snap.manifest.world_id.as_str()),
+            String::from(snap.manifest.title.as_str())
+        ))
+    }
+
+    pub fn fork_saved_world(
+        self: &mut Self,
+        world_id: &str,
+        owner_seed: &[u8; 32],
+        owner_pubkey: [u8; 32],
+        datamodel: &DataModelWorld,
+        now_ms: u64
+    ) -> Option<(String, String)> {
+        let src_snap = match(self.saved_library.load_world_bytes(world_id)) {
+            Some(b) => decode_nxworld(&b) else { self.snapshot_current(datamodel, now_ms) },
+            None => self.snapshot_current(datamodel, now_ms)
+        };
+        let new_title = String::from(src_snap.manifest.title.as_str()) + " (Fork)";
+        let forked = fork_world(&src_snap, owner_pubkey, new_title.as_str(), now_ms) else {
+            return(None, @fork_saved_world)
+        };
+        let bytes = encode_nxworld(&forked, owner_seed) else { return(None, @fork_saved_world) };
+        let _ = self.saved_library.save_world(&forked.manifest, &bytes, now_ms);
+        self.current_manifest = clone_manifest(&forked.manifest);
+        self.current_owned = true;
+        self.autosave_dirty = false;
+        self.last_autosave_hash = blake3_32(&bytes);
+        Some((
+            String::from(forked.manifest.world_id.as_str()),
+            String::from(forked.manifest.title.as_str())
+        ))
+    }
+
+    pub fn delete_saved_world(self: &mut Self, world_id: &str) -> Bool {
+        self.saved_library.delete_world(world_id)
+    }
+
+    fn snapshot_current(self: &Self, datamodel: &DataModelWorld, now_ms: u64) -> WorldSnapshot {
+        let mut m = clone_manifest(&self.current_manifest);
+        m.updated_ms = now_ms;
+        let mut snap = WorldSnapshot {
+            manifest: m,
+            world: clone_datamodel_world(datamodel),
+            scripts: Vec::new(),
+            shaders: Vec::new(),
+            asset_hashes: Vec::new()
+        };
+        refresh_merkle_root(&mut snap);
+        snap
+    }
+
+    pub fn maybe_autosave(
+        self: &mut Self,
+        datamodel: &DataModelWorld,
+        owner_seed: &[u8; 32],
+        now_ms: u64
+    ) -> Option<String> {
+        if(not(self.current_owned) or { not(self.autosave_dirty) }) {
+            return(None, @maybe_autosave)
+        };
+        let snap = self.snapshot_current(datamodel, now_ms);
+        let bytes = encode_nxworld(&snap, owner_seed) else { return(None, @maybe_autosave) };
+        let h = blake3_32(&bytes);
+        if(key_eq(&h, &self.last_autosave_hash)) {
+            self.autosave_dirty = false;
+            return(None, @maybe_autosave)
+        };
+        if(self.saved_library.save_world(&snap.manifest, &bytes, now_ms)) {
+            self.current_manifest = clone_manifest(&snap.manifest);
+            self.last_autosave_hash = h;
+            self.autosave_dirty = false;
+            Some(String::from(snap.manifest.world_id.as_str()))
+        } else {
+            None
+        }
+    }
+
+    // ---------------------------------------------------------------- JSON views
+
+    pub fn templates_json() -> String {
+        let all = all_world_templates();
+        let mut j = String::with_capacity(256);
+        j.push('[');
+        for(0usize..all.len()) {
+            i => {
+                if(i > 0usize) { j.push(',') };
+                j.push_str("{\"id\":");
+                j.push_str((template_tag(all[i]) as i64).to_string().as_str());
+                j.push_str(",\"name\":\"");
+                j.push_str(json_esc(template_name(all[i])).as_str());
+                j.push_str("\"}");
+            }
+        };
+        j.push(']');
+        j
+    }
+
+    pub fn directory_json(self: &Self, filter: &str, player_pos: Vec3) -> String {
+        let mut q = WorldQuery::all();
+        q.text = String::from(filter);
+        q.origin_x = player_pos.x;
+        q.origin_z = player_pos.z;
+        let list = self.directory.search(&q);
+        let mut j = String::with_capacity(512);
+        j.push('[');
+        for(0usize..list.len()) {
+            i => {
+                let w = &list[i];
+                if(i > 0usize) { j.push(',') };
+                let mut lod_n: i64 = 2i64;
+                let dx = w.anchor_x - player_pos.x;
+                let dz = w.anchor_z - player_pos.z;
+                let mut dist = sqrt_f32(dx * dx + dz * dz);
+                if(self.last_plan.find_anchor(w.world_id.as_str())) {
+                    ai => {
+                        lod_n = lod_tag(self.last_plan.anchors[ai].lod) as i64;
+                        dist = self.last_plan.anchors[ai].distance
+                    }
+                };
+                j.push_str("{\"worldId\":\"");
+                j.push_str(json_esc(w.world_id.as_str()).as_str());
+                j.push_str("\",\"title\":\"");
+                j.push_str(json_esc(w.title.as_str()).as_str());
+                j.push_str("\",\"template\":\"");
+                j.push_str(json_esc(template_name(w.template)).as_str());
+                j.push_str("\",\"peers\":");
+                j.push_str((w.peer_count as i64).to_string().as_str());
+                j.push_str(",\"room\":\"");
+                j.push_str(json_esc(w.world_id.as_str()).as_str());
+                j.push_str("\",\"lod\":");
+                j.push_str(lod_n.to_string().as_str());
+                j.push_str(",\"dist\":");
+                j.push_str(fmt_f1(dist).as_str());
+                j.push_str(",\"hostNodeId\":\"");
+                j.push_str(hex_of_32(&w.host_node_id).as_str());
+                j.push_str("\"}");
+            }
+        };
+        j.push(']');
+        j
+    }
+
+    pub fn saved_json(self: &Self, owner_pubkey: &[u8; 32]) -> String {
+        let mut j = String::with_capacity(512);
+        j.push('[');
+        for(0usize..self.saved_library.saved.len()) {
+            i => {
+                let e = &self.saved_library.saved[i];
+                if(i > 0usize) { j.push(',') };
+                let owned = match(decode_nxworld(&e.nxworld)) {
+                    Some(s) => key_eq(&s.manifest.owner_pubkey, owner_pubkey),
+                    None => true
+                };
+                j.push_str("{\"worldId\":\"");
+                j.push_str(json_esc(e.world_id.as_str()).as_str());
+                j.push_str("\",\"title\":\"");
+                j.push_str(json_esc(e.title.as_str()).as_str());
+                j.push_str("\",\"template\":\"");
+                j.push_str(json_esc(template_name(e.template)).as_str());
+                j.push_str("\",\"bytes\":");
+                j.push_str((e.nxworld.len() as i64).to_string().as_str());
+                j.push_str(",\"updatedMs\":");
+                j.push_str((e.saved_ms as i64).to_string().as_str());
+                j.push_str(",\"owned\":");
+                j.push_str(if(owned) { "true" } else { "false" });
+                j.push('}');
+            }
+        };
+        j.push(']');
+        j
+    }
+
+    pub fn archipelago_json(self: &Self) -> String {
+        let mut j = String::with_capacity(512);
+        j.push('[');
+        for(0usize..self.last_plan.anchors.len()) {
+            i => {
+                let a = &self.last_plan.anchors[i];
+                if(i > 0usize) { j.push(',') };
+                let mut title = String::from(a.world_id.as_str());
+                let mut is_live = false;
+                if(self.directory.find(a.world_id.as_str())) {
+                    di => {
+                        title = String::from(self.directory.listings[di].title.as_str());
+                        let hnid = self.directory.listings[di].host_node_id;
+                        is_live = not(key_eq(&hnid, &zero_key()))
+                    }
+                };
+                j.push_str("{\"worldId\":\"");
+                j.push_str(json_esc(a.world_id.as_str()).as_str());
+                j.push_str("\",\"title\":\"");
+                j.push_str(json_esc(title.as_str()).as_str());
+                j.push_str("\",\"lod\":");
+                j.push_str((lod_tag(a.lod) as i64).to_string().as_str());
+                j.push_str(",\"dist\":");
+                j.push_str(fmt_f1(a.distance).as_str());
+                j.push_str(",\"hz\":");
+                j.push_str(fmt_f1(a.sync_hz).as_str());
+                j.push_str(",\"x\":");
+                j.push_str(fmt_f1(a.pos.x).as_str());
+                j.push_str(",\"z\":");
+                j.push_str(fmt_f1(a.pos.z).as_str());
+                j.push_str(",\"live\":");
+                j.push_str(if(is_live) { "true" } else { "false" });
+                j.push('}');
+            }
+        };
+        j.push(']');
+        j
+    }
+}

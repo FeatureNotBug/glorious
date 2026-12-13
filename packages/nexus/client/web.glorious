@@ -30,6 +30,8 @@ use nexus_creative::{shader_preset_by_name, XrHandState, XrFrameInput};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
 use nexus_client::world::{tool_mode_from_u32, time_of_day_from_u32, bytes_to_hex,
     ground_material_id, LIVE_PEER_TIMEOUT_S};
+use nexus_client::archipelago_bridge::{ArchipelagoBridge};
+use nexus_client::builder_bridge::{BuilderBridge, component_kinds_json};
 
 const STATE_SLOT: usize = 128usize;
 
@@ -49,6 +51,9 @@ const ACT_CYCLE_DEBUG: u32 = 512u32;
 const ACT_TOGGLE_BOT: u32 = 1024u32;
 const ACT_RESET: u32 = 2048u32;
 const ACT_INTERACT: u32 = 4096u32;
+const KEY_ROT_LEFT: u32 = 8192u32;
+const KEY_ROT_RIGHT: u32 = 16384u32;
+const KEY_PRIMARY_HELD: u32 = 32768u32;
 
 struct WebState {
     app: NexusApp,
@@ -463,6 +468,15 @@ fn write_hud_json(st: &mut WebState) {
     j.push_str(",\"gain\":");
     j.push_str(fmt_f32_2(amb.footstep_gain).as_str());
     j.push('}');
+    // Stage 2: Hover reticle label/hint & GrabRig hold distance / throw charge
+    j.push_str(",\"hoverLabel\":\"");
+    j.push_str(json_escape(st.app.builder.hover_target.label.as_str()).as_str());
+    j.push_str("\",\"hoverHint\":\"");
+    j.push_str(json_escape(st.app.builder.hover_target.action_hint.as_str()).as_str());
+    j.push_str("\",\"grabDist\":");
+    j.push_str(fmt_f32_2(st.app.grab_distance).as_str());
+    j.push_str(",\"throwCharge\":");
+    j.push_str(fmt_f32_2(st.app.builder.charge_01).as_str());
 
     // Pending spatial audio tones emitted this frame (at most 6)
     if(st.app.pending_tones.len() > 0usize) {
@@ -1160,7 +1174,10 @@ pub extern "C" fn nexus_step(
                 trigger_toggle_bot: (k & ACT_TOGGLE_BOT) != 0u32,
                 trigger_interact: (k & ACT_INTERACT) != 0u32,
                 tool_select: -1i32,
-                emote_select: -1i32
+                emote_select: -1i32,
+                rotate_left: (k & KEY_ROT_LEFT) != 0u32,
+                rotate_right: (k & KEY_ROT_RIGHT) != 0u32,
+                primary_held: (k & KEY_PRIMARY_HELD) != 0u32
             };
             let step_dt = if(dt > 0.001f32 and { dt < 0.1f32 }) { dt } else { 1.0f32 / 60.0f32 };
             st.app.step_scene(&inp, step_dt);
@@ -2329,6 +2346,610 @@ pub extern "C" fn nexus_xr_set_pose(
                 }
             };
             st.app.set_xr_input(xr)
+    };
+}
+
+// =========================================================================
+// Stage 2 C-ABI Exports: Profile/Friends/People/Chat, Worlds/Archipelago,
+// WebRTC Signaling, P2P BLAKE3 Asset Streaming & Resonite Builder/Gadgets
+// =========================================================================
+
+#[export_name = "nexus_profile_init"]
+pub extern "C" fn nexus_profile_init(
+    seed_ptr: i32,
+    seed_len: i32,
+    nonce_ptr: i32,
+    nonce_len: i32,
+    name_ptr: i32,
+    name_len: i32
+) -> i32 {
+    if(seed_ptr <= 0i32 or { seed_len < 32i32 } or { nonce_ptr <= 0i32 } or { nonce_len < 16i32 }) {
+        return(0i32, @nexus_profile_init)
+    };
+    if(state_mut()) {
+        st =>
+            let seed = copy_from_wasm_ptr(seed_ptr, seed_len);
+            let nonce = copy_from_wasm_ptr(nonce_ptr, nonce_len);
+            let name = copy_utf8_string(name_ptr, name_len);
+            let j = st.app.profile_init(&seed, &nonce, name.as_str());
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.hud_dirty = true;
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_profile_set_name"]
+pub extern "C" fn nexus_profile_set_name(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let nm = copy_utf8_string(ptr, len);
+            if(st.app.profile_set_name(nm.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_friends_load_json"]
+pub extern "C" fn nexus_friends_load_json(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let txt = copy_utf8_string(ptr, len);
+            if(st.app.social.load_friends_json(txt.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_friends_json"]
+pub extern "C" fn nexus_friends_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = st.app.social.save_friends_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_friend_add"]
+pub extern "C" fn nexus_friend_add(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            if(st.app.social.add_friend_by_node_hex(hx.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_friend_remove"]
+pub extern "C" fn nexus_friend_remove(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            if(st.app.social.remove_friend_by_pubkey_hex(hx.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_friends_list_json"]
+pub extern "C" fn nexus_friends_list_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = st.app.social.friends_list_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_friend_join"]
+pub extern "C" fn nexus_friend_join(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            match(st.app.social.friend_join_json(hx.as_str())) {
+                Some(j) => { write_str_into(&mut st.out_buf, j.as_str()); st.out_buf.len() as i32 },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_people_json"]
+pub extern "C" fn nexus_people_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = st.app.people_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_peer_set_role"]
+pub extern "C" fn nexus_peer_set_role(ptr: i32, len: i32, rank: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            if(st.app.set_peer_role_hex(hx.as_str(), rank)) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_peer_kick"]
+pub extern "C" fn nexus_peer_kick(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            if(st.app.kick_peer_hex(hx.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_peer_set_voice_level"]
+pub extern "C" fn nexus_peer_set_voice_level(ptr: i32, len: i32, level: f32) {
+    if(state_mut()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            let _ = st.app.social.set_peer_voice_level(hx.as_str(), level);
+    };
+}
+
+#[export_name = "nexus_chat_send"]
+pub extern "C" fn nexus_chat_send(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let txt = copy_utf8_string(ptr, len);
+            if(st.app.send_chat(txt.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_chat_json"]
+pub extern "C" fn nexus_chat_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = st.app.social.chat_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+// --- Worlds & Continuous Archipelago (Track 1) ---
+
+#[export_name = "nexus_worlds_create"]
+pub extern "C" fn nexus_worlds_create(
+    title_ptr: i32,
+    title_len: i32,
+    template: i32,
+    visibility: i32,
+    default_role: i32
+) -> i32 {
+    if(state_mut()) {
+        st =>
+            let ttl = copy_utf8_string(title_ptr, title_len);
+            let now_ms = (st.app.sim_time * 1000.0f32) as u64 + 1u64;
+            let rseed = st.app.social.profile.root_seed;
+            let rpk = st.app.social.profile.root_pubkey;
+            let rurl = String::from(st.app.public_relay_url.as_str());
+            match(st.app.archipelago.create_world(
+                ttl.as_str(),
+                template,
+                visibility,
+                default_role,
+                &rseed,
+                rpk,
+                now_ms,
+                rurl.as_str()
+            )) {
+                Some(pair) => {
+                    let wid = pair.0;
+                    let title_out = pair.1;
+                    let mut j = String::with_capacity(256);
+                    j.push_str("{\"worldId\":\"");
+                    j.push_str(json_escape(wid.as_str()).as_str());
+                    j.push_str("\",\"room\":\"");
+                    j.push_str(json_escape(wid.as_str()).as_str());
+                    j.push_str("\",\"title\":\"");
+                    j.push_str(json_escape(title_out.as_str()).as_str());
+                    j.push_str("\"}");
+                    write_str_into(&mut st.out_buf, j.as_str());
+                    st.out_buf.len() as i32
+                },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_worlds_templates_json"]
+pub extern "C" fn nexus_worlds_templates_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = ArchipelagoBridge::templates_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_worlds_directory_json"]
+pub extern "C" fn nexus_worlds_directory_json(filter_ptr: i32, filter_len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let filt = copy_utf8_string(filter_ptr, filter_len);
+            let j = st.app.archipelago.directory_json(filt.as_str(), st.app.character.position);
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_worlds_saved_json"]
+pub extern "C" fn nexus_worlds_saved_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let rpk = st.app.social.profile.root_pubkey;
+            let j = st.app.archipelago.saved_json(&rpk);
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_worlds_export"]
+pub extern "C" fn nexus_worlds_export(id_ptr: i32, id_len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let wid = copy_utf8_string(id_ptr, id_len);
+            Vec::truncate(&mut st.out_buf, 0usize);
+            match(st.app.archipelago.export_world_bytes(wid.as_str())) {
+                Some(bytes) => {
+                    for(0usize..bytes.len()) { i => Vec::push(&mut st.out_buf, bytes[i]) };
+                    st.out_buf.len() as i32
+                },
+                None => 0i32
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_worlds_import"]
+pub extern "C" fn nexus_worlds_import(bytes_ptr: i32, bytes_len: i32) -> i32 {
+    if(bytes_ptr <= 0i32 or { bytes_len <= 0i32 }) { return(0i32, @nexus_worlds_import) };
+    if(state_mut()) {
+        st =>
+            let bytes = copy_from_wasm_ptr(bytes_ptr, bytes_len);
+            let now_ms = (st.app.sim_time * 1000.0f32) as u64 + 1u64;
+            match(st.app.archipelago.import_world_bytes(&bytes, now_ms)) {
+                Some(pair) => {
+                    let wid = pair.0;
+                    let ttl = pair.1;
+                    let mut j = String::with_capacity(256);
+                    j.push_str("{\"worldId\":\"");
+                    j.push_str(json_escape(wid.as_str()).as_str());
+                    j.push_str("\",\"title\":\"");
+                    j.push_str(json_escape(ttl.as_str()).as_str());
+                    j.push_str("\"}");
+                    write_str_into(&mut st.out_buf, j.as_str());
+                    st.out_buf.len() as i32
+                },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_worlds_fork"]
+pub extern "C" fn nexus_worlds_fork(id_ptr: i32, id_len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let wid = copy_utf8_string(id_ptr, id_len);
+            match(st.app.fork_saved_world_app(wid.as_str())) {
+                Some(pair) => {
+                    let new_wid = pair.0;
+                    let ttl = pair.1;
+                    let mut j = String::with_capacity(256);
+                    j.push_str("{\"worldId\":\"");
+                    j.push_str(json_escape(new_wid.as_str()).as_str());
+                    j.push_str("\",\"room\":\"");
+                    j.push_str(json_escape(new_wid.as_str()).as_str());
+                    j.push_str("\",\"title\":\"");
+                    j.push_str(json_escape(ttl.as_str()).as_str());
+                    j.push_str("\"}");
+                    write_str_into(&mut st.out_buf, j.as_str());
+                    st.out_buf.len() as i32
+                },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_worlds_delete"]
+pub extern "C" fn nexus_worlds_delete(id_ptr: i32, id_len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let wid = copy_utf8_string(id_ptr, id_len);
+            if(st.app.archipelago.delete_saved_world(wid.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_worlds_join"]
+pub extern "C" fn nexus_worlds_join(id_ptr: i32, id_len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let wid = copy_utf8_string(id_ptr, id_len);
+            if(wid.len() == 0usize) { return(0i32, @nexus_worlds_join) };
+            st.app.set_room_slug(wid.as_str());
+            let mut j = String::with_capacity(128);
+            j.push_str("{\"room\":\"");
+            j.push_str(json_escape(st.app.room.slug.as_str()).as_str());
+            j.push_str("\"}");
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_worlds_autosave"]
+pub extern "C" fn nexus_worlds_autosave() -> i32 {
+    if(state_mut()) {
+        st =>
+            match(st.app.maybe_autosave_app()) {
+                Some(wid) => {
+                    let mut j = String::with_capacity(128);
+                    j.push_str("{\"worldId\":\"");
+                    j.push_str(json_escape(wid.as_str()).as_str());
+                    j.push_str("\"}");
+                    write_str_into(&mut st.out_buf, j.as_str());
+                    st.out_buf.len() as i32
+                },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_archipelago_json"]
+pub extern "C" fn nexus_archipelago_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = st.app.archipelago.archipelago_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+// --- WebRTC Signaling & P2P BLAKE3 Asset Streaming (Track 3) ---
+
+#[export_name = "nexus_rtc_send"]
+pub extern "C" fn nexus_rtc_send(
+    dst_ptr: i32,
+    dst_len: i32,
+    kind: i32,
+    payload_ptr: i32,
+    payload_len: i32
+) -> i32 {
+    if(state_mut()) {
+        st =>
+            let dst = copy_utf8_string(dst_ptr, dst_len);
+            let payload = copy_from_wasm_ptr(payload_ptr, payload_len);
+            if(st.app.rtc_send_signal(dst.as_str(), kind, &payload)) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_rtc_poll"]
+pub extern "C" fn nexus_rtc_poll() -> i32 {
+    if(state_mut()) {
+        st => match(st.app.social.rtc_poll_json()) {
+            Some(j) => { write_str_into(&mut st.out_buf, j.as_str()); st.out_buf.len() as i32 },
+            None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_rtc_is_polite"]
+pub extern "C" fn nexus_rtc_is_polite(ptr: i32, len: i32) -> i32 {
+    if(state_ref()) {
+        st =>
+            let hx = copy_utf8_string(ptr, len);
+            if(st.app.social.rtc_is_polite(hx.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_rtc_peers_json"]
+pub extern "C" fn nexus_rtc_peers_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = st.app.rtc_peers_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_asset_advertise"]
+pub extern "C" fn nexus_asset_advertise(
+    kind: i32,
+    bytes_ptr: i32,
+    bytes_len: i32,
+    name_ptr: i32,
+    name_len: i32
+) -> i32 {
+    if(bytes_ptr <= 0i32 or { bytes_len <= 0i32 }) { return(0i32, @nexus_asset_advertise) };
+    if(state_mut()) {
+        st =>
+            let bytes = copy_from_wasm_ptr(bytes_ptr, bytes_len);
+            let name = copy_utf8_string(name_ptr, name_len);
+            match(st.app.social.advertise_asset(kind, bytes, name.as_str())) {
+                Some(hx) =>
+                    { write_str_into(&mut st.out_buf, hx.as_str()); st.out_buf.len() as i32 },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_asset_poll_completed"]
+pub extern "C" fn nexus_asset_poll_completed() -> i32 {
+    if(state_mut()) {
+        st => match(st.app.social.poll_completed_asset_json()) {
+            Some(j) => { write_str_into(&mut st.out_buf, j.as_str()); st.out_buf.len() as i32 },
+            None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_asset_take_bytes"]
+pub extern "C" fn nexus_asset_take_bytes() -> i32 {
+    if(state_mut()) {
+        st =>
+            Vec::truncate(&mut st.out_buf, 0usize);
+            for(0usize..st.app.social.last_taken_asset_bytes.len()) {
+                i => Vec::push(&mut st.out_buf, st.app.social.last_taken_asset_bytes[i])
+            };
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_spawn_poster_rgba"]
+pub extern "C" fn nexus_spawn_poster_rgba(w: i32, h: i32, ptr: i32, len: i32) -> i32 {
+    if(w <= 0i32 or { h <= 0i32 } or { ptr <= 0i32 } or { len <= 0i32 }) {
+        return(0i32, @nexus_spawn_poster_rgba)
+    };
+    if(state_mut()) {
+        st =>
+            let rgba = copy_from_wasm_ptr(ptr, len);
+            let ok = st.app.spawn_poster_rgba(w as u32, h as u32, rgba);
+            sync_static_assets(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_asset_progress_json"]
+pub extern "C" fn nexus_asset_progress_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = st.app.social.asset_progress_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+// --- Resonite Builder, Undo/Redo, 6 Gadgets, Scripts & Hover (Track 4) ---
+
+#[export_name = "nexus_builder_components_json"]
+pub extern "C" fn nexus_builder_components_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = st.app.builder_components_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_builder_component_kinds_json"]
+pub extern "C" fn nexus_builder_component_kinds_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = component_kinds_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_builder_add_component"]
+pub extern "C" fn nexus_builder_add_component(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let nm = copy_utf8_string(ptr, len);
+            if(st.app.builder_add_component(nm.as_str())) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_builder_remove_component"]
+pub extern "C" fn nexus_builder_remove_component(idx: i32) -> i32 {
+    if(idx < 0i32) { return(0i32, @nexus_builder_remove_component) };
+    if(state_mut()) {
+        st => if(st.app.builder_remove_component(idx as usize)) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_builder_reparent"]
+pub extern "C" fn nexus_builder_reparent(child_slot: i32, parent_slot: i32) -> i32 {
+    if(child_slot <= 0i32 or { parent_slot < 0i32 }) { return(0i32, @nexus_builder_reparent) };
+    if(state_mut()) {
+        st =>
+            if(st.app.builder_reparent(child_slot as u64, parent_slot as u64)) { 1i32 }
+            else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_builder_duplicate"]
+pub extern "C" fn nexus_builder_duplicate() -> i32 {
+    if(state_mut()) {
+        st =>
+            let ok = st.app.builder_duplicate_selected();
+            sync_static_assets(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_builder_delete"]
+pub extern "C" fn nexus_builder_delete() -> i32 {
+    if(state_mut()) {
+        st => if(st.app.builder_delete_selected()) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_builder_undo"]
+pub extern "C" fn nexus_builder_undo() -> i32 {
+    if(state_mut()) {
+        st => if(st.app.builder_undo()) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_builder_redo"]
+pub extern "C" fn nexus_builder_redo() -> i32 {
+    if(state_mut()) {
+        st => if(st.app.builder_redo()) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_spawn_gadget"]
+pub extern "C" fn nexus_spawn_gadget(kind_id: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let ok = st.app.spawn_gadget(kind_id);
+            sync_static_assets(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_script_examples_json"]
+pub extern "C" fn nexus_script_examples_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = BuilderBridge::script_examples_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_apply_script_example"]
+pub extern "C" fn nexus_apply_script_example(ptr: i32, len: i32) -> i32 {
+    if(state_mut()) {
+        st =>
+            let nm = copy_utf8_string(ptr, len);
+            let ok = st.app.apply_script_preset(nm.as_str());
+            write_inspector_json(st);
+            if(ok) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_script_console_json"]
+pub extern "C" fn nexus_script_console_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = BuilderBridge::script_console_json(&st.app.script_engine);
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_hover_json"]
+pub extern "C" fn nexus_hover_json() -> i32 {
+    if(state_mut()) {
+        st =>
+            let j = st.app.builder.hover_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len() as i32
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_set_quality"]
+pub extern "C" fn nexus_set_quality(level: i32) {
+    if(state_mut()) {
+        st =>
+            let lv = if(level < 0i32) { 0u32 } else { level as u32 };
+            st.app.set_quality(lv)
     };
 }
 
