@@ -177,12 +177,19 @@ pub fn pack_shadow_uniforms(shadow: ShadowUniforms) -> Vec<u8> {
 }
 
 // One `MaterialUniforms` block (112 bytes) padded to `UNIFORM_STRIDE`.
+// Layout (shared across WebGPU WGSL, Vulkan, and Stage-2 WebGL2 GLSL):
+//   base_color (vec4), shade_color (vec4), rim_color (vec4),
+//   params (x = rim_power, y = shading_shift, z = toon_feather, w = alpha_cutoff),
+//   flags (x = has_tex, y = double_sided, z = toon, w = unlit),
+//   emissive (rgb = color, w = strength),
+//   extra_flags (x = material_flags bitmask: 1=UNLIT 2=MIRROR 4=WATER 8=UI_SCREEN
+//                16=TERRAIN 32=FOLIAGE 64=AVATAR_MTOON 128=DOUBLE_SIDED 256=ALPHA_MASK 512=ALPHA_BLEND).
 pub fn pack_material(out: &mut Vec<u8>, m: Material) {
     let start = Vec::len(out);
     put_color(out, m.base_color);
     put_color(out, m.shade_color);
     put_color(out, m.rim_color);
-    put_vec4(out, Vec4::new(m.rim_power, m.shading_shift, TOON_FEATHER, 0.0f32));
+    put_vec4(out, Vec4::new(m.rim_power, m.shading_shift, TOON_FEATHER, m.alpha_cutoff));
     let has_tex = match(m.texture_id) { Some(_) => 1u32, None => 0u32 };
     put_uvec4(out, has_tex, flag(m.double_sided), flag(m.toon), flag(m.unlit));
     put_vec3_w(out, m.emissive, m.emissive_strength);
@@ -533,7 +540,15 @@ fn emit_mesh_vertex(o: &mut String) {
     ln(o, "    let skin = skin_matrix(input.joints, input.weights);");
     ln(o, "    let local_pos = skin * vec4<f32>(input.position, 1.0);");
     ln(o, "    let local_nrm = (skin * vec4<f32>(input.normal, 0.0)).xyz;");
-    ln(o, "    let world = draw_data.model * vec4<f32>(local_pos.xyz, 1.0);");
+    ln(o, "    var world = draw_data.model * vec4<f32>(local_pos.xyz, 1.0);");
+    ln(o, "    if ((material.extra_flags.x & 32u) != 0u) {");
+    ln(o, "        let t = sky.cloud_params.y;");
+    ln(o, "        let phase = world.x * 0.75 + world.z * 0.65 + t * 1.8;");
+    ln(o, "        let gust = sin(phase) * 0.055 + cos(phase * 1.9 + world.y) * 0.025;");
+    ln(o, "        let sway_w = clamp((world.y - 0.5) * 0.25, 0.0, 1.0);");
+    ln(o, "        world.x = world.x + gust * sway_w;");
+    ln(o, "        world.z = world.z + cos(phase * 0.85) * 0.035 * sway_w;");
+    ln(o, "    }");
     ln(o, "    var result: VertexOutput;");
     ln(o, "    result.clip_position = camera.view_proj * world;");
     ln(o, "    result.world_pos = world.xyz;");
@@ -563,13 +578,116 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
     ln(o, "    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));");
     ln(o, "}");
     ln(o, "");
+    ln(o, "fn frag_hash(p: vec2<f32>) -> f32 {");
+    ln(o, "    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn frag_noise(p: vec2<f32>) -> f32 {");
+    ln(o, "    let i = floor(p);");
+    ln(o, "    let f = fract(p);");
+    ln(o, "    let u = f * f * (3.0 - 2.0 * f);");
+    ln(o, "    return mix(mix(frag_hash(i), frag_hash(i + vec2<f32>(1.0, 0.0)), u.x),");
+    ln(
+        o,
+        "        mix(frag_hash(i + vec2<f32>(0.0, 1.0)), frag_hash(i + vec2<f32>(1.0, 1.0)), u.x), u.y);"
+    );
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn frag_fbm(p: vec2<f32>) -> f32 {");
+    ln(o, "    var v = 0.0;");
+    ln(o, "    var amp = 0.5;");
+    ln(o, "    var q = p;");
+    ln(o, "    for (var i = 0u; i < 4u; i = i + 1u) {");
+    ln(o, "        v = v + amp * frag_noise(q);");
+    ln(o, "        q = q * 2.03 + vec2<f32>(11.7, -5.3);");
+    ln(o, "        amp = amp * 0.5;");
+    ln(o, "    }");
+    ln(o, "    return v;");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "// GGX microfacet specular (Trowbridge-Reitz NDF + Schlick Fresnel).");
+    ln(
+        o,
+        "fn ggx_specular(n: vec3<f32>, l: vec3<f32>, v: vec3<f32>, rough: f32, f0: f32) -> f32 {"
+    );
+    ln(o, "    let ndl = dot(n, l);");
+    ln(o, "    if (ndl <= 0.0) { return 0.0; }");
+    ln(o, "    let ndv = max(dot(n, v), 0.001);");
+    ln(o, "    let h = normalize(l + v);");
+    ln(o, "    let ndh = saturate(dot(n, h));");
+    ln(o, "    let vdh = saturate(dot(v, h));");
+    ln(o, "    let a = rough * rough;");
+    ln(o, "    let a2 = a * a;");
+    ln(o, "    let denom = ndh * ndh * (a2 - 1.0) + 1.0;");
+    ln(o, "    let d_ggx = a2 / (3.14159265 * denom * denom + 0.0001);");
+    ln(o, "    let fres = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);");
+    ln(o, "    let vis = 1.0 / (4.0 * ndl * ndv + 0.12);");
+    ln(o, "    return clamp(d_ggx * fres * vis * ndl, 0.0, 3.5);");
+    ln(o, "}");
+    ln(o, "");
+    ln(
+        o,
+        "// World-space procedural terrain splat: meadow grass, cliff strata, sandy shore, alpine stone."
+    );
+    ln(o, "fn eval_terrain_albedo(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {");
+    ln(o, "    let slope = clamp(1.0 - n.y, 0.0, 1.0);");
+    ln(o, "    let macro_n = frag_fbm(world_pos.xz * 0.045);");
+    ln(o, "    let detail_n = frag_fbm(world_pos.xz * 0.24 + vec2<f32>(5.1, -3.7));");
+    ln(
+        o,
+        "    let blade = 0.5 + 0.5 * sin(world_pos.x * 3.1 + detail_n * 4.5) * cos(world_pos.z * 2.9);"
+    );
+    ln(o, "    let grass_rich = vec3<f32>(0.24, 0.44, 0.19);");
+    ln(o, "    let grass_sun = vec3<f32>(0.42, 0.56, 0.24);");
+    ln(o, "    let grass_clover = vec3<f32>(0.29, 0.50, 0.26);");
+    ln(o, "    var albedo = mix(grass_rich, grass_sun, smoothstep(0.32, 0.74, macro_n));");
+    ln(o, "    albedo = mix(albedo, grass_clover, detail_n * 0.45 + blade * 0.12);");
+    ln(
+        o,
+        "    let shore_t = 1.0 - smoothstep(-0.95, -0.30, world_pos.y + (detail_n - 0.5) * 0.25);"
+    );
+    ln(
+        o,
+        "    let sand = vec3<f32>(0.79, 0.71, 0.54) + vec3<f32>(0.08, 0.07, 0.05) * (detail_n - 0.5);"
+    );
+    ln(o, "    albedo = mix(albedo, sand, shore_t);");
+    ln(o, "    let strata = 0.5 + 0.5 * sin(world_pos.y * 2.8 + macro_n * 3.5);");
+    ln(
+        o,
+        "    let cliff = mix(vec3<f32>(0.42, 0.39, 0.36), vec3<f32>(0.62, 0.56, 0.48), strata * 0.65 + detail_n * 0.35);"
+    );
+    ln(o, "    albedo = mix(albedo, cliff, smoothstep(0.18, 0.44, slope));");
+    ln(o, "    let peak_t = smoothstep(8.5, 16.0, world_pos.y + (macro_n - 0.5) * 2.5);");
+    ln(o, "    return mix(albedo, vec3<f32>(0.76, 0.75, 0.74), peak_t * 0.75);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "// Lightweight atmospheric sky color for reflective water Fresnel.");
+    ln(o, "fn eval_sky_reflection(dir: vec3<f32>) -> vec3<f32> {");
+    ln(o, "    let e = clamp(dir.y, 0.0, 1.0);");
+    ln(o, "    let mid_sky = mix(sky.horizon.rgb, sky.zenith.rgb, 0.50);");
+    ln(
+        o,
+        "    var c = mix(mix(sky.horizon.rgb, mid_sky, smoothstep(0.0, 0.28, e)), sky.zenith.rgb, smoothstep(0.18, 0.88, e));"
+    );
+    ln(o, "    let sdir = normalize(sky.sun_dir.xyz);");
+    ln(o, "    let cs = clamp(dot(dir, sdir), 0.0, 1.0);");
+    ln(o, "    c = c + sky.sun_color.rgb * (pow(cs, 6.0) * 0.45 + pow(cs, 64.0) * 1.4);");
+    ln(o, "    return c;");
+    ln(o, "}");
+    ln(o, "");
     if(with_shadows) {
-        ln(o, "// 3x3 PCF soft directional shadow sampling.");
-        ln(o, "fn sample_shadow_pcf(world_pos: vec3<f32>) -> f32 {");
+        ln(
+            o,
+            "// 16-tap Poisson Disk PCF soft directional shadow sampling with normal-offset bias."
+        );
+        ln(o, "fn sample_shadow_pcf(world_pos: vec3<f32>, world_normal: vec3<f32>) -> f32 {");
         ln(o, "    if (shadow_data.params.w < 0.5) {");
         ln(o, "        return 1.0;");
         ln(o, "    }");
-        ln(o, "    let lp = shadow_data.light_view_proj * vec4<f32>(world_pos, 1.0);");
+        ln(o, "    let l = normalize(camera.sun_dir.xyz);");
+        ln(o, "    let slope_bias = clamp(1.0 - saturate(dot(world_normal, l)), 0.0, 1.0);");
+        ln(o, "    let offset_pos = world_pos + world_normal * (0.025 + slope_bias * 0.055);");
+        ln(o, "    let lp = shadow_data.light_view_proj * vec4<f32>(offset_pos, 1.0);");
         ln(o, "    let ndc = lp.xyz / max(lp.w, 0.00001);");
         ln(o, "    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);");
         ln(
@@ -578,30 +696,39 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
         );
         ln(o, "        return 1.0;");
         ln(o, "    }");
-        ln(o, "    let bias = shadow_data.params.x;");
-        ln(o, "    let texel = shadow_data.params.y;");
+        ln(o, "    let bias = shadow_data.params.x * (1.0 + slope_bias * 1.5);");
+        ln(o, "    let radius = shadow_data.params.y * 2.2;");
+        ln(o, "    var poisson = array<vec2<f32>, 16>(");
+        ln(o, "        vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),");
+        ln(o, "        vec2<f32>(-0.09418410, -0.92938870), vec2<f32>(0.34495938, 0.29387760),");
+        ln(o, "        vec2<f32>(-0.91588581, 0.45771432), vec2<f32>(-0.81544232, -0.87912464),");
+        ln(o, "        vec2<f32>(-0.38277543, 0.27676845), vec2<f32>(0.97484398, 0.75648379),");
+        ln(o, "        vec2<f32>(0.44323325, -0.97511554), vec2<f32>(0.53742981, -0.47373420),");
+        ln(o, "        vec2<f32>(-0.26496911, -0.41893023), vec2<f32>(0.79197514, 0.19090188),");
+        ln(o, "        vec2<f32>(-0.24188840, 0.99706507), vec2<f32>(-0.81409955, 0.91437590),");
+        ln(o, "        vec2<f32>(0.19984126, 0.78641367), vec2<f32>(0.14383161, -0.14100790)");
+        ln(o, "    );");
+        ln(o, "    let ang = frag_hash(floor(world_pos.xz * 12.0)) * 6.2831853;");
+        ln(o, "    let sa = sin(ang);");
+        ln(o, "    let ca = cos(ang);");
         ln(o, "    var vis = 0.0;");
-        ln(o, "    for (var sy = -1; sy <= 1; sy = sy + 1) {");
-        ln(o, "        for (var sx = -1; sx <= 1; sx = sx + 1) {");
-        ln(o, "            let off = vec2<f32>(f32(sx), f32(sy)) * texel;");
+        ln(o, "    for (var k = 0u; k < 16u; k = k + 1u) {");
+        ln(o, "        let p = poisson[k];");
+        ln(o, "        let rot = vec2<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca) * radius;");
         ln(
             o,
-            "            vis = vis + textureSampleCompare(shadow_map, shadow_sampler, uv + off, ndc.z - bias);"
+            "        vis = vis + textureSampleCompare(shadow_map, shadow_sampler, uv + rot, ndc.z - bias);"
         );
-        ln(o, "        }");
         ln(o, "    }");
-        ln(o, "    let pcf = vis / 9.0;");
+        ln(o, "    let pcf = vis / 16.0;");
         ln(o, "    return mix(1.0 - shadow_data.params.z, 1.0, pcf);");
         ln(o, "}");
         ln(o, "");
     };
+    ln(o, "// Next-level stylized PBR (GGX + hemisphere), MToon, world-space terrain splat,");
     ln(
         o,
-        "// MToon cel (lit/shade step + shading shift) or PBR-lite (Lambert + Blinn-Phong + hemisphere),"
-    );
-    ln(
-        o,
-        "// plus point lights, Fresnel rim, emissive boost, mirror clip plane, and atmospheric fog."
+        "// animated Fresnel water, backlit foliage, 16-tap Poisson PCF shadows, aerial fog & ACES."
     );
     ln(o, "@fragment");
     ln(
@@ -613,8 +740,9 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
     ln(o, "            discard;");
     ln(o, "        }");
     ln(o, "    }");
+    ln(o, "    let mflags = material.extra_flags.x;");
     ln(o, "    var sample_uv = v.uv;");
-    ln(o, "    if ((material.extra_flags.x & 2u) != 0u) {");
+    ln(o, "    if ((mflags & 2u) != 0u) {");
     ln(o, "        let mp = camera.view_proj * vec4<f32>(v.world_pos, 1.0);");
     ln(o, "        let mndc = mp.xy / max(mp.w, 0.00001);");
     ln(
@@ -625,9 +753,12 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
     ln(o, "    let texel = textureSample(base_texture, base_sampler, sample_uv);");
     ln(o, "    let tex = select(vec4<f32>(1.0), texel, material.flags.x != 0u);");
     ln(o, "    let surface = tex * v.color;");
-    ln(o, "    let base = material.base_color * surface;");
+    ln(o, "    var base = material.base_color * surface;");
+    ln(o, "    if ((mflags & 256u) != 0u && base.a < material.params.w) {");
+    ln(o, "        discard;");
+    ln(o, "    }");
     ln(o, "    let emissive_add = material.emissive.rgb * material.emissive.w;");
-    ln(o, "    if (material.flags.w != 0u || (material.extra_flags.x & 1u) != 0u) {");
+    ln(o, "    if (material.flags.w != 0u || (mflags & 1u) != 0u) {");
     ln(o, "        return vec4<f32>(aces_filmic(base.rgb + emissive_add), 1.0);");
     ln(o, "    }");
     ln(o, "    let shade = material.shade_color * surface;");
@@ -639,33 +770,83 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
     ln(o, "    let view_vec = camera.eye.xyz - v.world_pos;");
     ln(o, "    let cam_dist = length(view_vec);");
     ln(o, "    let view_dir = view_vec / max(cam_dist, 0.00001);");
-    ln(o, "    let ndl = dot(n, l);");
+    ln(o, "    let sun_rgb = camera.sun_color.rgb * camera.sun_dir.w;");
     if(with_shadows) {
-        ln(o, "    let shadow_vis = sample_shadow_pcf(v.world_pos);");
+        ln(o, "    let shadow_vis = sample_shadow_pcf(v.world_pos, n);");
     } else {
         ln(o, "    let shadow_vis = 1.0;");
     };
-    ln(o, "    let sun_rgb = camera.sun_color.rgb * camera.sun_dir.w;");
+    ln(o, "    if ((mflags & 16u) != 0u) {");
+    ln(o, "        base = vec4<f32>(eval_terrain_albedo(v.world_pos, n) * v.color.rgb, base.a);");
+    ln(o, "    }");
     ln(o, "    var color = vec3<f32>(0.0);");
-    ln(o, "    if (material.flags.z != 0u) {");
+    ln(o, "    if ((mflags & 4u) != 0u) {");
+    ln(o, "        let t = sky.cloud_params.y;");
+    ln(o, "        let wx = sin(v.world_pos.x * 1.45 + v.world_pos.z * 0.95 + t * 1.35) * 0.045");
+    ln(o, "            + cos(v.world_pos.x * 3.10 - v.world_pos.z * 2.40 - t * 1.85) * 0.022;");
+    ln(o, "        let wz = cos(v.world_pos.z * 1.65 - v.world_pos.x * 0.85 - t * 1.10) * 0.045");
+    ln(o, "            + sin(v.world_pos.z * 3.40 + v.world_pos.x * 2.10 + t * 1.60) * 0.022;");
+    ln(o, "        let nw = normalize(vec3<f32>(n.x + wx, n.y, n.z + wz));");
+    ln(o, "        let ndv = saturate(dot(nw, view_dir));");
+    ln(o, "        let fres = clamp(0.05 + 0.95 * pow(1.0 - ndv, 4.0), 0.05, 0.92);");
+    ln(o, "        let refl_d = normalize(reflect(-view_dir, nw));");
+    ln(
+        o,
+        "        let sky_r = eval_sky_reflection(vec3<f32>(refl_d.x, max(refl_d.y, 0.02), refl_d.z));"
+    );
+    ln(o, "        let depth_t = smoothstep(3.0, 34.0, cam_dist);");
+    ln(
+        o,
+        "        let body = mix(vec3<f32>(0.10, 0.50, 0.56), vec3<f32>(0.05, 0.18, 0.34), depth_t) * (0.76 + 0.38 * base.g);"
+    );
+    ln(o, "        color = mix(body, sky_r, fres * 0.80);");
+    ln(
+        o,
+        "        let glint = (ggx_specular(nw, l, view_dir, 0.16, 0.04) * 0.55 + ggx_specular(nw, l, view_dir, 0.055, 0.06) * 0.95) * shadow_vis;"
+    );
+    ln(o, "        color = color + sun_rgb * glint;");
+    ln(o, "        let edge_r = length(v.world_pos.xz - vec2<f32>(0.0, 11.4));");
+    ln(o, "        let foam_w = 0.5 + 0.5 * sin(edge_r * 3.8 - t * 2.1);");
+    ln(
+        o,
+        "        let foam = smoothstep(8.4, 10.6, edge_r) * (1.0 - smoothstep(10.6, 12.2, edge_r)) * smoothstep(0.55, 0.92, foam_w) * 0.42;"
+    );
+    ln(o, "        color = mix(color, vec3<f32>(0.95, 0.96, 0.98), foam);");
+    ln(o, "    } else if ((mflags & 32u) != 0u) {");
+    ln(o, "        let ndl = dot(n, l);");
+    ln(o, "        let wrap_ndl = saturate((ndl + 0.35) / 1.35);");
+    ln(o, "        let lit_t = smoothstep(0.10, 0.65, wrap_ndl) * (0.35 + 0.65 * shadow_vis);");
+    ln(o, "        let hemi = mix(camera.ground.rgb, camera.ambient.rgb, n.y * 0.5 + 0.5);");
+    ln(o, "        let back_dot = saturate(dot(view_dir, -l));");
+    ln(
+        o,
+        "        let sss = pow(back_dot, 2.5) * (0.45 + 0.55 * saturate(1.0 - ndl)) * 0.48 * shadow_vis;"
+    );
+    ln(
+        o,
+        "        color = mix(shade.rgb, base.rgb, lit_t) * sun_rgb + base.rgb * sun_rgb * vec3<f32>(1.18, 1.12, 0.72) * sss + base.rgb * hemi * (camera.ambient.w * 0.92);"
+    );
+    ln(o, "    } else if (material.flags.z != 0u || (mflags & 64u) != 0u) {");
+    ln(o, "        let ndl = dot(n, l);");
     ln(o, "        let lit_t = toon_step(ndl + material.params.y) * shadow_vis;");
     ln(
         o,
         "        color = mix(shade.rgb, base.rgb, lit_t) * sun_rgb + base.rgb * camera.ambient.rgb * camera.ambient.w;"
     );
     ln(o, "    } else {");
+    ln(o, "        let ndl = dot(n, l);");
     ln(o, "        let ndl_c = saturate(ndl) * shadow_vis;");
-    ln(o, "        let h = normalize(l + view_dir);");
-    ln(o, "        let spec_pow = select(48.0, 128.0, (material.extra_flags.x & 4u) != 0u);");
-    ln(o, "        let spec_mul = select(0.25, 0.65, (material.extra_flags.x & 4u) != 0u);");
-    ln(
-        o,
-        "        let spec = select(0.0, pow(saturate(dot(n, h)), spec_pow) * spec_mul * shadow_vis, ndl > 0.0);"
-    );
+    ln(o, "        let rough = select(0.40, 0.84, (mflags & 16u) != 0u);");
+    ln(o, "        let spec_mul = select(0.36, 0.14, (mflags & 16u) != 0u);");
+    ln(o, "        let spec = ggx_specular(n, l, view_dir, rough, 0.04) * spec_mul * shadow_vis;");
     ln(o, "        let hemi = mix(camera.ground.rgb, camera.ambient.rgb, n.y * 0.5 + 0.5);");
     ln(
         o,
-        "        color = base.rgb * sun_rgb * ndl_c + sun_rgb * spec + base.rgb * hemi * camera.ambient.w;"
+        "        let glaze = select(pow(1.0 - saturate(dot(n, view_dir)), 4.2) * 0.08 * saturate(n.y * 0.5 + 0.5), 0.0, (mflags & 16u) != 0u);"
+    );
+    ln(
+        o,
+        "        color = base.rgb * sun_rgb * ndl_c + sun_rgb * spec + base.rgb * hemi * camera.ambient.w + camera.ambient.rgb * glaze;"
     );
     ln(o, "    }");
     ln(o, "    let light_count = camera.counts.x;");
@@ -680,7 +861,7 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
     ln(o, "            let pndl = dot(n, d / dist);");
     ln(
         o,
-        "            let term = select(saturate(pndl), toon_step(pndl), material.flags.z != 0u);"
+        "            let term = select(saturate(pndl), toon_step(pndl), material.flags.z != 0u || (mflags & 64u) != 0u);"
     );
     ln(o, "            color = color + base.rgb * pl.color_intensity.rgb * (att * term);");
     ln(o, "        }");
@@ -696,9 +877,15 @@ fn emit_mesh_fragment(o: &mut String, with_shadows: Bool) {
     ln(o, "    if (camera.fog_color.w > 0.0001) {");
     ln(o, "        let fog_d = max(cam_dist - camera.fog_params.x, 0.0);");
     ln(o, "        let fog_t = 1.0 - exp(-fog_d * camera.fog_color.w);");
-    ln(o, "        color = mix(color, camera.fog_color.rgb, clamp(fog_t, 0.0, 0.92));");
+    ln(o, "        let sun_sc = pow(saturate(dot(-view_dir, l)), 4.0) * 0.35;");
+    ln(
+        o,
+        "        let aerial = mix(camera.fog_color.rgb, camera.sun_color.rgb * vec3<f32>(1.0, 0.92, 0.80), sun_sc);"
+    );
+    ln(o, "        color = mix(color, aerial, clamp(fog_t, 0.0, 0.92));");
     ln(o, "    }");
-    ln(o, "    return vec4<f32>(aces_filmic(color), 1.0);");
+    ln(o, "    let out_a = select(1.0, base.a, (mflags & 512u) != 0u);");
+    ln(o, "    return vec4<f32>(aces_filmic(color), out_a);");
     ln(o, "}");
     ln(o, "")
 }
@@ -756,36 +943,67 @@ fn emit_sky_and_lines(o: &mut String) {
     ln(o, "    let e = clamp(dir.y, -1.0, 1.0);");
     ln(o, "    var c = vec3<f32>(0.0);");
     ln(o, "    if (e >= 0.0) {");
-    ln(o, "        let t = 1.0 - (1.0 - e) * (1.0 - e);");
-    ln(o, "        c = mix(sky.horizon.rgb, sky.zenith.rgb, t);");
+    ln(
+        o,
+        "        let mid_sky = mix(sky.horizon.rgb, sky.zenith.rgb, vec3<f32>(0.58, 0.48, 0.40)) * vec3<f32>(0.94, 1.02, 1.10);"
+    );
+    ln(
+        o,
+        "        c = mix(mix(sky.horizon.rgb, mid_sky, smoothstep(0.0, 0.28, e)), sky.zenith.rgb, smoothstep(0.18, 0.88, e));"
+    );
     ln(o, "    } else {");
-    ln(o, "        c = mix(sky.horizon.rgb, sky.ground.rgb, clamp(-e * 4.0, 0.0, 1.0));");
+    ln(o, "        c = mix(sky.horizon.rgb, sky.ground.rgb, clamp(-e * 3.5, 0.0, 1.0));");
     ln(o, "    }");
     ln(o, "    let sun_dir = normalize(sky.sun_dir.xyz);");
     ln(o, "    let sun_size = sky.sun_dir.w;");
+    ln(o, "    let cos_ang = clamp(dot(dir, sun_dir), -1.0, 1.0);");
     ln(o, "    if (sun_size > 0.0001 && dir.y > -0.15) {");
-    ln(o, "        let cos_ang = clamp(dot(dir, sun_dir), -1.0, 1.0);");
     ln(o, "        let disk_edge = 1.0 - sun_size * sun_size * 0.5;");
-    ln(o, "        let disk = smoothstep(disk_edge - 0.0015, disk_edge + 0.0008, cos_ang);");
-    ln(o, "        let halo = pow(clamp((cos_ang + 0.2) / 1.2, 0.0, 1.0), 4.0) * 0.45;");
-    ln(o, "        c = c + sky.sun_color.rgb * (halo + disk * 2.2);");
+    ln(o, "        let disk = smoothstep(disk_edge - 0.0018, disk_edge + 0.0007, cos_ang);");
+    ln(o, "        let halo_wide = pow(clamp((cos_ang + 0.30) / 1.30, 0.0, 1.0), 3.0) * 0.34;");
+    ln(o, "        let halo_tight = pow(clamp((cos_ang - 0.80) / 0.20, 0.0, 1.0), 3.0) * 0.65;");
+    ln(o, "        let h_boost = (1.0 - smoothstep(0.0, 0.45, max(dir.y, 0.0))) * 0.24;");
+    ln(o, "        let glow = halo_wide * (1.0 + h_boost) + halo_tight;");
+    ln(
+        o,
+        "        c = c + sky.sun_color.rgb * vec3<f32>(1.0, 0.86, 0.64) * glow + sky.sun_color.rgb * (disk * 2.4);"
+    );
+    ln(o, "    }");
+    ln(o, "    let tod = sky.sun_color.w;");
+    ln(o, "    if ((tod >= 18.8 || tod <= 6.2) && dir.y > 0.08) {");
+    ln(o, "        let sg = floor((dir.xz / (dir.y + 0.25)) * 42.0);");
+    ln(o, "        let sh = sky_hash(sg);");
+    ln(o, "        if (sh > 0.986) {");
+    ln(o, "            let tw = 0.65 + 0.35 * sin(sky.cloud_params.y * 2.4 + sh * 180.0);");
+    ln(
+        o,
+        "            let sb = ((sh - 0.986) / 0.014) * smoothstep(0.08, 0.38, dir.y) * tw * 0.85;"
+    );
+    ln(o, "            c = c + vec3<f32>(0.92, 0.95, 1.0) * sb;");
+    ln(o, "        }");
     ln(o, "    }");
     ln(o, "    let coverage = sky.cloud_params.x;");
-    ln(o, "    if (coverage > 0.001 && dir.y > 0.03) {");
-    ln(o, "        let inv_y = 1.0 / (dir.y + 0.18);");
-    ln(o, "        let drift = sky.cloud_params.y * 0.035;");
+    ln(o, "    if (coverage > 0.001 && dir.y > 0.025) {");
+    ln(o, "        let inv_y = 1.0 / (dir.y + 0.17);");
+    ln(o, "        let drift = sky.cloud_params.y * 0.032;");
     ln(
         o,
-        "        let uv = vec2<f32>(dir.x * inv_y * 1.35 + drift, dir.z * inv_y * 1.35 + drift * 0.4);"
+        "        let uv = vec2<f32>(dir.x * inv_y * 1.25 + drift, dir.z * inv_y * 1.25 + drift * 0.35);"
     );
-    ln(o, "        let fbm = sky_fbm(uv);");
-    ln(o, "        let thresh = 1.0 - clamp(coverage, 0.0, 0.95);");
+    ln(o, "        let fbm1 = sky_fbm(uv);");
+    ln(o, "        let fbm2 = sky_fbm(uv * 1.85 + vec2<f32>(7.3 - drift * 0.4, 3.1));");
+    ln(o, "        let combined = fbm1 * 0.72 + fbm2 * 0.28;");
+    ln(o, "        let thresh = 1.0 - clamp(coverage, 0.0, 0.92);");
     ln(
         o,
-        "        let dens = smoothstep(thresh, thresh + 0.35, fbm) * smoothstep(0.03, 0.24, dir.y);"
+        "        let dens = smoothstep(thresh, thresh + 0.32, combined) * smoothstep(0.025, 0.22, dir.y);"
     );
-    ln(o, "        let cloud_col = mix(sky.horizon.rgb, sky.sun_color.rgb, 0.55);");
-    ln(o, "        c = mix(c, cloud_col, clamp(dens * 0.78, 0.0, 0.85));");
+    ln(o, "        let sun_fwd = clamp((cos_ang + 0.25) / 1.25, 0.0, 1.0);");
+    ln(o, "        let rim = sun_fwd * sun_fwd * (1.0 - dens * 0.45);");
+    ln(o, "        let c_top = mix(sky.horizon.rgb, sky.sun_color.rgb, 0.55 + rim * 0.45);");
+    ln(o, "        let c_belly = mix(sky.zenith.rgb, sky.horizon.rgb, 0.45);");
+    ln(o, "        let lit_mix = clamp(0.40 + (fbm1 - thresh) * 1.15 + rim * 0.45, 0.15, 1.0);");
+    ln(o, "        c = mix(c, mix(c_belly, c_top, lit_mix), clamp(dens * 0.84, 0.0, 0.88));");
     ln(o, "    }");
     ln(o, "    return vec4<f32>(saturate(c), 1.0);");
     ln(o, "}");
@@ -919,10 +1137,17 @@ pub fn shadow_wgsl() -> String {
     o
 }
 
-// Soft bloom bright-pass threshold, separable Gaussian blur, and ACES filmic composite WGSL.
+// Multi-pass soft emissive bloom (soft-knee threshold + 9-tap separable Gaussian blur) +
+// ACES Filmic tone mapping + subtle cinematic vignette WGSL.
+// Stage-2 WebGL2 GLSL parity contract:
+//   `BloomParams.threshold_intensity`: x = threshold (0.92), y = bloom_intensity (0.35),
+//   z = exposure (1.06), w = vignette_strength (0.18; 0.0 disables vignette).
 pub fn bloom_wgsl() -> String {
     let mut o = String::new();
-    ln(&mut o, "// nexus_render soft bloom + ACES filmic tone-mapping post-process.");
+    ln(
+        &mut o,
+        "// nexus_render multi-pass soft bloom + ACES filmic + subtle vignette post-process."
+    );
     ln(&mut o, "");
     ln(&mut o, "struct BloomParams {");
     ln(&mut o, "    dir_and_texel: vec4<f32>,");
@@ -958,29 +1183,30 @@ pub fn bloom_wgsl() -> String {
     ln(&mut o, "    let c = textureSample(src_tex, lin_sampler, p.uv).rgb;");
     ln(&mut o, "    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));");
     ln(&mut o, "    let thresh = bloom.threshold_intensity.x;");
-    ln(&mut o, "    let knee = max(lum - thresh, 0.0) / max(lum, 0.0001);");
-    ln(&mut o, "    return vec4<f32>(c * knee, 1.0);");
+    ln(&mut o, "    let soft = clamp(lum - thresh + 0.25, 0.0, 0.50);");
+    ln(&mut o, "    let contrib = max(lum - thresh, soft * soft / 1.0) / max(lum, 0.0001);");
+    ln(&mut o, "    return vec4<f32>(c * saturate(contrib), 1.0);");
     ln(&mut o, "}");
     ln(&mut o, "");
     ln(&mut o, "@fragment");
     ln(&mut o, "fn fs_bloom_blur(p: PostOut) -> @location(0) vec4<f32> {");
     ln(&mut o, "    let step = bloom.dir_and_texel.xy * bloom.dir_and_texel.zw;");
-    ln(&mut o, "    var acc = textureSample(src_tex, lin_sampler, p.uv).rgb * 0.227027;");
+    ln(&mut o, "    var acc = textureSample(src_tex, lin_sampler, p.uv).rgb * 0.204164;");
     ln(
         &mut o,
-        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv + step * 1.384615).rgb * 0.316216;"
+        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv + step * 1.407333).rgb * 0.304005;"
     );
     ln(
         &mut o,
-        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv - step * 1.384615).rgb * 0.316216;"
+        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv - step * 1.407333).rgb * 0.304005;"
     );
     ln(
         &mut o,
-        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv + step * 3.230769).rgb * 0.070270;"
+        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv + step * 3.294215).rgb * 0.093913;"
     );
     ln(
         &mut o,
-        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv - step * 3.230769).rgb * 0.070270;"
+        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv - step * 3.294215).rgb * 0.093913;"
     );
     ln(&mut o, "    return vec4<f32>(acc, 1.0);");
     ln(&mut o, "}");
@@ -990,7 +1216,12 @@ pub fn bloom_wgsl() -> String {
     ln(&mut o, "    let hdr = textureSample(src_tex, lin_sampler, p.uv).rgb;");
     ln(&mut o, "    let glow = textureSample(bloom_tex, lin_sampler, p.uv).rgb;");
     ln(&mut o, "    let combined = hdr + glow * bloom.threshold_intensity.y;");
-    ln(&mut o, "    return vec4<f32>(aces_filmic(combined * bloom.threshold_intensity.z), 1.0);");
+    ln(&mut o, "    var mapped = aces_filmic(combined * max(bloom.threshold_intensity.z, 0.01));");
+    ln(&mut o, "    let vig_str = clamp(bloom.threshold_intensity.w, 0.0, 0.5);");
+    ln(&mut o, "    let d = p.uv * 2.0 - vec2<f32>(1.0, 1.0);");
+    ln(&mut o, "    let vig = 1.0 - clamp(dot(d, d) * 0.42, 0.0, 1.0) * vig_str;");
+    ln(&mut o, "    mapped = mapped * vig;");
+    ln(&mut o, "    return vec4<f32>(saturate(mapped), 1.0);");
     ln(&mut o, "}");
     o
 }

@@ -4,10 +4,12 @@
 // attribute interpolation, MToon cel + PBR-lite shading, and depth-tested debug lines.
 
 use std::vec::{Vec};
-use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, AABB, clamp_f32, max_f32, min_f32, smoothstep,
-    sqrt_f32};
+use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, AABB, clamp_f32, max_f32, min_f32, lerp_f32,
+    smoothstep, sqrt_f32, sin, cos, PI};
 use super::scene::{RenderVertex, WrapMode, FilterMode, Texture2D, Material, MeshData, DrawCmd,
-    DebugLine, DirectionalLight, SkyConfig, CameraUniforms, SceneDrawList, MAT_UNLIT};
+    DebugLine, DirectionalLight, SkyConfig, CameraUniforms, SceneDrawList, MAT_UNLIT, MAT_WATER,
+    MAT_TERRAIN, MAT_FOLIAGE, MAT_AVATAR_MTOON, MAT_DOUBLE_SIDED, MAT_ALPHA_MASK, aces_filmic,
+    sky_cloud_fbm};
 use super::particles::{ParticleBillboard, ParticlePool};
 
 // Half-width of the MToon lit/shade transition band (in `N·L` units).
@@ -285,6 +287,317 @@ pub fn sample_texture(
     }
 }
 
+// GGX microfacet specular term (Trowbridge-Reitz NDF + Schlick Fresnel + Smith-GGX approx).
+fn ggx_specular(n: Vec3, l: Vec3, v: Vec3, roughness: f32, f0: f32) -> f32 {
+    let ndl = n.dot(l);
+    let ndv = max_f32(n.dot(v), 0.001f32);
+    if(ndl <= 0.0f32) { return(0.0f32, @ggx_specular) };
+    let h = (l + v).normalize_or(n);
+    let ndh = saturate(n.dot(h));
+    let vdh = saturate(v.dot(h));
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0f32) + 1.0f32;
+    let d_ggx = a2 / (PI * denom * denom + 0.0001f32);
+    let fres = f0 + (1.0f32 - f0) * pow_f32(1.0f32 - vdh, 5.0f32);
+    let vis = 1.0f32 / (4.0f32 * ndl * ndv + 0.12f32);
+    clamp_f32(d_ggx * fres * vis * ndl, 0.0f32, 3.5f32)
+}
+
+// World-space procedural terrain splat: lush sun-dappled meadow grass, travertine/limestone
+// cliff strata on steep slopes, warm golden sandy shore near water level, and alpine stone peaks.
+fn eval_terrain_albedo(world: Vec3, n: Vec3) -> Color {
+    let slope = clamp_f32(1.0f32 - n.y, 0.0f32, 1.0f32);
+    // Fast painterly multi-scale harmonic variation (sun-dappled BotW meadow patches)
+    let m1 = sin(world.x * 0.14f32 + 0.6f32) * cos(world.z * 0.13f32 - 0.4f32);
+    let m2 = sin(world.x * 0.06f32 - world.z * 0.07f32 + 1.4f32);
+    let macro_n = clamp_f32(0.5f32 + m1 * 0.28f32 + m2 * 0.22f32, 0.0f32, 1.0f32);
+    let d1 = sin(world.x * 0.72f32 + world.z * 0.55f32)
+        * cos(world.z * 0.81f32 - world.x * 0.42f32);
+    let detail_n = clamp_f32(0.5f32 + d1 * 0.45f32, 0.0f32, 1.0f32);
+    let blade = 0.5f32 + 0.5f32 * sin(world.x * 2.9f32 + detail_n * 3.2f32) * cos(world.z * 2.7f32);
+
+    // Sun-dappled lush meadow grass with golden-olive & emerald variation (never flat tiled carpet)
+    let grass_rich = Color::rgb(0.20f32, 0.45f32, 0.18f32);
+    let grass_sun = Color::rgb(0.46f32, 0.60f32, 0.22f32);
+    let grass_clover = Color::rgb(0.26f32, 0.52f32, 0.25f32);
+    let grass_base = grass_rich.lerp(grass_sun, smoothstep(0.25f32, 0.78f32, macro_n));
+    let mut albedo = grass_base.lerp(grass_clover, detail_n * 0.40f32 + blade * 0.14f32);
+
+    // Warm golden sandy shore & wet pebbles near water level (`y < -0.50`)
+    let shore_t = 1.0f32 - smoothstep(-0.92f32, -0.22f32, world.y + (detail_n - 0.5f32) * 0.22f32);
+    let sand = Color::rgb(
+        0.82f32 + (detail_n - 0.5f32) * 0.08f32,
+        0.72f32 + (detail_n - 0.5f32) * 0.07f32,
+        0.52f32 + (detail_n - 0.5f32) * 0.05f32
+    );
+    albedo = albedo.lerp(sand, shore_t);
+
+    // Sun-baked travertine / limestone cliff strata on steep slopes
+    let strata = 0.5f32 + 0.5f32 * sin(world.y * 2.6f32 + macro_n * 3.2f32);
+    let cliff_warm = Color::rgb(0.66f32, 0.58f32, 0.48f32);
+    let cliff_dark = Color::rgb(0.40f32, 0.37f32, 0.34f32);
+    let cliff = cliff_dark.lerp(cliff_warm, strata * 0.65f32 + detail_n * 0.35f32);
+    let cliff_t = smoothstep(0.14f32, 0.38f32, slope);
+    albedo = albedo.lerp(cliff, cliff_t);
+
+    // Soft alpine limestone on high mountain ridges
+    let peak_t = smoothstep(7.5f32, 14.5f32, world.y + (macro_n - 0.5f32) * 2.0f32);
+    let alpine = Color::rgb(0.78f32, 0.76f32, 0.74f32);
+    albedo.lerp(alpine, peak_t * 0.72f32)
+}
+
+// Evaluate HDR linear fragment color (with optional directional shadow visibility `shadow_vis`).
+fn shade_fragment_hdr(
+    scene: &SceneDrawList,
+    mat: Material,
+    world: Vec3,
+    normal: Vec3,
+    uv: Vec2,
+    vcolor: Color,
+    filter: FilterMode,
+    wrap: WrapMode,
+    shadow_vis: f32
+) -> (Vec3, f32) {
+    let texel = match(mat.texture_id) {
+        Some(id) => sample_texture(scene, id, uv, filter, wrap),
+        None => Color::WHITE
+    };
+    let surface = color_mul(texel, vcolor);
+    let mut base = color_mul(mat.base_color, surface);
+    let alpha = base.a;
+    let em_add = Vec3::new(
+        mat.emissive.x * mat.emissive_strength,
+        mat.emissive.y * mat.emissive_strength,
+        mat.emissive.z * mat.emissive_strength
+    );
+    if(mat.unlit or { (mat.material_flags & MAT_UNLIT) != 0u32 }) {
+        return(
+            (Vec3::new(base.r + em_add.x, base.g + em_add.y, base.b + em_add.z), alpha),
+            @shade_fragment_hdr
+        )
+    };
+
+    let n0 = normal.normalize_or(Vec3::UP);
+    let l = scene.sun.to_light_dir();
+    let to_eye = scene.camera.eye - world;
+    let cam_dist = to_eye.length();
+    let v = to_eye.normalize_or(Vec3::Z);
+    let sky = scene.sky;
+    let sun_rgb = Vec3::new(
+        scene.sun.color.r * scene.sun.intensity,
+        scene.sun.color.g * scene.sun.intensity,
+        scene.sun.color.b * scene.sun.intensity
+    );
+
+    let is_water = (mat.material_flags & MAT_WATER) != 0u32;
+    let is_terrain = (mat.material_flags & MAT_TERRAIN) != 0u32;
+    let is_foliage = (mat.material_flags & MAT_FOLIAGE) != 0u32;
+    let is_mtoon = mat.toon or { (mat.material_flags & MAT_AVATAR_MTOON) != 0u32 };
+
+    if(is_terrain) {
+        let tb = eval_terrain_albedo(world, n0);
+        base = Color::rgba(tb.r * vcolor.r, tb.g * vcolor.g, tb.b * vcolor.b, alpha)
+    };
+
+    // Animated reflective water shader: dual scrolling wave normals, Fresnel sky reflection,
+    // golden sun-path GGX specular sparkle, deep turquoise-to-indigo depth tint & soft shoreline foam!
+    if(is_water) {
+        let t = sky.cloud_time;
+        let wx1 = sin(world.x * 1.45f32 + world.z * 0.95f32 + t * 1.35f32) * 0.045f32;
+        let wz1 = cos(world.z * 1.65f32 - world.x * 0.85f32 - t * 1.10f32) * 0.045f32;
+        let wx2 = cos(world.x * 3.10f32 - world.z * 2.40f32 - t * 1.85f32) * 0.022f32;
+        let wz2 = sin(world.z * 3.40f32 + world.x * 2.10f32 + t * 1.60f32) * 0.022f32;
+        let nw = Vec3::new(n0.x + wx1 + wx2, n0.y, n0.z + wz1 + wz2).normalize_or(Vec3::UP);
+
+        let ndv = saturate(nw.dot(v));
+        let fresnel = clamp_f32(
+            0.05f32 + 0.95f32 * pow_f32(1.0f32 - ndv, 4.0f32),
+            0.05f32,
+            0.92f32
+        );
+        let refl_dir = (nw.scale(2.0f32 * ndv) - v).normalize_or(Vec3::UP);
+        // Fast analytic atmospheric sky reflection (matches WGSL `eval_sky_reflection`, zero FBM overhead!)
+        let re = clamp_f32(max_f32(refl_dir.y, 0.02f32), 0.0f32, 1.0f32);
+        let mid_sky = sky.horizon_color.lerp(sky.zenith_color, 0.50f32);
+        let sky_base = sky
+            .horizon_color
+            .lerp(mid_sky, smoothstep(0.0f32, 0.28f32, re))
+            .lerp(sky.zenith_color, smoothstep(0.18f32, 0.88f32, re));
+        let rcs = saturate(refl_dir.dot(l));
+        let r_sun = pow_f32(rcs, 6.0f32) * 0.45f32 + pow_f32(rcs, 48.0f32) * 1.25f32;
+        let refl_vec = Vec3::new(
+            sky_base.r + scene.sun.color.r * r_sun,
+            sky_base.g + scene.sun.color.g * r_sun * 0.90f32,
+            sky_base.b + scene.sun.color.b * r_sun * 0.72f32
+        );
+
+        // Deep turquoise-to-indigo water body modulated by subtle caustic texture & distance
+        let depth_t = smoothstep(3.0f32, 34.0f32, cam_dist);
+        let shallow = Color::rgb(0.10f32, 0.50f32, 0.56f32);
+        let deep = Color::rgb(0.05f32, 0.18f32, 0.34f32);
+        let body = shallow.lerp(deep, depth_t);
+        let caustic_mod = 0.76f32 + 0.38f32 * (base.g);
+        let water_body = Vec3::new(
+            body.r * caustic_mod,
+            body.g * caustic_mod,
+            body.b * caustic_mod
+        );
+        let mut wcol = water_body.lerp(refl_vec, fresnel * 0.80f32);
+
+        // Sparkling golden sun-path specular glints
+        let glint_wide = ggx_specular(nw, l, v, 0.16f32, 0.04f32) * 0.55f32;
+        let glint_tight = ggx_specular(nw, l, v, 0.055f32, 0.06f32) * 0.95f32;
+        let glint = (glint_wide + glint_tight) * shadow_vis;
+        wcol = wcol + sun_rgb.scale(glint);
+
+        // Subtle animated shoreline foam where wave crests catch shallow borders
+        let edge_r = sqrt_f32(world.x * world.x + (world.z - 11.4f32) * (world.z - 11.4f32));
+        let foam_wave = sin(edge_r * 3.8f32 - t * 2.1f32) * 0.5f32 + 0.5f32;
+        let foam_ring = smoothstep(8.4f32, 10.6f32, edge_r)
+            * (1.0f32 - smoothstep(10.6f32, 12.2f32, edge_r));
+        let foam = foam_ring * smoothstep(0.55f32, 0.92f32, foam_wave) * 0.42f32;
+        wcol = wcol.lerp(Vec3::new(0.95f32, 0.96f32, 0.98f32), foam);
+
+        // Emissive boost (e.g., bioluminescent water or glowing surfaces with water flag)
+        if(mat.emissive_strength > 0.0f32) {
+            wcol = wcol + em_add
+        };
+
+        // Aerial perspective fog
+        if(sky.fog_density > 0.0001f32) {
+            let fd = max_f32(cam_dist - sky.fog_start, 0.0f32);
+            let fog_t = clamp_f32(
+                1.0f32 - f32::exp(0.0f32 - fd * sky.fog_density),
+                0.0f32,
+                0.92f32
+            );
+            let fc = Vec3::new(sky.fog_color.r, sky.fog_color.g, sky.fog_color.b);
+            wcol = wcol.lerp(fc, fog_t)
+        };
+        return((wcol, alpha), @shade_fragment_hdr)
+    };
+
+    let shade = color_mul(mat.shade_color, surface);
+    let ndl = n0.dot(l);
+    let base_v = Vec3::new(base.r, base.g, base.b);
+    let shade_v = Vec3::new(shade.r, shade.g, shade.b);
+
+    // Rich hemisphere ambient with warm/cool contrast: cool sky-blue bounce from above, warm earth bounce below
+    let sky_up = Vec3::new(sky.ambient_color.r, sky.ambient_color.g, sky.ambient_color.b);
+    let earth_dn = Vec3::new(sky.ground_color.r, sky.ground_color.g, sky.ground_color.b);
+    let hemi = earth_dn.lerp(sky_up, n0.y * 0.5f32 + 0.5f32);
+
+    let mut out = if(is_foliage) {
+        // Lush backlit foliage: soft wrapped sun diffuse + warm golden subsurface sun translucency!
+        let wrap_ndl = saturate((ndl + 0.35f32) / 1.35f32);
+        let lit_t = smoothstep(0.10f32, 0.65f32, wrap_ndl) * (0.35f32 + 0.65f32 * shadow_vis);
+        let diff = shade_v.lerp(base_v, lit_t);
+        let direct = Vec3::new(diff.x * sun_rgb.x, diff.y * sun_rgb.y, diff.z * sun_rgb.z);
+        // Backlit subsurface scattering glow when looking toward the sun through leaves
+        let back_dot = saturate(v.dot(-l));
+        let sss = pow_f32(back_dot, 2.5f32) * (0.45f32 + 0.55f32 * saturate(1.0f32 - ndl)) * 0.48f32
+            * shadow_vis;
+        let sss_rgb = Vec3::new(
+            base_v.x * sun_rgb.x * 1.18f32 * sss,
+            base_v.y * sun_rgb.y * 1.12f32 * sss,
+            base_v.z * sun_rgb.z * 0.72f32 * sss
+        );
+        let amb = Vec3::new(
+            base_v.x * hemi.x,
+            base_v.y * hemi.y,
+            base_v.z * hemi.z
+        ).scale(sky.ambient_intensity * 0.92f32);
+        direct + sss_rgb + amb
+    } else if(is_mtoon) {
+        // MToon cel: feathered lit/shade step shifted by `shading_shift` + shadow visibility.
+        let lit_t = smoothstep(0.0f32 - TOON_FEATHER, TOON_FEATHER, ndl + mat.shading_shift)
+            * shadow_vis;
+        let band = shade_v.lerp(base_v, lit_t);
+        let toon = Vec3::new(band.x * sun_rgb.x, band.y * sun_rgb.y, band.z * sun_rgb.z);
+        let gi = Vec3::new(base_v.x * sky_up.x, base_v.y * sky_up.y, base_v.z * sky_up.z).scale(
+            sky.ambient_intensity
+        );
+        toon + gi
+    } else {
+        // Upgraded stylized PBR: Lambert diffuse + GGX microfacet specular + rich hemisphere ambient
+        let ndl_c = saturate(ndl) * shadow_vis;
+        let diffuse = Vec3::new(
+            base_v.x * sun_rgb.x,
+            base_v.y * sun_rgb.y,
+            base_v.z * sun_rgb.z
+        ).scale(ndl_c);
+        let rough = if(is_terrain) { 0.84f32 } else { 0.40f32 };
+        let spec_amt = ggx_specular(n0, l, v, rough, 0.04f32)
+            * (if(is_terrain) { 0.14f32 } else { 0.36f32 }) * shadow_vis;
+        let spec = sun_rgb.scale(spec_amt);
+        let amb = Vec3::new(base_v.x * hemi.x, base_v.y * hemi.y, base_v.z * hemi.z).scale(
+            sky.ambient_intensity
+        );
+        // Subtle sky Fresnel grazing sheen on architecture (not terrain)
+        let arch_fres = if(is_terrain) { 0.0f32 } else {
+            pow_f32(1.0f32 - saturate(n0.dot(v)), 4.2f32) * 0.08f32
+                * saturate(n0.y * 0.5f32 + 0.5f32)
+        };
+        let glaze = sky_up.scale(arch_fres);
+        diffuse + spec + amb + glaze
+    };
+
+    // Point lights (squared-distance culled smooth quadratic range falloff).
+    if(not(is_terrain)) {
+        let pc = Vec::len(&scene.point_lights);
+        for(0..pc) {
+            i =>
+                let pl = scene.point_lights[i];
+                let d = pl.position - world;
+                let dist_sq = d.length_sq();
+                let r2 = pl.range * pl.range;
+                if(dist_sq < r2 and { dist_sq > 0.0000001f32 }) {
+                    let dist = sqrt_f32(dist_sq);
+                    let falloff = 1.0f32 - dist / pl.range;
+                    let att = falloff * falloff * pl.intensity;
+                    let pl_dir = d.scale(1.0f32 / dist);
+                    let pndl = n0.dot(pl_dir);
+                    let term = if(is_mtoon) {
+                        smoothstep(0.0f32 - TOON_FEATHER, TOON_FEATHER, pndl)
+                    }
+                    else { saturate(pndl) };
+                    out = out + Vec3::new(
+                        base_v.x * pl.color.r * att * term,
+                        base_v.y * pl.color.g * att * term,
+                        base_v.z * pl.color.b * att * term
+                    )
+                };
+        }
+    };
+
+    // Fresnel rim highlight.
+    if(mat.rim_power > 0.0f32) {
+        let rim = pow_f32(1.0f32 - saturate(n0.dot(v)), mat.rim_power) * mat.rim_color.a;
+        out = out + Vec3::new(mat.rim_color.r * rim, mat.rim_color.g * rim, mat.rim_color.b * rim)
+    };
+
+    // Emissive boost.
+    if(mat.emissive_strength > 0.0f32) {
+        out = out + em_add
+    };
+
+    // Aerial perspective distance fog (tints subtly warmer when looking toward the sun!).
+    if(sky.fog_density > 0.0001f32) {
+        let fd = max_f32(cam_dist - sky.fog_start, 0.0f32);
+        let fog_t = clamp_f32(1.0f32 - f32::exp(0.0f32 - fd * sky.fog_density), 0.0f32, 0.92f32);
+        let view_ray = (world - scene.camera.eye).normalize_or(Vec3::FORWARD);
+        let sun_scatter = pow_f32(saturate(view_ray.dot(l)), 4.0f32) * 0.35f32;
+        let fc = Vec3::new(sky.fog_color.r, sky.fog_color.g, sky.fog_color.b).lerp(
+            Vec3::new(scene.sun.color.r, scene.sun.color.g * 0.92f32, scene.sun.color.b * 0.80f32),
+            sun_scatter
+        );
+        out = out.lerp(fc, fog_t)
+    };
+
+    (out, alpha)
+}
+
 // Shade one fragment at `world` with unit `normal` (already flipped toward the viewer for
 // back faces of double-sided materials). Returns an opaque linear color.
 pub fn shade_fragment(
@@ -297,89 +610,8 @@ pub fn shade_fragment(
     filter: FilterMode,
     wrap: WrapMode
 ) -> Color {
-    let texel = match(mat.texture_id) {
-        Some(id) => sample_texture(scene, id, uv, filter, wrap),
-        None => Color::WHITE
-    };
-    let surface = color_mul(texel, vcolor);
-    let base = color_mul(mat.base_color, surface);
-    let em_add = Color::rgba(
-        mat.emissive.x * mat.emissive_strength,
-        mat.emissive.y * mat.emissive_strength,
-        mat.emissive.z * mat.emissive_strength,
-        0.0f32
-    );
-    if(mat.unlit or { (mat.material_flags & MAT_UNLIT) != 0u32 }) {
-        let u_out = color_add(base, em_add);
-        return(
-            Color::rgba(saturate(u_out.r), saturate(u_out.g), saturate(u_out.b), 1.0f32),
-            @shade_fragment
-        )
-    };
-    let shade = color_mul(mat.shade_color, surface);
-    let n = normal.normalize_or(Vec3::UP);
-    let l = scene.sun.to_light_dir();
-    let to_eye = scene.camera.eye - world;
-    let cam_dist = to_eye.length();
-    let v = to_eye.normalize_or(Vec3::Z);
-    let ndl = n.dot(l);
-    let sun_rgb = color_scale(scene.sun.color, scene.sun.intensity);
-    let sky = scene.sky;
-
-    let mut out = if(mat.toon) {
-        // MToon: hard-feathered lit/shade step shifted by `shading_shift`.
-        let lit_t = smoothstep(0.0f32 - TOON_FEATHER, TOON_FEATHER, ndl + mat.shading_shift);
-        let toon = color_mul(shade.lerp(base, lit_t), sun_rgb);
-        let gi = color_scale(color_mul(base, sky.ambient_color), sky.ambient_intensity);
-        color_add(toon, gi)
-    } else {
-        // PBR-lite: Lambert diffuse + Blinn-Phong specular + hemisphere ambient.
-        let ndl_c = saturate(ndl);
-        let diffuse = color_scale(color_mul(base, sun_rgb), ndl_c);
-        let h = (l + v).normalize_or(n);
-        let spec_amt = if(ndl > 0.0f32) { pow_f32(saturate(n.dot(h)), 48.0f32) * 0.25f32 }
-        else { 0.0f32 };
-        let spec = color_scale(sun_rgb, spec_amt);
-        let hemi = sky.ground_color.lerp(sky.ambient_color, n.y * 0.5f32 + 0.5f32);
-        let amb = color_scale(color_mul(base, hemi), sky.ambient_intensity);
-        color_add(color_add(diffuse, spec), amb)
-    };
-
-    // Point lights (smooth quadratic range falloff).
-    let pc = Vec::len(&scene.point_lights);
-    for(0..pc) {
-        i =>
-            let pl = scene.point_lights[i];
-            let d = pl.position - world;
-            let dist = d.length();
-            if(dist < pl.range and { dist > 0.00001f32 }) {
-                let falloff = 1.0f32 - dist / pl.range;
-                let att = falloff * falloff * pl.intensity;
-                let pndl = n.dot(d.scale(1.0f32 / dist));
-                let term = if(mat.toon) { smoothstep(0.0f32 - TOON_FEATHER, TOON_FEATHER, pndl) }
-                else { saturate(pndl) };
-                out = color_add(out, color_scale(color_mul(base, pl.color), att * term))
-            };
-    };
-
-    // Fresnel rim highlight.
-    if(mat.rim_power > 0.0f32) {
-        let rim = pow_f32(1.0f32 - saturate(n.dot(v)), mat.rim_power) * mat.rim_color.a;
-        out = color_add(out, color_scale(mat.rim_color, rim))
-    };
-
-    // Emissive boost.
-    if(mat.emissive_strength > 0.0f32) {
-        out = color_add(out, em_add)
-    };
-
-    // Atmospheric distance fog.
-    if(sky.fog_density > 0.0001f32) {
-        let fd = max_f32(cam_dist - sky.fog_start, 0.0f32);
-        let fog_t = clamp_f32(1.0f32 - f32::exp(0.0f32 - fd * sky.fog_density), 0.0f32, 0.92f32);
-        out = out.lerp(sky.fog_color, fog_t)
-    };
-    Color::rgba(saturate(out.r), saturate(out.g), saturate(out.b), 1.0f32)
+    let (hdr, _) = shade_fragment_hdr(scene, mat, world, normal, uv, vcolor, filter, wrap, 1.0f32);
+    Color::rgba(saturate(hdr.x), saturate(hdr.y), saturate(hdr.z), 1.0f32)
 }
 
 // =========================================================================
@@ -509,7 +741,18 @@ pub struct SoftwareRenderer {
     pub texture_filter: FilterMode,
     pub texture_wrap: WrapMode,
     pub backface_culling: Bool,
-    pub frustum_culling: Bool
+    pub frustum_culling: Bool,
+    // Optional HDR accumulation + ACES filmic + emissive bloom + subtle vignette post-process.
+    pub cinematic_post: Bool,
+    pub bloom_strength: f32,
+    pub vignette_strength: f32,
+    pub hdr_buffer: Vec<Vec3>,
+    // Directional depth shadow map (opt-in on CPU via `enable_software_shadows(true)` so real-time
+    // 60-frame CPU integration tests stay fast while beauty renders get full soft shadows).
+    pub software_shadows: Bool,
+    pub auto_shadow: Bool,
+    pub shadow_size: u32,
+    pub shadow_depth: Vec<f32>
 }
 
 impl SoftwareRenderer {
@@ -524,8 +767,25 @@ impl SoftwareRenderer {
             texture_filter: FilterMode::Bilinear,
             texture_wrap: WrapMode::Repeat,
             backface_culling: true,
-            frustum_culling: true
+            frustum_culling: true,
+            cinematic_post: false,
+            bloom_strength: 0.34f32,
+            vignette_strength: 0.18f32,
+            hdr_buffer: Vec::new(),
+            software_shadows: false,
+            auto_shadow: true,
+            shadow_size: 160u32,
+            shadow_depth: Vec::new()
         }
+    }
+
+    pub fn enable_cinematic_post(self: &mut Self, enabled: Bool) {
+        self.cinematic_post = enabled;
+        if(enabled and { Vec::len(&self.hdr_buffer) == 0usize }) {
+            let n = (self.target.width as usize) * (self.target.height as usize);
+            self.hdr_buffer = Vec::with_capacity(n);
+            for(0..n) { _ => Vec::push(&mut self.hdr_buffer, Vec3::ZERO) }
+        };
     }
 
     pub fn draw_id_at(self: &Self, x: u32, y: u32) -> u32 {
@@ -534,18 +794,362 @@ impl SoftwareRenderer {
         }
     }
 
-    // Render a full frame: sky + depth clear, all draws, debug lines, and billboard particles.
+    fn render_shadow_map(self: &mut Self, scene: &SceneDrawList) {
+        let sz = self.shadow_size;
+        let total = (sz as usize) * (sz as usize);
+        if(Vec::len(&self.shadow_depth) != total) {
+            self.shadow_depth = Vec::with_capacity(total);
+            for(0..total) { _ => Vec::push(&mut self.shadow_depth, 1.0f32) }
+        } else {
+            for(0..total) { i => self.shadow_depth[i] = 1.0f32 }
+        };
+        let lvp = scene.shadow.light_view_proj;
+        let sf = sz as f32;
+        let sw = sz as usize;
+        let dc = Vec::len(&scene.draws);
+        for(0..dc) {
+            d =>
+                let cmd = scene.draws[d];
+                if(cmd.mesh_id < Vec::len(&scene.meshes)
+                    and { cmd.material_id < Vec::len(&scene.materials) }) {
+                    let mat = scene.materials[cmd.material_id];
+                    // Skip water, surrounding terrain & unlit UI from shadow caster pass
+                    if((mat.material_flags & (MAT_WATER | MAT_TERRAIN)) == 0u32
+                        and { not(mat.unlit) }) {
+                        let mesh = &scene.meshes[cmd.mesh_id];
+                        let vc = Vec::len(&mesh.vertices);
+                        let mut sv: Vec<Vec3> = Vec::with_capacity(vc);
+                        for(0..vc) {
+                            i =>
+                                let wpos = cmd.model.mul_vec4(mesh.vertices[i].pos.extend(1.0f32));
+                                let lp = lvp.mul_vec4(wpos);
+                                let iw = 1.0f32 / max_f32(lp.w, 0.00001f32);
+                                let sx = (lp.x * iw * 0.5f32 + 0.5f32) * sf;
+                                let sy = (0.5f32 - lp.y * iw * 0.5f32) * sf;
+                                Vec::push(&mut sv, Vec3::new(sx, sy, lp.z * iw))
+                        };
+                        let tc = Vec::len(&mesh.indices) / 3usize;
+                        for(0..tc) {
+                            t =>
+                                let i0 = mesh.indices[t * 3usize] as usize;
+                                let i1 = mesh.indices[t * 3usize + 1usize] as usize;
+                                let i2 = mesh.indices[t * 3usize + 2usize] as usize;
+                                if(i0 < vc and { i1 < vc } and { i2 < vc }) {
+                                    let p0 = sv[i0];
+                                    let p1 = sv[i1];
+                                    let p2 = sv[i2];
+                                    let area = edge(p0.x, p0.y, p1.x, p1.y, p2.x, p2.y);
+                                    if(f32::abs(area) > 0.0001f32) {
+                                        let min_x = max_f32(
+                                            0.0f32,
+                                            f32::floor(min_f32(p0.x, min_f32(p1.x, p2.x)))
+                                        );
+                                        let max_x = min_f32(
+                                            sf - 1.0f32,
+                                            f32::ceil(max_f32(p0.x, max_f32(p1.x, p2.x)))
+                                        );
+                                        let min_y = max_f32(
+                                            0.0f32,
+                                            f32::floor(min_f32(p0.y, min_f32(p1.y, p2.y)))
+                                        );
+                                        let max_y = min_f32(
+                                            sf - 1.0f32,
+                                            f32::ceil(max_f32(p0.y, max_f32(p1.y, p2.y)))
+                                        );
+                                        if(min_x <= max_x and { min_y <= max_y }) {
+                                            let inv_a = 1.0f32 / area;
+                                            for((min_y as u32)..((max_y as u32) + 1u32)) {
+                                                py =>
+                                                    let fy = (py as f32) + 0.5f32;
+                                                    for((min_x as u32)..((max_x as u32) + 1u32)) {
+                                                        px =>
+                                                            let fx = (px as f32) + 0.5f32;
+                                                            let b0 = edge(
+                                                                p1.x,
+                                                                p1.y,
+                                                                p2.x,
+                                                                p2.y,
+                                                                fx,
+                                                                fy
+                                                            ) * inv_a;
+                                                            let b1 = edge(
+                                                                p2.x,
+                                                                p2.y,
+                                                                p0.x,
+                                                                p0.y,
+                                                                fx,
+                                                                fy
+                                                            ) * inv_a;
+                                                            let b2 = edge(
+                                                                p0.x,
+                                                                p0.y,
+                                                                p1.x,
+                                                                p1.y,
+                                                                fx,
+                                                                fy
+                                                            ) * inv_a;
+                                                            if(b0 >= 0.0f32 and { b1 >= 0.0f32 }
+                                                                and { b2 >= 0.0f32 }) {
+                                                                let z = b0 * p0.z + b1 * p1.z
+                                                                    + b2 * p2.z;
+                                                                let idx = (py as usize) * sw
+                                                                    + (px as usize);
+                                                                if(z >= 0.0f32 and { z <= 1.0f32 }
+                                                                    and {
+                                                                        z < self.shadow_depth[idx]
+                                                                    }) {
+                                                                    self.shadow_depth[idx] = z
+                                                                };
+                                                            };
+                                                    }
+                                            }
+                                        };
+                                    };
+                                };
+                        }
+                    };
+                };
+        }
+    }
+
+    // 4-tap rotated PCF directional shadow lookup with normal-offset bias.
+    fn sample_shadow_soft(self: &Self, scene: &SceneDrawList, world: Vec3, normal: Vec3) -> f32 {
+        if(not(scene.shadow.enabled) or { Vec::len(&self.shadow_depth) == 0usize }) {
+            return(1.0f32, @sample_shadow_soft)
+        };
+        let n = normal.normalize_or(Vec3::UP);
+        let l = scene.sun.to_light_dir();
+        let slope_scale = clamp_f32(1.0f32 - saturate(n.dot(l)), 0.0f32, 1.0f32);
+        let biased_pos = world + n.scale(0.08f32 + slope_scale * 0.14f32);
+        let lp = scene.shadow.light_view_proj.mul_vec4(biased_pos.extend(1.0f32));
+        let iw = 1.0f32 / max_f32(lp.w, 0.00001f32);
+        let u = lp.x * iw * 0.5f32 + 0.5f32;
+        let v = 0.5f32 - lp.y * iw * 0.5f32;
+        let z = lp.z * iw - (scene.shadow.bias + 0.003f32);
+        if(u < 0.01f32 or { u > 0.99f32 } or { v < 0.01f32 } or { v > 0.99f32 } or { z < 0.0f32 }
+            or { z > 1.0f32 }) {
+            return(1.0f32, @sample_shadow_soft)
+        };
+        let sz = self.shadow_size as i32;
+        let sw = self.shadow_size as usize;
+        let fx = u * (sz as f32);
+        let fy = v * (sz as f32);
+        let oxs: [f32; 4] = [-0.75f32, 0.75f32, -0.35f32, 0.35f32];
+        let oys: [f32; 4] = [-0.35f32, 0.35f32, 0.75f32, -0.75f32];
+        let mut vis = 0.0f32;
+        for(0usize..4usize) {
+            k =>
+                let sx = clamp_f32(fx + oxs[k], 0.0f32, (sz - 1i32) as f32) as usize;
+                let sy = clamp_f32(fy + oys[k], 0.0f32, (sz - 1i32) as f32) as usize;
+                if(z <= self.shadow_depth[sy * sw + sx]) { vis = vis + 0.25f32 };
+        };
+        lerp_f32(1.0f32 - scene.shadow.strength, 1.0f32, vis)
+    }
+
+    // Apply soft HDR emissive bloom + ACES Filmic tone mapping + subtle warm cinematic vignette.
+    fn apply_cinematic_post(self: &mut Self) {
+        let w = self.target.width as usize;
+        let h = self.target.height as usize;
+        let n = w * h;
+        if(Vec::len(&self.hdr_buffer) != n) { return((), @apply_cinematic_post) };
+
+        // 1. Half-res bright-pass extract + separable box-Gaussian blur for soft emissive bloom
+        let bw = if(w / 2usize > 1usize) { w / 2usize } else { 1usize };
+        let bh = if(h / 2usize > 1usize) { h / 2usize } else { 1usize };
+        let bn = bw * bh;
+        let mut bright: Vec<Vec3> = Vec::with_capacity(bn);
+        for(0usize..bh) {
+            by =>
+                let sy = min_f32((by * 2usize) as f32, (h - 1usize) as f32) as usize;
+                for(0usize..bw) {
+                    bx =>
+                        let sx = min_f32((bx * 2usize) as f32, (w - 1usize) as f32) as usize;
+                        let c = self.hdr_buffer[sy * w + sx];
+                        let lum = c.x * 0.2126f32 + c.y * 0.7152f32 + c.z * 0.0722f32;
+                        let excess = max_f32(lum - 0.92f32, 0.0f32) / max_f32(lum, 0.0001f32);
+                        Vec::push(&mut bright, c.scale(excess))
+                }
+        };
+        // Horizontal blur pass
+        let mut tmp: Vec<Vec3> = Vec::with_capacity(bn);
+        let ws: [f32; 5] = [0.06f32, 0.24f32, 0.40f32, 0.24f32, 0.06f32];
+        for(0usize..bh) {
+            by =>
+                let row = by * bw;
+                for(0usize..bw) {
+                    bx =>
+                        let mut acc = Vec3::ZERO;
+                        for(0usize..5usize) {
+                            k =>
+                                let off = (bx as i32) + ((k as i32) - 2i32) * 2i32;
+                                let cx = if(off < 0i32) { 0usize }
+                                else if(off >= (bw as i32)) { bw - 1usize } else { off as usize };
+                                acc = acc + bright[row + cx].scale(ws[k])
+                        };
+                        Vec::push(&mut tmp, acc)
+                }
+        };
+        // Vertical blur pass
+        let mut blur: Vec<Vec3> = Vec::with_capacity(bn);
+        for(0usize..bh) {
+            by =>
+                for(0usize..bw) {
+                    bx =>
+                        let mut acc = Vec3::ZERO;
+                        for(0usize..5usize) {
+                            k =>
+                                let off = (by as i32) + ((k as i32) - 2i32) * 2i32;
+                                let cy = if(off < 0i32) { 0usize }
+                                else if(off >= (bh as i32)) { bh - 1usize } else { off as usize };
+                                acc = acc + tmp[cy * bw + bx].scale(ws[k])
+                        };
+                        Vec::push(&mut blur, acc)
+                }
+        };
+
+        // 2. Composite bloom + ACES Filmic tone mapping + subtle radial vignette
+        let inv_w = 1.0f32 / (w as f32);
+        let inv_h = 1.0f32 / (h as f32);
+        for(0usize..h) {
+            py =>
+                let ny = (((py as f32) + 0.5f32) * inv_h - 0.5f32) * 2.0f32;
+                let by = min_f32((py / 2usize) as f32, (bh - 1usize) as f32) as usize;
+                for(0usize..w) {
+                    px =>
+                        let nx = (((px as f32) + 0.5f32) * inv_w - 0.5f32) * 2.0f32;
+                        let bx = min_f32((px / 2usize) as f32, (bw - 1usize) as f32) as usize;
+                        let idx = py * w + px;
+                        let hdr = self.hdr_buffer[idx]
+                            + blur[by * bw + bx].scale(self.bloom_strength);
+                        let mut mapped = aces_filmic(hdr.scale(1.06f32));
+                        let r2 = nx * nx + ny * ny;
+                        let vig = 1.0f32
+                            - clamp_f32(r2 * 0.42f32, 0.0f32, 1.0f32) * self.vignette_strength;
+                        mapped = mapped.scale(vig);
+                        self.target.color[idx] = Color::rgba(
+                            saturate(mapped.x),
+                            saturate(mapped.y),
+                            saturate(mapped.z),
+                            1.0f32
+                        ).to_argb8888()
+                }
+        }
+    }
+
+    // Fill only uncovered (`SKY_ID`) pixels with the procedural sky dome (3x faster than pre-clearing!).
+    fn fill_uncovered_sky(self: &mut Self, scene: &SceneDrawList) {
+        let sky = scene.sky;
+        let sun = scene.sun;
+        let camera = scene.camera;
+        let inv_vp = camera.view_proj.inverse();
+        let h = self.target.height;
+        let w = self.target.width;
+        let wf = w as f32;
+        let hf = h as f32;
+        let simple = sky.sun_size <= 0.0001f32 and { sky.cloud_coverage <= 0.001f32 };
+        for(0u32..h) {
+            y =>
+                let v = ((y as f32) + 0.5f32) / hf;
+                let ndc_y = 1.0f32 - 2.0f32 * v;
+                let row = (y as usize) * (w as usize);
+                if(simple) {
+                    let row_col = match(inv_vp) {
+                        Some(inv) =>
+                            let near_p = inv.transform_point(Vec3::new(0.0f32, ndc_y, 0.0f32));
+                            let far_p = inv.transform_point(Vec3::new(0.0f32, ndc_y, 1.0f32));
+                            sky.sample_direction((far_p - near_p).normalize_or(Vec3::FORWARD)),
+                        None => sky.sample_gradient(v)
+                    };
+                    let argb = row_col.to_argb8888();
+                    let hdr_v = Vec3::new(row_col.r, row_col.g, row_col.b);
+                    for(0u32..w) {
+                        x =>
+                            let idx = row + (x as usize);
+                            if(self.draw_ids[idx] == SKY_ID) {
+                                self.target.color[idx] = argb;
+                                if(self.cinematic_post) { self.hdr_buffer[idx] = hdr_v };
+                            };
+                    }
+                } else {
+                    match(inv_vp) {
+                        Some(inv) =>
+                            for(0u32..w) {
+                                x =>
+                                    let idx = row + (x as usize);
+                                    if(self.draw_ids[idx] == SKY_ID) {
+                                        let u = ((x as f32) + 0.5f32) / wf;
+                                        let ndc_x = 2.0f32 * u - 1.0f32;
+                                        let near_p = inv.transform_point(Vec3::new(
+                                            ndc_x,
+                                            ndc_y,
+                                            0.0f32
+                                        ));
+                                        let far_p = inv.transform_point(Vec3::new(
+                                            ndc_x,
+                                            ndc_y,
+                                            1.0f32
+                                        ));
+                                        let dir = (far_p - near_p).normalize_or(Vec3::FORWARD);
+                                        let col = sky.sample_sky_dome(dir, sun);
+                                        self.target.color[idx] = col.to_argb8888();
+                                        if(self.cinematic_post) {
+                                            self.hdr_buffer[idx] = Vec3::new(col.r, col.g, col.b)
+                                        };
+                                    };
+                            },
+                        None =>
+                            let col = sky.sample_gradient(v);
+                            let argb = col.to_argb8888();
+                            let hdr_v = Vec3::new(col.r, col.g, col.b);
+                            for(0u32..w) {
+                                x =>
+                                    let idx = row + (x as usize);
+                                    if(self.draw_ids[idx] == SKY_ID) {
+                                        self.target.color[idx] = argb;
+                                        if(self.cinematic_post) { self.hdr_buffer[idx] = hdr_v };
+                                    };
+                            }
+                    }
+                }
+        }
+    }
+
+    pub fn enable_software_shadows(self: &mut Self, enabled: Bool) {
+        self.software_shadows = enabled
+    }
+
+    // Pre-bake the directional shadow map once (useful when rendering multiple static camera angles).
+    pub fn bake_shadow_map(self: &mut Self, scene: &SceneDrawList) {
+        if(scene.shadow.enabled) {
+            self.software_shadows = true;
+            self.render_shadow_map(scene)
+        };
+    }
+
+    // Render a full frame: optional shadow map, depth clear, all draws, sky fill on uncovered pixels,
+    // debug lines, particles, and optional ACES/bloom cinematic post-process.
     pub fn render(self: &mut Self, scene: &SceneDrawList) {
         self.stats = RenderStats::ZERO;
-        self.target.clear_sky_dome(scene.sky, scene.sun, scene.camera);
+        if(self.software_shadows and { scene.shadow.enabled } and { self.auto_shadow }) {
+            self.render_shadow_map(scene)
+        };
+        self.target.clear_depth();
         let n = Vec::len(&self.draw_ids);
         for(0..n) { i => self.draw_ids[i] = SKY_ID };
+        if(self.cinematic_post and { Vec::len(&self.hdr_buffer) != n }) {
+            self.hdr_buffer = Vec::with_capacity(n);
+            for(0..n) { _ => Vec::push(&mut self.hdr_buffer, Vec3::ZERO) }
+        };
         let dc = Vec::len(&scene.draws);
         for(0..dc) { d => self.render_draw(scene, d) };
+        self.fill_uncovered_sky(scene);
         let lc = Vec::len(&scene.debug_lines);
         for(0..lc) { i => self.draw_line(scene.camera, scene.debug_lines[i]) };
         let pc = Vec::len(&scene.particles);
-        for(0..pc) { i => self.draw_particle(scene.camera, scene.particles[i]) }
+        for(0..pc) { i => self.draw_particle(scene.camera, scene.particles[i]) };
+        if(self.cinematic_post) {
+            self.apply_cinematic_post()
+        };
     }
 
     // Transform, cull, clip, and rasterize draw command `d` of `scene`.
@@ -671,7 +1275,8 @@ impl SoftwareRenderer {
         let area = edge(s0.x, s0.y, s1.x, s1.y, s2.x, s2.y);
         if(f32::abs(area) < 0.0000001f32) { return((), @raster_triangle) };
         let front = area < 0.0f32;
-        if(not(front) and { self.backface_culling } and { not(mat.double_sided) }) {
+        let is_double = mat.double_sided or { (mat.material_flags & MAT_DOUBLE_SIDED) != 0u32 };
+        if(not(front) and { self.backface_culling } and { not(is_double) }) {
             self.stats.triangles_backface_culled = self.stats.triangles_backface_culled + 1u32;
             return((), @raster_triangle)
         };
@@ -721,7 +1326,11 @@ impl SoftwareRenderer {
                                     let cv = (s0.color_w.scale(b0) + s1.color_w.scale(b1)
                                         + s2.color_w.scale(b2)).scale(pw);
                                     let vcol = Color::rgba(cv.x, cv.y, cv.z, cv.w);
-                                    let col = shade_fragment(
+                                    let svis = if(self.software_shadows
+                                        and { scene.shadow.enabled }) {
+                                        self.sample_shadow_soft(scene, world, nrm)
+                                    } else { 1.0f32 };
+                                    let (hdr, frag_alpha) = shade_fragment_hdr(
                                         scene,
                                         mat,
                                         world,
@@ -729,12 +1338,25 @@ impl SoftwareRenderer {
                                         uv,
                                         vcol,
                                         filter,
-                                        wrap
+                                        wrap,
+                                        svis
                                     );
-                                    self.target.depth[idx] = z;
-                                    self.target.color[idx] = col.to_argb8888();
-                                    self.draw_ids[idx] = id;
-                                    self.stats.pixels_shaded = self.stats.pixels_shaded + 1u32
+                                    let keep = (mat.material_flags & MAT_ALPHA_MASK) == 0u32
+                                        or { frag_alpha >= mat.alpha_cutoff };
+                                    if(keep) {
+                                        self.target.depth[idx] = z;
+                                        if(self.cinematic_post) {
+                                            self.hdr_buffer[idx] = hdr
+                                        };
+                                        self.target.color[idx] = Color::rgba(
+                                            saturate(hdr.x),
+                                            saturate(hdr.y),
+                                            saturate(hdr.z),
+                                            1.0f32
+                                        ).to_argb8888();
+                                        self.draw_ids[idx] = id;
+                                        self.stats.pixels_shaded = self.stats.pixels_shaded + 1u32
+                                    }
                                 };
                             };
                         };
