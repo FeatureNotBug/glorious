@@ -834,6 +834,12 @@ export class NexusWasmHost {
     return n > 0 ? this.readOutJson() : null;
   }
 
+  scriptGraphJson() {
+    if (typeof this.ex.nexus_script_graph_json !== "function") return null;
+    const n = this.ex.nexus_script_graph_json();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
   // Settings
   setQuality(level) {
     if (typeof this.ex.nexus_set_quality === "function") {
@@ -5022,6 +5028,567 @@ async function bootBrowserApp() {
       refreshInspectorUi(true);
     });
   }
+
+  // =========================================================================
+  // Spatial Tiling Script-Graph Workspace (Niri/Hyprland Columns + Live Wires)
+  // =========================================================================
+  const sgOverlay = document.getElementById("script-graph-overlay");
+  const sgWiresSvg = document.getElementById("sg-wires-svg");
+  const sgViewport = document.getElementById("sg-viewport");
+  const sgColumnsEl = document.getElementById("sg-columns");
+  const sgSlotSelect = document.getElementById("sg-slot-select");
+  const sgPresetSelect = document.getElementById("sg-preset-select");
+  const sgStatusEl = document.getElementById("sg-status");
+  const btnSgNewFn = document.getElementById("btn-sg-new-fn");
+  const btnSgRetile = document.getElementById("btn-sg-retile");
+  const btnSgReload = document.getElementById("btn-sg-reload");
+  const btnSgClose = document.getElementById("btn-sg-close");
+  const btnOpenScriptGraph = document.getElementById("btn-open-script-graph");
+  const btnFooterScriptGraph = document.getElementById("btn-footer-script-graph");
+
+  let scriptGraphOpen = false;
+  let sgLastData = null;
+  let sgTileEls = new Map();
+  let sgWirePathEls = [];
+  let sgFloatingPos = new Map();
+  let sgHelperSeq = 1;
+  let sgTetherPath = null;
+  let sgTetherRing = null;
+  let sgTetherDot = null;
+  let sgRedrawScheduled = false;
+
+  function setSgStatus(text, isErr) {
+    if (!sgStatusEl) return;
+    sgStatusEl.textContent = text;
+    sgStatusEl.className = isErr ? "sg-status-pill err" : "sg-status-pill";
+  }
+
+  function scheduleSgWireRedraw() {
+    if (sgRedrawScheduled || !scriptGraphOpen) return;
+    sgRedrawScheduled = true;
+    requestAnimationFrame(() => {
+      sgRedrawScheduled = false;
+      drawSgWires();
+    });
+  }
+
+  function highlightSgWires(matchFn) {
+    for (const entry of sgWirePathEls) {
+      if (!matchFn) {
+        entry.el.classList.remove("hi", "dim");
+      } else if (matchFn(entry.wire)) {
+        entry.el.classList.add("hi");
+        entry.el.classList.remove("dim");
+      } else {
+        entry.el.classList.add("dim");
+        entry.el.classList.remove("hi");
+      }
+    }
+  }
+
+  function focusSgTile(tileId) {
+    const el = sgTileEls.get(tileId);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
+    el.classList.remove("sg-pulse");
+    void el.offsetWidth;
+    el.classList.add("sg-pulse");
+    const ta = el.querySelector("textarea.sg-code");
+    if (ta) {
+      el.classList.remove("collapsed");
+      ta.focus();
+    }
+    setTimeout(() => {
+      el.classList.remove("sg-pulse");
+      drawSgWires();
+    }, 900);
+    setTimeout(drawSgWires, 240);
+  }
+
+  function makeSvgEl(tag, attrs) {
+    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
+    return el;
+  }
+
+  function updateSgTetherGeom(anchor) {
+    if (!sgTetherPath || !sgTetherRing || !sgTetherDot) return;
+    const worldEl = sgTileEls.get("tile_world");
+    if (!worldEl || !anchor) {
+      sgTetherPath.setAttribute("d", "");
+      sgTetherRing.setAttribute("opacity", "0");
+      sgTetherDot.setAttribute("opacity", "0");
+      return;
+    }
+    const r = worldEl.getBoundingClientRect();
+    const x1 = r.left + r.width * 0.5;
+    const y1 = r.bottom;
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 720;
+    const tx = Math.max(24, Math.min(vw - 24, (Number(anchor.x || 500) / 1000) * vw));
+    const ty = Math.max(72, Math.min(vh - 24, (Number(anchor.y || 500) / 1000) * vh));
+    const dy = Math.max(50, Math.abs(ty - y1) * 0.45);
+    sgTetherPath.setAttribute("d", `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${(y1 + dy).toFixed(1)}, ${tx.toFixed(1)} ${(ty - dy).toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`);
+    const visOp = anchor.visible === false ? "0.35" : "0.92";
+    sgTetherRing.setAttribute("cx", tx.toFixed(1));
+    sgTetherRing.setAttribute("cy", ty.toFixed(1));
+    sgTetherRing.setAttribute("opacity", visOp);
+    sgTetherDot.setAttribute("cx", tx.toFixed(1));
+    sgTetherDot.setAttribute("cy", ty.toFixed(1));
+    sgTetherDot.setAttribute("opacity", visOp);
+  }
+
+  function drawSgWires() {
+    if (!sgWiresSvg || !scriptGraphOpen || !sgLastData) return;
+    sgWiresSvg.innerHTML = "";
+    sgWirePathEls = [];
+    const wires = (sgLastData.graph && sgLastData.graph.wires) || [];
+
+    // 1. Live 3D Object tether (from tile_world -> live projected 3D reticle on canvas)
+    sgTetherPath = makeSvgEl("path", { class: "sg-wire tether", d: "" });
+    sgTetherRing = makeSvgEl("circle", {
+      r: "12",
+      fill: "rgba(52,211,153,0.12)",
+      stroke: "#34d399",
+      "stroke-width": "2",
+      opacity: "0"
+    });
+    sgTetherDot = makeSvgEl("circle", { r: "3.5", fill: "#6ee7b7", opacity: "0" });
+    sgWiresSvg.appendChild(sgTetherPath);
+    sgWiresSvg.appendChild(sgTetherRing);
+    sgWiresSvg.appendChild(sgTetherDot);
+    updateSgTetherGeom(sgLastData.anchor);
+
+    // 2. Semantic code-to-code & code-to-world Bezier wires
+    const pairCounts = new Map();
+    for (const w of wires) {
+      const srcEl = sgTileEls.get(w.srcTile);
+      const dstEl = sgTileEls.get(w.dstTile);
+      if (!srcEl || !dstEl) continue;
+      const sr = srcEl.getBoundingClientRect();
+      const dr = dstEl.getBoundingClientRect();
+      const pk = `${w.srcTile}->${w.dstTile}`;
+      const idx = pairCounts.get(pk) || 0;
+      pairCounts.set(pk, idx + 1);
+      const laneOff = (idx - 0.5) * 14;
+
+      const goRight = dr.left >= sr.left + 20;
+      const goLeft = dr.right <= sr.right - 20;
+      let x1, y1, x2, y2, cx1, cy1, cx2, cy2;
+      if (goRight) {
+        x1 = sr.right;
+        y1 = Math.min(sr.bottom - 18, sr.top + 38 + idx * 18);
+        x2 = dr.left;
+        y2 = dr.top + Math.min(44 + idx * 14, dr.height * 0.65);
+        const dx = Math.max(46, (x2 - x1) * 0.48);
+        cx1 = x1 + dx; cy1 = y1;
+        cx2 = x2 - dx; cy2 = y2;
+      } else if (goLeft) {
+        x1 = sr.left;
+        y1 = Math.min(sr.bottom - 18, sr.top + 38 + idx * 18);
+        x2 = dr.right;
+        y2 = dr.top + Math.min(44 + idx * 14, dr.height * 0.65);
+        const dx = Math.max(46, (x1 - x2) * 0.48);
+        cx1 = x1 - dx; cy1 = y1;
+        cx2 = x2 + dx; cy2 = y2;
+      } else {
+        x1 = sr.right;
+        y1 = sr.top + sr.height * 0.5 + laneOff;
+        x2 = dr.right;
+        y2 = dr.top + dr.height * 0.5 + laneOff;
+        const arc = 48 + idx * 14;
+        cx1 = x1 + arc; cy1 = y1;
+        cx2 = x2 + arc; cy2 = y2;
+      }
+
+      const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+      const cls = w.kind === "call" ? "call" : w.kind === "state" ? "state" : "world";
+      const path = makeSvgEl("path", { class: `sg-wire ${cls}`, d });
+      const endDot = makeSvgEl("circle", {
+        cx: x2.toFixed(1),
+        cy: y2.toFixed(1),
+        r: "3.2",
+        fill: cls === "call" ? "#38bdf8" : cls === "state" ? "#fbbf24" : "#34d399"
+      });
+      sgWiresSvg.appendChild(path);
+      sgWiresSvg.appendChild(endDot);
+      sgWirePathEls.push({ el: path, wire: w });
+    }
+  }
+
+  function enableSgTileDrag(tileEl, handleEl, tileId) {
+    handleEl.addEventListener("mousedown", (e) => {
+      if (!tileEl.classList.contains("floating")) return;
+      if (e.target.closest("button")) return;
+      e.preventDefault();
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = tileEl.getBoundingClientRect();
+      const origLeft = rect.left;
+      const origTop = rect.top;
+      const onMove = (ev) => {
+        const nl = Math.max(8, Math.min(window.innerWidth - 120, origLeft + (ev.clientX - startX)));
+        const nt = Math.max(58, Math.min(window.innerHeight - 60, origTop + (ev.clientY - startY)));
+        tileEl.style.left = `${nl}px`;
+        tileEl.style.top = `${nt}px`;
+        sgFloatingPos.set(tileId, { left: nl, top: nt });
+        scheduleSgWireRedraw();
+      };
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  }
+
+  function toggleSgTileFloat(tileEl, tileId, colEl, btnEl) {
+    const isFloat = tileEl.classList.toggle("floating");
+    if (isFloat) {
+      const saved = sgFloatingPos.get(tileId);
+      const r = tileEl.getBoundingClientRect();
+      const left = saved ? saved.left : Math.max(20, Math.min(window.innerWidth - 380, r.left + 16));
+      const top = saved ? saved.top : Math.max(66, Math.min(window.innerHeight - 260, r.top + 12));
+      tileEl.style.left = `${left}px`;
+      tileEl.style.top = `${top}px`;
+      sgFloatingPos.set(tileId, { left, top });
+      sgOverlay.appendChild(tileEl);
+      btnEl.textContent = "Tile";
+      btnEl.classList.add("active");
+    } else {
+      sgFloatingPos.delete(tileId);
+      tileEl.style.left = "";
+      tileEl.style.top = "";
+      colEl.appendChild(tileEl);
+      btnEl.textContent = "Float";
+      btnEl.classList.remove("active");
+    }
+    scheduleSgWireRedraw();
+  }
+
+  function renderScriptGraph() {
+    if (!sgColumnsEl) return;
+    const data = wasm.scriptGraphJson();
+    if (!data) return;
+    sgLastData = data;
+
+    // Populate slot selector from inspector list
+    const insp = wasm.inspectorJson();
+    if (sgSlotSelect && insp && Array.isArray(insp.slots)) {
+      sgSlotSelect.innerHTML = "";
+      for (const s of insp.slots) {
+        const opt = document.createElement("option");
+        opt.value = String(s.id);
+        opt.textContent = s.script ? `${s.name} [${s.script}]` : `${s.name} (#${s.id})`;
+        if (s.id === data.slotId) opt.selected = true;
+        sgSlotSelect.appendChild(opt);
+      }
+    }
+
+    // Clear any previously detached floating tiles from overlay
+    sgOverlay.querySelectorAll(":scope > .sg-tile.floating").forEach((el) => el.remove());
+    sgColumnsEl.innerHTML = "";
+    sgTileEls.clear();
+
+    const tiles = (data.graph && data.graph.tiles) || [];
+    const wires = (data.graph && data.graph.wires) || [];
+    let maxCol = 1;
+    for (const t of tiles) maxCol = Math.max(maxCol, Number(t.column || 0));
+    maxCol = Math.max(maxCol, 2);
+
+    const colNames = [
+      "Col 0 · 3D Anchor & State",
+      "Col 1 · Event Entrypoints",
+      "Col 2 · Go-To-Def Helpers",
+      "Col 3 · Callees",
+      "Col 4 · Leaf Helpers"
+    ];
+    const colEls = [];
+    for (let c = 0; c <= maxCol; c++) {
+      const colEl = document.createElement("div");
+      colEl.className = "sg-column";
+      colEl.dataset.col = String(c);
+      const hdr = document.createElement("div");
+      hdr.className = "sg-col-header";
+      hdr.innerHTML = `<span>${colNames[c] || `Col ${c} · Helpers`}</span>`;
+      colEl.appendChild(hdr);
+      colEl.addEventListener("scroll", scheduleSgWireRedraw, { passive: true });
+      sgColumnsEl.appendChild(colEl);
+      colEls.push(colEl);
+    }
+
+    // Build Column 0 Live 3D Object / NexusDb Anchor Tile (`tile_world`)
+    const worldTile = document.createElement("div");
+    worldTile.className = "sg-tile kind-world";
+    worldTile.dataset.tileId = "tile_world";
+    const worldHead = document.createElement("div");
+    worldHead.className = "sg-tile-head";
+    const worldTitle = document.createElement("div");
+    worldTitle.className = "sg-tile-title";
+    worldTitle.innerHTML = `<span class="sg-kind-pill world">3D OBJ</span><span>${data.slotName || `Slot #${data.slotId}`}</span>`;
+    const worldBtns = document.createElement("div");
+    worldBtns.className = "sg-tile-actions";
+    const btnWorldFloat = document.createElement("button");
+    btnWorldFloat.className = "sg-mini-btn";
+    btnWorldFloat.type = "button";
+    btnWorldFloat.textContent = "Float";
+    worldBtns.appendChild(btnWorldFloat);
+    worldHead.appendChild(worldTitle);
+    worldHead.appendChild(worldBtns);
+    worldTile.appendChild(worldHead);
+
+    const db = data.db || {};
+    const anc = data.anchor || {};
+    const worldBody = document.createElement("div");
+    worldBody.className = "sg-world-body";
+    const wx = ((anc.wx || 0) / 100).toFixed(2);
+    const wy = ((anc.wy || 0) / 100).toFixed(2);
+    const wz = ((anc.wz || 0) / 100).toFixed(2);
+    worldBody.innerHTML = `
+      <div class="sg-world-kv"><span>Slot ID</span><span>#${data.slotId}</span></div>
+      <div class="sg-world-kv"><span>World Pos</span><span>(${wx}, ${wy}, ${wz})</span></div>
+      <div class="sg-world-kv"><span>NexusDb</span><span>${db.tables || 0} tbl · ${db.rows || 0} rows</span></div>
+      <div class="sg-world-kv"><span>Merkle</span><span>${String(db.merkle || "00000000").slice(0, 12)}</span></div>
+      <div class="sg-world-kv"><span>VM Fuel</span><span>${data.fuel || 0} ops</span></div>
+    `;
+    worldTile.appendChild(worldBody);
+    colEls[0].appendChild(worldTile);
+    sgTileEls.set("tile_world", worldTile);
+    enableSgTileDrag(worldTile, worldHead, "tile_world");
+    btnWorldFloat.addEventListener("click", () => toggleSgTileFloat(worldTile, "tile_world", colEls[0], btnWorldFloat));
+    if (sgFloatingPos.has("tile_world")) toggleSgTileFloat(worldTile, "tile_world", colEls[0], btnWorldFloat);
+
+    // Build Code Tiles
+    for (const t of tiles) {
+      const colIdx = Math.max(0, Math.min(colEls.length - 1, Number(t.column || 0)));
+      const tileEl = document.createElement("div");
+      const kind = t.kind || "fn";
+      tileEl.className = `sg-tile kind-${kind}`;
+      tileEl.dataset.tileId = t.id;
+      tileEl.dataset.tileKind = kind;
+      tileEl.dataset.tileCol = String(colIdx);
+
+      const head = document.createElement("div");
+      head.className = "sg-tile-head";
+      const title = document.createElement("div");
+      title.className = "sg-tile-title";
+      const pill = document.createElement("span");
+      pill.className = `sg-kind-pill ${kind}`;
+      pill.textContent = kind === "state" ? "STATE" : kind === "entry" ? "ENTRY" : kind === "type" ? "TYPE" : "FN";
+      const nmSpan = document.createElement("span");
+      nmSpan.textContent = t.name;
+      title.appendChild(pill);
+      title.appendChild(nmSpan);
+
+      const acts = document.createElement("div");
+      acts.className = "sg-tile-actions";
+      const btnCol = document.createElement("button");
+      btnCol.className = "sg-mini-btn";
+      btnCol.type = "button";
+      btnCol.textContent = "−";
+      btnCol.title = "Collapse / Expand tile";
+      btnCol.addEventListener("click", () => {
+        const collapsed = tileEl.classList.toggle("collapsed");
+        btnCol.textContent = collapsed ? "+" : "−";
+        scheduleSgWireRedraw();
+      });
+      const btnFloat = document.createElement("button");
+      btnFloat.className = "sg-mini-btn";
+      btnFloat.type = "button";
+      btnFloat.textContent = "Float";
+      btnFloat.title = "Detach floating window over 3D viewport";
+      acts.appendChild(btnCol);
+      acts.appendChild(btnFloat);
+      head.appendChild(title);
+      head.appendChild(acts);
+      tileEl.appendChild(head);
+
+      const ta = document.createElement("textarea");
+      ta.className = "sg-code";
+      ta.spellcheck = false;
+      ta.value = t.source || "";
+      const lineCount = Math.max(3, Math.min(16, (t.source || "").split("\n").length + 1));
+      ta.rows = lineCount;
+      ta.addEventListener("keydown", (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+          e.preventDefault();
+          reassembleAndReloadScriptGraph();
+        }
+      });
+      ta.addEventListener("input", scheduleSgWireRedraw);
+      tileEl.appendChild(ta);
+
+      // Outgoing semantic wire chips (Click = Spatial Go-To-Definition!)
+      const outWires = wires.filter((w) => w.srcTile === t.id);
+      if (outWires.length > 0) {
+        const chips = document.createElement("div");
+        chips.className = "sg-chips";
+        for (const w of outWires) {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = `sg-chip ${w.kind}`;
+          const icon = w.kind === "call" ? "→" : w.kind === "state" ? "◆" : "⚡";
+          chip.textContent = `${icon} ${w.symbol}`;
+          chip.title = w.kind === "call"
+            ? `Go to definition: ${w.symbol}()`
+            : w.kind === "state"
+              ? `Go to State var: ${w.symbol}`
+              : `Wired to 3D Object / NexusDb: ${w.symbol}()`;
+          chip.addEventListener("mouseenter", () => {
+            highlightSgWires((x) => x.srcTile === w.srcTile && x.dstTile === w.dstTile && x.symbol === w.symbol);
+          });
+          chip.addEventListener("mouseleave", () => highlightSgWires(null));
+          chip.addEventListener("click", () => focusSgTile(w.dstTile));
+          chips.appendChild(chip);
+        }
+        tileEl.appendChild(chips);
+      }
+
+      tileEl.addEventListener("mouseenter", () => {
+        highlightSgWires((x) => x.srcTile === t.id || x.dstTile === t.id);
+      });
+      tileEl.addEventListener("mouseleave", () => highlightSgWires(null));
+
+      colEls[colIdx].appendChild(tileEl);
+      sgTileEls.set(t.id, tileEl);
+      enableSgTileDrag(tileEl, head, t.id);
+      btnFloat.addEventListener("click", () => toggleSgTileFloat(tileEl, t.id, colEls[colIdx], btnFloat));
+      if (sgFloatingPos.has(t.id)) toggleSgTileFloat(tileEl, t.id, colEls[colIdx], btnFloat);
+    }
+
+    if (data.error) {
+      setSgStatus(data.error, true);
+    } else {
+      setSgStatus(`${tiles.length} tiles · ${wires.length} wires · Fuel ${data.fuel || 0}`, false);
+    }
+    requestAnimationFrame(drawSgWires);
+  }
+
+  function reassembleAndReloadScriptGraph() {
+    if (!sgOverlay) return;
+    const allTiles = Array.from(sgOverlay.querySelectorAll(".sg-tile[data-tile-kind]"));
+    const orderRank = (k) => (k === "state" ? 0 : k === "type" ? 1 : k === "entry" ? 2 : 3);
+    allTiles.sort((a, b) => {
+      const ra = orderRank(a.dataset.tileKind);
+      const rb = orderRank(b.dataset.tileKind);
+      if (ra !== rb) return ra - rb;
+      return Number(a.dataset.tileCol || 0) - Number(b.dataset.tileCol || 0);
+    });
+    const parts = [];
+    for (const el of allTiles) {
+      const ta = el.querySelector("textarea.sg-code");
+      if (ta && ta.value.trim().length > 0) parts.push(ta.value.trimEnd());
+    }
+    const combined = parts.join("\n\n") + "\n";
+    const res = wasm.reloadScript(combined);
+    if (res && res.ok) {
+      if (scriptSourceEl) scriptSourceEl.value = combined;
+      refreshInspectorUi(true);
+      renderScriptGraph();
+      setSgStatus(`Hot-reloaded! (${res.preserved || 0} state vars preserved)`, false);
+      showToast("Script Graph hot-reloaded");
+    } else {
+      const err = (res && res.error) || "Compile error";
+      setSgStatus(err, true);
+      showToast(err);
+    }
+  }
+
+  function addNewFnTile() {
+    if (!sgColumnsEl) return;
+    const cols = sgColumnsEl.querySelectorAll(".sg-column");
+    const targetCol = cols[Math.min(2, cols.length - 1)];
+    if (!targetCol) return;
+    const fnName = `helper_${sgHelperSeq++}`;
+    const tid = `tile_${fnName}`;
+    const tileEl = document.createElement("div");
+    tileEl.className = "sg-tile kind-fn sg-pulse";
+    tileEl.dataset.tileId = tid;
+    tileEl.dataset.tileKind = "fn";
+    tileEl.dataset.tileCol = "2";
+    const head = document.createElement("div");
+    head.className = "sg-tile-head";
+    head.innerHTML = `<div class="sg-tile-title"><span class="sg-kind-pill fn">FN</span><span>${fnName}</span></div>`;
+    const acts = document.createElement("div");
+    acts.className = "sg-tile-actions";
+    const btnFloat = document.createElement("button");
+    btnFloat.className = "sg-mini-btn";
+    btnFloat.type = "button";
+    btnFloat.textContent = "Float";
+    acts.appendChild(btnFloat);
+    head.appendChild(acts);
+    tileEl.appendChild(head);
+    const ta = document.createElement("textarea");
+    ta.className = "sg-code";
+    ta.spellcheck = false;
+    ta.rows = 5;
+    ta.value = `fn ${fnName}(t: f32) -> f32 {\n    return sin(t * 2.0) * 0.5 + 0.5;\n}`;
+    ta.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+        e.preventDefault();
+        reassembleAndReloadScriptGraph();
+      }
+    });
+    tileEl.appendChild(ta);
+    targetCol.appendChild(tileEl);
+    sgTileEls.set(tid, tileEl);
+    enableSgTileDrag(tileEl, head, tid);
+    btnFloat.addEventListener("click", () => toggleSgTileFloat(tileEl, tid, targetCol, btnFloat));
+    tileEl.scrollIntoView({ behavior: "smooth", inline: "center" });
+    ta.focus();
+    setSgStatus(`Added ${fnName}() — press Ctrl+Enter to wire & reload`, false);
+    scheduleSgWireRedraw();
+  }
+
+  function setScriptGraphOpen(open) {
+    scriptGraphOpen = !!open;
+    if (!sgOverlay) return;
+    sgOverlay.hidden = !scriptGraphOpen;
+    if (scriptGraphOpen) {
+      if (dashOpen) setDashOpen(false);
+      if (quickChatOpen) setQuickChatOpen(false);
+      heldKeys = 0;
+      primaryMouseHeld = false;
+      dragging = false;
+      renderScriptGraph();
+    } else if (sgWiresSvg) {
+      sgWiresSvg.innerHTML = "";
+    }
+  }
+
+  if (sgViewport) sgViewport.addEventListener("scroll", scheduleSgWireRedraw, { passive: true });
+  window.addEventListener("resize", scheduleSgWireRedraw);
+  if (btnOpenScriptGraph) btnOpenScriptGraph.addEventListener("click", () => setScriptGraphOpen(true));
+  if (btnFooterScriptGraph) btnFooterScriptGraph.addEventListener("click", () => setScriptGraphOpen(true));
+  if (btnSgClose) btnSgClose.addEventListener("click", () => setScriptGraphOpen(false));
+  if (btnSgReload) btnSgReload.addEventListener("click", reassembleAndReloadScriptGraph);
+  if (btnSgNewFn) btnSgNewFn.addEventListener("click", addNewFnTile);
+  if (btnSgRetile) {
+    btnSgRetile.addEventListener("click", () => {
+      sgFloatingPos.clear();
+      renderScriptGraph();
+    });
+  }
+  if (sgSlotSelect) {
+    sgSlotSelect.addEventListener("change", () => {
+      wasm.selectSlot(Number(sgSlotSelect.value));
+      refreshInspectorUi(true);
+      renderScriptGraph();
+    });
+  }
+  if (sgPresetSelect) {
+    sgPresetSelect.addEventListener("change", () => {
+      const p = sgPresetSelect.value;
+      if (!p) return;
+      if (wasm.applyScriptExample(p) || wasm.applyScriptPreset(p)) {
+        refreshInspectorUi(true);
+        renderScriptGraph();
+        showToast(`Loaded ${p} into Script Graph`);
+      }
+      sgPresetSelect.value = "";
+    });
+  }
   if (btnCompAdd) {
     btnCompAdd.addEventListener("click", () => {
       const kind = inspCompKind ? inspCompKind.value : "";
@@ -6293,11 +6860,16 @@ async function bootBrowserApp() {
       if (!e.repeat) setDashOpen(!dashOpen);
       return;
     }
-    // Escape closes Quick Chat or Dash
+    // Escape closes Quick Chat, Script Graph, or Dash
     if (e.code === "Escape") {
       if (quickChatOpen) {
         e.preventDefault();
         setQuickChatOpen(false);
+        return;
+      }
+      if (scriptGraphOpen) {
+        e.preventDefault();
+        setScriptGraphOpen(false);
         return;
       }
       if (dashOpen) {
@@ -6332,6 +6904,14 @@ async function bootBrowserApp() {
     }
 
     if (inputFocused || quickChatOpen || dashOpen) return;
+
+    // K toggles Spatial Tiling Script-Graph Workspace
+    if (e.code === "KeyK" && !e.repeat) {
+      e.preventDefault();
+      setScriptGraphOpen(!scriptGraphOpen);
+      return;
+    }
+    if (scriptGraphOpen) return;
 
     // Enter opens Quick Chat
     if (e.code === "Enter" && !e.repeat) {
@@ -6390,7 +6970,7 @@ async function bootBrowserApp() {
 
   canvas.addEventListener("mousedown", (e) => {
     audio.ensureContext();
-    if (dashOpen || quickChatOpen) return;
+    if (dashOpen || quickChatOpen || scriptGraphOpen) return;
     canvas.focus();
     if (e.button === 0 && activeGizmoMode >= 0 && wasm.gizmoPointer(0, e.shiftKey)) {
       gizmoDragging = true;
@@ -6681,8 +7261,15 @@ async function bootBrowserApp() {
           hoverLabel: String(hud.hoverLabel || ""),
           wasmMemMB: Number(((wasm.mem ? wasm.mem.buffer.byteLength : 0) / 1048576).toFixed(2)),
           dbStats: () => (typeof wasm.dbStats === "function" ? wasm.dbStats() : null),
+          scriptGraph: () => (typeof wasm.scriptGraphJson === "function" ? wasm.scriptGraphJson() : null),
+          setScriptGraphOpen: (v) => setScriptGraphOpen(v),
+          reloadScriptGraph: () => reassembleAndReloadScriptGraph(),
           sendChat: (txt) => (typeof wasm.chatSend === "function" ? wasm.chatSend(txt) : false),
         };
+        if (scriptGraphOpen) {
+          const liveSg = wasm.scriptGraphJson();
+          if (liveSg && liveSg.anchor) updateSgTetherGeom(liveSg.anchor);
+        }
         if (btnCopyRoom) btnCopyRoom.textContent = `?room=${activeRoomSlug}`;
         if (worldsCurrentRoom) worldsCurrentRoom.textContent = `?room=${activeRoomSlug}`;
         if (hudCam) hudCam.textContent = hud.firstPerson ? "1P" : "3P";

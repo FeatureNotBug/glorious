@@ -1,0 +1,465 @@
+// `nexus_script::graph` — Spatial Tiling Script-Graph Analyzer & Wire Router.
+//
+// Splits any real Glorious script into clean semantic Code Tiles (State, Structs/Enums,
+// Event Entrypoints, Helper Functions) arranged into Niri/Hyprland-style tiling columns,
+// and derives live semantic Wires directly from the code:
+//   - "call":  callsite line -> target `fn` definition tile (spatial Go-To-Definition!)
+//   - "state": identifier line -> `State` tile (shared mutable state references)
+//   - "world": world/NexusDb API call line -> live 3D Object / NexusDb anchor tile
+//
+// Pure Glorious, zero `unsafe`, identical on Native (LLVM) and WebAssembly.
+
+use std::vec::{Vec};
+
+pub struct ScriptTile {
+    pub id: String,
+    pub name: String,
+    pub kind: String, // "state", "type", "entry", "fn"
+    pub column: i64,
+    pub start_line: usize,
+    pub source: String
+}
+
+pub struct ScriptWire {
+    pub src_tile: String,
+    pub src_line: usize,
+    pub dst_tile: String,
+    pub symbol: String,
+    pub kind: String // "call", "state", "world"
+}
+
+pub struct ScriptGraph {
+    pub tiles: Vec<ScriptTile>,
+    pub wires: Vec<ScriptWire>
+}
+
+fn is_ident_start(c: u8) -> Bool {
+    (c >= 65u8 and { c <= 90u8 }) or { c >= 97u8 and { c <= 122u8 } } or { c == 95u8 }
+}
+
+fn is_ident_cont(c: u8) -> Bool {
+    is_ident_start(c) or { c >= 48u8 and { c <= 57u8 } }
+}
+
+fn is_ws(c: u8) -> Bool { c == 32u8 or { c == 9u8 } or { c == 13u8 } }
+
+fn slice_str(b: &[u8], start: usize, end: usize) -> String {
+    let mut s = String::with_capacity(if(end > start) { end - start } else { 0usize });
+    for(start..end) { i => s.push(b[i] as char); };
+    s
+}
+
+fn trim_leading_ws(line: &str) -> String {
+    let b = line.as_bytes();
+    let mut i = 0usize;
+    while({ i < b.len() and { is_ws(b[i]) } }) { i = i + 1usize; };
+    slice_str(b, i, b.len())
+}
+
+fn first_ident_after(s: &str, prefix_len: usize) -> String {
+    let b = s.as_bytes();
+    let mut i = prefix_len;
+    while({ i < b.len() and { is_ws(b[i]) } }) { i = i + 1usize; };
+    let st = i;
+    while({ i < b.len() and { is_ident_cont(b[i]) } }) { i = i + 1usize; };
+    slice_str(b, st, i)
+}
+
+fn count_braces_delta(line: &str) -> i32 {
+    let b = line.as_bytes();
+    let mut delta = 0i32;
+    let mut in_str = false;
+    let mut i = 0usize;
+    while({ i < b.len() }) {
+        let c = b[i];
+        if(not(in_str) and { c == 47u8 } and { i + 1usize < b.len() }
+            and { b[i + 1usize] == 47u8 }) {
+            break(())
+        };
+        if(c == 92u8 and { in_str } and { i + 1usize < b.len() }) {
+            i = i + 2usize;
+            continue()
+        };
+        if(c == 34u8) { in_str = not(in_str); }
+        else if(not(in_str)) {
+            if(c == 123u8) { delta = delta + 1i32; }
+            else if(c == 125u8) { delta = delta - 1i32; }
+            else {};
+        } else {};
+        i = i + 1usize;
+    };
+    delta
+}
+
+fn is_entry_fn(name: &str) -> Bool {
+    name == "on_start" or { name == "on_update" } or { name == "on_interact" }
+        or { name == "on_grab" } or { name == "on_release" } or { name == "on_collision" }
+        or { name == "on_proximity" } or { name == "on_signal" } or { name == "main" }
+}
+
+fn is_world_or_db_call(name: &str) -> Bool {
+    name == "set_color" or { name == "set_emissive" } or { name == "set_position" }
+        or { name == "set_rotation" } or { name == "rotate_by" } or { name == "set_scale" }
+        or { name == "set_light" } or { name == "apply_impulse" } or { name == "emit_particles" }
+        or { name == "play_tone" } or { name == "set_ui_text" } or { name == "find_slot" }
+        or { name == "set_slot_color" } or { name == "set_slot_pos" }
+        or { name == "get_slot_pos_x" } or { name == "get_slot_pos_y" }
+        or { name == "get_slot_pos_z" } or { name == "send_signal" } or { name == "pos_x" }
+        or { name == "pos_y" } or { name == "pos_z" } or { name == "player_dist" }
+        or { name.starts_with("db_") } or { name.starts_with("nexus_db_") }
+}
+
+fn split_lines(src: &str) -> Vec<String> {
+    let b = src.as_bytes();
+    let mut lines: Vec<String> = Vec::new();
+    let mut st = 0usize;
+    for(0usize..b.len()) {
+        i => if(b[i] == 10u8) {
+            let end = if(i > st and { b[i - 1usize] == 13u8 }) { i - 1usize } else { i };
+            Vec::push(&mut lines, slice_str(b, st, end));
+            st = i + 1usize;
+        };
+    };
+    if(st <= b.len()) { Vec::push(&mut lines, slice_str(b, st, b.len())); };
+    lines
+}
+
+fn has_wire(wires: &Vec<ScriptWire>, src_tile: &str, dst_tile: &str, sym: &str) -> Bool {
+    for(0usize..wires.len()) {
+        i => {
+            let w = &wires[i];
+            if(String::as_str(&w.src_tile) == src_tile
+                and { String::as_str(&w.dst_tile) == dst_tile }
+                and { String::as_str(&w.symbol) == sym }) {
+                return(true, @has_wire)
+            };
+        }
+    };
+    false
+}
+
+fn extract_state_var_names(state_src: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let lines = split_lines(state_src);
+    for(0usize..lines.len()) {
+        i => {
+            let tr = trim_leading_ws(lines[i].as_str());
+            let ts = tr.as_str();
+            let nm = if(ts.starts_with("let mut ")) {
+                first_ident_after(ts, 8usize)
+            } else if(ts.starts_with("let ")) {
+                first_ident_after(ts, 4usize)
+            } else if(ts.starts_with("const ")) {
+                first_ident_after(ts, 6usize)
+            } else if(ts.starts_with("pub const ")) {
+                first_ident_after(ts, 10usize)
+            } else {
+                String::new()
+            };
+            if(nm.len() > 0usize) { Vec::push(&mut out, nm); };
+        }
+    };
+    out
+}
+
+fn contains_str(list: &Vec<String>, s: &str) -> Bool {
+    for(0usize..list.len()) {
+        i => if(String::as_str(&list[i]) == s) { return(true, @contains_str) };
+    };
+    false
+}
+
+// Parse a Glorious script into clean semantic tiling columns + call/state/world wires!
+pub fn parse_script_graph(source: &str) -> ScriptGraph {
+    let lines = split_lines(source);
+    let mut state_lines: Vec<String> = Vec::new();
+    let mut tiles: Vec<ScriptTile> = Vec::new();
+    let mut i = 0usize;
+    let n = lines.len();
+
+    while({ i < n }) {
+        let tr = trim_leading_ws(lines[i].as_str());
+        let ts = tr.as_str();
+        let is_fn_hdr = ts.starts_with("fn ") or { ts.starts_with("pub fn ") };
+        let is_type_hdr = ts.starts_with("struct ") or { ts.starts_with("pub struct ") }
+            or { ts.starts_with("enum ") } or { ts.starts_with("pub enum ") };
+        if(is_fn_hdr or { is_type_hdr }) {
+            let start_ln = i + 1usize;
+            let name = if(ts.starts_with("pub fn ")) {
+                first_ident_after(ts, 7usize)
+            } else if(ts.starts_with("fn ")) {
+                first_ident_after(ts, 3usize)
+            } else if(ts.starts_with("pub struct ")) {
+                first_ident_after(ts, 11usize)
+            } else if(ts.starts_with("struct ")) {
+                first_ident_after(ts, 7usize)
+            } else if(ts.starts_with("pub enum ")) {
+                first_ident_after(ts, 9usize)
+            } else {
+                first_ident_after(ts, 5usize)
+            };
+            let mut body = String::from(lines[i].as_str());
+            let mut depth = count_braces_delta(lines[i].as_str());
+            let mut seen_open = depth > 0i32;
+            i = i + 1usize;
+            while({ i < n and { not(seen_open) or { depth > 0i32 } } }) {
+                let d = count_braces_delta(lines[i].as_str());
+                if(d > 0i32) { seen_open = true; };
+                depth = depth + d;
+                body.push('\n');
+                body.push_str(lines[i].as_str());
+                i = i + 1usize;
+                if(seen_open and { depth <= 0i32 }) { break(()) };
+            };
+            let nm_s = name.as_str();
+            let (kind, col) = if(is_type_hdr) {
+                (String::from("type"), 0i64)
+            } else if(is_entry_fn(nm_s)) {
+                (String::from("entry"), 1i64)
+            } else {
+                (String::from("fn"), 2i64)
+            };
+            let tid = String::from("tile_") + nm_s;
+            Vec::push(&mut tiles, ScriptTile {
+                id: tid,
+                name: name,
+                kind: kind,
+                column: col,
+                start_line: start_ln,
+                source: body
+            });
+        } else {
+            if(ts.len() > 0usize) { Vec::push(&mut state_lines, String::from(lines[i].as_str())); };
+            i = i + 1usize;
+        };
+    };
+
+    // Prepend State tile in column 0 if there are top-level state declarations.
+    let mut state_src = String::new();
+    for(0usize..state_lines.len()) {
+        si => {
+            if(si > 0usize) { state_src.push('\n'); };
+            state_src.push_str(state_lines[si].as_str());
+        }
+    };
+    let state_vars = extract_state_var_names(state_src.as_str());
+    if(state_src.len() > 0usize) {
+        let mut ordered: Vec<ScriptTile> = Vec::with_capacity(tiles.len() + 1usize);
+        Vec::push(&mut ordered, ScriptTile {
+            id: String::from("tile_state"),
+            name: String::from("State"),
+            kind: String::from("state"),
+            column: 0i64,
+            start_line: 1usize,
+            source: state_src
+        });
+        for(0usize..tiles.len()) {
+            ti => {
+                let t = &tiles[ti];
+                Vec::push(&mut ordered, ScriptTile {
+                    id: String::from(t.id.as_str()),
+                    name: String::from(t.name.as_str()),
+                    kind: String::from(t.kind.as_str()),
+                    column: t.column,
+                    start_line: t.start_line,
+                    source: String::from(t.source.as_str())
+                });
+            }
+        };
+        tiles = ordered;
+    };
+
+    // Collect all function tile names so we can derive Go-To-Definition call wires!
+    let mut fn_names: Vec<String> = Vec::new();
+    let mut fn_ids: Vec<String> = Vec::new();
+    for(0usize..tiles.len()) {
+        ti => if(tiles[ti].kind.as_str() == "entry" or { tiles[ti].kind.as_str() == "fn" }) {
+            Vec::push(&mut fn_names, String::from(tiles[ti].name.as_str()));
+            Vec::push(&mut fn_ids, String::from(tiles[ti].id.as_str()));
+        };
+    };
+
+    // Scan each function tile's body line-by-line to derive semantic wires.
+    let mut wires: Vec<ScriptWire> = Vec::new();
+    for(0usize..tiles.len()) {
+        ti => {
+            let t = &tiles[ti];
+            if(t.kind.as_str() == "entry" or { t.kind.as_str() == "fn" }) {
+                let tlines = split_lines(t.source.as_str());
+                for(1usize..tlines.len()) {
+                    li => {
+                        let lb = tlines[li].as_bytes();
+                        let mut p = 0usize;
+                        let mut in_str = false;
+                        while({ p < lb.len() }) {
+                            let c = lb[p];
+                            if(not(in_str) and { c == 47u8 } and { p + 1usize < lb.len() }
+                                and { lb[p + 1usize] == 47u8 }) {
+                                break(())
+                            };
+                            if(c == 92u8 and { in_str } and { p + 1usize < lb.len() }) {
+                                p = p + 2usize;
+                                continue()
+                            };
+                            if(c == 34u8) {
+                                in_str = not(in_str);
+                                p = p + 1usize;
+                                continue()
+                            };
+                            if(not(in_str) and { is_ident_start(c) }) {
+                                let st = p;
+                                while({ p < lb.len() and { is_ident_cont(lb[p]) } }) {
+                                    p = p + 1usize;
+                                };
+                                let ident = slice_str(lb, st, p);
+                                let id_s = ident.as_str();
+                                // Look ahead for '(' to detect callsite.
+                                let mut la = p;
+                                while({ la < lb.len() and { is_ws(lb[la]) } }) {
+                                    la = la + 1usize;
+                                };
+                                let is_call = la < lb.len() and { lb[la] == 40u8 };
+                                if(is_call) {
+                                    // 1. Call wire to another fn tile in this script
+                                    for(0usize..fn_names.len()) {
+                                        fi => if(fn_names[fi].as_str() == id_s
+                                            and { fn_ids[fi].as_str() != t.id.as_str() }) {
+                                            if(
+                                                not(has_wire(
+                                                    &wires,
+                                                    t.id.as_str(),
+                                                    fn_ids[fi].as_str(),
+                                                    id_s
+                                                ))
+                                            ) {
+                                                Vec::push(&mut wires, ScriptWire {
+                                                    src_tile: String::from(t.id.as_str()),
+                                                    src_line: li + 1usize,
+                                                    dst_tile: String::from(fn_ids[fi].as_str()),
+                                                    symbol: String::from(id_s),
+                                                    kind: String::from("call")
+                                                });
+                                            };
+                                        };
+                                    };
+                                    // 2. World / NexusDb wire to live 3D Object anchor
+                                    if(is_world_or_db_call(id_s)) {
+                                        if(
+                                            not(has_wire(&wires, t.id.as_str(), "tile_world", id_s))
+                                        ) {
+                                            Vec::push(&mut wires, ScriptWire {
+                                                src_tile: String::from(t.id.as_str()),
+                                                src_line: li + 1usize,
+                                                dst_tile: String::from("tile_world"),
+                                                symbol: String::from(id_s),
+                                                kind: String::from("world")
+                                            });
+                                        };
+                                    };
+                                } else if(contains_str(&state_vars, id_s)) {
+                                    // 3. State variable wire -> State tile
+                                    if(not(has_wire(&wires, t.id.as_str(), "tile_state", id_s))) {
+                                        Vec::push(&mut wires, ScriptWire {
+                                            src_tile: String::from(t.id.as_str()),
+                                            src_line: li + 1usize,
+                                            dst_tile: String::from("tile_state"),
+                                            symbol: String::from(id_s),
+                                            kind: String::from("state")
+                                        });
+                                    };
+                                } else {};
+                            } else {
+                                p = p + 1usize;
+                            };
+                        };
+                    }
+                };
+            };
+        }
+    };
+
+    // Push callees of column-2 helpers into column 3 so deep call chains tile cleanly left-to-right!
+    for(0usize..wires.len()) {
+        wi => if(wires[wi].kind.as_str() == "call") {
+            let mut src_col = 1i64;
+            for(0usize..tiles.len()) {
+                ti => if(tiles[ti].id.as_str() == wires[wi].src_tile.as_str()) {
+                    src_col = tiles[ti].column;
+                };
+            };
+            for(0usize..tiles.len()) {
+                ti => if(tiles[ti].id.as_str() == wires[wi].dst_tile.as_str()
+                    and { tiles[ti].kind.as_str() == "fn" } and { tiles[ti].column <= src_col }
+                    and { src_col < 4i64 }) {
+                    tiles[ti].column = src_col + 1i64;
+                };
+            };
+        };
+    };
+
+    ScriptGraph { tiles: tiles, wires: wires }
+}
+
+pub fn json_esc(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = String::with_capacity(b.len() + 8usize);
+    for(0usize..b.len()) {
+        i => {
+            let c = b[i];
+            if(c == 34u8) { out.push_str("\\\""); }
+            else if(c == 92u8) { out.push_str("\\\\"); }
+            else if(c == 10u8) { out.push_str("\\n"); }
+            else if(c == 13u8) { out.push_str("\\r"); }
+            else if(c == 9u8) { out.push_str("\\t"); }
+            else if(c < 32u8) { out.push(' '); }
+            else { out.push(c as char); };
+        }
+    };
+    out
+}
+
+impl ScriptGraph {
+    pub fn to_json(self: &Self) -> String {
+        let mut s = String::with_capacity(512);
+        s.push_str("{\"tiles\":[");
+        for(0usize..self.tiles.len()) {
+            i => {
+                if(i > 0usize) { s.push(','); };
+                let t = &self.tiles[i];
+                s.push_str("{\"id\":\"");
+                s.push_str(json_esc(t.id.as_str()).as_str());
+                s.push_str("\",\"name\":\"");
+                s.push_str(json_esc(t.name.as_str()).as_str());
+                s.push_str("\",\"kind\":\"");
+                s.push_str(json_esc(t.kind.as_str()).as_str());
+                s.push_str("\",\"column\":");
+                s.push_str(t.column.to_string().as_str());
+                s.push_str(",\"startLine\":");
+                s.push_str((t.start_line as i64).to_string().as_str());
+                s.push_str(",\"source\":\"");
+                s.push_str(json_esc(t.source.as_str()).as_str());
+                s.push_str("\"}");
+            }
+        };
+        s.push_str("],\"wires\":[");
+        for(0usize..self.wires.len()) {
+            i => {
+                if(i > 0usize) { s.push(','); };
+                let w = &self.wires[i];
+                s.push_str("{\"srcTile\":\"");
+                s.push_str(json_esc(w.src_tile.as_str()).as_str());
+                s.push_str("\",\"srcLine\":");
+                s.push_str((w.src_line as i64).to_string().as_str());
+                s.push_str(",\"dstTile\":\"");
+                s.push_str(json_esc(w.dst_tile.as_str()).as_str());
+                s.push_str("\",\"symbol\":\"");
+                s.push_str(json_esc(w.symbol.as_str()).as_str());
+                s.push_str("\",\"kind\":\"");
+                s.push_str(json_esc(w.kind.as_str()).as_str());
+                s.push_str("\"}");
+            }
+        };
+        s.push_str("]}");
+        s
+    }
+}
