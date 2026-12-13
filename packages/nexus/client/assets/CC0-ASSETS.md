@@ -1,15 +1,24 @@
-# CC0 1.0 Default VRM Avatars
+# CC0 1.0 Default Humanoid VRM Avatars
 
 These bundled `.vrm` avatars are verified **CC0 1.0 Universal (Public Domain Dedication)**
-models from the open-source **100Avatars R1** collection by Polygonal Mind, indexed by
-[ToxSam/open-source-avatars](https://github.com/ToxSam/open-source-avatars):
+official **VRoid Studio** humanoid sample models by **pixiv Inc.**, archived in
+[madjin/vrm-samples](https://github.com/madjin/vrm-samples) (see official pixiv VRoid Studio
+sample model license notice:
+[VRoid Studio sample model conditions of use](https://vroid.pixiv.help/hc/en-us/articles/4402614652569-Do-VRoid-Studio-s-sample-models-come-with-conditions-of-use-)):
 
-| File | Title | Author | License (Project & VRM Meta) | Size | Source URL |
-|---|---|---|---|---|---|
-| `polydancer.vrm` | Polydancer (#021) | Polygonal Mind | CC0 1.0 | 1.18 MB | `https://arweave.net/jPOg-G0MPH55ZQmamFhT9f8cHn-hjeAQ0mRO5gWeKMQ` |
-| `polybot.vrm` | Polybot | Polygonal Mind | CC0 1.0 | 0.95 MB | `https://arweave.net/DUR8v-IugXppdMBxPdE1rDO2dZCJJ7ZgBTXSRgPJFNo` |
-| `astrodisco.vrm` | Astrodisco | Polygonal Mind | CC0 1.0 | 0.99 MB | `https://arweave.net/uS4wvZn6sURMWJuwWzWnCqGaqDtZSiQQdTwci0f6hmM` |
+| File | Character / Title | Author | License (Project & VRM Meta) | Size | Mesh / Rig Stats | Source URL |
+|---|---|---|---|---|---|---|
+| `vita.vrm` | Vita (`AvatarSample_F`) | pixiv Inc. (VRoid Studio) | CC0 1.0 (`CC0`) | 6.31 MiB (6.61 MB) | 26,130 tris, 18,681 verts, 155 skin joints, 80 SpringBone joints, 16 MToon materials, 28 PNG textures, 15 expressions | `https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Vita.vrm` |
+| `shino.vrm` | Sendagaya Shino | pixiv Inc. (VRoid Studio) | CC0 1.0 (`CC0`) | 6.74 MiB (7.07 MB) | 31,211 tris, 22,967 verts, 148 skin joints, 79 SpringBone joints, 17 MToon materials, 30 PNG textures, 15 expressions | `https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/Sendagaya_Shino.vrm` |
+| `kai.vrm` | Kai (`HairSample_Male`) | pixiv Inc. (VRoid Studio) | CC0 1.0 (`CC0`) | 6.74 MiB (7.07 MB) | 24,858 tris, 18,145 verts, 91 skin joints, 22 SpringBone joints, 14 MToon materials, 25 PNG textures, 14 expressions | `https://raw.githubusercontent.com/madjin/vrm-samples/master/vroid/beta/HairSample_Male.vrm` |
 
-Each file's embedded glTF `extensions.VRM.meta.licenseName` is `"CC0"`.
-Users may freely load any custom `.vrm` 0.x or 1.0 avatar via `--vrm <path.vrm>` on
-desktop or drag-and-drop in the web app.
+## Notes
+
+- Each file's embedded glTF `extensions.VRM.meta.licenseName` is `"CC0"` with
+  `allowedUserName: "Everyone"` and `commercialUssageName: "Allow"`.
+- Under CC0 1.0, oversized embedded 2048x2048 PNG textures were web-optimized to `<=1024px`
+  (normal/matcap maps to `<=512px`, embedded thumbnail to `256x256`) with full RGBA alpha
+  channels preserved losslessly, while keeping all geometry, skins, humanoid rigs, morph
+  targets, MToon materials, and SpringBone physics bit-identical.
+- Users may freely load any custom `.vrm` 0.x or 1.0 avatar via `--vrm <path.vrm>` on
+  desktop or drag-and-drop in the web app.

@@ -22,6 +22,12 @@ pub const COMP_U16: u32 = 5123u32;
 pub const COMP_U32: u32 = 5125u32;
 pub const COMP_F32: u32 = 5126u32;
 
+// Alpha modes (`0 = OPAQUE`, `1 = MASK`, `2 = BLEND`) and skinning joint palette limit.
+pub const ALPHA_OPAQUE: u32 = 0u32;
+pub const ALPHA_MASK: u32 = 1u32;
+pub const ALPHA_BLEND: u32 = 2u32;
+pub const MAX_SKIN_JOINTS: usize = 256usize;
+
 // =========================================================================
 // Little-endian byte readers & writers
 // =========================================================================
@@ -384,13 +390,63 @@ pub struct Mesh {
 pub enum AlphaMode { Opaque, Mask, Blend }
 impl Use<[0, *]> for AlphaMode {}
 
-// `{ index, texCoord }` texture slot (`index == -1` when unset).
-pub struct TextureSlot { pub index: i64, pub tex_coord: i64, pub scale: f32 }
+impl AlphaMode {
+    pub fn as_u32(self: Self) -> u32 {
+        match(self) {
+            AlphaMode::Opaque => ALPHA_OPAQUE,
+            AlphaMode::Mask => ALPHA_MASK,
+            AlphaMode::Blend => ALPHA_BLEND
+        }
+    }
+
+    pub fn from_u32(v: u32) -> AlphaMode {
+        if(v == ALPHA_MASK) { AlphaMode::Mask }
+        else if(v == ALPHA_BLEND) { AlphaMode::Blend }
+        else { AlphaMode::Opaque }
+    }
+}
+
+// `{ index, texCoord }` texture slot (`index == -1` when unset), plus optional
+// `KHR_texture_transform` offset & scale.
+pub struct TextureSlot {
+    pub index: i64,
+    pub tex_coord: i64,
+    pub scale: f32,
+    pub uv_offset: Vec2,
+    pub uv_scale: Vec2
+}
 impl Use<[0, *]> for TextureSlot {}
 
 impl TextureSlot {
-    pub const NONE: TextureSlot = TextureSlot { index: -1, tex_coord: 0, scale: 1.0f32 };
+    pub const NONE: TextureSlot = TextureSlot {
+        index: -1,
+        tex_coord: 0,
+        scale: 1.0f32,
+        uv_offset: Vec2::ZERO,
+        uv_scale: Vec2::ONE
+    };
     pub fn is_set(self: Self) -> Bool { self.index >= 0 }
+}
+
+// glTF 2.0 texture sampler (default wrap = REPEAT (10497), linear filtering).
+pub struct Sampler {
+    pub mag_filter: i64,
+    pub min_filter: i64,
+    pub wrap_s: i64,
+    pub wrap_t: i64
+}
+impl Use<[0, *]> for Sampler {}
+
+impl Sampler {
+    pub const DEFAULT: Sampler = Sampler {
+        mag_filter: 9729,
+        min_filter: 9987,
+        wrap_s: 10497,
+        wrap_t: 10497
+    };
+
+    pub fn is_clamp_s(self: Self) -> Bool { self.wrap_s == 33071 }
+    pub fn is_clamp_t(self: Self) -> Bool { self.wrap_t == 33071 }
 }
 
 pub struct Material {
@@ -405,9 +461,14 @@ pub struct Material {
     pub emissive_texture: TextureSlot,
     pub emissive_factor: Vec3,
     pub alpha_mode: AlphaMode,
+    pub alpha_mode_u32: u32,
     pub alpha_cutoff: f32,
     pub double_sided: Bool,
-    pub unlit: Bool
+    pub unlit: Bool,
+    pub shade_color: Vec3,
+    pub rim_color: Vec3,
+    pub rim_power: f32,
+    pub is_mtoon: Bool
 }
 
 pub struct Texture { pub source: i64, pub sampler: i64 }
@@ -432,6 +493,10 @@ pub struct Skin {
     pub skeleton: i64
 }
 
+impl Skin {
+    pub fn joint_count(self: &Self) -> usize { self.joints.len() }
+}
+
 pub struct Gltf {
     pub json: Json,
     pub buffers: Vec<Vec<u8>>,
@@ -440,6 +505,7 @@ pub struct Gltf {
     pub meshes: Vec<Mesh>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
+    pub samplers: Vec<Sampler>,
     pub images: Vec<Image>,
     pub skins: Vec<Skin>,
     pub scene_roots: Vec<usize>
@@ -676,15 +742,37 @@ fn read_vec3s(doc: &Gltf, idx: usize) -> Result<Vec<Vec3>, String> {
 // Parsing
 // =========================================================================
 
+fn jget_vec2(obj: &Json, key: &str, dflt: Vec2) -> Vec2 {
+    match(Json::get(obj, key)) {
+        Some(a) => if(json_len(a) >= 2) {
+            Vec2::new(json_f32_at(a, 0, dflt.x), json_f32_at(a, 1, dflt.y))
+        } else { dflt },
+        None => dflt
+    }
+}
+
 fn parse_texture_slot(obj: &Json, key: &str) -> TextureSlot {
     match(Json::get(obj, key)) {
-        Some(t) => TextureSlot {
-            index: jget_i64(t, "index", -1),
-            tex_coord: jget_i64(t, "texCoord", 0),
-            scale: if(jhas(t, "scale")) { jget_f32(t, "scale", 1.0f32) } else {
-                jget_f32(t, "strength", 1.0f32)
-            }
-        },
+        Some(t) =>
+            let (uv_off, uv_scl) = match(Json::get(t, "extensions")) {
+                Some(ex) => match(Json::get(ex, "KHR_texture_transform")) {
+                    Some(tr) => (
+                        jget_vec2(tr, "offset", Vec2::ZERO),
+                        jget_vec2(tr, "scale", Vec2::ONE)
+                    ),
+                    None => (Vec2::ZERO, Vec2::ONE)
+                },
+                None => (Vec2::ZERO, Vec2::ONE)
+            };
+            TextureSlot {
+                index: jget_i64(t, "index", -1),
+                tex_coord: jget_i64(t, "texCoord", 0),
+                scale: if(jhas(t, "scale")) { jget_f32(t, "scale", 1.0f32) } else {
+                    jget_f32(t, "strength", 1.0f32)
+                },
+                uv_offset: uv_off,
+                uv_scale: uv_scl
+            },
         None => TextureSlot::NONE
     }
 }
@@ -701,9 +789,15 @@ fn parse_material(m: &Json) -> Material {
         ),
         None => (Vec4::ONE, TextureSlot::NONE, 1.0f32, 1.0f32, TextureSlot::NONE)
     };
-    let am = jget_str(m, "alphaMode");
+    let am_str = jget_str(m, "alphaMode");
+    let alpha_mode = if(am_str.as_str() == "MASK") { AlphaMode::Mask }
+    else if(am_str.as_str() == "BLEND") { AlphaMode::Blend } else { AlphaMode::Opaque };
     let unlit = match(Json::get(m, "extensions")) {
         Some(e) => jhas(e, "KHR_materials_unlit"),
+        None => false
+    };
+    let is_mtoon = match(Json::get(m, "extensions")) {
+        Some(e) => jhas(e, "VRMC_materials_mtoon"),
         None => false
     };
     Material {
@@ -717,13 +811,15 @@ fn parse_material(m: &Json) -> Material {
         occlusion_texture: parse_texture_slot(m, "occlusionTexture"),
         emissive_texture: parse_texture_slot(m, "emissiveTexture"),
         emissive_factor: jget_vec3(m, "emissiveFactor", Vec3::ZERO),
-        alpha_mode: if(am.as_str() == "MASK") { AlphaMode::Mask }
-        else if(am.as_str() == "BLEND") {
-            AlphaMode::Blend
-        } else { AlphaMode::Opaque },
+        alpha_mode: alpha_mode,
+        alpha_mode_u32: alpha_mode.as_u32(),
         alpha_cutoff: jget_f32(m, "alphaCutoff", 0.5f32),
         double_sided: jget_bool(m, "doubleSided", false),
-        unlit: unlit
+        unlit: unlit,
+        shade_color: Vec3::new(bcf.x * 0.72f32, bcf.y * 0.72f32, bcf.z * 0.78f32),
+        rim_color: Vec3::ZERO,
+        rim_power: 5.0f32,
+        is_mtoon: is_mtoon
     }
 }
 
@@ -831,24 +927,98 @@ fn parse_primitive(doc: &Gltf, p: &Json) -> Result<Primitive, String> {
     let pos_idx = jget_i64(attrs, "POSITION", -1);
     if(pos_idx < 0) { return(Err(text("primitive without POSITION")), @parse_primitive) };
     let positions = read_vec3s(doc, pos_idx as usize) else { e => @parse_primitive(Err(e)) };
-    let count = positions.len();
+    let raw_count = positions.len();
+    let mode = mode_of(jget_i64(p, "mode", 4));
+    let ind_idx = jget_i64(p, "indices", -1);
+    let raw_indices = if(ind_idx >= 0) {
+        let (ix, _) = read_accessor_u32(doc, ind_idx as usize) else {
+            e => @parse_primitive(Err(e))
+        };
+        for(0..ix.len()) {
+            i =>
+                if(ix[i] as usize >= raw_count) {
+                    return(Err(text("vertex index out of range")), @parse_primitive)
+                };
+        };
+        ix
+    } else {
+        let mut seq: Vec<u32> = Vec::with_capacity(raw_count);
+        for(0..raw_count) { i => seq.push(i as u32) };
+        seq
+    };
+
+    // Compact shared-buffer submeshes (common in VRoid / UniVRM exports where 60-130
+    // primitives reference one 10k-vertex buffer) down to only the referenced vertices.
+    let mut used: Vec<usize> = Vec::new();
+    let mut indices = raw_indices;
+    let mut compacted = false;
+    if(ind_idx >= 0 and { raw_count > 64 } and { indices.len() > 0 }) {
+        let mut remap: Vec<i64> = Vec::filled(raw_count, -1);
+        let mut unique_cnt = 0usize;
+        for(0..indices.len()) {
+            k =>
+                let old_i = indices[k] as usize;
+                if(remap[old_i] < 0) {
+                    remap[old_i] = unique_cnt as i64;
+                    unique_cnt = unique_cnt + 1
+                };
+        };
+        if(unique_cnt > 0 and { unique_cnt < raw_count }) {
+            used = Vec::with_capacity(unique_cnt);
+            let mut remap2: Vec<i64> = Vec::filled(raw_count, -1);
+            for(0..indices.len()) {
+                k =>
+                    let old_i = indices[k] as usize;
+                    let mut ni = remap2[old_i];
+                    if(ni < 0) {
+                        ni = used.len() as i64;
+                        remap2[old_i] = ni;
+                        used.push(old_i)
+                    };
+                    indices[k] = ni as u32
+            };
+            compacted = true
+        };
+    };
+
+    let count = if(compacted) { used.len() } else { raw_count };
     let mut verts: Vec<Vertex> = Vec::filled(count, Vertex::DEFAULT);
-    for(0..count) { i => verts[i].pos = positions[i] };
+    if(compacted) {
+        for(0..count) { i => verts[i].pos = positions[used[i]] };
+    } else {
+        for(0..count) { i => verts[i].pos = positions[i] };
+    };
+
     let nrm_idx = jget_i64(attrs, "NORMAL", -1);
     if(nrm_idx >= 0) {
         let normals = read_vec3s(doc, nrm_idx as usize) else { e => @parse_primitive(Err(e)) };
-        if(normals.len() != count) { return(Err(text("NORMAL count mismatch")), @parse_primitive) };
-        for(0..count) { i => verts[i].normal = normals[i] };
+        if(normals.len() != raw_count) {
+            return(Err(text("NORMAL count mismatch")), @parse_primitive)
+        };
+        if(compacted) {
+            for(0..count) { i => verts[i].normal = normals[used[i]] };
+        } else {
+            for(0..count) { i => verts[i].normal = normals[i] };
+        };
     };
-    let uv_idx = jget_i64(attrs, "TEXCOORD_0", -1);
+    let uv0_idx = jget_i64(attrs, "TEXCOORD_0", -1);
+    let uv_idx = if(uv0_idx >= 0) { uv0_idx } else { jget_i64(attrs, "TEXCOORD_1", -1) };
     if(uv_idx >= 0) {
         let (uv, nc) = read_accessor_f32(doc, uv_idx as usize) else {
             e => @parse_primitive(Err(e))
         };
-        if(nc != 2 or { uv.len() != count * 2 }) {
+        if(nc != 2 or { uv.len() != raw_count * 2 }) {
             return(Err(text("TEXCOORD_0 must be VEC2 with one entry per vertex")), @parse_primitive)
         };
-        for(0..count) { i => verts[i].uv = Vec2::new(uv[i * 2], uv[i * 2 + 1]) };
+        if(compacted) {
+            for(0..count) {
+                i =>
+                    let src = used[i];
+                    verts[i].uv = Vec2::new(uv[src * 2], uv[src * 2 + 1])
+            };
+        } else {
+            for(0..count) { i => verts[i].uv = Vec2::new(uv[i * 2], uv[i * 2 + 1]) };
+        };
     };
     let j_idx = jget_i64(attrs, "JOINTS_0", -1);
     let w_idx = jget_i64(attrs, "WEIGHTS_0", -1);
@@ -860,39 +1030,23 @@ fn parse_primitive(doc: &Gltf, p: &Json) -> Result<Primitive, String> {
         let (ws, wc) = read_accessor_f32(doc, w_idx as usize) else {
             e => @parse_primitive(Err(e))
         };
-        if(jc != 4 or { wc != 4 } or { js.len() != count * 4 } or { ws.len() != count * 4 }) {
+        if(jc != 4 or { wc != 4 } or { js.len() != raw_count * 4 }
+            or { ws.len() != raw_count * 4 }) {
             return(Err(text("JOINTS_0/WEIGHTS_0 must be VEC4 per vertex")), @parse_primitive)
         };
         for(0..count) {
             i =>
+                let src = if(compacted) { used[i] } else { i };
                 verts[i].joints = [
-                    js[i * 4] as u16,
-                    js[i * 4 + 1] as u16,
-                    js[i * 4 + 2] as u16,
-                    js[i * 4 + 3] as u16
+                    js[src * 4] as u16,
+                    js[src * 4 + 1] as u16,
+                    js[src * 4 + 2] as u16,
+                    js[src * 4 + 3] as u16
                 ];
-                let w = Vec4::new(ws[i * 4], ws[i * 4 + 1], ws[i * 4 + 2], ws[i * 4 + 3]);
+                let w = Vec4::new(ws[src * 4], ws[src * 4 + 1], ws[src * 4 + 2], ws[src * 4 + 3]);
                 let sum = w.x + w.y + w.z + w.w;
                 verts[i].weights = if(sum > 0.000001f32) { w.scale(1.0f32 / sum) } else { Vec4::X };
         };
-    };
-    let mode = mode_of(jget_i64(p, "mode", 4));
-    let ind_idx = jget_i64(p, "indices", -1);
-    let indices = if(ind_idx >= 0) {
-        let (ix, _) = read_accessor_u32(doc, ind_idx as usize) else {
-            e => @parse_primitive(Err(e))
-        };
-        for(0..ix.len()) {
-            i =>
-                if(ix[i] as usize >= count) {
-                    return(Err(text("vertex index out of range")), @parse_primitive)
-                };
-        };
-        ix
-    } else {
-        let mut seq: Vec<u32> = Vec::with_capacity(count);
-        for(0..count) { i => seq.push(i as u32) };
-        seq
     };
     if(nrm_idx < 0) {
         match(mode) {
@@ -908,19 +1062,30 @@ fn parse_primitive(doc: &Gltf, p: &Json) -> Result<Primitive, String> {
             };
             let tp = jget_i64(tj, "POSITION", -1);
             let tn = jget_i64(tj, "NORMAL", -1);
-            let dp = if(tp >= 0) {
+            let dp_raw = if(tp >= 0) {
                 read_vec3s(doc, tp as usize) else { e => @parse_primitive(Err(e)) }
             } else {
-                Vec::filled(count, Vec3::ZERO)
+                Vec::filled(raw_count, Vec3::ZERO)
             };
-            let dn = if(tn >= 0) {
+            let dn_raw = if(tn >= 0) {
                 read_vec3s(doc, tn as usize) else { e => @parse_primitive(Err(e)) }
             } else {
-                Vec::filled(count, Vec3::ZERO)
+                Vec::filled(raw_count, Vec3::ZERO)
             };
-            if(dp.len() != count or { dn.len() != count }) {
+            if(dp_raw.len() != raw_count or { dn_raw.len() != raw_count }) {
                 return(Err(text("morph target count mismatch")), @parse_primitive)
             };
+            let (dp, dn) = if(compacted) {
+                let mut cdp: Vec<Vec3> = Vec::with_capacity(count);
+                let mut cdn: Vec<Vec3> = Vec::with_capacity(count);
+                for(0..count) {
+                    i =>
+                        let src = used[i];
+                        cdp.push(dp_raw[src]);
+                        cdn.push(dn_raw[src])
+                };
+                (cdp, cdn)
+            } else { (dp_raw, dn_raw) };
             targets.push(MorphTarget { positions: dp, normals: dn });
     };
     Ok(Primitive {
@@ -1078,6 +1243,7 @@ pub fn parse_gltf(json_text: &str, bin: Vec<u8>) -> Result<Gltf, String> {
         meshes: Vec::new(),
         materials: Vec::new(),
         textures: Vec::new(),
+        samplers: Vec::new(),
         images: Vec::new(),
         skins: Vec::new(),
         scene_roots: Vec::new()
@@ -1171,6 +1337,18 @@ pub fn parse_gltf(json_text: &str, bin: Vec<u8>) -> Result<Gltf, String> {
             let mat = parse_material(mj);
             doc.materials.push(mat);
     };
+    for(0..jarr_len(&doc.json, "samplers")) {
+        i =>
+            let sj = jarr_at(&doc.json, "samplers", i) else {
+                @parse_gltf(Err(text("bad sampler")))
+            };
+            doc.samplers.push(Sampler {
+                mag_filter: jget_i64(sj, "magFilter", 9729),
+                min_filter: jget_i64(sj, "minFilter", 9987),
+                wrap_s: jget_i64(sj, "wrapS", 10497),
+                wrap_t: jget_i64(sj, "wrapT", 10497)
+            })
+    };
     for(0..jarr_len(&doc.json, "textures")) {
         i =>
             let tj = jarr_at(&doc.json, "textures", i) else {
@@ -1252,6 +1430,28 @@ impl Gltf {
         if(src < 0 or { src as usize >= self.images.len() }) { None } else {
             Some(&self.images[src as usize].image)
         }
+    }
+
+    // Sampler referenced by a texture index (defaults to glTF linear + repeat).
+    pub fn texture_sampler(self: &Self, texture: i64) -> Sampler {
+        if(texture < 0 or { texture as usize >= self.textures.len() }) {
+            return(Sampler::DEFAULT, @texture_sampler)
+        };
+        let smp = self.textures[texture as usize].sampler;
+        if(smp < 0 or { smp as usize >= self.samplers.len() }) {
+            Sampler::DEFAULT
+        } else {
+            self.samplers[smp as usize]
+        }
+    }
+
+    // Maximum joint count across all skins in the document.
+    pub fn max_skin_joints(self: &Self) -> usize {
+        let mut best = 0usize;
+        for(0..self.skins.len()) {
+            i => if(self.skins[i].joints.len() > best) { best = self.skins[i].joints.len() };
+        };
+        best
     }
 }
 

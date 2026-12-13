@@ -5,10 +5,12 @@
 
 use std::vec::{Vec};
 use std::json::{Json};
-use covey_math::{Vec3, Vec4, Quat, Transform, clamp_f32, atan2, sqrt_f32, to_radians, to_degrees};
-use super::gltf::{Gltf, parse_glb, compute_world_trs, jget_f32, jget_i64, jget_str, jget_bool,
-    jget_vec3, jget_vec4, jarr_len, jarr_at, jhas, json_i64, json_f32, json_at, json_len,
-    json_member_count, json_member_at, json_xyz};
+use covey_math::{Vec3, Vec4, Quat, Transform, clamp_f32, atan2, sqrt_f32, to_radians, to_degrees,
+    PI};
+use super::gltf::{Gltf, AlphaMode, ALPHA_OPAQUE, ALPHA_MASK, ALPHA_BLEND, parse_glb,
+    compute_world_trs, jget_f32, jget_i64, jget_str, jget_bool, jget_vec3, jget_vec4, jarr_len,
+    jarr_at, jhas, json_i64, json_f32, json_at, json_len, json_member_count, json_member_at,
+    json_xyz};
 
 fn text(s: &str) -> String { String::from(s) }
 
@@ -506,9 +508,37 @@ pub struct MToon {
     pub outline_color: Vec3,
     pub outline_lighting_mix: f32,
     pub emissive: Vec3,
-    pub gi_equalization: f32
+    pub gi_equalization: f32,
+    pub alpha_mode: u32,
+    pub alpha_cutoff: f32,
+    pub double_sided: Bool,
+    pub transparent_with_z_write: Bool,
+    pub is_mtoon: Bool
 }
 impl Use<[0, *]> for MToon {}
+
+// Unified resolved VRM material combining glTF PBR + VRM 0.x `materialProperties` +
+// VRM 1.0 `VRMC_materials_mtoon` (`alpha_mode`: 0 = OPAQUE, 1 = MASK, 2 = BLEND).
+pub struct VrmMaterial {
+    pub material: usize,
+    pub alpha_mode: u32,
+    pub alpha_cutoff: f32,
+    pub double_sided: Bool,
+    pub base_color: Vec4,
+    pub base_color_texture: i64,
+    pub shade_color: Vec3,
+    pub shade_texture: i64,
+    pub shading_shift: f32,
+    pub shading_toony: f32,
+    pub rim_color: Vec3,
+    pub rim_power: f32,
+    pub rim_lift: f32,
+    pub emissive_factor: Vec3,
+    pub is_mtoon: Bool,
+    pub unlit: Bool,
+    pub transparent_with_z_write: Bool
+}
+impl Use<[0, *]> for VrmMaterial {}
 
 fn linearstep(a: f32, b: f32, t: f32) -> f32 {
     if(b - a <= 0.000001f32) { if(t >= b) { 1.0f32 } else { 0.0f32 } } else {
@@ -555,7 +585,7 @@ fn mtoon_default(material: usize, lit: Vec4) -> MToon {
         material: material,
         lit_color: lit,
         lit_texture: -1,
-        shade_color: Vec3::ZERO,
+        shade_color: Vec3::ONE,
         shade_texture: -1,
         shading_shift: 0.0f32,
         shading_toony: 0.9f32,
@@ -568,7 +598,12 @@ fn mtoon_default(material: usize, lit: Vec4) -> MToon {
         outline_color: Vec3::ZERO,
         outline_lighting_mix: 1.0f32,
         emissive: Vec3::ZERO,
-        gi_equalization: 0.9f32
+        gi_equalization: 0.9f32,
+        alpha_mode: ALPHA_OPAQUE,
+        alpha_cutoff: 0.5f32,
+        double_sided: false,
+        transparent_with_z_write: false,
+        is_mtoon: true
     }
 }
 
@@ -597,6 +632,28 @@ impl VrmModel {
 
     pub fn forward(self: &Self) -> Vec3 { Vec3::new(0.0f32, 0.0f32, self.facing) }
 
+    // Canonical yaw offset (radians) so BOTH VRM 0.x (-Z forward) and VRM 1.0 (+Z forward)
+    // face `-Z` (standard world/camera forward) when `world_yaw == 0`.
+    pub fn normalized_yaw_offset(self: &Self) -> f32 {
+        if(self.facing > 0.0f32) { PI } else { 0.0f32 }
+    }
+
+    // Rotation aligning the avatar's rest front face with `-Z` (world forward / into mirror).
+    pub fn facing_to_neg_z(self: &Self) -> Quat {
+        if(self.facing > 0.0f32) { Quat::from_rotation_y(PI) } else { Quat::IDENTITY }
+    }
+
+    // Rotation aligning the avatar's rest front face with `+Z` (toward a `+Z` portrait camera).
+    pub fn facing_to_pos_z(self: &Self) -> Quat {
+        if(self.facing < 0.0f32) { Quat::from_rotation_y(PI) } else { Quat::IDENTITY }
+    }
+
+    // World rotation for an avatar facing `world_yaw` (0 = `-Z` forward), normalized across
+    // VRM 0.x and VRM 1.0.
+    pub fn model_world_rotation(self: &Self, world_yaw: f32) -> Quat {
+        Quat::from_rotation_y(world_yaw + self.normalized_yaw_offset())
+    }
+
     pub fn find_expression(self: &Self, preset: ExpressionPreset) -> Option<usize> {
         for(0..self.expressions.len()) {
             i => if(self.expressions[i].preset == preset) { return(Some(i), @find_expression) };
@@ -622,6 +679,82 @@ impl VrmModel {
                 };
         };
         None
+    }
+
+    // Resolve full glTF PBR + MToon (0.x/1.0) material parameters for `material`, including
+    // normalized `alpha_mode` (0 = OPAQUE, 1 = MASK, 2 = BLEND), `alpha_cutoff`, `double_sided`,
+    // `shade_color`, `rim_color`, `rim_power`, `emissive_factor`, `is_mtoon`, and `_MainTex` /
+    // `_ShadeTexture` fallbacks.
+    pub fn resolve_material(self: &Self, material: usize) -> VrmMaterial {
+        if(material >= self.gltf.materials.len()) {
+            return(
+                VrmMaterial {
+                    material: material,
+                    alpha_mode: ALPHA_OPAQUE,
+                    alpha_cutoff: 0.5f32,
+                    double_sided: false,
+                    base_color: Vec4::ONE,
+                    base_color_texture: -1,
+                    shade_color: Vec3::new(0.72f32, 0.72f32, 0.78f32),
+                    shade_texture: -1,
+                    shading_shift: 0.0f32,
+                    shading_toony: 0.9f32,
+                    rim_color: Vec3::ZERO,
+                    rim_power: 5.0f32,
+                    rim_lift: 0.0f32,
+                    emissive_factor: Vec3::ZERO,
+                    is_mtoon: false,
+                    unlit: false,
+                    transparent_with_z_write: false
+                },
+                @resolve_material
+            )
+        };
+        let gm = &self.gltf.materials[material];
+        match(self.mtoon_for_material(material)) {
+            Some(mt) =>
+                let tex = if(mt.lit_texture >= 0) { mt.lit_texture }
+                else if(gm.base_color_texture.index >= 0) { gm.base_color_texture.index }
+                else { mt.shade_texture };
+                VrmMaterial {
+                    material: material,
+                    alpha_mode: mt.alpha_mode,
+                    alpha_cutoff: mt.alpha_cutoff,
+                    double_sided: mt.double_sided or { gm.double_sided },
+                    base_color: mt.lit_color,
+                    base_color_texture: tex,
+                    shade_color: mt.shade_color,
+                    shade_texture: if(mt.shade_texture >= 0) { mt.shade_texture } else { tex },
+                    shading_shift: mt.shading_shift,
+                    shading_toony: mt.shading_toony,
+                    rim_color: mt.rim_color,
+                    rim_power: mt.rim_power,
+                    rim_lift: mt.rim_lift,
+                    emissive_factor: mt.emissive,
+                    is_mtoon: mt.is_mtoon,
+                    unlit: gm.unlit,
+                    transparent_with_z_write: mt.transparent_with_z_write
+                },
+            None => VrmMaterial {
+                material: material,
+                alpha_mode: gm.alpha_mode_u32,
+                alpha_cutoff: gm.alpha_cutoff,
+                double_sided: gm.double_sided,
+                base_color: gm.base_color_factor,
+                base_color_texture: gm.base_color_texture.index,
+                shade_color: gm.shade_color,
+                shade_texture: gm.base_color_texture.index,
+                shading_shift: 0.0f32,
+                shading_toony: 0.9f32,
+                rim_color: gm.rim_color,
+                rim_power: gm.rim_power,
+                rim_lift: 0.0f32,
+                emissive_factor: gm.emissive_factor,
+                is_mtoon: gm.is_mtoon,
+                unlit: gm.unlit,
+                transparent_with_z_write: false
+            }
+        }
     }
 
     // Morph weights per mesh (`result[mesh][morph]`) from per-expression weights
@@ -727,7 +860,36 @@ pub fn load_vrm(data: &Vec<u8>) -> Result<VrmModel, String> {
     vrm_from_gltf(doc)
 }
 
-pub fn vrm_from_gltf(doc: Gltf) -> Result<VrmModel, String> {
+// Alias for `load_vrm` kept for callers expecting `load_vrm_from_bytes`.
+pub fn load_vrm_from_bytes(data: &Vec<u8>) -> Result<VrmModel, String> { load_vrm(data) }
+
+fn sync_mtoon_to_gltf(doc: &mut Gltf, mtoon: &Vec<MToon>) {
+    for(0..mtoon.len()) {
+        i =>
+            let mt = mtoon[i];
+            if(mt.material < doc.materials.len()) {
+                let mut gm = &mut doc.materials[mt.material];
+                gm.alpha_mode = AlphaMode::from_u32(mt.alpha_mode);
+                gm.alpha_mode_u32 = mt.alpha_mode;
+                gm.alpha_cutoff = mt.alpha_cutoff;
+                if(mt.double_sided) { gm.double_sided = true };
+                gm.shade_color = mt.shade_color;
+                gm.rim_color = mt.rim_color;
+                gm.rim_power = mt.rim_power;
+                gm.is_mtoon = mt.is_mtoon;
+                if(mt.emissive.length_sq() > 0.0f32) { gm.emissive_factor = mt.emissive };
+                if(gm.base_color_texture.index < 0) {
+                    if(mt.lit_texture >= 0) { gm.base_color_texture.index = mt.lit_texture }
+                    else if(mt.shade_texture >= 0) {
+                        gm.base_color_texture.index = mt.shade_texture
+                    }
+                    else { () };
+                };
+            };
+    };
+}
+
+pub fn vrm_from_gltf(mut doc: Gltf) -> Result<VrmModel, String> {
     let ext = Json::get(&doc.json, "extensions") else {
         @vrm_from_gltf(Err(text("not a VRM: no extensions")))
     };
@@ -743,6 +905,7 @@ pub fn vrm_from_gltf(doc: Gltf) -> Result<VrmModel, String> {
         let expressions = parse_expressions_v1(&doc, v) else { e => @vrm_from_gltf(Err(e)) };
         let look_at = parse_look_at_v1(v);
         let mtoon = parse_mtoon_v1(&doc);
+        sync_mtoon_to_gltf(&mut doc, &mtoon);
         Ok(VrmModel {
             version: VrmVersion::V1,
             gltf: doc,
@@ -760,6 +923,7 @@ pub fn vrm_from_gltf(doc: Gltf) -> Result<VrmModel, String> {
         let expressions = parse_expressions_v0(&doc, v) else { e => @vrm_from_gltf(Err(e)) };
         let look_at = parse_look_at_v0(v);
         let mtoon = parse_mtoon_v0(&doc, v);
+        sync_mtoon_to_gltf(&mut doc, &mtoon);
         Ok(VrmModel {
             version: VrmVersion::V0,
             gltf: doc,
@@ -1096,9 +1260,11 @@ fn parse_mtoon_v1(doc: &Gltf) -> Vec<MToon> {
                     t =>
                         let mat = &doc.materials[i];
                         let mut m = mtoon_default(i, mat.base_color_factor);
-                        m.lit_texture = mat.base_color_texture.index;
-                        m.shade_color = jget_vec3(t, "shadeColorFactor", Vec3::ZERO);
                         m.shade_texture = tex_index(t, "shadeMultiplyTexture");
+                        m.lit_texture = if(mat.base_color_texture.index >= 0) {
+                            mat.base_color_texture.index
+                        } else { m.shade_texture };
+                        m.shade_color = jget_vec3(t, "shadeColorFactor", Vec3::ONE);
                         m.shading_shift = jget_f32(t, "shadingShiftFactor", 0.0f32);
                         m.shading_toony = jget_f32(t, "shadingToonyFactor", 0.9f32);
                         m.rim_color = jget_vec3(t, "parametricRimColorFactor", Vec3::ZERO);
@@ -1114,6 +1280,11 @@ fn parse_mtoon_v1(doc: &Gltf) -> Vec<MToon> {
                         m.outline_lighting_mix = jget_f32(t, "outlineLightingMixFactor", 1.0f32);
                         m.emissive = mat.emissive_factor;
                         m.gi_equalization = jget_f32(t, "giEqualizationFactor", 0.9f32);
+                        m.alpha_mode = mat.alpha_mode_u32;
+                        m.alpha_cutoff = mat.alpha_cutoff;
+                        m.double_sided = mat.double_sided;
+                        m.transparent_with_z_write = jget_bool(t, "transparentWithZWrite", false);
+                        m.is_mtoon = true;
                         out.push(m)
                 };
             };
@@ -1126,6 +1297,10 @@ fn fprop(fp: Option<&Json>, key: &str, dflt: f32) -> f32 {
     match(fp) { Some(f) => jget_f32(f, key, dflt), None => dflt }
 }
 
+fn fprop_has(fp: Option<&Json>, key: &str) -> Bool {
+    match(fp) { Some(f) => jhas(f, key), None => false }
+}
+
 fn vprop(vp: Option<&Json>, key: &str, dflt: Vec4) -> Vec4 {
     match(vp) { Some(v) => jget_vec4(v, key, dflt), None => dflt }
 }
@@ -1134,58 +1309,126 @@ fn parse_mtoon_v0(doc: &Gltf, v: &Json) -> Vec<MToon> {
     let mut out: Vec<MToon> = Vec::new();
     for(0..jarr_len(v, "materialProperties")) {
         i => if(jarr_at(v, "materialProperties", i)) {
-            mp => if(jget_str(mp, "shader").as_str() == "VRM/MToon") {
-                // Material properties are matched to glTF materials by name, else by index.
-                let pname = jget_str(mp, "name");
-                let mut mat_idx = i;
-                for(0..doc.materials.len()) {
-                    k => if(doc.materials[k].name.as_str() == pname.as_str()) { mat_idx = k };
+            mp =>
+                let shader = jget_str(mp, "shader");
+                let sh = shader.as_str();
+                let is_mtoon_sh = sh == "VRM/MToon";
+                let is_unlit_sh = sh.starts_with("VRM/Unlit");
+                if(is_mtoon_sh or { is_unlit_sh }) {
+                    // Match glTF material: prefer same index if name matches, else search by name.
+                    let pname = jget_str(mp, "name");
+                    let mut mat_idx = i;
+                    let idx_ok = i < doc.materials.len()
+                        and { doc.materials[i].name.as_str() == pname.as_str() };
+                    if(not(idx_ok)) {
+                        for(0..doc.materials.len()) {
+                            k => if(doc.materials[k].name.as_str() == pname.as_str()) {
+                                mat_idx = k
+                            };
+                        };
+                    };
+                    let fp = Json::get(mp, "floatProperties");
+                    let vp = Json::get(mp, "vectorProperties");
+                    let gltf_base = if(mat_idx < doc.materials.len()) {
+                        doc.materials[mat_idx].base_color_factor
+                    } else { Vec4::ONE };
+                    let lit = vprop(vp, "_Color", gltf_base);
+                    let mut m = mtoon_default(mat_idx, lit);
+                    m.is_mtoon = is_mtoon_sh;
+                    let shade = vprop(
+                        vp,
+                        "_ShadeColor",
+                        if(is_mtoon_sh) { Vec4::new(0.97f32, 0.81f32, 0.86f32, 1.0f32) }
+                        else { lit }
+                    );
+                    m.shade_color = shade.xyz();
+                    let shade_shift = fprop(fp, "_ShadeShift", 0.0f32);
+                    let shade_toony = fprop(fp, "_ShadeToony", 0.9f32);
+                    // three-vrm / UniVRM VRM 0.x -> 1.0 migration of the toon ramp.
+                    let toony = shade_toony
+                        + (1.0f32 - shade_toony) * (0.5f32 + 0.5f32 * shade_shift);
+                    m.shading_toony = toony;
+                    m.shading_shift = 0.0f32 - shade_shift - (1.0f32 - toony);
+                    m.rim_color = vprop(
+                        vp,
+                        "_RimColor",
+                        Vec4::new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+                    ).xyz();
+                    m.rim_power = fprop(fp, "_RimFresnelPower", 1.0f32);
+                    m.rim_lift = fprop(fp, "_RimLift", 0.0f32);
+                    m.rim_lighting_mix = fprop(fp, "_RimLightingMix", 0.0f32);
+                    let owm = fprop(fp, "_OutlineWidthMode", 0.0f32) as i64;
+                    m.outline_width_mode = if(owm == 1) { OutlineWidthMode::WorldCoordinates }
+                    else if(owm == 2) {
+                        OutlineWidthMode::ScreenCoordinates
+                    } else { OutlineWidthMode::NoOutline };
+                    // VRM 0.x outline width is in centimetres.
+                    m.outline_width = fprop(fp, "_OutlineWidth", 0.0f32) * 0.01f32;
+                    m.outline_color = vprop(
+                        vp,
+                        "_OutlineColor",
+                        Vec4::new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+                    ).xyz();
+                    m.outline_lighting_mix = fprop(fp, "_OutlineLightingMix", 1.0f32);
+                    m.emissive = vprop(
+                        vp,
+                        "_EmissionColor",
+                        Vec4::new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+                    ).xyz();
+                    if(Json::get(mp, "textureProperties")) {
+                        tp =>
+                            m.lit_texture = jget_i64(tp, "_MainTex", -1);
+                            m.shade_texture = jget_i64(tp, "_ShadeTexture", -1)
+                    };
+                    if(m.lit_texture < 0 and { mat_idx < doc.materials.len() }) {
+                        m.lit_texture = doc.materials[mat_idx].base_color_texture.index
+                    };
+                    if(m.lit_texture < 0) { m.lit_texture = m.shade_texture };
+                    // Alpha mode, cutoff, and culling from VRM 0.x `_BlendMode`/`_Cutoff`/`_CullMode`
+                    // with glTF material + `tagMap.RenderType` fallbacks.
+                    let gltf_am = if(mat_idx < doc.materials.len()) {
+                        doc.materials[mat_idx].alpha_mode_u32
+                    } else { ALPHA_OPAQUE };
+                    let gltf_cut = if(mat_idx < doc.materials.len()) {
+                        doc.materials[mat_idx].alpha_cutoff
+                    } else { 0.5f32 };
+                    let gltf_ds = if(mat_idx < doc.materials.len()) {
+                        doc.materials[mat_idx].double_sided
+                    } else { false };
+                    let mut am = gltf_am;
+                    let mut tz = false;
+                    if(fprop_has(fp, "_BlendMode")) {
+                        let bm = fprop(fp, "_BlendMode", 0.0f32) as i64;
+                        if(bm == 1) { am = ALPHA_MASK }
+                        else if(bm == 2) { am = ALPHA_BLEND }
+                        else if(bm == 3) {
+                            am = ALPHA_BLEND;
+                            tz = true
+                        } else { am = ALPHA_OPAQUE };
+                    } else if(sh == "VRM/UnlitCutout") {
+                        am = ALPHA_MASK
+                    } else if(sh == "VRM/UnlitTransparent") {
+                        am = ALPHA_BLEND
+                    } else if(sh == "VRM/UnlitTransparentZWrite") {
+                        am = ALPHA_BLEND;
+                        tz = true
+                    } else if(am == ALPHA_OPAQUE) {
+                        if(Json::get(mp, "tagMap")) {
+                            tm =>
+                                let rt = jget_str(tm, "RenderType");
+                                if(rt.as_str() == "TransparentCutout") { am = ALPHA_MASK }
+                                else if(rt.as_str() == "Transparent") { am = ALPHA_BLEND }
+                                else { () };
+                        };
+                    } else { () };
+                    m.alpha_mode = am;
+                    m.alpha_cutoff = fprop(fp, "_Cutoff", gltf_cut);
+                    m.double_sided = if(fprop_has(fp, "_CullMode")) {
+                        (fprop(fp, "_CullMode", 2.0f32) as i64) == 0 or { gltf_ds }
+                    } else { gltf_ds };
+                    m.transparent_with_z_write = tz;
+                    out.push(m);
                 };
-                let fp = Json::get(mp, "floatProperties");
-                let vp = Json::get(mp, "vectorProperties");
-                let lit = vprop(vp, "_Color", Vec4::ONE);
-                let mut m = mtoon_default(mat_idx, lit);
-                let shade = vprop(vp, "_ShadeColor", Vec4::new(0.97f32, 0.81f32, 0.86f32, 1.0f32));
-                m.shade_color = shade.xyz();
-                let shade_shift = fprop(fp, "_ShadeShift", 0.0f32);
-                let shade_toony = fprop(fp, "_ShadeToony", 0.9f32);
-                // three-vrm / UniVRM VRM 0.x -> 1.0 migration of the toon ramp.
-                let toony = shade_toony + (1.0f32 - shade_toony) * (0.5f32 + 0.5f32 * shade_shift);
-                m.shading_toony = toony;
-                m.shading_shift = 0.0f32 - shade_shift - (1.0f32 - toony);
-                m.rim_color = vprop(
-                    vp,
-                    "_RimColor",
-                    Vec4::new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
-                ).xyz();
-                m.rim_power = fprop(fp, "_RimFresnelPower", 1.0f32);
-                m.rim_lift = fprop(fp, "_RimLift", 0.0f32);
-                m.rim_lighting_mix = fprop(fp, "_RimLightingMix", 0.0f32);
-                let owm = fprop(fp, "_OutlineWidthMode", 0.0f32) as i64;
-                m.outline_width_mode = if(owm == 1) { OutlineWidthMode::WorldCoordinates }
-                else if(owm == 2) {
-                    OutlineWidthMode::ScreenCoordinates
-                } else { OutlineWidthMode::NoOutline };
-                // VRM 0.x outline width is in centimetres.
-                m.outline_width = fprop(fp, "_OutlineWidth", 0.0f32) * 0.01f32;
-                m.outline_color = vprop(
-                    vp,
-                    "_OutlineColor",
-                    Vec4::new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
-                ).xyz();
-                m.outline_lighting_mix = fprop(fp, "_OutlineLightingMix", 1.0f32);
-                m.emissive = vprop(
-                    vp,
-                    "_EmissionColor",
-                    Vec4::new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
-                ).xyz();
-                if(Json::get(mp, "textureProperties")) {
-                    tp =>
-                        m.lit_texture = jget_i64(tp, "_MainTex", -1);
-                        m.shade_texture = jget_i64(tp, "_ShadeTexture", -1)
-                };
-                out.push(m);
-            };
         };
     };
     out
@@ -1285,6 +1528,24 @@ impl HumanoidRig {
 
     // Avatar's right-hand side in model space.
     pub fn right(self: &Self) -> Vec3 { Vec3::new(0.0f32 - self.facing, 0.0f32, 0.0f32) }
+
+    // Canonical yaw offset (radians) so BOTH VRM 0.x (-Z forward) and VRM 1.0 (+Z forward)
+    // face `-Z` (world forward / straight into the Avatar Mirror) at `world_yaw == 0`.
+    pub fn normalized_yaw_offset(self: &Self) -> f32 {
+        if(self.facing > 0.0f32) { PI } else { 0.0f32 }
+    }
+
+    pub fn facing_to_neg_z(self: &Self) -> Quat {
+        if(self.facing > 0.0f32) { Quat::from_rotation_y(PI) } else { Quat::IDENTITY }
+    }
+
+    pub fn facing_to_pos_z(self: &Self) -> Quat {
+        if(self.facing < 0.0f32) { Quat::from_rotation_y(PI) } else { Quat::IDENTITY }
+    }
+
+    pub fn model_world_rotation(self: &Self, world_yaw: f32) -> Quat {
+        Quat::from_rotation_y(world_yaw + self.normalized_yaw_offset())
+    }
 
     // Local node transforms realizing `pose` (non-humanoid nodes keep their rest locals).
     pub fn apply_pose(self: &Self, pose: &VrmPose) -> Vec<Transform> {

@@ -400,6 +400,7 @@ impl SpringBoneSystem {
     // Advance the simulation by `dt` seconds, writing joint rotations into `locals`.
     pub fn step(self: &mut Self, parents: &Vec<i64>, locals: &mut Vec<Transform>, dt: f32) {
         if(not(self.initialized)) { self.reset(parents, locals) };
+        let step_dt = clamp_f32(dt, 0.0f32, 0.05f32);
         let mut world = compute_world_trs(parents, locals);
         for(0..self.chains.len()) {
             ch =>
@@ -407,33 +408,39 @@ impl SpringBoneSystem {
                     k =>
                         let ji = self.chains[ch].joints[k];
                         let mut jt = self.joints[ji];
-                        let node = jt.node;
-                        let p = parents[node];
-                        let parent_world = if(p >= 0) { world[p as usize] } else {
-                            Transform::IDENTITY
+                        if(jt.length > 0.0001f32) {
+                            let node = jt.node;
+                            let p = parents[node];
+                            let parent_world = if(p >= 0) { world[p as usize] } else {
+                                Transform::IDENTITY
+                            };
+                            let mut local = locals[node];
+                            local.rotation = jt.initial_local_rot;
+                            let head = (parent_world * local).translation;
+                            let rest_rot = (parent_world.rotation
+                                * jt.initial_local_rot).normalize();
+                            let rest_dir = rest_rot.mul_vec3(jt.bone_axis);
+                            let inertia = (jt.current_tail - jt.prev_tail).scale(1.0f32 - jt.drag);
+                            let mut next = jt.current_tail + inertia
+                                + rest_dir.scale(jt.stiffness * step_dt)
+                                + jt.gravity_dir.scale(jt.gravity_power * step_dt);
+                            next = head + (next - head).normalize_or(rest_dir).scale(jt.length);
+                            for(0..4) {
+                                _ =>
+                                    next = self.collide(ch, &world, next, jt.hit_radius);
+                                    next = head
+                                        + (next - head).normalize_or(rest_dir).scale(jt.length);
+                            };
+                            jt.prev_tail = jt.current_tail;
+                            jt.current_tail = next;
+                            let world_rot = (Quat::from_rotation_arc(rest_dir, next - head)
+                                * rest_rot).normalize();
+                            local.rotation = (parent_world.rotation.inverse()
+                                * world_rot).normalize();
+                            locals[node] = local;
+                            world[node] = parent_world * local;
+                            self.joints[ji] = jt;
                         };
-                        let mut local = locals[node];
-                        local.rotation = jt.initial_local_rot;
-                        let head = (parent_world * local).translation;
-                        let rest_rot = (parent_world.rotation * jt.initial_local_rot).normalize();
-                        let rest_dir = rest_rot.mul_vec3(jt.bone_axis);
-                        let inertia = (jt.current_tail - jt.prev_tail).scale(1.0f32 - jt.drag);
-                        let mut next = jt.current_tail + inertia + rest_dir.scale(jt.stiffness * dt)
-                            + jt.gravity_dir.scale(jt.gravity_power * dt);
-                        next = head + (next - head).normalize_or(rest_dir).scale(jt.length);
-                        for(0..4) {
-                            _ =>
-                                next = self.collide(ch, &world, next, jt.hit_radius);
-                                next = head + (next - head).normalize_or(rest_dir).scale(jt.length);
-                        };
-                        jt.prev_tail = jt.current_tail;
-                        jt.current_tail = next;
-                        let world_rot = (Quat::from_rotation_arc(rest_dir, next - head)
-                            * rest_rot).normalize();
-                        local.rotation = (parent_world.rotation.inverse() * world_rot).normalize();
-                        locals[node] = local;
-                        world[node] = parent_world * local;
-                        self.joints[ji] = jt;
                 };
         };
     }
@@ -576,24 +583,48 @@ impl Locomotion {
         };
         let mut deltas: Vec<Quat> = Vec::filled(HUMANOID_BONE_COUNT, Quat::IDENTITY);
         let mut set: Vec<Bool> = Vec::filled(HUMANOID_BONE_COUNT, false);
-        // --- torso: hips twist + bob, spine lean, chest counter-twist.
-        let twist = to_radians(6.0f32) * amp * sin(TAU * self.phase);
-        let q_hips = Quat::from_axis_angle(Vec3::UP, twist);
+        // --- idle breathing & natural micro-sway factors.
+        let idle = (1.0f32 - amp) * (1.0f32 - self.air);
+        let breath = sin(TAU * 0.28f32 * time);
+        let sway_idle = sin(TAU * 0.14f32 * time);
+        // --- torso: hips twist + bob, spine lean, chest/upperChest breathing & counter-twist.
+        let twist = to_radians(6.0f32) * amp * sin(TAU * self.phase)
+            + to_radians(1.0f32) * idle * sway_idle;
+        let hip_roll = to_radians(0.9f32) * idle * sway_idle;
+        let q_hips = (Quat::from_axis_angle(Vec3::UP, twist)
+            * Quat::from_axis_angle(fwd, hip_roll)).normalize();
         deltas[HumanoidBone::Hips.index()] = q_hips;
         set[HumanoidBone::Hips.index()] = true;
         let lean_axis = Vec3::UP.cross(dir).normalize_or(right);
         let lean = to_radians(lerp_f32(4.0f32, 14.0f32, run)) * amp;
-        let q_spine = Quat::from_axis_angle(lean_axis, lean) * q_hips;
+        let spine_breath = to_radians(0.8f32) * idle * breath;
+        let q_spine = (Quat::from_axis_angle(lean_axis, lean)
+            * Quat::from_axis_angle(right, spine_breath)
+            * Quat::from_axis_angle(fwd, 0.0f32 - hip_roll * 0.5f32) * q_hips).normalize();
         deltas[HumanoidBone::Spine.index()] = q_spine;
         set[HumanoidBone::Spine.index()] = true;
-        let q_chest = Quat::from_axis_angle(Vec3::UP, 0.0f32 - twist * 1.6f32) * q_spine;
+        let chest_breath = to_radians(1.6f32) * idle * breath;
+        let q_chest = (Quat::from_axis_angle(Vec3::UP, 0.0f32 - twist * 1.3f32)
+            * Quat::from_axis_angle(right, chest_breath) * q_spine).normalize();
         deltas[HumanoidBone::Chest.index()] = q_chest;
         set[HumanoidBone::Chest.index()] = true;
+        if(rig.has(HumanoidBone::UpperChest)) {
+            let q_uchest = (Quat::from_axis_angle(Vec3::UP, 0.0f32 - twist * 0.3f32)
+                * Quat::from_axis_angle(right, to_radians(0.8f32) * idle * breath)
+                * q_chest).normalize();
+            deltas[HumanoidBone::UpperChest.index()] = q_uchest;
+            set[HumanoidBone::UpperChest.index()] = true
+        };
         let bob = leg
             * (0.035f32 * amp * (0.5f32 - 0.5f32 * cos(2.0f32 * TAU * self.phase))
                 + 0.06f32 * run * amp);
-        let hips_offset = Vec3::new(0.0f32, 0.0f32 - bob + self.air * 0.04f32 * leg, 0.0f32);
-        // --- head & eyes look-at.
+        let idle_rise = 0.004f32 * leg * idle * breath;
+        let hips_offset = Vec3::new(
+            0.0f32,
+            0.0f32 - bob + idle_rise + self.air * 0.04f32 * leg,
+            0.0f32
+        );
+        // --- head & eyes look-at + subtle natural idle head/neck sway.
         let (yaw, pitch) = yaw_pitch_of(look_dir.normalize_or(fwd), rig.facing);
         self.look_yaw = approach(
             self.look_yaw,
@@ -605,46 +636,90 @@ impl Locomotion {
             clamp_f32(pitch, -40.0f32, 40.0f32) * 0.7f32,
             dt * 12.0f32
         );
-        let q_head = (Quat::from_axis_angle(Vec3::UP, to_radians(self.look_yaw))
-            * Quat::from_axis_angle(right, to_radians(self.look_pitch))).normalize();
-        let q_neck = Quat::IDENTITY.slerp(q_head, 0.4f32);
+        let idle_head_yaw = 1.6f32 * idle * sin(TAU * 0.17f32 * time);
+        let idle_head_pitch = 0.9f32 * idle * breath;
+        let idle_head_roll = 1.1f32 * idle * sway_idle;
+        let q_head = (Quat::from_axis_angle(Vec3::UP, to_radians(self.look_yaw + idle_head_yaw))
+            * Quat::from_axis_angle(right, to_radians(self.look_pitch + idle_head_pitch))
+            * Quat::from_axis_angle(fwd, to_radians(idle_head_roll))).normalize();
+        let q_neck = q_chest.slerp(q_head, 0.42f32).normalize();
         deltas[HumanoidBone::Neck.index()] = q_neck;
         set[HumanoidBone::Neck.index()] = true;
         deltas[HumanoidBone::Head.index()] = q_head;
         set[HumanoidBone::Head.index()] = true;
         let eyes = rig.look_at.evaluate(yaw - self.look_yaw, pitch - self.look_pitch, rig.facing);
-        deltas[HumanoidBone::LeftEye.index()] = q_head * eyes.left_eye;
+        deltas[HumanoidBone::LeftEye.index()] = (q_head * eyes.left_eye).normalize();
         set[HumanoidBone::LeftEye.index()] = true;
-        deltas[HumanoidBone::RightEye.index()] = q_head * eyes.right_eye;
+        deltas[HumanoidBone::RightEye.index()] = (q_head * eyes.right_eye).normalize();
         set[HumanoidBone::RightEye.index()] = true;
-        // --- arms: lower from T-pose, swing opposite to legs, bend elbows.
+        // --- arms: naturally relaxed drop from horizontal T-pose (~74 deg idle, ~72 deg walk),
+        // gentle forearm bend, shoulder relaxation, and opposite-to-leg walk/run swing.
         let swing_amp = to_radians(lerp_f32(16.0f32, 40.0f32, run)) * amp;
-        let down = to_radians(lerp_f32(72.0f32, 25.0f32, self.air));
-        let elbow = to_radians(lerp_f32(12.0f32, 70.0f32, run) * (1.0f32 - self.air)
-            + 35.0f32 * self.air);
+        let base_down_deg = lerp_f32(74.5f32, lerp_f32(72.0f32, 60.0f32, run), amp)
+            - 1.0f32 * idle * breath;
+        let down = to_radians(lerp_f32(base_down_deg, 25.0f32, self.air));
+        let elbow_deg = lerp_f32(15.0f32, lerp_f32(20.0f32, 68.0f32, run), amp)
+            * (1.0f32 - self.air) + 35.0f32 * self.air;
+        let elbow = to_radians(elbow_deg);
+        let torso_top = if(rig.has(HumanoidBone::UpperChest)) {
+            deltas[HumanoidBone::UpperChest.index()]
+        } else { q_chest };
         for(0..2) {
             side =>
-                let (ub, lb) = if(side == 0) {
-                    (HumanoidBone::LeftUpperArm, HumanoidBone::LeftLowerArm)
+                let (sb, ub, lb, hb) = if(side == 0) {
+                    (
+                        HumanoidBone::LeftShoulder,
+                        HumanoidBone::LeftUpperArm,
+                        HumanoidBone::LeftLowerArm,
+                        HumanoidBone::LeftHand
+                    )
                 } else {
-                    (HumanoidBone::RightUpperArm, HumanoidBone::RightLowerArm)
+                    (
+                        HumanoidBone::RightShoulder,
+                        HumanoidBone::RightUpperArm,
+                        HumanoidBone::RightLowerArm,
+                        HumanoidBone::RightHand
+                    )
+                };
+                let outward = if(side == 0) { -right } else { right };
+                // Gently drop shoulders from stiff T-pose with subtle breathing lift.
+                if(rig.has(sb)) {
+                    let sh_drop = to_radians(4.5f32 - 0.9f32 * idle * breath) * (1.0f32 - self.air);
+                    let sh_target = (outward.scale(cos(sh_drop))
+                        + Vec3::DOWN.scale(sin(sh_drop))).normalize_or(outward);
+                    let r_sh = Quat::from_rotation_arc(outward, sh_target);
+                    deltas[sb.index()] = (r_sh * torso_top).normalize();
+                    set[sb.index()] = true
                 };
                 if(rig.has(ub) and { rig.has(lb) }) {
-                    let d = (rig.rest_position(lb) - rig.rest_position(ub)).normalize_or(
-                        Vec3::DOWN
-                    );
-                    let target = (d.scale(cos(down)) + Vec3::DOWN.scale(sin(down))).normalize_or(
-                        Vec3::DOWN
-                    );
+                    let d = (rig.rest_position(lb) - rig.rest_position(ub)).normalize_or(outward);
+                    // Measure `down` from the horizontal plane so both T-pose and A-pose VRMs
+                    // land at the same natural relaxed hang angle without clipping hips/skirts.
+                    let d_horiz = Vec3::new(d.x, 0.0f32, d.z).normalize_or(outward);
+                    let target = (d_horiz.scale(cos(down))
+                        + Vec3::DOWN.scale(sin(down))).normalize_or(Vec3::DOWN);
                     let r_down = Quat::from_rotation_arc(d, target);
                     let leg_phase = if(side == 0) { self.phase } else { self.phase + 0.5f32 };
-                    let swing = 0.0f32 - swing_amp * cos(TAU * leg_phase);
+                    let idle_drape = to_radians(3.5f32) * idle;
+                    let swing = idle_drape - swing_amp * cos(TAU * leg_phase);
                     let q_upper = (Quat::from_axis_angle(right, swing) * r_down).normalize();
                     deltas[ub.index()] = q_upper;
                     set[ub.index()] = true;
-                    deltas[lb.index()] = (Quat::from_axis_angle(right, elbow)
-                        * q_upper).normalize();
+                    // Gentle natural forearm bend + slight inward relaxation toward hips.
+                    // Note: `fwd x DOWN = left (-right)`, so negative around `fwd` tilts the
+                    // left arm inward (+right) and positive around `fwd` tilts the right arm inward.
+                    let inward_roll = to_radians(if(side == 0) { -7.0f32 } else { 7.0f32 }) * idle;
+                    let q_lower = (Quat::from_axis_angle(right, elbow)
+                        * Quat::from_axis_angle(fwd, inward_roll) * q_upper).normalize();
+                    deltas[lb.index()] = q_lower;
                     set[lb.index()] = true;
+                    if(rig.has(hb)) {
+                        let wrist_in = to_radians(if(side == 0) { -10.0f32 } else { 10.0f32 })
+                            * idle;
+                        deltas[hb.index()] = (Quat::from_axis_angle(fwd, wrist_in)
+                            * q_lower).normalize();
+                        set[hb.index()] = true
+                    };
                 };
         };
         // --- inherit deltas for unset bones, then evaluate torso to find hip joints.
