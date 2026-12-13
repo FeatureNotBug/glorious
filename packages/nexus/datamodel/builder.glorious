@@ -1,0 +1,470 @@
+// `nexus_datamodel::builder` — Resonite-style live world builder: runtime
+// component creation by kind name, component removal, subtree duplication,
+// recursive deletion, cycle-safe world-transform-preserving reparenting, and a
+// bounded Undo/Redo stack whose undo/redo batches are syncable `DataModelOp`s
+// ready to broadcast to every peer.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Color};
+use super::slot::{SlotId, DataModelWorld, world_to_local_transform};
+use super::component::{ComponentId, ComponentKind, COLLIDER_BOX, JOINT_HINGE, clone_string,
+    clone_component_kind};
+use super::sync::{DataModelOp, clone_op};
+
+// Maximum number of undoable edits retained (oldest evicted first).
+pub const MAX_UNDO: usize = 64usize;
+
+// Canonical list of every runtime-addable component kind name.
+pub const COMPONENT_KIND_NAMES: [&'static str; 13] = [
+    "MeshRenderer", "RigidBody", "Collider", "PointLight", "ScriptRunner", "AudioSource",
+    "UiScreen", "ParticleEmitter", "Grabbable", "Joint", "AvatarPedestal", "MirrorSurface",
+    "SpawnPoint"
+];
+
+// ---------------------------------------------------------------- Op application
+
+// Apply a `DataModelOp` directly to `world` (no LWW stamping). Used for local
+// builder edits and undo/redo replay; peers apply the same ops via `DataModelSyncLog`.
+pub fn apply_op_local(world: &mut DataModelWorld, op: &DataModelOp) -> Bool {
+    match(op) {
+        DataModelOp::CreateSlot(id, name, parent, pos, rot, sc, act, pers, owner) => {
+            world.create_slot_with_id(
+                *id, clone_string(name), *parent, *pos, *rot, *sc, *act,
+                *pers, *owner
+            )
+        },
+        DataModelOp::DeleteSlot(id) => world.delete_slot(*id),
+        DataModelOp::ReparentSlot(id, np) => world.reparent(*id, *np),
+        DataModelOp::SetTransform(id, pos, rot, sc) => world.set_transform(*id, *pos, *rot, *sc),
+        DataModelOp::SetActive(id, act) => world.set_active(*id, *act),
+        DataModelOp::SetName(id, name) => world.set_name(*id, clone_string(name)),
+        DataModelOp::AttachComponent(cid, sid, en, kind) => {
+            world.attach_component_with_id(*cid, *sid, *en, clone_component_kind(kind))
+        },
+        DataModelOp::UpdateComponent(cid, en, kind) => {
+            world.update_component(*cid, *en, clone_component_kind(kind))
+        },
+        DataModelOp::RemoveComponent(cid) => world.remove_component(*cid)
+    }
+}
+
+// Apply a batch in order; returns the number of ops that applied successfully.
+pub fn apply_ops_local(world: &mut DataModelWorld, ops: &Vec<DataModelOp>) -> usize {
+    let mut n: usize = 0usize;
+    for(0..ops.len()) {
+        i => { if(apply_op_local(world, &ops[i])) { n = n + 1usize }; }
+    };
+    n
+}
+
+pub fn clone_ops(ops: &Vec<DataModelOp>) -> Vec<DataModelOp> {
+    let mut out: Vec<DataModelOp> = Vec::with_capacity(ops.len());
+    for(0..ops.len()) { i => Vec::push(&mut out, clone_op(&ops[i])) };
+    out
+}
+
+// ---------------------------------------------------------------- Component factory
+
+// Sensible Resonite-style defaults for each component kind (by canonical name).
+pub fn default_component_kind(kind_name: &str) -> Option<ComponentKind> {
+    let white = Color::WHITE;
+    if(kind_name == "MeshRenderer") {
+        Some(ComponentKind::MeshRenderer(String::from("prim:cube"), white, 0.0f32, 0.5f32, true))
+    } else if(kind_name == "RigidBody") {
+        Some(ComponentKind::RigidBody(1.0f32, false, true, 0.05f32, 0.05f32, 0u64))
+    } else if(kind_name == "Collider") {
+        Some(ComponentKind::Collider(COLLIDER_BOX, Vec3::splat(0.5f32), false, 0.6f32, 0.1f32))
+    } else if(kind_name == "PointLight") {
+        Some(ComponentKind::PointLight(white, 2.0f32, 8.0f32))
+    } else if(kind_name == "ScriptRunner") {
+        Some(ComponentKind::ScriptRunner(
+            String::from("builtin:spinner"), String::from("on_update"),
+            true
+        ))
+    } else if(kind_name == "AudioSource") {
+        Some(ComponentKind::AudioSource(String::from("tone:440"), 0.8f32, true, false, 20.0f32))
+    } else if(kind_name == "UiScreen") {
+        Some(ComponentKind::UiScreen(1.6f32, 0.9f32, String::from("Panel"), true))
+    } else if(kind_name == "ParticleEmitter") {
+        Some(ComponentKind::ParticleEmitter(white, 20.0f32, 1.5f32, 1.0f32, 128u32))
+    } else if(kind_name == "Grabbable") {
+        Some(ComponentKind::Grabbable(0i32, false, 0u64))
+    } else if(kind_name == "Joint") {
+        Some(ComponentKind::Joint(
+            JOINT_HINGE, None, Vec3::ZERO, Vec3::ZERO, Vec3::Y, 50.0f32,
+            2.0f32, 0.0f32
+        ))
+    } else if(kind_name == "AvatarPedestal") {
+        Some(ComponentKind::AvatarPedestal(String::from(""), String::from("Avatar"), 1.0f32))
+    } else if(kind_name == "MirrorSurface") {
+        Some(ComponentKind::MirrorSurface(2.0f32, 3.0f32, 1024u32, 0.95f32))
+    } else if(kind_name == "SpawnPoint") {
+        Some(ComponentKind::SpawnPoint(1.0f32, 0i32))
+    } else { None }
+}
+
+// Attach a default-configured component of `kind_name` to `slot_id`.
+// Returns the new component id plus the syncable `AttachComponent` op.
+pub fn add_component_by_kind(
+    world: &mut DataModelWorld,
+    slot_id: SlotId,
+    kind_name: &str
+) -> Option<(ComponentId, DataModelOp)> {
+    if(world.slot_index(slot_id).is_none()) { return(None, @add_component_by_kind) };
+    let kind = default_component_kind(kind_name) else { return(None, @add_component_by_kind) };
+    let cid = world.alloc_component_id();
+    let op = DataModelOp::AttachComponent(cid, slot_id, true, kind);
+    if(apply_op_local(world, &op)) { Some((cid, op)) } else { None }
+}
+
+// Snapshot op that would re-create component `comp_id` exactly (same id).
+pub fn component_restore_op(world: &DataModelWorld, comp_id: ComponentId) -> Option<DataModelOp> {
+    let ci = world.component_index(comp_id) else { return(None, @component_restore_op) };
+    let c = &world.components[ci];
+    Some(DataModelOp::AttachComponent(c.id, c.slot, c.enabled, clone_component_kind(&c.kind)))
+}
+
+pub fn remove_component_op(
+    world: &mut DataModelWorld,
+    comp_id: ComponentId
+) -> Option<DataModelOp> {
+    let op = DataModelOp::RemoveComponent(comp_id);
+    if(apply_op_local(world, &op)) { Some(op) } else { None }
+}
+
+// ---------------------------------------------------------------- Subtree snapshots
+
+// Breadth-first (parents before children) list of every slot id in `root`'s subtree.
+pub fn collect_subtree(world: &DataModelWorld, root: SlotId) -> Vec<SlotId> {
+    let mut out: Vec<SlotId> = Vec::new();
+    if(world.slot_index(root).is_none()) { return(out, @collect_subtree) };
+    Vec::push(&mut out, root);
+    let mut head: usize = 0usize;
+    let limit = world.slots.len() + 1usize;
+    while({ head < out.len() and { out.len() <= limit } }) {
+        let cur = out[head];
+        head = head + 1usize;
+        if(world.slot_index(cur)) {
+            si => {
+                for(0..world.slots[si].children.len()) {
+                    k => Vec::push(&mut out, world.slots[si].children[k])
+                }
+            }
+        };
+    };
+    out
+}
+
+// Ops that re-create `root`'s entire subtree (same slot + component ids, same
+// parent links and local transforms). Used as the inverse of a recursive delete.
+pub fn snapshot_subtree_ops(world: &DataModelWorld, root: SlotId) -> Vec<DataModelOp> {
+    let ids = collect_subtree(world, root);
+    let mut ops: Vec<DataModelOp> = Vec::new();
+    for(0..ids.len()) {
+        i => {
+            if(world.slot_index(ids[i])) {
+                si => {
+                    let s = &world.slots[si];
+                    Vec::push(&mut ops, DataModelOp::CreateSlot(
+                        s.id, clone_string(&s.name),
+                        s.parent, s.local_pos, s.local_rot, s.local_scale, s.active, s.persistent,
+                        s.owner_peer
+                    ));
+                }
+            };
+        }
+    };
+    for(0..ids.len()) {
+        i => {
+            if(world.slot_index(ids[i])) {
+                si => {
+                    for(0..world.slots[si].components.len()) {
+                        k => {
+                            let cid = world.slots[si].components[k];
+                            if(component_restore_op(world, cid)) { op => Vec::push(&mut ops, op) };
+                        }
+                    }
+                }
+            };
+        }
+    };
+    ops
+}
+
+// ---------------------------------------------------------------- Structural edits
+
+// Deep-duplicate `slot` (+ subtree + components) under the same parent with fresh ids.
+// Returns the new root id and the syncable `CreateSlot`/`AttachComponent` batch.
+pub fn duplicate_slot_op(
+    world: &mut DataModelWorld,
+    slot: SlotId,
+    owner_peer: u64
+) -> Option<(SlotId, Vec<DataModelOp>)> {
+    if(world.slot_index(slot).is_none()) { return(None, @duplicate_slot_op) };
+    let src = snapshot_subtree_ops(world, slot);
+    let src_ids = collect_subtree(world, slot);
+    // Fresh id remap table (src -> dst), allocated deterministically in BFS order.
+    let mut dst_ids: Vec<SlotId> = Vec::with_capacity(src_ids.len());
+    for(0..src_ids.len()) { _ => Vec::push(&mut dst_ids, world.alloc_slot_id()) };
+    let mut ops: Vec<DataModelOp> = Vec::with_capacity(src.len());
+    for(0..src.len()) {
+        i => {
+            match(&src[i]) {
+                DataModelOp::CreateSlot(id, name, parent, pos, rot, sc, act, pers, _) => {
+                    let nid = remap_slot(&src_ids, &dst_ids, *id);
+                    let np = if(id.raw == slot.raw) { *parent } else {
+                        match(*parent) {
+                            Some(p) => Some(remap_slot(&src_ids, &dst_ids, p)),
+                            None => None
+                        }
+                    };
+                    let mut nname = clone_string(name);
+                    if(id.raw == slot.raw) { String::push_str(&mut nname, " (Copy)") };
+                    Vec::push(&mut ops, DataModelOp::CreateSlot(
+                        nid, nname, np, *pos, *rot, *sc,
+                        *act, *pers, owner_peer
+                    ));
+                },
+                DataModelOp::AttachComponent(_, sid, en, kind) => {
+                    let ncid = world.alloc_component_id();
+                    let nsid = remap_slot(&src_ids, &dst_ids, *sid);
+                    let nkind = remap_joint_target(&src_ids, &dst_ids, kind);
+                    Vec::push(&mut ops, DataModelOp::AttachComponent(ncid, nsid, *en, nkind));
+                },
+                _ => ()
+            };
+        }
+    };
+    apply_ops_local(world, &ops);
+    Some((dst_ids[0], ops))
+}
+
+fn remap_slot(src: &Vec<SlotId>, dst: &Vec<SlotId>, id: SlotId) -> SlotId {
+    for(0..src.len()) { i => { if(src[i].raw == id.raw) { return(dst[i], @remap_slot) }; } };
+    id
+}
+
+// Internal joints inside a duplicated subtree must point at the duplicated targets.
+fn remap_joint_target(src: &Vec<SlotId>, dst: &Vec<SlotId>, kind: &ComponentKind) -> ComponentKind {
+    match(kind) {
+        ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest) => {
+            let nt = match(*tgt) { Some(t) => Some(remap_slot(src, dst, t)), None => None };
+            ComponentKind::Joint(*jk, nt, *aa, *ab, *ax, *stiff, *damp, *rest)
+        },
+        _ => clone_component_kind(kind)
+    }
+}
+
+pub fn delete_slot_recursive_op(world: &mut DataModelWorld, slot: SlotId) -> Option<DataModelOp> {
+    let op = DataModelOp::DeleteSlot(slot);
+    if(apply_op_local(world, &op)) { Some(op) } else { None }
+}
+
+// Cycle-safe reparent that preserves `slot`'s world-space position/rotation/scale.
+// Returns `[ReparentSlot, SetTransform]` ready to broadcast.
+pub fn reparent_slot_op(
+    world: &mut DataModelWorld,
+    slot: SlotId,
+    new_parent: Option<SlotId>
+) -> Option<Vec<DataModelOp>> {
+    if(world.slot_index(slot).is_none()) { return(None, @reparent_slot_op) };
+    let wt = world.compute_world_transform(slot) else { return(None, @reparent_slot_op) };
+    let (ppos, prot, psc) = match(new_parent) {
+        Some(np) => {
+            if(world.slot_index(np).is_none()) { return(None, @reparent_slot_op) };
+            if(world.is_ancestor_or_self(slot, np)) { return(None, @reparent_slot_op) };
+            match(world.compute_world_transform(np)) {
+                Some(pwt) => (pwt.position, pwt.rotation, pwt.scale),
+                None => return(None, @reparent_slot_op)
+            }
+        },
+        None => (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
+    };
+    let (lpos, lrot, lsc) = world_to_local_transform(
+        ppos, prot, psc, wt.position, wt.rotation,
+        wt.scale
+    );
+    let mut ops: Vec<DataModelOp> = Vec::new();
+    Vec::push(&mut ops, DataModelOp::ReparentSlot(slot, new_parent));
+    Vec::push(&mut ops, DataModelOp::SetTransform(slot, lpos, lrot, lsc));
+    if(apply_ops_local(world, &ops) != 2usize) { return(None, @reparent_slot_op) };
+    Some(ops)
+}
+
+// ---------------------------------------------------------------- Undo / Redo
+
+pub struct UndoableEdit {
+    pub label: String,
+    pub forward: Vec<DataModelOp>,
+    pub inverse: Vec<DataModelOp>
+}
+
+impl UndoableEdit {
+    pub fn new(label: &str, forward: Vec<DataModelOp>, inverse: Vec<DataModelOp>) -> UndoableEdit {
+        UndoableEdit { label: String::from(label), forward: forward, inverse: inverse }
+    }
+}
+
+pub struct UndoStack {
+    pub undo_edits: Vec<UndoableEdit>,
+    pub redo_edits: Vec<UndoableEdit>,
+    pub max_edits: usize
+}
+
+impl UndoStack {
+    pub fn new() -> UndoStack {
+        UndoStack { undo_edits: Vec::new(), redo_edits: Vec::new(), max_edits: MAX_UNDO }
+    }
+
+    pub fn undo_len(self: &Self) -> usize { self.undo_edits.len() }
+    pub fn redo_len(self: &Self) -> usize { self.redo_edits.len() }
+    pub fn can_undo(self: &Self) -> Bool { self.undo_edits.len() > 0usize }
+    pub fn can_redo(self: &Self) -> Bool { self.redo_edits.len() > 0usize }
+
+    pub fn clear(self: &mut Self) {
+        self.undo_edits = Vec::new();
+        self.redo_edits = Vec::new();
+    }
+
+    // Record an already-applied edit. Clears the redo branch; evicts the oldest
+    // edit once `max_edits` (64) is reached so memory stays flat.
+    pub fn record(self: &mut Self, edit: UndoableEdit) {
+        if(self.max_edits == 0usize) { return((), @record) };
+        while({ self.undo_edits.len() >= self.max_edits }) {
+            evict_oldest_edit(&mut self.undo_edits);
+        };
+        Vec::push(&mut self.undo_edits, edit);
+        self.redo_edits = Vec::new();
+    }
+
+    // Revert the newest edit; returns the inverse ops (already applied) to broadcast.
+    pub fn undo(self: &mut Self, world: &mut DataModelWorld) -> Option<Vec<DataModelOp>> {
+        let edit = Vec::pop(&mut self.undo_edits) else { return(None, @undo) };
+        apply_ops_local(world, &edit.inverse);
+        let out = clone_ops(&edit.inverse);
+        Vec::push(&mut self.redo_edits, edit);
+        Some(out)
+    }
+
+    // Re-apply the most recently undone edit; returns the forward ops to broadcast.
+    pub fn redo(self: &mut Self, world: &mut DataModelWorld) -> Option<Vec<DataModelOp>> {
+        let edit = Vec::pop(&mut self.redo_edits) else { return(None, @redo) };
+        apply_ops_local(world, &edit.forward);
+        let out = clone_ops(&edit.forward);
+        Vec::push(&mut self.undo_edits, edit);
+        Some(out)
+    }
+
+    pub fn peek_undo_label(self: &Self) -> Option<String> {
+        let n = self.undo_edits.len();
+        if(n == 0usize) { None } else { Some(clone_string(&self.undo_edits[n - 1usize].label)) }
+    }
+
+    // ------------------------------------------------ Recorded builder edits
+
+    pub fn add_component(
+        self: &mut Self,
+        world: &mut DataModelWorld,
+        slot_id: SlotId,
+        kind_name: &str
+    ) -> Option<(ComponentId, Vec<DataModelOp>)> {
+        let (cid, op) = add_component_by_kind(world, slot_id, kind_name) else {
+            return(None, @add_component)
+        };
+        let mut fwd: Vec<DataModelOp> = Vec::new();
+        Vec::push(&mut fwd, op);
+        let mut inv: Vec<DataModelOp> = Vec::new();
+        Vec::push(&mut inv, DataModelOp::RemoveComponent(cid));
+        let out = clone_ops(&fwd);
+        self.record(UndoableEdit::new("Add Component", fwd, inv));
+        Some((cid, out))
+    }
+
+    pub fn remove_component(
+        self: &mut Self,
+        world: &mut DataModelWorld,
+        comp_id: ComponentId
+    ) -> Option<Vec<DataModelOp>> {
+        let restore = component_restore_op(world, comp_id) else { return(None, @remove_component) };
+        let op = remove_component_op(world, comp_id) else { return(None, @remove_component) };
+        let mut fwd: Vec<DataModelOp> = Vec::new();
+        Vec::push(&mut fwd, op);
+        let mut inv: Vec<DataModelOp> = Vec::new();
+        Vec::push(&mut inv, restore);
+        let out = clone_ops(&fwd);
+        self.record(UndoableEdit::new("Remove Component", fwd, inv));
+        Some(out)
+    }
+
+    pub fn duplicate_slot(
+        self: &mut Self,
+        world: &mut DataModelWorld,
+        slot: SlotId,
+        owner_peer: u64
+    ) -> Option<(SlotId, Vec<DataModelOp>)> {
+        let (new_root, fwd) = duplicate_slot_op(world, slot, owner_peer) else {
+            return(None, @duplicate_slot)
+        };
+        let mut inv: Vec<DataModelOp> = Vec::new();
+        Vec::push(&mut inv, DataModelOp::DeleteSlot(new_root));
+        let out = clone_ops(&fwd);
+        self.record(UndoableEdit::new("Duplicate Slot", fwd, inv));
+        Some((new_root, out))
+    }
+
+    pub fn delete_slot(
+        self: &mut Self,
+        world: &mut DataModelWorld,
+        slot: SlotId
+    ) -> Option<Vec<DataModelOp>> {
+        if(world.slot_index(slot).is_none()) { return(None, @delete_slot) };
+        let inv = snapshot_subtree_ops(world, slot);
+        let op = delete_slot_recursive_op(world, slot) else { return(None, @delete_slot) };
+        let mut fwd: Vec<DataModelOp> = Vec::new();
+        Vec::push(&mut fwd, op);
+        let out = clone_ops(&fwd);
+        self.record(UndoableEdit::new("Delete Slot", fwd, inv));
+        Some(out)
+    }
+
+    pub fn reparent_slot(
+        self: &mut Self,
+        world: &mut DataModelWorld,
+        slot: SlotId,
+        new_parent: Option<SlotId>
+    ) -> Option<Vec<DataModelOp>> {
+        let si = world.slot_index(slot) else { return(None, @reparent_slot) };
+        let old_parent = world.slots[si].parent;
+        let opos = world.slots[si].local_pos;
+        let orot = world.slots[si].local_rot;
+        let osc = world.slots[si].local_scale;
+        let fwd = reparent_slot_op(world, slot, new_parent) else { return(None, @reparent_slot) };
+        let mut inv: Vec<DataModelOp> = Vec::new();
+        Vec::push(&mut inv, DataModelOp::ReparentSlot(slot, old_parent));
+        Vec::push(&mut inv, DataModelOp::SetTransform(slot, opos, orot, osc));
+        let out = clone_ops(&fwd);
+        self.record(UndoableEdit::new("Reparent Slot", fwd, inv));
+        Some(out)
+    }
+
+    // Record a freshly spawned subtree (e.g. a gadget preset) so it can be undone.
+    pub fn record_spawn(self: &mut Self, label: &str, root: SlotId, forward: &Vec<DataModelOp>) {
+        let mut inv: Vec<DataModelOp> = Vec::new();
+        Vec::push(&mut inv, DataModelOp::DeleteSlot(root));
+        self.record(UndoableEdit::new(label, clone_ops(forward), inv));
+    }
+}
+
+fn evict_oldest_edit(v: &mut Vec<UndoableEdit>) {
+    if(v.len() == 0usize) { return((), @evict_oldest_edit) };
+    // Move-only rotation (no cloning): reverse into `rev`, drop the oldest, restore order.
+    let mut rev: Vec<UndoableEdit> = Vec::with_capacity(v.len());
+    while({ v.len() > 0usize }) {
+        if(Vec::pop(v)) { e => Vec::push(&mut rev, e) };
+    };
+    let _ = Vec::pop(&mut rev);
+    while({ rev.len() > 0usize }) {
+        if(Vec::pop(&mut rev)) { e => Vec::push(v, e) };
+    };
+}

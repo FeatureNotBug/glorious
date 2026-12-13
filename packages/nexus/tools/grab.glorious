@@ -1,0 +1,260 @@
+// `nexus_tools::grab` — Tactile Resonite-style grab/hold rig and reticle hover
+// feedback: smooth scroll-wheel hold distance, held-object yaw/pitch rotation,
+// spring-damped hold pose, and charge-to-throw release velocity.
+// Pure Glorious, zero `unsafe`, Native (LLVM) + WebAssembly compatible.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, HALF_PI, sqrt_f32, clamp_f32, lerp_f32, wrap_angle};
+use nexus_datamodel::{SlotId};
+
+pub const GRAB_MIN_DIST: f32 = 1.0f32;
+pub const GRAB_MAX_DIST: f32 = 8.0f32;
+pub const GRAB_DEFAULT_DIST: f32 = 2.5f32;
+// Metres of hold distance per scroll-wheel notch.
+pub const GRAB_SCROLL_STEP: f32 = 0.5f32;
+// Exponential smoothing rate (1/s) easing hold distance toward its scroll target.
+pub const GRAB_DIST_SMOOTH_RATE: f32 = 12.0f32;
+// Spring stiffness (1/s^2); damping defaults to critical (2*sqrt(k)).
+pub const GRAB_SPRING_K: f32 = 180.0f32;
+pub const GRAB_MAX_PITCH: f32 = 1.4835298f32;
+pub const THROW_MIN_SPEED: f32 = 3.0f32;
+pub const THROW_MAX_SPEED: f32 = 22.0f32;
+// Seconds of holding the throw button to reach full charge.
+pub const THROW_CHARGE_TIME: f32 = 1.2f32;
+// Upward loft blended into the throw direction for a satisfying arc.
+pub const THROW_LOFT: f32 = 0.18f32;
+
+pub struct GrabRig {
+    pub held_slot: Option<SlotId>,
+    pub held_prop: Option<usize>,
+    pub hold_dist: f32,
+    pub target_dist: f32,
+    pub hold_yaw: f32,
+    pub hold_pitch: f32,
+    pub spring_k: f32,
+    pub damping: f32,
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub charge: f32,
+    pub charging: Bool
+}
+
+impl GrabRig {
+    pub fn new() -> GrabRig {
+        GrabRig {
+            held_slot: None,
+            held_prop: None,
+            hold_dist: GRAB_DEFAULT_DIST,
+            target_dist: GRAB_DEFAULT_DIST,
+            hold_yaw: 0.0f32,
+            hold_pitch: 0.0f32,
+            spring_k: GRAB_SPRING_K,
+            damping: 2.0f32 * sqrt_f32(GRAB_SPRING_K),
+            pos: Vec3::ZERO,
+            vel: Vec3::ZERO,
+            charge: 0.0f32,
+            charging: false
+        }
+    }
+
+    pub fn is_holding(self: &Self) -> Bool {
+        self.held_slot.is_some() or { self.held_prop.is_some() }
+    }
+
+    // Begin holding: the object stays at its current distance (clamped to range).
+    pub fn begin_grab(
+        self: &mut Self,
+        slot: Option<SlotId>,
+        prop: Option<usize>,
+        grab_dist: f32,
+        start_pos: Vec3
+    ) {
+        let d = clamp_f32(grab_dist, GRAB_MIN_DIST, GRAB_MAX_DIST);
+        self.held_slot = slot;
+        self.held_prop = prop;
+        self.hold_dist = d;
+        self.target_dist = d;
+        self.hold_yaw = 0.0f32;
+        self.hold_pitch = 0.0f32;
+        self.pos = start_pos;
+        self.vel = Vec3::ZERO;
+        self.charge = 0.0f32;
+        self.charging = false;
+    }
+
+    // Release without throwing; returns what was held.
+    pub fn release(self: &mut Self) -> (Option<SlotId>, Option<usize>) {
+        let out = (self.held_slot, self.held_prop);
+        self.held_slot = None;
+        self.held_prop = None;
+        self.charge = 0.0f32;
+        self.charging = false;
+        out
+    }
+
+    // Scroll wheel: positive pushes the object away, negative pulls it closer.
+    // Returns the new (clamped) target distance; `hold_dist` eases toward it in `step`.
+    pub fn adjust_distance(self: &mut Self, scroll_delta: f32) -> f32 {
+        self.target_dist = clamp_f32(
+            self.target_dist + scroll_delta * GRAB_SCROLL_STEP,
+            GRAB_MIN_DIST, GRAB_MAX_DIST
+        );
+        self.target_dist
+    }
+
+    // Rotate the held object (radians). Yaw wraps; pitch clamps to +-85 deg.
+    pub fn rotate_held(self: &mut Self, yaw_delta: f32, pitch_delta: f32) {
+        self.hold_yaw = wrap_angle(self.hold_yaw + yaw_delta);
+        self.hold_pitch = clamp_f32(
+            self.hold_pitch + pitch_delta, 0.0f32 - GRAB_MAX_PITCH,
+            GRAB_MAX_PITCH
+        );
+    }
+
+    pub fn hold_rotation(self: &Self) -> Quat {
+        Quat::from_euler_yxz(self.hold_yaw, self.hold_pitch, 0.0f32)
+    }
+
+    // Ideal hold point in front of the camera at the current hold distance, with a
+    // slight down/right offset so the reticle stays readable over the held object.
+    pub fn compute_hold_target(
+        self: &Self,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+        cam_right: Vec3,
+        cam_up: Vec3
+    ) -> Vec3 {
+        let f = cam_fwd.normalize_or(Vec3::FORWARD);
+        let r = cam_right.normalize_or(Vec3::RIGHT);
+        let u = cam_up.normalize_or(Vec3::UP);
+        let lateral = self.hold_dist * 0.04f32;
+        cam_pos + f.scale(self.hold_dist) + r.scale(lateral) - u.scale(lateral)
+    }
+
+    // Advance hold distance easing + spring-damper toward `target`. Returns the new pose.
+    pub fn step(self: &mut Self, dt: f32, target: Vec3) -> Vec3 {
+        let h = clamp_f32(dt, 0.0f32, 0.1f32);
+        let a = clamp_f32(h * GRAB_DIST_SMOOTH_RATE, 0.0f32, 1.0f32);
+        self.hold_dist = lerp_f32(self.hold_dist, self.target_dist, a);
+        // Semi-implicit Euler on x'' = k (target - x) - c x', sub-stepped for stability.
+        let sub = 4;
+        let sh = h / 4.0f32;
+        for(0..sub) {
+            _ => {
+                let acc = (target - self.pos).scale(self.spring_k) - self.vel.scale(self.damping);
+                self.vel = self.vel + acc.scale(sh);
+                self.pos = self.pos + self.vel.scale(sh);
+            }
+        };
+        if(self.charging) {
+            self.charge = clamp_f32(self.charge + h / THROW_CHARGE_TIME, 0.0f32, 1.0f32)
+        };
+        self.pos
+    }
+
+    pub fn begin_charge(self: &mut Self) {
+        self.charging = true;
+        self.charge = 0.0f32;
+    }
+
+    pub fn update_charge(self: &mut Self, dt: f32) -> f32 {
+        if(self.charging) {
+            self.charge = clamp_f32(self.charge + dt / THROW_CHARGE_TIME, 0.0f32, 1.0f32)
+        };
+        self.charge
+    }
+
+    // Throw velocity for a 0..1 charge: eased speed between THROW_MIN/MAX along the
+    // camera forward with a small upward loft.
+    pub fn compute_throw_velocity(self: &Self, charge_01: f32, cam_fwd: Vec3) -> Vec3 {
+        let c = clamp_f32(charge_01, 0.0f32, 1.0f32);
+        let eased = c * (2.0f32 - c);
+        let speed = lerp_f32(THROW_MIN_SPEED, THROW_MAX_SPEED, eased);
+        let dir = (cam_fwd.normalize_or(Vec3::FORWARD) + Vec3::UP.scale(THROW_LOFT)).normalize_or(
+            Vec3::FORWARD
+        );
+        dir.scale(speed)
+    }
+
+    // Release with a charged throw; returns (held ids, launch velocity) and clears the rig.
+    pub fn throw_release(self: &mut Self, cam_fwd: Vec3) -> (Option<SlotId>, Option<usize>, Vec3) {
+        let v = self.compute_throw_velocity(self.charge, cam_fwd);
+        let (s, p) = self.release();
+        (s, p, v)
+    }
+}
+
+// Reticle hover feedback for whatever the crosshair currently rests on.
+pub struct HoverTarget {
+    pub slot_id: Option<SlotId>,
+    pub prop_id: Option<usize>,
+    pub label: String,
+    pub action_hint: String,
+    pub world_pos: Vec3,
+    pub dist: f32,
+    pub can_grab: Bool,
+    pub can_sit: Bool,
+    pub can_interact: Bool
+}
+
+// Compose the on-screen action hint, e.g. "[E] Interact  [LMB] Grab  [F] Sit".
+pub fn hover_action_hint(can_grab: Bool, can_sit: Bool, can_interact: Bool) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if(can_interact) { Vec::push(&mut parts, "[E] Interact") };
+    if(can_grab) { Vec::push(&mut parts, "[LMB] Grab") };
+    if(can_sit) { Vec::push(&mut parts, "[F] Sit") };
+    let mut out = String::new();
+    for(0..parts.len()) {
+        i => {
+            if(i > 0) { String::push_str(&mut out, "  ") };
+            String::push_str(&mut out, parts[i]);
+        }
+    };
+    out
+}
+
+impl HoverTarget {
+    pub fn none() -> HoverTarget {
+        HoverTarget {
+            slot_id: None,
+            prop_id: None,
+            label: String::new(),
+            action_hint: String::new(),
+            world_pos: Vec3::ZERO,
+            dist: 0.0f32,
+            can_grab: false,
+            can_sit: false,
+            can_interact: false
+        }
+    }
+
+    pub fn new(
+        slot_id: Option<SlotId>,
+        prop_id: Option<usize>,
+        label: &str,
+        world_pos: Vec3,
+        dist: f32,
+        can_grab: Bool,
+        can_sit: Bool,
+        can_interact: Bool
+    ) -> HoverTarget {
+        // Grabbing is only offered within the rig's maximum reach.
+        let grab_ok = can_grab and { dist <= GRAB_MAX_DIST };
+        HoverTarget {
+            slot_id: slot_id,
+            prop_id: prop_id,
+            label: String::from(label),
+            action_hint: hover_action_hint(grab_ok, can_sit, can_interact),
+            world_pos: world_pos,
+            dist: dist,
+            can_grab: grab_ok,
+            can_sit: can_sit,
+            can_interact: can_interact
+        }
+    }
+
+    pub fn is_some(self: &Self) -> Bool { self.slot_id.is_some() or { self.prop_id.is_some() } }
+    pub fn has_action(self: &Self) -> Bool {
+        self.can_grab or { self.can_sit } or { self.can_interact }
+    }
+}

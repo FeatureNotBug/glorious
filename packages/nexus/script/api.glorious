@@ -4,7 +4,7 @@
 // Zero `unsafe`. Pure Glorious, identical on Native (LLVM) and WASM targets.
 
 use std::vec::{Vec};
-use covey_math::{Vec3};
+use covey_math::{Vec3, Color};
 
 pub const DEFAULT_FUEL_LIMIT: u32 = 4096u32;
 pub const MAX_STACK_DEPTH: usize = 256;
@@ -12,6 +12,15 @@ pub const MAX_CALL_DEPTH: usize = 32;
 pub const MAX_LOCALS: usize = 128;
 pub const MAX_COMMANDS_PER_TICK: usize = 64;
 pub const MAX_BYTECODE_OPS: usize = 4096;
+pub const MAX_CONSOLE_LINES: usize = 64;
+pub const MAX_WORLD_SLOTS: usize = 1024;
+pub const MAX_SLOT_OUTBOX: usize = 256;
+pub const MAX_PENDING_SIGNALS: usize = 128;
+
+// Console severity levels.
+pub const LOG_INFO: u8 = 0u8;
+pub const LOG_WARN: u8 = 1u8;
+pub const LOG_ERROR: u8 = 2u8;
 
 // Structured compile/validation diagnostic with 1-based line and column.
 pub struct ScriptDiagnostic {
@@ -226,5 +235,234 @@ impl TickResult {
 
     pub fn failed(status: ScriptStatus, fuel_used: u32, commands: Vec<ScriptCommand>) -> Self {
         Self { status: status, fuel_used: fuel_used, commands: commands }
+    }
+}
+
+pub fn status_text(s: &ScriptStatus) -> String {
+    match(s) {
+        ScriptStatus::Ok => String::from("ok"),
+        ScriptStatus::FuelExhausted => String::from("fuel budget exhausted"),
+        ScriptStatus::StackOverflow => String::from("VM stack overflow"),
+        ScriptStatus::CallDepthExceeded => String::from("call depth exceeded"),
+        ScriptStatus::CommandLimitExceeded => String::from("command limit exceeded"),
+        ScriptStatus::RuntimeError(m) => "runtime error: " + m.as_str(),
+        ScriptStatus::NotFound => String::from("script not found")
+    }
+}
+
+// =========================================================================
+// Live Console (bounded ring buffer for the Inspector)
+// =========================================================================
+
+pub struct ConsoleLine {
+    pub slot_id: u64,
+    pub level: u8,
+    pub time_s: f32,
+    pub text: String
+}
+
+impl ConsoleLine {
+    pub fn clone_line(l: &Self) -> Self {
+        Self { slot_id: l.slot_id, level: l.level, time_s: l.time_s, text: clone(&l.text) }
+    }
+
+    pub fn level_tag(level: u8) -> &'static str {
+        if(level == LOG_ERROR) { "ERROR" } else if(level == LOG_WARN) { "WARN" } else { "INFO" }
+    }
+
+    // `[12.500s] #7 INFO: hello`
+    pub fn format(l: &Self) -> String {
+        "[" + format_f32_short(l.time_s).as_str() + "s] #" + (l.slot_id as i64).to_string().as_str()
+            + " " + Self::level_tag(l.level) + ": " + l.text.as_str()
+    }
+}
+
+// Fixed-capacity ring: once `MAX_CONSOLE_LINES` (64) is reached the oldest
+// line is overwritten in O(1); memory stays flat forever.
+pub struct ScriptConsole {
+    pub lines: Vec<ConsoleLine>,
+    pub head: usize,
+    pub capacity: usize,
+    pub total_logged: u64
+}
+
+impl ScriptConsole {
+    pub fn new() -> Self {
+        Self { lines: Vec::new(), head: 0, capacity: MAX_CONSOLE_LINES, total_logged: 0u64 }
+    }
+
+    pub fn len(c: &Self) -> usize { c.lines.len() }
+    pub fn dropped(c: &Self) -> u64 { c.total_logged - (c.lines.len() as u64) }
+
+    pub fn clear(c: &mut Self) {
+        c.lines = Vec::new();
+        c.head = 0
+    }
+
+    pub fn push(c: &mut Self, slot_id: u64, level: u8, time_s: f32, text: String) {
+        let line = ConsoleLine { slot_id: slot_id, level: level, time_s: time_s, text: text };
+        c.total_logged = c.total_logged + 1u64;
+        if(c.lines.len() < c.capacity) {
+            Vec::push(&mut c.lines, line)
+        } else {
+            let h = c.head;
+            c.lines[h] = line;
+            c.head = (h + 1) % c.capacity
+        }
+    }
+
+    // i-th line in chronological order (0 = oldest retained).
+    pub fn line(c: &Self, i: usize) -> Option<ConsoleLine> {
+        let n = c.lines.len();
+        if(i >= n) { return(None, @line) };
+        let idx = (c.head + i) % n;
+        Some(ConsoleLine::clone_line(&c.lines[idx]))
+    }
+
+    pub fn latest(c: &Self) -> Option<ConsoleLine> {
+        let n = c.lines.len();
+        if(n == 0) { None } else { Self::line(c, n - 1) }
+    }
+
+    // Chronological lines belonging to one slot (for the per-slot Inspector panel).
+    pub fn lines_for_slot(c: &Self, slot_id: u64) -> Vec<ConsoleLine> {
+        let mut out: Vec<ConsoleLine> = Vec::new();
+        let n = c.lines.len();
+        for(0..n) {
+            i =>
+                let l = &c.lines[(c.head + i) % n];
+                if(l.slot_id == slot_id) { Vec::push(&mut out, ConsoleLine::clone_line(l)) };
+        };
+        out
+    }
+
+    pub fn count_level(c: &Self, level: u8) -> usize {
+        let mut k = 0usize;
+        for(0..c.lines.len()) { i => if(c.lines[i].level == level) { k = k + 1 }; };
+        k
+    }
+}
+
+// =========================================================================
+// Cross-Slot World View (host-registered directory + outbox)
+// =========================================================================
+
+// Host-mirrored state of one named world slot visible to scripts.
+pub struct WorldSlotInfo {
+    pub slot_id: u64,
+    pub name: String,
+    pub position: Vec3,
+    pub color: Color,
+    pub active: Bool,
+    pub last_signal: f32
+}
+
+// Cross-slot mutations emitted by scripts; the host drains and applies them to
+// the DataModel (and broadcasts the resulting ops to peers).
+pub enum SlotCommand {
+    SetSlotPos(u64, Vec3),
+    SetSlotColor(u64, f32, f32, f32),
+    SetSlotActive(u64, Bool),
+    SendSignal(u64, u64, f32)
+}
+
+impl SlotCommand {
+    pub fn target(c: &Self) -> u64 {
+        match(c) {
+            SlotCommand::SetSlotPos(id, _) => *id,
+            SlotCommand::SetSlotColor(id, _, _, _) => *id,
+            SlotCommand::SetSlotActive(id, _) => *id,
+            SlotCommand::SendSignal(id, _, _) => *id
+        }
+    }
+}
+
+// Pending signal delivery `(to_slot, from_slot, value)` for the `on_signal` hook.
+pub struct PendingSignal {
+    pub to_slot: u64,
+    pub from_slot: u64,
+    pub value: f32
+}
+
+impl Use<[0, *]> for PendingSignal {}
+
+pub struct ScriptWorld {
+    pub slots: Vec<WorldSlotInfo>,
+    pub outbox: Vec<SlotCommand>,
+    pub signals: Vec<PendingSignal>
+}
+
+impl ScriptWorld {
+    pub fn new() -> Self {
+        Self { slots: Vec::new(), outbox: Vec::new(), signals: Vec::new() }
+    }
+
+    pub fn index_of(w: &Self, slot_id: u64) -> Option<usize> {
+        for(0..w.slots.len()) {
+            i => if(w.slots[i].slot_id == slot_id) { return(Some(i), @index_of) };
+        };
+        None
+    }
+
+    pub fn find_by_name(w: &Self, name: &str) -> Option<u64> {
+        for(0..w.slots.len()) {
+            i =>
+                if(w.slots[i].name.as_str() == name) {
+                    return(Some(w.slots[i].slot_id), @find_by_name)
+                };
+        };
+        None
+    }
+
+    // Insert or update a slot entry. Returns false if the directory is full.
+    pub fn upsert(w: &mut Self, slot_id: u64, name: &str, position: Vec3) -> Bool {
+        match(Self::index_of(w, slot_id)) {
+            Some(i) =>
+                w.slots[i].name = String::from(name);
+                w.slots[i].position = position;
+                true,
+            None =>
+                if(w.slots.len() >= MAX_WORLD_SLOTS) { return(false, @upsert) };
+                Vec::push(&mut w.slots, WorldSlotInfo {
+                    slot_id: slot_id,
+                    name: String::from(name),
+                    position: position,
+                    color: Color::WHITE,
+                    active: true,
+                    last_signal: 0.0f32
+                });
+                true
+        }
+    }
+
+    pub fn remove(w: &mut Self, slot_id: u64) -> Bool {
+        match(Self::index_of(w, slot_id)) {
+            Some(i) =>
+                let last = w.slots.len() - 1;
+                if(i != last) {
+                    let moved = Vec::pop(&mut w.slots);
+                    if(moved) { t => w.slots[i] = t };
+                } else {
+                    let _ = Vec::pop(&mut w.slots); ()
+                };
+                true,
+            None => false
+        }
+    }
+
+    pub fn set_position(w: &mut Self, slot_id: u64, p: Vec3) -> Bool {
+        match(Self::index_of(w, slot_id)) {
+            Some(i) => w.slots[i].position = p; true,
+            None => false
+        }
+    }
+
+    pub fn position(w: &Self, slot_id: u64) -> Vec3 {
+        match(Self::index_of(w, slot_id)) { Some(i) => w.slots[i].position, None => Vec3::ZERO }
+    }
+
+    pub fn drain_outbox(w: &mut Self) -> Vec<SlotCommand> {
+        let out = replace(&mut w.outbox, Vec::new());
+        out
     }
 }

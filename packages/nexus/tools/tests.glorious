@@ -20,7 +20,8 @@ use nexus_tools::{InventoryItem, hash_eq, capture_slot_subtree, capture_slot_sub
     spawn_from_inventory, PersonalInventory, GizmoMode, GizmoAxis, gizmo_scale_for_distance,
     build_gizmo_visuals, pick_gizmo_axis, GizmoState, GIZMO_DEFAULT_SNAP_GRID,
     GIZMO_DEFAULT_SNAP_DEG, RibbonBrush, build_stroke_mesh, build_brush_mesh, build_brush_material,
-    SeatAnchor, VehicleInput, SeatController};
+    SeatAnchor, VehicleInput, SeatController, GrabRig, HoverTarget, hover_action_hint,
+    GRAB_MIN_DIST, GRAB_MAX_DIST, THROW_MIN_SPEED, THROW_MAX_SPEED, GRAB_MAX_PITCH};
 
 struct TestStats {
     passed: i64,
@@ -714,6 +715,133 @@ fn test_seat_and_hovercraft(st: &mut TestStats) / {Console} {
     );
 }
 
+// =========================================================================
+// [6] Tactile Grab Rig + Reticle Hover Feedback
+// =========================================================================
+
+fn test_grab_rig_and_hover(st: &mut TestStats) / {Console} {
+    println("[6] GrabRig scroll distance, hold rotation, spring hold, charge throw + HoverTarget");
+    let mut rig = GrabRig::new();
+    check(st, "rig_starts_empty", not(rig.is_holding()));
+    let crate_slot = SlotId::new(42u64);
+    rig.begin_grab(Some(crate_slot), None, 3.0f32, Vec3::new(0.0f32, 1.6f32, -3.0f32));
+    check(st, "rig_holding", rig.is_holding() and { abs_f32(rig.hold_dist - 3.0f32) < 0.001f32 });
+
+    // Scroll distance clamps to [1, 8] m.
+    let d1 = rig.adjust_distance(2.0f32);
+    check(st, "scroll_out_one_metre", abs_f32(d1 - 4.0f32) < 0.001f32);
+    let dmax = rig.adjust_distance(100.0f32);
+    check(
+        st,
+        "scroll_clamped_max_8m",
+        abs_f32(dmax - GRAB_MAX_DIST) < 0.001f32 and { GRAB_MAX_DIST == 8.0f32 }
+    );
+    let dmin = rig.adjust_distance(-100.0f32);
+    check(
+        st,
+        "scroll_clamped_min_1m",
+        abs_f32(dmin - GRAB_MIN_DIST) < 0.001f32 and { GRAB_MIN_DIST == 1.0f32 }
+    );
+    rig.adjust_distance(6.0f32);
+    // Hold distance eases smoothly (not instantly) toward the scroll target.
+    let cam = Vec3::new(0.0f32, 1.6f32, 0.0f32);
+    let fwd = Vec3::FORWARD;
+    let tgt0 = rig.compute_hold_target(cam, fwd, Vec3::RIGHT, Vec3::UP);
+    rig.step(0.016f32, tgt0);
+    let eased_partial = rig.hold_dist > 3.0f32 and { rig.hold_dist < 4.0f32 };
+    check(st, "hold_distance_eases_smoothly", eased_partial);
+    for(0..120) {
+        _ => {
+            let t = rig.compute_hold_target(cam, fwd, Vec3::RIGHT, Vec3::UP);
+            rig.step(0.016f32, t);
+        }
+    };
+    check(st, "hold_distance_converges", abs_f32(rig.hold_dist - 4.0f32) < 0.01f32);
+    let tgt = rig.compute_hold_target(cam, fwd, Vec3::RIGHT, Vec3::UP);
+    check(
+        st,
+        "hold_target_in_front",
+        tgt.z < -3.9f32 and { tgt.z > -4.1f32 } and { tgt.x > 0.0f32 }
+    );
+    check(
+        st,
+        "spring_reaches_target",
+        vec3_near(rig.pos, tgt, 0.02f32) and { rig.vel.length() < 0.1f32 }
+    );
+
+    // Hold rotation: yaw wraps, pitch clamps.
+    rig.rotate_held(HALF_PI, 0.0f32);
+    let fwd_rot = rig.hold_rotation().mul_vec3(Vec3::FORWARD);
+    check(st, "rotate_held_yaw_90", abs_f32(abs_f32(fwd_rot.x) - 1.0f32) < 0.01f32);
+    rig.rotate_held(0.0f32, 10.0f32);
+    check(st, "rotate_held_pitch_clamped", abs_f32(rig.hold_pitch - GRAB_MAX_PITCH) < 0.0001f32);
+    rig.rotate_held(2.0f32 * PI, 0.0f32);
+    check(st, "rotate_held_yaw_wraps", abs_f32(rig.hold_yaw - HALF_PI) < 0.01f32);
+
+    // Charge throw: speed monotonic in charge, bounded, lofted upward.
+    let v0 = rig.compute_throw_velocity(0.0f32, fwd);
+    let vh = rig.compute_throw_velocity(0.5f32, fwd);
+    let v1 = rig.compute_throw_velocity(1.0f32, fwd);
+    let vx = rig.compute_throw_velocity(5.0f32, fwd);
+    check(st, "throw_min_speed", abs_f32(v0.length() - THROW_MIN_SPEED) < 0.01f32);
+    check(st, "throw_max_speed", abs_f32(v1.length() - THROW_MAX_SPEED) < 0.01f32);
+    check(st, "throw_monotonic", vh.length() > v0.length() and { vh.length() < v1.length() });
+    check(st, "throw_charge_clamped", abs_f32(vx.length() - v1.length()) < 0.001f32);
+    check(st, "throw_lofted_forward", v1.y > 0.0f32 and { v1.z < 0.0f32 });
+    rig.begin_charge();
+    for(0..60) { _ => { rig.update_charge(0.016f32); } };
+    let partial = rig.charge > 0.7f32 and { rig.charge < 0.9f32 };
+    for(0..60) { _ => { rig.update_charge(0.016f32); } };
+    check(
+        st,
+        "charge_accumulates_and_saturates",
+        partial and { abs_f32(rig.charge - 1.0f32) < 0.0001f32 }
+    );
+    let (thrown, _, vel) = rig.throw_release(fwd);
+    check(
+        st,
+        "throw_release_returns_slot",
+        match(thrown) { Some(s) => s.raw == 42u64, None => false }
+    );
+    check(st, "throw_release_full_speed", abs_f32(vel.length() - THROW_MAX_SPEED) < 0.01f32);
+    check(st, "rig_empty_after_throw", not(rig.is_holding()) and { rig.charge == 0.0f32 });
+
+    // Hover feedback.
+    let h = HoverTarget::new(
+        Some(crate_slot), Some(3usize), "Wooden Crate",
+        Vec3::new(0.0f32, 1.0f32, -2.0f32), 2.0f32, true, false, true
+    );
+    check(
+        st,
+        "hover_flags",
+        h.is_some() and { h.can_grab } and { h.can_interact } and { not(h.can_sit) }
+    );
+    check(st, "hover_hint", String::as_str(&h.action_hint) == "[E] Interact  [LMB] Grab");
+    check(st, "hover_label", String::as_str(&h.label) == "Wooden Crate");
+    let far = HoverTarget::new(
+        None,
+        Some(1usize),
+        "Boulder",
+        Vec3::ZERO,
+        12.0f32,
+        true,
+        true,
+        false
+    );
+    check(
+        st,
+        "hover_out_of_reach_no_grab",
+        not(far.can_grab) and { String::as_str(&far.action_hint) == "[F] Sit" }
+    );
+    let none = HoverTarget::none();
+    check(st, "hover_none", not(none.is_some()) and { not(none.has_action()) });
+    check(
+        st,
+        "hover_hint_all",
+        String::as_str(&hover_action_hint(true, true, true)) == "[E] Interact  [LMB] Grab  [F] Sit"
+    );
+}
+
 fn main() {
     run_host(fn() {
         let mut st = TestStats { passed: 0i64, failed: 0i64 };
@@ -722,6 +850,7 @@ fn main() {
         test_transform_gizmos(&mut st);
         test_ribbon_brush(&mut st);
         test_seat_and_hovercraft(&mut st);
+        test_grab_rig_and_hover(&mut st);
         println("nexus_tools tests: passed=" + st.passed.to_string() + " failed="
             + st.failed.to_string());
         if(st.failed > 0i64) { exit(1i32) };

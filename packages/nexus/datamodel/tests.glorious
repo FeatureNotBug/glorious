@@ -9,10 +9,14 @@
 use std::host::{run_host, println, eprintln, exit, Console, Process};
 use std::vec::{Vec};
 use covey_math::{Vec3, Quat, Color, HALF_PI, abs_f32};
-use nexus_datamodel::{SlotId, DataModelWorld, ComponentId, ComponentKind, COLLIDER_BOX, JOINT_HINGE,
-    LamportStamp, DataModelOp, StampedOp, DataModelSyncLog, encode_stamped_op, decode_stamped_op,
-    InspectorFieldEdit, inspect_slot, list_tree_rows, format_inspector_summary, apply_field_edit,
-    duplicate_slot_subtree, glue_slots, component_kind_tag};
+use nexus_datamodel::{SlotId, WorldTransform, DataModelWorld, ComponentId, ComponentKind,
+    COLLIDER_BOX, JOINT_HINGE, LamportStamp, DataModelOp, StampedOp, DataModelSyncLog,
+    encode_stamped_op, decode_stamped_op, InspectorFieldEdit, inspect_slot, list_tree_rows,
+    format_inspector_summary, apply_field_edit, duplicate_slot_subtree, glue_slots,
+    component_kind_tag, MAX_UNDO, COMPONENT_KIND_NAMES, add_component_by_kind, remove_component_op,
+    duplicate_slot_op, delete_slot_recursive_op, reparent_slot_op, apply_ops_local, UndoStack,
+    GadgetSpawn, spawn_button_gadget, spawn_slider_gadget, spawn_door_gadget, spawn_jump_pad_gadget,
+    spawn_neon_sign_gadget, spawn_synth_pad_gadget, spawn_gadget_by_name, component_kind_name};
 
 struct TestStats {
     passed: i64,
@@ -277,6 +281,251 @@ fn test_1000_tick_flat_memory(st: &mut TestStats) / {Console} {
     check(st, "stability_clock_advanced", log.clock == 1000u64);
 }
 
+fn has_component_named(w: &DataModelWorld, slot: SlotId, name: &str) -> Bool {
+    let si = w.slot_index(slot) else { return(false, @has_component_named) };
+    for(0..w.slots[si].components.len()) {
+        k => {
+            if(w.component_index(w.slots[si].components[k])) {
+                ci => {
+                    if(component_kind_name(&w.components[ci].kind) == name) {
+                        return(true, @has_component_named)
+                    };
+                }
+            };
+        }
+    };
+    false
+}
+
+fn test_builder_and_undo(st: &mut TestStats) / {Console} {
+    println("[6] Builder: add/remove/duplicate/delete/reparent + Undo/Redo roundtrip");
+    let mut w = DataModelWorld::new();
+    let mut undo = UndoStack::new();
+    let table = w.create_slot("Table", None, true, 1u64);
+    let cup = w.create_slot("Cup", Some(table), true, 1u64);
+    w.set_transform(
+        table, Vec3::new(5.0f32, 1.0f32, 0.0f32),
+        Quat::from_axis_angle(Vec3::Y, HALF_PI), Vec3::splat(2.0f32)
+    );
+    w.set_transform(cup, Vec3::new(0.5f32, 0.25f32, 0.0f32), Quat::IDENTITY, Vec3::ONE);
+
+    // Every one of the 13 component kinds is addable by name at runtime.
+    let mut all_ok = true;
+    for(0..COMPONENT_KIND_NAMES.len()) {
+        i => {
+            match(add_component_by_kind(&mut w, table, COMPONENT_KIND_NAMES[i])) {
+                Some((cid, op)) => {
+                    let ok = match(&op) {
+                        DataModelOp::AttachComponent(oc, os, _, k) =>
+                            oc.raw == cid.raw and { os.raw == table.raw }
+                                and { component_kind_name(k) == COMPONENT_KIND_NAMES[i] },
+                        _ => false
+                    };
+                    if(not(ok)) { all_ok = false };
+                },
+                None => { all_ok = false }
+            };
+        }
+    };
+    check(st, "add_all_13_component_kinds", all_ok and { w.component_count() == 13usize });
+    check(st, "add_unknown_kind_rejected", add_component_by_kind(&mut w, table, "Bogus").is_none());
+    check(
+        st, "add_to_missing_slot_rejected",
+        add_component_by_kind(&mut w, SlotId::new(999u64), "Collider").is_none()
+    );
+    let first_cid = w.slots[w.slot_index(table) else { 0usize }].components[0];
+    check(st, "remove_component_op", match(remove_component_op(&mut w, first_cid)) {
+        Some(DataModelOp::RemoveComponent(c)) => c.raw == first_cid.raw,
+        _ => false
+    } and { w.component_count() == 12usize });
+
+    // Undoable add + remove component.
+    let added = undo.add_component(&mut w, cup, "PointLight");
+    check(st, "undo_add_component_recorded", added.is_some() and { undo.undo_len() == 1usize });
+    check(st, "cup_has_light", has_component_named(&w, cup, "PointLight"));
+    let inv = undo.undo(&mut w);
+    check(
+        st,
+        "undo_add_removes_light",
+        inv.is_some() and { not(has_component_named(&w, cup, "PointLight")) }
+    );
+    let fwd = undo.redo(&mut w);
+    check(
+        st,
+        "redo_add_restores_light",
+        fwd.is_some() and { has_component_named(&w, cup, "PointLight") }
+    );
+    let (light_cid, _) = added else { (ComponentId::new(0u64), Vec::new()) };
+    check(st, "undo_remove_component_recorded", undo.remove_component(&mut w, light_cid).is_some());
+    check(st, "light_removed", not(has_component_named(&w, cup, "PointLight")));
+    undo.undo(&mut w);
+    check(st, "undo_remove_restores_same_id", w.component_index(light_cid).is_some());
+
+    // Reparent cup to root: world position (5, 1.5, -1) must be preserved.
+    let before = w.compute_world_transform(cup) else { WorldTransform::identity(cup) };
+    let rops = undo.reparent_slot(&mut w, cup, None);
+    check(st, "reparent_op_two_ops", match(&rops) { Some(v) => v.len() == 2usize, None => false });
+    let after = w.compute_world_transform(cup) else { WorldTransform::identity(cup) };
+    check(
+        st,
+        "reparent_preserves_world_pos",
+        vec3_near(before.position, after.position, 0.01f32)
+            and { vec3_near(after.scale, Vec3::splat(2.0f32), 0.01f32) } and { after.depth == 0u32 }
+    );
+    check(st, "reparent_cycle_rejected", reparent_slot_op(&mut w, table, Some(table)).is_none());
+    undo.undo(&mut w);
+    let back = w.compute_world_transform(cup) else { WorldTransform::identity(cup) };
+    check(
+        st,
+        "undo_reparent_restores_parent",
+        back.depth == 1u32 and { vec3_near(back.position, before.position, 0.01f32) }
+    );
+    let cyc = reparent_slot_op(&mut w, table, Some(cup));
+    check(st, "reparent_under_descendant_rejected", cyc.is_none());
+
+    // Duplicate (fresh ids, syncable batch) + undo/redo.
+    let slots0 = w.slot_count();
+    let comps0 = w.component_count();
+    let dup = undo.duplicate_slot(&mut w, table, 7u64);
+    let (dup_root, dup_ops) = dup else { (SlotId::new(0u64), Vec::new()) };
+    check(
+        st,
+        "duplicate_doubles",
+        w.slot_count() == slots0 * 2usize and { w.component_count() == comps0 * 2usize }
+            and { dup_root.raw != table.raw }
+    );
+    // Replaying the op batch on a fresh replica yields the identical subtree.
+    let mut replica = DataModelWorld::new();
+    let applied = apply_ops_local(&mut replica, &dup_ops);
+    check(
+        st,
+        "duplicate_ops_replay_on_peer",
+        applied == dup_ops.len() and { replica.slot_count() == slots0 }
+            and { replica.component_count() == comps0 }
+    );
+    undo.undo(&mut w);
+    check(st, "undo_duplicate", w.slot_count() == slots0 and { w.component_count() == comps0 });
+    undo.redo(&mut w);
+    check(st, "redo_duplicate", w.slot_count() == slots0 * 2usize);
+    undo.undo(&mut w);
+
+    // Recursive delete + undo restores whole subtree with identical ids & transforms.
+    let del = undo.delete_slot(&mut w, table);
+    check(
+        st,
+        "delete_recursive",
+        del.is_some() and { w.slot_count() == 0usize } and { w.component_count() == 0usize }
+    );
+    let restore = undo.undo(&mut w);
+    check(
+        st,
+        "undo_delete_restores_subtree",
+        restore.is_some() and { w.slot_count() == slots0 } and { w.component_count() == comps0 }
+            and { w.slot_index(cup).is_some() }
+    );
+    let cup_wt = w.compute_world_transform(cup) else { WorldTransform::identity(cup) };
+    check(
+        st,
+        "undo_delete_restores_transforms",
+        vec3_near(cup_wt.position, before.position, 0.01f32)
+    );
+    check(st, "redo_delete", undo.redo(&mut w).is_some() and { w.slot_count() == 0usize });
+    check(st, "delete_missing_rejected", delete_slot_recursive_op(&mut w, table).is_none());
+    check(st, "duplicate_missing_rejected", duplicate_slot_op(&mut w, table, 1u64).is_none());
+
+    // Bounded stack: 100 edits keep at most MAX_UNDO; new edit clears redo.
+    let mut w2 = DataModelWorld::new();
+    let mut u2 = UndoStack::new();
+    let s = w2.create_slot("Spam", None, true, 1u64);
+    for(0..100usize) { _ => { u2.add_component(&mut w2, s, "Collider"); } };
+    check(st, "undo_stack_bounded_64", u2.undo_len() == MAX_UNDO and { MAX_UNDO == 64usize });
+    u2.undo(&mut w2);
+    check(st, "redo_available", u2.can_redo());
+    u2.add_component(&mut w2, s, "Grabbable");
+    check(st, "new_edit_clears_redo", not(u2.can_redo()));
+    let mut drained = 0usize;
+    while({ u2.undo(&mut w2).is_some() }) { drained = drained + 1usize };
+    check(
+        st,
+        "undo_drains_all",
+        drained == MAX_UNDO and { w2.component_count() == 100usize - MAX_UNDO }
+    );
+}
+
+fn gadget_ok(w: &DataModelWorld, g: &GadgetSpawn, min_slots: usize, comp: &str) -> Bool {
+    let mut replica = DataModelWorld::new();
+    let applied = apply_ops_local(&mut replica, &g.ops);
+    let mut n_slots = 0usize;
+    let mut found = false;
+    for(0..g.ops.len()) {
+        i => match(&g.ops[i]) {
+            DataModelOp::CreateSlot(_, _, _, _, _, _, _, _, _) => { n_slots = n_slots + 1usize },
+            DataModelOp::AttachComponent(_, _, _, k) => {
+                if(component_kind_name(k) == comp) { found = true };
+            },
+            _ => ()
+        }
+    };
+    w.slot_index(g.root).is_some() and { applied == g.ops.len() } and { n_slots >= min_slots }
+        and { found } and { replica.slot_count() == n_slots }
+}
+
+fn test_gadget_presets(st: &mut TestStats) / {Console} {
+    println("[7] Six ready-to-spawn gadget presets (syncable op batches + undo)");
+    let mut w = DataModelWorld::new();
+    let mut undo = UndoStack::new();
+    let hub = w.create_slot("GadgetHub", None, true, 1u64);
+    let b = spawn_button_gadget(&mut w, Some(hub), Vec3::new(0.0f32, 1.0f32, 0.0f32), 1u64);
+    check(st, "gadget_button", gadget_ok(&w, &b, 3usize, "PointLight"));
+    let sl = spawn_slider_gadget(&mut w, Some(hub), Vec3::new(1.0f32, 1.0f32, 0.0f32), 1u64);
+    check(
+        st,
+        "gadget_slider",
+        gadget_ok(&w, &sl, 3usize, "Joint") and { gadget_ok(&w, &sl, 3usize, "Grabbable") }
+    );
+    let d = spawn_door_gadget(&mut w, None, Vec3::new(3.0f32, 0.0f32, 0.0f32), 1u64);
+    check(
+        st,
+        "gadget_door",
+        gadget_ok(&w, &d, 4usize, "Joint") and { gadget_ok(&w, &d, 4usize, "RigidBody") }
+    );
+    let j = spawn_jump_pad_gadget(&mut w, None, Vec3::new(-3.0f32, 0.0f32, 0.0f32), 1u64);
+    check(
+        st,
+        "gadget_jump_pad",
+        gadget_ok(&w, &j, 2usize, "ParticleEmitter")
+            and { gadget_ok(&w, &j, 2usize, "ScriptRunner") }
+    );
+    let n = spawn_neon_sign_gadget(&mut w, None, Vec3::new(0.0f32, 3.0f32, -2.0f32), "HELLO", 1u64);
+    let mut sign_text_ok = false;
+    for(0..n.ops.len()) {
+        i => match(&n.ops[i]) {
+            DataModelOp::AttachComponent(_, _, _, ComponentKind::UiScreen(_, _, t, _)) => {
+                if(String::as_str(t) == "HELLO") { sign_text_ok = true };
+            },
+            _ => ()
+        }
+    };
+    check(st, "gadget_neon_sign", gadget_ok(&w, &n, 3usize, "UiScreen") and { sign_text_ok });
+    let sp = spawn_synth_pad_gadget(&mut w, None, Vec3::new(0.0f32, 1.0f32, 2.0f32), 1u64);
+    check(st, "gadget_synth_pad", gadget_ok(&w, &sp, 7usize, "AudioSource"));
+    check(
+        st,
+        "gadget_by_name",
+        spawn_gadget_by_name(&mut w, "door", None, Vec3::ZERO, 1u64).is_some()
+            and { spawn_gadget_by_name(&mut w, "nope", None, Vec3::ZERO, 1u64).is_none() }
+    );
+    // Spawned gadget is undoable as a single edit.
+    let before = w.slot_count();
+    let g = spawn_synth_pad_gadget(&mut w, None, Vec3::ZERO, 1u64);
+    undo.record_spawn("Spawn Synth Pad", g.root, &g.ops);
+    let grew = w.slot_count() > before;
+    undo.undo(&mut w);
+    check(st, "gadget_spawn_undo", grew and { w.slot_count() == before });
+    undo.redo(&mut w);
+    check(st, "gadget_spawn_redo", w.slot_index(g.root).is_some());
+}
+
 fn main() {
     run_host(fn() {
         let mut st = TestStats { passed: 0i64, failed: 0i64 };
@@ -285,6 +534,8 @@ fn main() {
         test_lww_convergence(&mut st);
         test_inspector_and_glue(&mut st);
         test_1000_tick_flat_memory(&mut st);
+        test_builder_and_undo(&mut st);
+        test_gadget_presets(&mut st);
         println("nexus_datamodel tests: passed=" + st.passed.to_string() + " failed="
             + st.failed.to_string());
         if(st.failed > 0i64) { exit(1i32) };
