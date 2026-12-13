@@ -1,0 +1,337 @@
+// ABI-3 Compatible Glorious Bytecode (`GBC1`) Backend (`stage2::bytecode`).
+//
+// Serializes optimized Shared SSA IR (`stage2::ssa::SProg`) — preserving exact
+// native Glorious `abi-3` struct/field layouts, block arguments, monomorphized
+// functions, static tables, and external host calls — into a compact, portable,
+// deterministic `.gbc` binary executable on Native and WebAssembly VMs.
+// Zero `unsafe`.
+
+use std::intrinsics::{int_and, int_shr};
+use std::vec::{Vec};
+use crate::stage2::core::{Program};
+use crate::stage2::ssa::{SNO, STy, SBin, SCmp, SCast, SOp, SInst, STerm, SFn, SProg, build_ssa_full,
+    u64_bits};
+use crate::stage2::ssa::opt::{opt_sprog};
+
+pub const GBC_MAGIC_0: u8 = 71u8; // 'G'
+pub const GBC_MAGIC_1: u8 = 66u8; // 'B'
+pub const GBC_MAGIC_2: u8 = 67u8; // 'C'
+pub const GBC_MAGIC_3: u8 = 49u8; // '1'
+pub const GBC_VERSION: u16 = 1u16;
+pub const GBC_NONE_U32: u32 = 4294967295u32;
+
+fn push_u8(out: &mut Vec<u8>, v: u8) { Vec::push(out, v); }
+
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    let x = v as u64;
+    Vec::push(out, int_and(x, 255u64) as u8);
+    Vec::push(out, int_and(int_shr(x, 8u64), 255u64) as u8);
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    let x = v as u64;
+    Vec::push(out, int_and(x, 255u64) as u8);
+    Vec::push(out, int_and(int_shr(x, 8u64), 255u64) as u8);
+    Vec::push(out, int_and(int_shr(x, 16u64), 255u64) as u8);
+    Vec::push(out, int_and(int_shr(x, 24u64), 255u64) as u8);
+}
+
+fn push_u64(out: &mut Vec<u8>, x: u64) {
+    for(0usize..8usize) {
+        i => Vec::push(out, int_and(int_shr(x, (i * 8usize) as u64), 255u64) as u8);
+    };
+}
+
+fn push_id(out: &mut Vec<u8>, id: usize) {
+    if(id == SNO) { push_u32(out, GBC_NONE_U32); } else { push_u32(out, id as u32); };
+}
+
+fn push_str(out: &mut Vec<u8>, s: &String) {
+    let bs = String::as_bytes(s);
+    push_u32(out, bs.len() as u32);
+    for(0usize..bs.len()) { i => Vec::push(out, bs[i]); };
+}
+
+fn sty_code(t: STy) -> u8 {
+    match(t) {
+        STy::Void => 0u8,
+        STy::I1 => 1u8,
+        STy::I8 => 2u8,
+        STy::I16 => 3u8,
+        STy::I32 => 4u8,
+        STy::I64 => 5u8,
+        STy::F16 => 6u8,
+        STy::F32 => 7u8,
+        STy::F64 => 8u8,
+        STy::Ptr => 9u8
+    }
+}
+
+fn sbin_code(op: SBin) -> u8 {
+    match(op) {
+        SBin::Add => 0u8,
+        SBin::Sub => 1u8,
+        SBin::Mul => 2u8,
+        SBin::SDiv => 3u8,
+        SBin::UDiv => 4u8,
+        SBin::SRem => 5u8,
+        SBin::URem => 6u8,
+        SBin::And => 7u8,
+        SBin::Or => 8u8,
+        SBin::Xor => 9u8,
+        SBin::Shl => 10u8,
+        SBin::LShr => 11u8,
+        SBin::AShr => 12u8,
+        SBin::FAdd => 13u8,
+        SBin::FSub => 14u8,
+        SBin::FMul => 15u8,
+        SBin::FDiv => 16u8
+    }
+}
+
+fn scmp_code(c: SCmp) -> u8 {
+    match(c) {
+        SCmp::Eq => 0u8,
+        SCmp::Ne => 1u8,
+        SCmp::SLt => 2u8,
+        SCmp::SLe => 3u8,
+        SCmp::SGt => 4u8,
+        SCmp::SGe => 5u8,
+        SCmp::ULt => 6u8,
+        SCmp::ULe => 7u8,
+        SCmp::UGt => 8u8,
+        SCmp::UGe => 9u8,
+        SCmp::FOEq => 10u8,
+        SCmp::FONe => 11u8,
+        SCmp::FOLt => 12u8,
+        SCmp::FOLe => 13u8,
+        SCmp::FOGt => 14u8,
+        SCmp::FOGe => 15u8
+    }
+}
+
+fn scast_code(c: SCast) -> u8 {
+    match(c) {
+        SCast::ZExt => 0u8,
+        SCast::SExt => 1u8,
+        SCast::Trunc => 2u8,
+        SCast::Bitcast => 3u8,
+        SCast::SIToFP => 4u8,
+        SCast::UIToFP => 5u8,
+        SCast::FPToSI => 6u8,
+        SCast::FPToUI => 7u8,
+        SCast::FPExt => 8u8,
+        SCast::FPTrunc => 9u8
+    }
+}
+
+fn encode_inst(out: &mut Vec<u8>, inst: &SInst) {
+    push_id(out, inst.res);
+    push_u8(out, sty_code(inst.ty));
+    push_u8(out, if(inst.dead) { 1u8 } else { 0u8 });
+    match(inst.op) {
+        SOp::Nop => push_u8(out, 0u8),
+        SOp::Copy(a) => { push_u8(out, 1u8); push_id(out, a); },
+        SOp::ConstInt(v) => { push_u8(out, 2u8); push_u64(out, u64_bits(v)); },
+        SOp::ConstF32(bits) => { push_u8(out, 3u8); push_u32(out, bits); },
+        SOp::ConstF64(bits) => { push_u8(out, 4u8); push_u64(out, bits); },
+        SOp::Bin(sub, a, b) => {
+            push_u8(out, 5u8); push_u8(out, sbin_code(sub)); push_id(out, a); push_id(out, b);
+        },
+        SOp::CheckedBin(sub, a, b) => {
+            push_u8(out, 6u8); push_u8(out, sub as u8); push_id(out, a); push_id(out, b);
+        },
+        SOp::Cmp(sub, a, b) => {
+            push_u8(out, 7u8); push_u8(out, scmp_code(sub)); push_id(out, a); push_id(out, b);
+        },
+        SOp::Cast(sub, a) => {
+            push_u8(out, 8u8); push_u8(out, scast_code(sub)); push_id(out, a);
+        },
+        SOp::Select(c, a, b) => {
+            push_u8(out, 9u8); push_id(out, c); push_id(out, a); push_id(out, b);
+        },
+        SOp::Fma(a, b, c) => {
+            push_u8(out, 10u8); push_id(out, a); push_id(out, b); push_id(out, c);
+        },
+        SOp::SlotLoad(s) => { push_u8(out, 11u8); push_u32(out, s as u32); },
+        SOp::SlotStore(s, v) => { push_u8(out, 12u8); push_u32(out, s as u32); push_id(out, v); },
+        SOp::StackAddr(b) => { push_u8(out, 13u8); push_u32(out, b as u32); },
+        SOp::PtrAdd(p, off) => { push_u8(out, 14u8); push_id(out, p); push_id(out, off); },
+        SOp::Load(p, al) => { push_u8(out, 15u8); push_id(out, p); push_u32(out, al as u32); },
+        SOp::Store(p, v, al) => {
+            push_u8(out, 16u8); push_id(out, p); push_id(out, v); push_u32(out, al as u32);
+        },
+        SOp::Memcpy(d, s, n) => {
+            push_u8(out, 17u8); push_id(out, d); push_id(out, s); push_id(out, n);
+        },
+        SOp::Alloc(sz, al) => { push_u8(out, 18u8); push_id(out, sz); push_u32(out, al as u32); },
+        SOp::Free(p) => { push_u8(out, 19u8); push_id(out, p); },
+        SOp::Realloc(p, old, nw) => {
+            push_u8(out, 20u8); push_id(out, p); push_id(out, old); push_id(out, nw);
+        },
+        SOp::MemDiffer(a, b, n) => {
+            push_u8(out, 21u8); push_id(out, a); push_id(out, b); push_id(out, n);
+        },
+        SOp::F64Sqrt(a) => { push_u8(out, 22u8); push_id(out, a); },
+        SOp::Ctpop(a) => { push_u8(out, 23u8); push_id(out, a); },
+        SOp::StaticAddr(id) => { push_u8(out, 24u8); push_u32(out, id as u32); },
+        SOp::FnAddr(id) => { push_u8(out, 25u8); push_u32(out, id as u32); },
+        SOp::GlobalAddr(id) => { push_u8(out, 26u8); push_u32(out, id as u32); },
+        SOp::TlsAddr(id) => { push_u8(out, 27u8); push_u32(out, id as u32); },
+        SOp::AtomicLoad(p, ord) =>
+            { push_u8(out, 28u8); push_id(out, p); push_u32(out, ord as u32); },
+        SOp::AtomicStore(p, v, ord) => {
+            push_u8(out, 29u8); push_id(out, p); push_id(out, v); push_u32(out, ord as u32);
+        },
+        SOp::AtomicCas(p, e, d, ord) => {
+            push_u8(out, 30u8); push_id(out, p); push_id(out, e); push_id(out, d);
+            push_u32(out, ord as u32);
+        },
+        SOp::AtomicRmw(sub, p, v, ord) => {
+            push_u8(out, 31u8); push_u32(out, sub as u32); push_id(out, p); push_id(out, v);
+            push_u32(out, ord as u32);
+        },
+        SOp::AtomicFence => push_u8(out, 32u8),
+        SOp::Call(fid, sp) => {
+            push_u8(out, 33u8); push_u32(out, fid as u32);
+            push_u32(out, sp.start as u32); push_u32(out, sp.len as u32);
+        },
+        SOp::CallExt(eid, sp) => {
+            push_u8(out, 34u8); push_u32(out, eid as u32);
+            push_u32(out, sp.start as u32); push_u32(out, sp.len as u32);
+        },
+        SOp::CallInd(cal, sp) => {
+            push_u8(out, 35u8); push_id(out, cal);
+            push_u32(out, sp.start as u32); push_u32(out, sp.len as u32);
+        },
+        SOp::GpuPrim(op, sp) => {
+            push_u8(out, 36u8); push_u32(out, op as u32);
+            push_u32(out, sp.start as u32); push_u32(out, sp.len as u32);
+        },
+        SOp::GpuMem(op, sp) => {
+            push_u8(out, 37u8); push_u32(out, op as u32);
+            push_u32(out, sp.start as u32); push_u32(out, sp.len as u32);
+        },
+        SOp::GpuMemOut(op, v) => { push_u8(out, 38u8); push_u32(out, op as u32); push_id(out, v); }
+    };
+}
+
+fn encode_term(out: &mut Vec<u8>, term: &STerm) {
+    match(*term) {
+        STerm::Unreachable => push_u8(out, 0u8),
+        STerm::Ret(v) => { push_u8(out, 1u8); push_id(out, v); },
+        STerm::Br(dst, sp) => {
+            push_u8(out, 2u8); push_u32(out, dst as u32);
+            push_u32(out, sp.start as u32); push_u32(out, sp.len as u32);
+        },
+        STerm::CondBr(c, tb, tsp, eb, esp) => {
+            push_u8(out, 3u8); push_id(out, c);
+            push_u32(out, tb as u32);
+            push_u32(out, tsp.start as u32);
+            push_u32(out, tsp.len as u32);
+            push_u32(out, eb as u32);
+            push_u32(out, esp.start as u32);
+            push_u32(out, esp.len as u32);
+        },
+        STerm::Switch(v, db, dsp, csp) => {
+            push_u8(out, 4u8); push_id(out, v);
+            push_u32(out, db as u32);
+            push_u32(out, dsp.start as u32);
+            push_u32(out, dsp.len as u32);
+            push_u32(out, csp.start as u32); push_u32(out, csp.len as u32);
+        }
+    };
+}
+
+fn encode_fn(out: &mut Vec<u8>, f: &SFn) {
+    push_str(out, &f.name);
+    push_str(out, &f.export_sym);
+    push_u8(out, sty_code(f.ret_ty));
+    push_u32(out, f.params.len() as u32);
+    for(0usize..f.params.len()) { i => push_u32(out, f.params[i] as u32); };
+    push_u32(out, f.val_tys.len() as u32);
+    for(0usize..f.val_tys.len()) { i => push_u8(out, sty_code(f.val_tys[i])); };
+    push_u32(out, f.slots.len() as u32);
+    for(0usize..f.slots.len()) {
+        i => {
+            push_u8(out, sty_code(f.slots[i].ty));
+            push_u8(out, if(f.slots[i].init_zero) { 1u8 } else { 0u8 });
+        }
+    };
+    push_u32(out, f.frame_bufs.len() as u32);
+    for(0usize..f.frame_bufs.len()) {
+        i => {
+            push_u32(out, f.frame_bufs[i].size as u32);
+            push_u32(out, f.frame_bufs[i].align as u32);
+        }
+    };
+    push_u32(out, f.args.len() as u32);
+    for(0usize..f.args.len()) { i => push_id(out, f.args[i]); };
+    push_u32(out, f.sw_cases.len() as u32);
+    for(0usize..f.sw_cases.len()) {
+        i => {
+            push_u64(out, u64_bits(f.sw_cases[i].0));
+            push_u32(out, f.sw_cases[i].1 as u32);
+        }
+    };
+    push_u32(out, f.insts.len() as u32);
+    for(0usize..f.insts.len()) { i => encode_inst(out, &f.insts[i]); };
+    push_u32(out, f.blocks.len() as u32);
+    for(0usize..f.blocks.len()) {
+        bi => {
+            let blk = &f.blocks[bi];
+            push_u32(out, blk.params.len() as u32);
+            for(0usize..blk.params.len()) { j => push_u32(out, blk.params[j] as u32); };
+            push_u32(out, blk.insts.len() as u32);
+            for(0usize..blk.insts.len()) { j => push_u32(out, blk.insts[j] as u32); };
+            encode_term(out, &blk.term);
+        }
+    };
+}
+
+pub fn encode_sprog_gbc(sp: &SProg) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(4096);
+    push_u8(&mut out, GBC_MAGIC_0);
+    push_u8(&mut out, GBC_MAGIC_1);
+    push_u8(&mut out, GBC_MAGIC_2);
+    push_u8(&mut out, GBC_MAGIC_3);
+    push_u16(&mut out, GBC_VERSION);
+    push_u8(&mut out, if(sp.has_main) { 1u8 } else { 0u8 });
+    push_id(&mut out, sp.main_fn);
+
+    push_u32(&mut out, sp.statics.len() as u32);
+    for(0usize..sp.statics.len()) {
+        i => {
+            let st = &sp.statics[i];
+            push_u32(&mut out, st.len() as u32);
+            for(0usize..st.len()) { j => Vec::push(&mut out, st[j]); };
+        }
+    };
+
+    push_u32(&mut out, sp.ext_names.len() as u32);
+    for(0usize..sp.ext_names.len()) { i => push_str(&mut out, &sp.ext_names[i]); };
+
+    push_u32(&mut out, sp.globals.len() as u32);
+    for(0usize..sp.globals.len()) {
+        i => {
+            push_u32(&mut out, sp.globals[i].size as u32);
+            push_u8(&mut out, if(sp.globals[i].is_global) { 1u8 } else { 0u8 });
+        }
+    };
+
+    push_u32(&mut out, sp.fns.len() as u32);
+    for(0usize..sp.fns.len()) { i => encode_fn(&mut out, &sp.fns[i]); };
+    out
+}
+
+pub fn emit_bytecode_module(
+    prog: &mut Program,
+    ctors: &Vec<String>,
+    lib_mode: Bool
+) -> Result<Vec<u8>, String> {
+    let mut sp = build_ssa_full(prog, ctors, lib_mode, false, false) else {
+        e => return(Err(e), @emit_bytecode_module)
+    };
+    opt_sprog(&mut sp);
+    Ok(encode_sprog_gbc(&sp))
+}

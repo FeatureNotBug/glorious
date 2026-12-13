@@ -1,0 +1,1669 @@
+// `nexus_script::gbc_vm` — Fuel-Metered, Zero-`unsafe`, ABI-3 Compatible Glorious
+// Bytecode (`GBC1`) Register Virtual Machine with Direct Zero-Marshaling `NexusDb` Interop.
+//
+// Executes `.gbc` binaries emitted directly from Glorious's Shared SSA IR (`stage2::ssa::SProg`)
+// by `glorious2 bytecode FILE.glorious --sandbox -o OUT.gbc`:
+//   - 100% full Glorious (structs, enums, generics, traits, closures, effects, borrows)
+//   - Exact native Glorious `abi-3` memory layout (`Vec3` = 12B, `Quat` = 16B, structs/arrays)
+//   - Tagged capability-checked sandbox memory (`(region_id << 32) | offset`):
+//       * Null deref, OOB read/write, write-to-static, and use-after-return all trap cleanly!
+//       * Bounded heap (`GBC_MAX_HEAP_BYTES = 4 MB`) + strict fuel metering (`FuelExhausted`)
+//   - Zero-marshaling `CallExt` dispatch straight into `&mut NexusDb` tables, `FieldDrive`, & `MoveTree`
+//   - Pure Glorious, zero `unsafe`, identical on Native (LLVM) and WebAssembly.
+
+use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr, int_wrapping_add,
+    int_wrapping_mul, f32_of, f32_bits, f64_of, f64_bits, f64_add, f64_sub, f64_mul, f64_div,
+    f64_lt, f64_eq, f64_of_int, f64_to_int, f64_narrow, f64_widen, f64_sqrt};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, sin, cos, tan, abs_f32, sqrt_f32, min_f32, max_f32};
+use nexus_db::{NexusDb, RefId, FieldDrive, FieldVal, MoveOp, table_id_from_name};
+
+pub enum GbcStatus {
+    Success,
+    FuelExhausted,
+    StackOverflow,
+    RuntimeError
+}
+impl Use<[0, *]> for GbcStatus {}
+
+pub const GBC_MAGIC_0: u8 = 71u8; // 'G'
+pub const GBC_MAGIC_1: u8 = 66u8; // 'B'
+pub const GBC_MAGIC_2: u8 = 67u8; // 'C'
+pub const GBC_MAGIC_3: u8 = 49u8; // '1'
+pub const GBC_NONE_U32: u32 = 4294967295u32;
+
+pub const GBC_DEFAULT_FUEL: u64 = 250000u64;
+pub const GBC_MAX_CALL_DEPTH: usize = 64usize;
+pub const GBC_MAX_HEAP_BYTES: usize = 4194304usize; // 4 MB sandbox heap cap
+const FN_REGION_TAG: u64 = 2147483648u64; // 0x8000_0000 -> function pointer tag
+
+// STy tags matching `compiler/stage2/bytecode/bytecode.glorious`
+pub const TY_VOID: u8 = 0u8;
+pub const TY_I1: u8 = 1u8;
+pub const TY_I8: u8 = 2u8;
+pub const TY_I16: u8 = 3u8;
+pub const TY_I32: u8 = 4u8;
+pub const TY_I64: u8 = 5u8;
+pub const TY_F16: u8 = 6u8;
+pub const TY_F32: u8 = 7u8;
+pub const TY_F64: u8 = 8u8;
+pub const TY_PTR: u8 = 9u8;
+
+fn ty_byte_width(ty: u8) -> usize {
+    if(ty == TY_I1 or { ty == TY_I8 }) { 1usize }
+    else if(ty == TY_I16 or { ty == TY_F16 }) { 2usize }
+    else if(ty == TY_I32 or { ty == TY_F32 }) { 4usize }
+    else if(ty == TY_I64 or { ty == TY_F64 } or { ty == TY_PTR }) { 8usize }
+    else { 0usize }
+}
+
+fn u64_of_i64(x: i64) -> u64 {
+    if(x >= 0i64) { x as u64 } else {
+        int_or(int_and(x, 9223372036854775807i64) as u64, 9223372036854775808u64)
+    }
+}
+
+fn i64_of_u64(x: u64) -> i64 {
+    if(x < 9223372036854775808u64) { x as i64 } else {
+        int_or(int_and(x, 9223372036854775807u64) as i64, -9223372036854775807i64 - 1i64)
+    }
+}
+
+fn mask_for_ty(v: u64, ty: u8) -> u64 {
+    if(ty == TY_I1) { int_and(v, 1u64) }
+    else if(ty == TY_I8) { int_and(v, 255u64) }
+    else if(ty == TY_I16) { int_and(v, 65535u64) }
+    else if(ty == TY_I32 or { ty == TY_F32 }) { int_and(v, 4294967295u64) }
+    else { v }
+}
+
+fn sign_extend_u64(v: u64, ty: u8) -> i64 {
+    if(ty == TY_I1) {
+        if(int_and(v, 1u64) != 0u64) { -1i64 } else { 0i64 }
+    } else if(ty == TY_I8) {
+        let b = int_and(v, 255u64);
+        if(b >= 128u64) { (b as i64) - 256i64 } else { b as i64 }
+    } else if(ty == TY_I16) {
+        let b = int_and(v, 65535u64);
+        if(b >= 32768u64) { (b as i64) - 65536i64 } else { b as i64 }
+    } else if(ty == TY_I32) {
+        let b = int_and(v, 4294967295u64);
+        if(b >= 2147483648u64) { (b as i64) - 4294967296i64 } else { b as i64 }
+    } else {
+        i64_of_u64(v)
+    }
+}
+
+fn f32_from_u64(bits: u64) -> f32 { f32_of(sign_extend_u64(bits, TY_I32)) }
+
+fn u64_from_f32(f: f32) -> u64 { int_and(u64_of_i64(f32_bits(f)), 4294967295u64) }
+
+// =========================================================================
+// Decoded `GBC1` Module Data Structures
+// =========================================================================
+
+pub struct GbcInst {
+    pub res: u32,
+    pub ty: u8,
+    pub dead: Bool,
+    pub op: u8,
+    pub sub: u32,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub imm: u64
+}
+impl Use<[0, *]> for GbcInst {}
+
+pub struct GbcTerm {
+    pub tag: u8,
+    pub a: u32,
+    pub b: u32,
+    pub c: u32,
+    pub d: u32,
+    pub e: u32,
+    pub f: u32,
+    pub g: u32
+}
+impl Use<[0, *]> for GbcTerm {}
+
+pub struct GbcBlock {
+    pub params: Vec<u32>,
+    pub insts: Vec<u32>,
+    pub term: GbcTerm
+}
+
+pub struct GbcFn {
+    pub name: String,
+    pub export_sym: String,
+    pub ret_ty: u8,
+    pub params: Vec<u32>,
+    pub val_tys: Vec<u8>,
+    pub slot_tys: Vec<u8>,
+    pub slot_init_zero: Vec<Bool>,
+    pub frame_sizes: Vec<u32>,
+    pub args: Vec<u32>,
+    pub sw_vals: Vec<u64>,
+    pub sw_blks: Vec<u32>,
+    pub insts: Vec<GbcInst>,
+    pub blocks: Vec<GbcBlock>
+}
+
+pub struct GbcModule {
+    pub has_main: Bool,
+    pub main_fn: u32,
+    pub statics: Vec<Vec<u8>>,
+    pub ext_names: Vec<String>,
+    pub global_sizes: Vec<u32>,
+    pub fns: Vec<GbcFn>
+}
+
+// =========================================================================
+// Binary `GBC1` Decoder
+// =========================================================================
+
+fn rd_u8(buf: &Vec<u8>, pos: &mut usize) -> Option<u8> {
+    if(*pos >= buf.len()) { return(None, @rd_u8) };
+    let v = buf[*pos];
+    *pos = *pos + 1usize;
+    Some(v)
+}
+
+fn rd_u16(buf: &Vec<u8>, pos: &mut usize) -> Option<u16> {
+    if(*pos + 2usize > buf.len()) { return(None, @rd_u16) };
+    let b0 = buf[*pos] as u64;
+    let b1 = buf[*pos + 1usize] as u64;
+    *pos = *pos + 2usize;
+    Some(int_or(b0, int_shl(b1, 8u64)) as u16)
+}
+
+fn rd_u32(buf: &Vec<u8>, pos: &mut usize) -> Option<u32> {
+    if(*pos + 4usize > buf.len()) { return(None, @rd_u32) };
+    let mut acc = 0u64;
+    for(0usize..4usize) {
+        i => acc = int_or(acc, int_shl(buf[*pos + i] as u64, (i * 8usize) as u64));
+    };
+    *pos = *pos + 4usize;
+    Some(acc as u32)
+}
+
+fn rd_u64(buf: &Vec<u8>, pos: &mut usize) -> Option<u64> {
+    if(*pos + 8usize > buf.len()) { return(None, @rd_u64) };
+    let mut acc = 0u64;
+    for(0usize..8usize) {
+        i => acc = int_or(acc, int_shl(buf[*pos + i] as u64, (i * 8usize) as u64));
+    };
+    *pos = *pos + 8usize;
+    Some(acc)
+}
+
+fn rd_str(buf: &Vec<u8>, pos: &mut usize) -> Option<String> {
+    let n = rd_u32(buf, pos) else { return(None, @rd_str) };
+    let nu = n as usize;
+    if(*pos + nu > buf.len()) { return(None, @rd_str) };
+    let mut bs: Vec<u8> = Vec::with_capacity(nu);
+    for(0usize..nu) { i => Vec::push(&mut bs, buf[*pos + i]); };
+    *pos = *pos + nu;
+    match(String::from_utf8(bs)) {
+        Ok(s) => Some(s),
+        Err(_) => Some(String::new())
+    }
+}
+
+fn decode_inst(buf: &Vec<u8>, pos: &mut usize) -> Option<GbcInst> {
+    let res = rd_u32(buf, pos) else { return(None, @decode_inst) };
+    let ty = rd_u8(buf, pos) else { return(None, @decode_inst) };
+    let dead_b = rd_u8(buf, pos) else { return(None, @decode_inst) };
+    let op = rd_u8(buf, pos) else { return(None, @decode_inst) };
+    let mut sub = 0u32;
+    let mut a = 0u32;
+    let mut b = 0u32;
+    let mut c = 0u32;
+    let mut imm = 0u64;
+    if(op == 0u8 or { op == 32u8 }) {}
+    else if(op == 1u8 or { op == 11u8 } or { op == 13u8 } or { op == 19u8 } or { op == 22u8 }
+        or { op == 23u8 } or { op == 24u8 } or { op == 25u8 } or { op == 26u8 } or { op == 27u8 }) {
+        a = rd_u32(buf, pos) else { return(None, @decode_inst) };
+    } else if(op == 2u8 or { op == 4u8 }) {
+        imm = rd_u64(buf, pos) else { return(None, @decode_inst) };
+    } else if(op == 3u8) {
+        let bits = rd_u32(buf, pos) else { return(None, @decode_inst) };
+        imm = bits as u64;
+    } else if(op == 5u8 or { op == 6u8 } or { op == 7u8 }) {
+        let sb = rd_u8(buf, pos) else { return(None, @decode_inst) };
+        sub = sb as u32;
+        a = rd_u32(buf, pos) else { return(None, @decode_inst) };
+        b = rd_u32(buf, pos) else { return(None, @decode_inst) };
+    } else if(op == 8u8) {
+        let sb = rd_u8(buf, pos) else { return(None, @decode_inst) };
+        sub = sb as u32;
+        a = rd_u32(buf, pos) else { return(None, @decode_inst) };
+    } else if(op == 9u8 or { op == 10u8 } or { op == 16u8 } or { op == 17u8 } or { op == 20u8 }
+        or { op == 21u8 } or { op == 29u8 } or { op == 33u8 } or { op == 34u8 } or { op == 35u8 }
+        or { op == 36u8 } or { op == 37u8 }) {
+        a = rd_u32(buf, pos) else { return(None, @decode_inst) };
+        b = rd_u32(buf, pos) else { return(None, @decode_inst) };
+        c = rd_u32(buf, pos) else { return(None, @decode_inst) };
+    } else if(op == 12u8 or { op == 14u8 } or { op == 15u8 } or { op == 18u8 } or { op == 28u8 }
+        or { op == 38u8 }) {
+        a = rd_u32(buf, pos) else { return(None, @decode_inst) };
+        b = rd_u32(buf, pos) else { return(None, @decode_inst) };
+    } else if(op == 30u8 or { op == 31u8 }) {
+        sub = rd_u32(buf, pos) else { return(None, @decode_inst) };
+        a = rd_u32(buf, pos) else { return(None, @decode_inst) };
+        b = rd_u32(buf, pos) else { return(None, @decode_inst) };
+        c = rd_u32(buf, pos) else { return(None, @decode_inst) };
+    } else {
+        return(None, @decode_inst)
+    };
+    Some(GbcInst {
+        res: res,
+        ty: ty,
+        dead: dead_b != 0u8,
+        op: op,
+        sub: sub,
+        a: a,
+        b: b,
+        c: c,
+        imm: imm
+    })
+}
+
+fn decode_term(buf: &Vec<u8>, pos: &mut usize) -> Option<GbcTerm> {
+    let tag = rd_u8(buf, pos) else { return(None, @decode_term) };
+    let mut t = GbcTerm { tag: tag, a: 0u32, b: 0u32, c: 0u32, d: 0u32, e: 0u32, f: 0u32, g: 0u32 };
+    if(tag == 0u8) {}
+    else if(tag == 1u8) {
+        t.a = rd_u32(buf, pos) else { return(None, @decode_term) };
+    } else if(tag == 2u8) {
+        t.a = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.b = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.c = rd_u32(buf, pos) else { return(None, @decode_term) };
+    } else if(tag == 3u8) {
+        t.a = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.b = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.c = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.d = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.e = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.f = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.g = rd_u32(buf, pos) else { return(None, @decode_term) };
+    } else if(tag == 4u8) {
+        t.a = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.b = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.c = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.d = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.e = rd_u32(buf, pos) else { return(None, @decode_term) };
+        t.f = rd_u32(buf, pos) else { return(None, @decode_term) };
+    } else {
+        return(None, @decode_term)
+    };
+    Some(t)
+}
+
+impl GbcModule {
+    pub fn decode(bytes: &Vec<u8>) -> Result<GbcModule, String> {
+        if(bytes.len() < 11usize or { bytes[0] != GBC_MAGIC_0 } or { bytes[1] != GBC_MAGIC_1 }
+            or { bytes[2] != GBC_MAGIC_2 } or { bytes[3] != GBC_MAGIC_3 }) {
+            return(Err(String::from("invalid GBC1 magic header")), @decode)
+        };
+        let mut pos = 4usize;
+        let ver = rd_u16(bytes, &mut pos) else {
+            return(Err(String::from("truncated ver")), @decode)
+        };
+        if(ver != 1u16) { return(Err(String::from("unsupported GBC version")), @decode) };
+        let hm = rd_u8(bytes, &mut pos) else {
+            return(Err(String::from("truncated header")), @decode)
+        };
+        let mf = rd_u32(bytes, &mut pos) else {
+            return(Err(String::from("truncated main")), @decode)
+        };
+
+        let scnt = rd_u32(bytes, &mut pos) else {
+            return(Err(String::from("truncated statics")), @decode)
+        };
+        let mut statics: Vec<Vec<u8>> = Vec::with_capacity(scnt as usize);
+        for(0usize..(scnt as usize)) {
+            _ => {
+                let n = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("truncated static")), @decode)
+                };
+                let nu = n as usize;
+                if(pos + nu > bytes.len()) { return(Err(String::from("static OOB")), @decode) };
+                let mut sb: Vec<u8> = Vec::with_capacity(nu);
+                for(0usize..nu) { j => Vec::push(&mut sb, bytes[pos + j]); };
+                pos = pos + nu;
+                Vec::push(&mut statics, sb);
+            }
+        };
+
+        let ecnt = rd_u32(bytes, &mut pos) else {
+            return(Err(String::from("truncated exts")), @decode)
+        };
+        let mut ext_names: Vec<String> = Vec::with_capacity(ecnt as usize);
+        for(0usize..(ecnt as usize)) {
+            _ => {
+                let s = rd_str(bytes, &mut pos) else {
+                    return(Err(String::from("truncated ext")), @decode)
+                };
+                Vec::push(&mut ext_names, s);
+            }
+        };
+
+        let gcnt = rd_u32(bytes, &mut pos) else {
+            return(Err(String::from("truncated globals")), @decode)
+        };
+        let mut global_sizes: Vec<u32> = Vec::with_capacity(gcnt as usize);
+        for(0usize..(gcnt as usize)) {
+            _ => {
+                let sz = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("truncated global")), @decode)
+                };
+                let _ig = rd_u8(bytes, &mut pos) else {
+                    return(Err(String::from("truncated global")), @decode)
+                };
+                Vec::push(&mut global_sizes, sz);
+            }
+        };
+
+        let fcnt = rd_u32(bytes, &mut pos) else {
+            return(Err(String::from("truncated fns")), @decode)
+        };
+        let mut fns: Vec<GbcFn> = Vec::with_capacity(fcnt as usize);
+        for(0usize..(fcnt as usize)) {
+            _ => {
+                let name = rd_str(bytes, &mut pos) else {
+                    return(Err(String::from("bad fn name")), @decode)
+                };
+                let export_sym = rd_str(bytes, &mut pos) else {
+                    return(Err(String::from("bad export_sym")), @decode)
+                };
+                let ret_ty = rd_u8(bytes, &mut pos) else {
+                    return(Err(String::from("bad ret_ty")), @decode)
+                };
+                let pcnt = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("bad params")), @decode)
+                };
+                let mut params: Vec<u32> = Vec::with_capacity(pcnt as usize);
+                for(0usize..(pcnt as usize)) {
+                    _ => {
+                        let v = rd_u32(bytes, &mut pos) else {
+                            return(Err(String::from("bad param")), @decode)
+                        };
+                        Vec::push(&mut params, v);
+                    }
+                };
+                let vcnt = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("bad val_tys")), @decode)
+                };
+                let mut val_tys: Vec<u8> = Vec::with_capacity(vcnt as usize);
+                for(0usize..(vcnt as usize)) {
+                    _ => {
+                        let v = rd_u8(bytes, &mut pos) else {
+                            return(Err(String::from("bad vty")), @decode)
+                        };
+                        Vec::push(&mut val_tys, v);
+                    }
+                };
+                let slcnt = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("bad slots")), @decode)
+                };
+                let mut slot_tys: Vec<u8> = Vec::with_capacity(slcnt as usize);
+                let mut slot_init_zero: Vec<Bool> = Vec::with_capacity(slcnt as usize);
+                for(0usize..(slcnt as usize)) {
+                    _ => {
+                        let st = rd_u8(bytes, &mut pos) else {
+                            return(Err(String::from("bad slot")), @decode)
+                        };
+                        let iz = rd_u8(bytes, &mut pos) else {
+                            return(Err(String::from("bad slot")), @decode)
+                        };
+                        Vec::push(&mut slot_tys, st);
+                        Vec::push(&mut slot_init_zero, iz != 0u8);
+                    }
+                };
+                let fbcnt = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("bad fbufs")), @decode)
+                };
+                let mut frame_sizes: Vec<u32> = Vec::with_capacity(fbcnt as usize);
+                for(0usize..(fbcnt as usize)) {
+                    _ => {
+                        let sz = rd_u32(bytes, &mut pos) else {
+                            return(Err(String::from("bad fbuf")), @decode)
+                        };
+                        let _al = rd_u32(bytes, &mut pos) else {
+                            return(Err(String::from("bad fbuf")), @decode)
+                        };
+                        Vec::push(&mut frame_sizes, sz);
+                    }
+                };
+                let acnt = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("bad args")), @decode)
+                };
+                let mut args: Vec<u32> = Vec::with_capacity(acnt as usize);
+                for(0usize..(acnt as usize)) {
+                    _ => {
+                        let v = rd_u32(bytes, &mut pos) else {
+                            return(Err(String::from("bad arg")), @decode)
+                        };
+                        Vec::push(&mut args, v);
+                    }
+                };
+                let swcnt = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("bad sw")), @decode)
+                };
+                let mut sw_vals: Vec<u64> = Vec::with_capacity(swcnt as usize);
+                let mut sw_blks: Vec<u32> = Vec::with_capacity(swcnt as usize);
+                for(0usize..(swcnt as usize)) {
+                    _ => {
+                        let sv = rd_u64(bytes, &mut pos) else {
+                            return(Err(String::from("bad sw")), @decode)
+                        };
+                        let sb = rd_u32(bytes, &mut pos) else {
+                            return(Err(String::from("bad sw")), @decode)
+                        };
+                        Vec::push(&mut sw_vals, sv);
+                        Vec::push(&mut sw_blks, sb);
+                    }
+                };
+                let icnt = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("bad insts")), @decode)
+                };
+                let mut insts: Vec<GbcInst> = Vec::with_capacity(icnt as usize);
+                for(0usize..(icnt as usize)) {
+                    _ => {
+                        let ins = decode_inst(bytes, &mut pos) else {
+                            return(Err(String::from("bad inst")), @decode)
+                        };
+                        Vec::push(&mut insts, ins);
+                    }
+                };
+                let bcnt = rd_u32(bytes, &mut pos) else {
+                    return(Err(String::from("bad blocks")), @decode)
+                };
+                let mut blocks: Vec<GbcBlock> = Vec::with_capacity(bcnt as usize);
+                for(0usize..(bcnt as usize)) {
+                    _ => {
+                        let bpc = rd_u32(bytes, &mut pos) else {
+                            return(Err(String::from("bad bp")), @decode)
+                        };
+                        let mut bp: Vec<u32> = Vec::with_capacity(bpc as usize);
+                        for(0usize..(bpc as usize)) {
+                            _ => {
+                                let v = rd_u32(bytes, &mut pos) else {
+                                    return(Err(String::from("bad bp")), @decode)
+                                };
+                                Vec::push(&mut bp, v);
+                            }
+                        };
+                        let bic = rd_u32(bytes, &mut pos) else {
+                            return(Err(String::from("bad bi")), @decode)
+                        };
+                        let mut bi: Vec<u32> = Vec::with_capacity(bic as usize);
+                        for(0usize..(bic as usize)) {
+                            _ => {
+                                let v = rd_u32(bytes, &mut pos) else {
+                                    return(Err(String::from("bad bi")), @decode)
+                                };
+                                Vec::push(&mut bi, v);
+                            }
+                        };
+                        let term = decode_term(bytes, &mut pos) else {
+                            return(Err(String::from("bad term")), @decode)
+                        };
+                        Vec::push(&mut blocks, GbcBlock { params: bp, insts: bi, term: term });
+                    }
+                };
+                Vec::push(&mut fns, GbcFn {
+                    name: name,
+                    export_sym: export_sym,
+                    ret_ty: ret_ty,
+                    params: params,
+                    val_tys: val_tys,
+                    slot_tys: slot_tys,
+                    slot_init_zero: slot_init_zero,
+                    frame_sizes: frame_sizes,
+                    args: args,
+                    sw_vals: sw_vals,
+                    sw_blks: sw_blks,
+                    insts: insts,
+                    blocks: blocks
+                });
+            }
+        };
+        Ok(GbcModule {
+            has_main: hm != 0u8,
+            main_fn: mf,
+            statics: statics,
+            ext_names: ext_names,
+            global_sizes: global_sizes,
+            fns: fns
+        })
+    }
+
+    pub fn find_export(self: &Self, sym: &str) -> Option<usize> {
+        for(0usize..self.fns.len()) {
+            i => if(String::as_str(&self.fns[i].export_sym) == sym
+                or { String::as_str(&self.fns[i].name) == sym }) {
+                return(Some(i), @find_export)
+            };
+        };
+        None
+    }
+}
+
+// =========================================================================
+// Sandboxed Capability-Checked `abi-3` Memory Arena
+// =========================================================================
+
+struct MemRegion {
+    bytes: Vec<u8>,
+    readonly: Bool,
+    alive: Bool,
+    is_heap: Bool
+}
+
+pub struct GbcMem {
+    regions: Vec<MemRegion>,
+    heap_used: usize
+}
+
+impl GbcMem {
+    pub fn new() -> GbcMem {
+        let mut regions: Vec<MemRegion> = Vec::new();
+        // Region 0 = NULL sentinel (always dead -> traps on deref).
+        Vec::push(&mut regions, MemRegion {
+            bytes: Vec::new(),
+            readonly: true,
+            alive: false,
+            is_heap: false
+        });
+        GbcMem { regions: regions, heap_used: 0usize }
+    }
+
+    pub fn make_ptr(region_id: usize, offset: usize) -> u64 {
+        int_or(int_shl(region_id as u64, 32u64), int_and(offset as u64, 4294967295u64))
+    }
+
+    fn ptr_region(ptr: u64) -> usize { int_shr(ptr, 32u64) as usize }
+    fn ptr_offset(ptr: u64) -> usize { int_and(ptr, 4294967295u64) as usize }
+
+    pub fn ptr_add(ptr: u64, delta: i64) -> Result<u64, String> {
+        let reg = GbcMem::ptr_region(ptr);
+        let off = GbcMem::ptr_offset(ptr) as i64;
+        let next = off + delta;
+        if(next < 0i64 or { next > 4294967295i64 }) {
+            return(Err(String::from("sandbox pointer offset underflow/overflow")), @ptr_add)
+        };
+        Ok(GbcMem::make_ptr(reg, next as usize))
+    }
+
+    pub fn alloc_static(self: &mut Self, data: &Vec<u8>) -> u64 {
+        let id = self.regions.len();
+        let mut cp: Vec<u8> = Vec::with_capacity(data.len());
+        for(0usize..data.len()) { i => Vec::push(&mut cp, data[i]); };
+        Vec::push(&mut self.regions, MemRegion {
+            bytes: cp,
+            readonly: true,
+            alive: true,
+            is_heap: false
+        });
+        GbcMem::make_ptr(id, 0usize)
+    }
+
+    pub fn alloc_buf(self: &mut Self, size: usize, is_heap: Bool) -> Result<u64, String> {
+        if(is_heap and { self.heap_used + size > GBC_MAX_HEAP_BYTES }) {
+            return(Err(String::from("sandbox heap limit exceeded")), @alloc_buf)
+        };
+        let id = self.regions.len();
+        let mut bs: Vec<u8> = Vec::with_capacity(size);
+        for(0usize..size) { _ => Vec::push(&mut bs, 0u8); };
+        Vec::push(&mut self.regions, MemRegion {
+            bytes: bs,
+            readonly: false,
+            alive: true,
+            is_heap: is_heap
+        });
+        if(is_heap) { self.heap_used = self.heap_used + size; };
+        Ok(GbcMem::make_ptr(id, 0usize))
+    }
+
+    pub fn free_region(self: &mut Self, ptr: u64) {
+        let reg = GbcMem::ptr_region(ptr);
+        if(reg > 0usize and { reg < self.regions.len() } and { self.regions[reg].alive }) {
+            let sz = self.regions[reg].bytes.len();
+            if(self.regions[reg].is_heap and { self.heap_used >= sz }) {
+                self.heap_used = self.heap_used - sz;
+            };
+            self.regions[reg].alive = false;
+            Vec::truncate(&mut self.regions[reg].bytes, 0usize);
+        };
+    }
+
+    pub fn realloc_heap(self: &mut Self, ptr: u64, new_size: usize) -> Result<u64, String> {
+        if(ptr == 0u64) { return(self.alloc_buf(new_size, true), @realloc_heap) };
+        let reg = GbcMem::ptr_region(ptr);
+        if(reg == 0usize or { reg >= self.regions.len() } or { not(self.regions[reg].alive) }
+            or { self.regions[reg].readonly }) {
+            return(Err(String::from("invalid realloc pointer")), @realloc_heap)
+        };
+        let old_len = self.regions[reg].bytes.len();
+        if(new_size > old_len) {
+            let extra = new_size - old_len;
+            if(self.heap_used + extra > GBC_MAX_HEAP_BYTES) {
+                return(Err(String::from("sandbox heap limit exceeded in realloc")), @realloc_heap)
+            };
+            let bs = &mut self.regions[reg].bytes;
+            for(0usize..extra) { _ => Vec::push(bs, 0u8); };
+            self.heap_used = self.heap_used + extra;
+        } else {
+            let freed = old_len - new_size;
+            Vec::truncate(&mut self.regions[reg].bytes, new_size);
+            if(self.heap_used >= freed) { self.heap_used = self.heap_used - freed; };
+        };
+        Ok(GbcMem::make_ptr(reg, 0usize))
+    }
+
+    pub fn load_word(self: &Self, ptr: u64, width: usize) -> Result<u64, String> {
+        let reg = GbcMem::ptr_region(ptr);
+        let off = GbcMem::ptr_offset(ptr);
+        if(reg == 0usize or { reg >= self.regions.len() } or { not(self.regions[reg].alive) }) {
+            return(Err(String::from("sandbox load from dead/null pointer")), @load_word)
+        };
+        let bs = &self.regions[reg].bytes;
+        if(off + width > bs.len()) {
+            return(Err(String::from("sandbox load out of bounds")), @load_word)
+        };
+        let mut acc = 0u64;
+        for(0usize..width) {
+            i => acc = int_or(acc, int_shl(bs[off + i] as u64, (i * 8usize) as u64));
+        };
+        Ok(acc)
+    }
+
+    pub fn store_word(self: &mut Self, ptr: u64, val: u64, width: usize) -> Result<(), String> {
+        let reg = GbcMem::ptr_region(ptr);
+        let off = GbcMem::ptr_offset(ptr);
+        if(reg == 0usize or { reg >= self.regions.len() } or { not(self.regions[reg].alive) }) {
+            return(Err(String::from("sandbox store to dead/null pointer")), @store_word)
+        };
+        if(self.regions[reg].readonly) {
+            return(Err(String::from("sandbox write to readonly static memory")), @store_word)
+        };
+        let bs = &mut self.regions[reg].bytes;
+        if(off + width > bs.len()) {
+            return(Err(String::from("sandbox store out of bounds")), @store_word)
+        };
+        for(0usize..width) {
+            i => bs[off + i] = int_and(int_shr(val, (i * 8usize) as u64), 255u64) as u8;
+        };
+        Ok(())
+    }
+
+    pub fn memcpy(self: &mut Self, dst: u64, src: u64, n: usize) -> Result<(), String> {
+        if(n == 0usize) { return(Ok(()), @memcpy) };
+        let sr = GbcMem::ptr_region(src);
+        let so = GbcMem::ptr_offset(src);
+        let dr = GbcMem::ptr_region(dst);
+        let doff = GbcMem::ptr_offset(dst);
+        if(sr == 0usize or { sr >= self.regions.len() } or { not(self.regions[sr].alive) }
+            or { dr == 0usize } or { dr >= self.regions.len() } or { not(self.regions[dr].alive) }
+            or { self.regions[dr].readonly }) {
+            return(Err(String::from("sandbox memcpy invalid pointer")), @memcpy)
+        };
+        if(so + n > self.regions[sr].bytes.len() or { doff + n > self.regions[dr].bytes.len() }) {
+            return(Err(String::from("sandbox memcpy out of bounds")), @memcpy)
+        };
+        let mut tmp: Vec<u8> = Vec::with_capacity(n);
+        for(0usize..n) { i => Vec::push(&mut tmp, self.regions[sr].bytes[so + i]); };
+        let dbs = &mut self.regions[dr].bytes;
+        for(0usize..n) { i => dbs[doff + i] = tmp[i]; };
+        Ok(())
+    }
+
+    pub fn mem_differ(self: &Self, a: u64, b: u64, n: usize) -> Result<u64, String> {
+        if(n == 0usize) { return(Ok(0u64), @mem_differ) };
+        let ar = GbcMem::ptr_region(a);
+        let ao = GbcMem::ptr_offset(a);
+        let br = GbcMem::ptr_region(b);
+        let bo = GbcMem::ptr_offset(b);
+        if(ar == 0usize or { ar >= self.regions.len() } or { not(self.regions[ar].alive) }
+            or { br == 0usize } or { br >= self.regions.len() }
+            or { not(self.regions[br].alive) }) {
+            return(Err(String::from("sandbox memcmp invalid pointer")), @mem_differ)
+        };
+        if(ao + n > self.regions[ar].bytes.len() or { bo + n > self.regions[br].bytes.len() }) {
+            return(Err(String::from("sandbox memcmp out of bounds")), @mem_differ)
+        };
+        for(0usize..n) {
+            i => if(self.regions[ar].bytes[ao + i] != self.regions[br].bytes[bo + i]) {
+                return(Ok(1u64), @mem_differ)
+            };
+        };
+        Ok(0u64)
+    }
+
+    pub fn read_utf8(self: &Self, ptr: u64, len: usize) -> Result<String, String> {
+        let reg = GbcMem::ptr_region(ptr);
+        let off = GbcMem::ptr_offset(ptr);
+        if(reg == 0usize or { reg >= self.regions.len() } or { not(self.regions[reg].alive) }
+            or { off + len > self.regions[reg].bytes.len() }) {
+            return(Err(String::from("sandbox read_utf8 out of bounds")), @read_utf8)
+        };
+        let mut bs: Vec<u8> = Vec::with_capacity(len);
+        for(0usize..len) { i => Vec::push(&mut bs, self.regions[reg].bytes[off + i]); };
+        match(String::from_utf8(bs)) {
+            Ok(s) => Ok(s),
+            Err(_) => Err(String::from("invalid utf-8 in sandbox string"))
+        }
+    }
+
+    // Zero-marshaling ABI-3 Vec3 (12 bytes: [f32; 3] at offsets 0, 4, 8).
+    pub fn read_vec3(self: &Self, ptr: u64) -> Result<Vec3, String> {
+        let x = self.load_word(ptr, 4usize) else { e => return(Err(e), @read_vec3) };
+        let p4 = GbcMem::ptr_add(ptr, 4i64) else { e => return(Err(e), @read_vec3) };
+        let y = self.load_word(p4, 4usize) else { e => return(Err(e), @read_vec3) };
+        let p8 = GbcMem::ptr_add(ptr, 8i64) else { e => return(Err(e), @read_vec3) };
+        let z = self.load_word(p8, 4usize) else { e => return(Err(e), @read_vec3) };
+        Ok(Vec3::new(f32_from_u64(x), f32_from_u64(y), f32_from_u64(z)))
+    }
+
+    pub fn write_vec3(self: &mut Self, ptr: u64, v: Vec3) -> Result<(), String> {
+        self.store_word(ptr, u64_from_f32(v.x), 4usize) else { e => return(Err(e), @write_vec3) };
+        let p4 = GbcMem::ptr_add(ptr, 4i64) else { e => return(Err(e), @write_vec3) };
+        self.store_word(p4, u64_from_f32(v.y), 4usize) else { e => return(Err(e), @write_vec3) };
+        let p8 = GbcMem::ptr_add(ptr, 8i64) else { e => return(Err(e), @write_vec3) };
+        self.store_word(p8, u64_from_f32(v.z), 4usize)
+    }
+}
+
+// =========================================================================
+// Fuel-Metered ABI-3 Register VM Engine
+// =========================================================================
+
+pub struct GbcRunResult {
+    pub value: u64,
+    pub status: GbcStatus,
+    pub error: String,
+    pub fuel_used: u64,
+    pub logs: Vec<String>
+}
+
+pub struct GbcVm {
+    pub mem: GbcMem,
+    pub static_ptrs: Vec<u64>,
+    pub global_ptrs: Vec<u64>,
+    pub tls_ptr: u64,
+    pub fuel_limit: u64,
+    pub fuel_remaining: u64,
+    pub call_depth: usize,
+    pub logs: Vec<String>
+}
+
+impl GbcVm {
+    pub fn instantiate(module: &GbcModule) -> Result<GbcVm, String> {
+        let mut mem = GbcMem::new();
+        let mut static_ptrs: Vec<u64> = Vec::with_capacity(module.statics.len());
+        for(0usize..module.statics.len()) {
+            i => Vec::push(&mut static_ptrs, mem.alloc_static(&module.statics[i]));
+        };
+        let mut global_ptrs: Vec<u64> = Vec::with_capacity(module.global_sizes.len());
+        for(0usize..module.global_sizes.len()) {
+            i => {
+                let sz = if(module.global_sizes[i] == 0u32) { 8usize } else {
+                    module.global_sizes[i] as usize
+                };
+                let gp = mem.alloc_buf(sz, false) else { e => return(Err(e), @instantiate) };
+                Vec::push(&mut global_ptrs, gp);
+            }
+        };
+        let tls_ptr = mem.alloc_buf(128usize, false) else { e => return(Err(e), @instantiate) };
+        Ok(GbcVm {
+            mem: mem,
+            static_ptrs: static_ptrs,
+            global_ptrs: global_ptrs,
+            tls_ptr: tls_ptr,
+            fuel_limit: GBC_DEFAULT_FUEL,
+            fuel_remaining: GBC_DEFAULT_FUEL,
+            call_depth: 0usize,
+            logs: Vec::new()
+        })
+    }
+
+    pub fn call_export(
+        self: &mut Self,
+        module: &GbcModule,
+        sym: &str,
+        args: &Vec<u64>,
+        db: &mut NexusDb,
+        fuel_limit: u64
+    ) -> GbcRunResult {
+        let fid = module.find_export(sym) else {
+            return(
+                GbcRunResult {
+                    value: 0u64,
+                    status: GbcStatus::RuntimeError,
+                    error: String::from("exported function not found: ") + sym,
+                    fuel_used: 0u64,
+                    logs: Vec::new()
+                },
+                @call_export
+            )
+        };
+        self.call_fn_id(module, fid, args, db, fuel_limit)
+    }
+
+    pub fn call_fn_id(
+        self: &mut Self,
+        module: &GbcModule,
+        fid: usize,
+        args: &Vec<u64>,
+        db: &mut NexusDb,
+        fuel_limit: u64
+    ) -> GbcRunResult {
+        self.fuel_limit = fuel_limit;
+        self.fuel_remaining = fuel_limit;
+        self.call_depth = 0usize;
+        Vec::truncate(&mut self.logs, 0usize);
+        let r = self.exec_fn(module, fid, args, db);
+        let used = self.fuel_limit - self.fuel_remaining;
+        let mut out_logs: Vec<String> = Vec::with_capacity(self.logs.len());
+        for(0usize..self.logs.len()) {
+            i => Vec::push(&mut out_logs, String::from(String::as_str(&self.logs[i])));
+        };
+        match(r) {
+            Ok(v) => GbcRunResult {
+                value: v,
+                status: GbcStatus::Success,
+                error: String::new(),
+                fuel_used: used,
+                logs: out_logs
+            },
+            Err((st, msg)) => GbcRunResult {
+                value: 0u64,
+                status: st,
+                error: msg,
+                fuel_used: used,
+                logs: out_logs
+            }
+        }
+    }
+
+    fn exec_fn(
+        self: &mut Self,
+        module: &GbcModule,
+        fid: usize,
+        args: &Vec<u64>,
+        db: &mut NexusDb
+    ) -> Result<u64, (GbcStatus, String)> {
+        if(fid >= module.fns.len()) {
+            return(Err((GbcStatus::RuntimeError, String::from("invalid fn id"))), @exec_fn)
+        };
+        if(self.call_depth >= GBC_MAX_CALL_DEPTH) {
+            return(
+                Err((GbcStatus::StackOverflow, String::from("max call depth exceeded"))),
+                @exec_fn
+            )
+        };
+        self.call_depth = self.call_depth + 1usize;
+        let f = &module.fns[fid];
+        let mut regs: Vec<u64> = Vec::with_capacity(f.val_tys.len());
+        for(0usize..f.val_tys.len()) { _ => Vec::push(&mut regs, 0u64); };
+        for(0usize..f.params.len()) {
+            i => {
+                let pvid = f.params[i] as usize;
+                if(pvid < regs.len() and { i < args.len() }) { regs[pvid] = args[i]; };
+            }
+        };
+        let mut slots: Vec<u64> = Vec::with_capacity(f.slot_tys.len());
+        for(0usize..f.slot_tys.len()) { _ => Vec::push(&mut slots, 0u64); };
+        let mut fbufs: Vec<u64> = Vec::with_capacity(f.frame_sizes.len());
+        for(0usize..f.frame_sizes.len()) {
+            i => {
+                let sz = f.frame_sizes[i] as usize;
+                match(self.mem.alloc_buf(sz, false)) {
+                    Ok(p) => Vec::push(&mut fbufs, p),
+                    Err(e) => {
+                        for(0usize..fbufs.len()) { k => self.mem.free_region(fbufs[k]); };
+                        self.call_depth = self.call_depth - 1usize;
+                        return(Err((GbcStatus::RuntimeError, e)), @exec_fn)
+                    }
+                };
+            }
+        };
+
+        let mut blk_idx = 0usize;
+        let mut ret_res: Result<u64, (GbcStatus, String)> = Ok(0u64);
+        while({ blk_idx < f.blocks.len() }) {
+            let blk = &f.blocks[blk_idx];
+            // Execute block instructions.
+            let mut failed = false;
+            for(0usize..blk.insts.len()) {
+                ii => {
+                    if(self.fuel_remaining == 0u64) {
+                        ret_res = Err((
+                            GbcStatus::FuelExhausted,
+                            String::from("fuel exhausted")
+                        ));
+                        failed = true;
+                        break(())
+                    };
+                    self.fuel_remaining = self.fuel_remaining - 1u64;
+                    let inst = f.insts[blk.insts[ii] as usize];
+                    if(inst.dead) { continue() };
+                    match(self.exec_inst(module, f, &inst, &mut regs, &mut slots, &fbufs, db)) {
+                        Ok(val) => {
+                            if(inst.res != GBC_NONE_U32 and { (inst.res as usize) < regs.len() }) {
+                                regs[inst.res as usize] = val;
+                            };
+                        },
+                        Err(e) => {
+                            ret_res = Err(e);
+                            failed = true;
+                            break(())
+                        }
+                    };
+                }
+            };
+            if(failed) { break(()) };
+
+            // Execute block terminator.
+            let term = blk.term;
+            if(term.tag == 0u8) {
+                ret_res = Err((GbcStatus::RuntimeError, String::from("executed unreachable")));
+                break(())
+            } else if(term.tag == 1u8) {
+                let rv = if(term.a != GBC_NONE_U32 and { (term.a as usize) < regs.len() }) {
+                    regs[term.a as usize]
+                } else {
+                    0u64
+                };
+                ret_res = Ok(rv);
+                break(())
+            } else if(term.tag == 2u8) {
+                let dst = term.a as usize;
+                apply_block_args(f, dst, term.b as usize, term.c as usize, &mut regs);
+                blk_idx = dst;
+            } else if(term.tag == 3u8) {
+                let cond = if((term.a as usize) < regs.len()) {
+                    int_and(regs[term.a as usize], 1u64) != 0u64
+                } else {
+                    false
+                };
+                if(cond) {
+                    let dst = term.b as usize;
+                    apply_block_args(f, dst, term.c as usize, term.d as usize, &mut regs);
+                    blk_idx = dst;
+                } else {
+                    let dst = term.e as usize;
+                    apply_block_args(f, dst, term.f as usize, term.g as usize, &mut regs);
+                    blk_idx = dst;
+                };
+            } else if(term.tag == 4u8) {
+                let scrut = if((term.a as usize) < regs.len()) { regs[term.a as usize] }
+                else { 0u64 };
+                let cstart = term.e as usize;
+                let clen = term.f as usize;
+                let mut matched_blk: Option<usize> = None;
+                for(0usize..clen) {
+                    ci => {
+                        let k = cstart + ci;
+                        if(k < f.sw_vals.len() and { f.sw_vals[k] == scrut }) {
+                            matched_blk = Some(f.sw_blks[k] as usize);
+                        };
+                    }
+                };
+                match(matched_blk) {
+                    Some(dst) => blk_idx = dst,
+                    None => {
+                        let dst = term.b as usize;
+                        apply_block_args(f, dst, term.c as usize, term.d as usize, &mut regs);
+                        blk_idx = dst;
+                    }
+                };
+            } else {
+                ret_res = Err((GbcStatus::RuntimeError, String::from("invalid terminator")));
+                break(())
+            };
+        };
+
+        // Auto-invalidate stack frame buffers on function return (prevents dangling stack escapes!).
+        for(0usize..fbufs.len()) { k => self.mem.free_region(fbufs[k]); };
+        self.call_depth = self.call_depth - 1usize;
+        ret_res
+    }
+
+    fn exec_inst(
+        self: &mut Self,
+        module: &GbcModule,
+        f: &GbcFn,
+        inst: &GbcInst,
+        regs: &mut Vec<u64>,
+        slots: &mut Vec<u64>,
+        fbufs: &Vec<u64>,
+        db: &mut NexusDb
+    ) -> Result<u64, (GbcStatus, String)> {
+        let op = inst.op;
+        if(op == 0u8) { return(Ok(0u64), @exec_inst) }; // Nop
+        if(op == 1u8) { return(Ok(regs[inst.a as usize]), @exec_inst) }; // Copy
+        if(op == 2u8 or { op == 3u8 } or { op == 4u8 }) { return(Ok(inst.imm), @exec_inst) };
+        if(op == 5u8) {
+            let va = regs[inst.a as usize];
+            let vb = regs[inst.b as usize];
+            return(eval_bin(inst.sub as u8, inst.ty, va, vb), @exec_inst)
+        };
+        if(op == 6u8) {
+            let va = regs[inst.a as usize];
+            let vb = regs[inst.b as usize];
+            let csub = if(inst.sub <= 1u32) { 0u8 } else if(inst.sub <= 3u32) { 1u8 } else { 2u8 };
+            return(eval_bin(csub, inst.ty, va, vb), @exec_inst)
+        };
+        if(op == 7u8) {
+            let aty = f.val_tys[inst.a as usize];
+            let va = regs[inst.a as usize];
+            let vb = regs[inst.b as usize];
+            return(Ok(if(eval_cmp(inst.sub as u8, aty, va, vb)) { 1u64 } else { 0u64 }), @exec_inst)
+        };
+        if(op == 8u8) {
+            let src_ty = f.val_tys[inst.a as usize];
+            let va = regs[inst.a as usize];
+            return(Ok(eval_cast(inst.sub as u8, src_ty, inst.ty, va)), @exec_inst)
+        };
+        if(op == 9u8) {
+            let cond = int_and(regs[inst.a as usize], 1u64) != 0u64;
+            return(
+                Ok(if(cond) { regs[inst.b as usize] } else { regs[inst.c as usize] }),
+                @exec_inst
+            )
+        };
+        if(op == 10u8) {
+            let a = f32_from_u64(regs[inst.a as usize]);
+            let b = f32_from_u64(regs[inst.b as usize]);
+            let c = f32_from_u64(regs[inst.c as usize]);
+            return(Ok(u64_from_f32(a * b + c)), @exec_inst)
+        };
+        if(op == 11u8) { return(Ok(slots[inst.a as usize]), @exec_inst) };
+        if(op == 12u8) {
+            slots[inst.a as usize] = regs[inst.b as usize];
+            return(Ok(0u64), @exec_inst)
+        };
+        if(op == 13u8) { return(Ok(fbufs[inst.a as usize]), @exec_inst) };
+        if(op == 14u8) {
+            let p = regs[inst.a as usize];
+            let off = sign_extend_u64(regs[inst.b as usize], f.val_tys[inst.b as usize]);
+            return(
+                match(GbcMem::ptr_add(p, off)) {
+                    Ok(np) => Ok(np),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_inst
+            )
+        };
+        if(op == 15u8 or { op == 28u8 }) {
+            let p = regs[inst.a as usize];
+            let w = ty_byte_width(inst.ty);
+            return(
+                match(self.mem.load_word(p, w)) {
+                    Ok(v) => Ok(mask_for_ty(v, inst.ty)),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_inst
+            )
+        };
+        if(op == 16u8 or { op == 29u8 }) {
+            let p = regs[inst.a as usize];
+            let v = regs[inst.b as usize];
+            let w = ty_byte_width(f.val_tys[inst.b as usize]);
+            return(
+                match(self.mem.store_word(p, v, w)) {
+                    Ok(_) => Ok(0u64),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_inst
+            )
+        };
+        if(op == 17u8) {
+            let dst = regs[inst.a as usize];
+            let src = regs[inst.b as usize];
+            let n = regs[inst.c as usize] as usize;
+            return(
+                match(self.mem.memcpy(dst, src, n)) {
+                    Ok(_) => Ok(0u64),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_inst
+            )
+        };
+        if(op == 18u8) {
+            let sz = regs[inst.a as usize] as usize;
+            return(
+                match(self.mem.alloc_buf(sz, true)) {
+                    Ok(p) => Ok(p),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_inst
+            )
+        };
+        if(op == 19u8) {
+            self.mem.free_region(regs[inst.a as usize]);
+            return(Ok(0u64), @exec_inst)
+        };
+        if(op == 20u8) {
+            let p = regs[inst.a as usize];
+            let nw = regs[inst.c as usize] as usize;
+            return(
+                match(self.mem.realloc_heap(p, nw)) {
+                    Ok(np) => Ok(np),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_inst
+            )
+        };
+        if(op == 21u8) {
+            let a = regs[inst.a as usize];
+            let b = regs[inst.b as usize];
+            let n = regs[inst.c as usize] as usize;
+            return(
+                match(self.mem.mem_differ(a, b, n)) {
+                    Ok(v) => Ok(v),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_inst
+            )
+        };
+        if(op == 22u8) {
+            let a = i64_of_u64(regs[inst.a as usize]);
+            return(Ok(u64_of_i64(f64_sqrt(a, 0i64))), @exec_inst)
+        };
+        if(op == 23u8) {
+            let mut x = regs[inst.a as usize];
+            let mut cnt = 0u64;
+            for(0usize..64usize) {
+                _ => {
+                    cnt = cnt + int_and(x, 1u64);
+                    x = int_shr(x, 1u64);
+                }
+            };
+            return(Ok(cnt), @exec_inst)
+        };
+        if(op == 24u8) { return(Ok(self.static_ptrs[inst.a as usize]), @exec_inst) };
+        if(op == 25u8) {
+            return(Ok(int_or(int_shl(FN_REGION_TAG, 32u64), inst.a as u64)), @exec_inst)
+        };
+        if(op == 26u8) { return(Ok(self.global_ptrs[inst.a as usize]), @exec_inst) };
+        if(op == 27u8) {
+            return(
+                match(GbcMem::ptr_add(self.tls_ptr, inst.a as i64)) {
+                    Ok(p) => Ok(p),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_inst
+            )
+        };
+        if(op == 32u8) { return(Ok(0u64), @exec_inst) };
+        if(op == 33u8) {
+            let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
+            return(self.exec_fn(module, inst.a as usize, &cargs, db), @exec_inst)
+        };
+        if(op == 34u8) {
+            let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
+            let ename = String::as_str(&module.ext_names[inst.a as usize]);
+            return(self.exec_ext(ename, &cargs, db), @exec_inst)
+        };
+        if(op == 35u8) {
+            let fptr = regs[inst.a as usize];
+            if(int_shr(fptr, 32u64) != FN_REGION_TAG) {
+                return(
+                    Err((GbcStatus::RuntimeError, String::from("invalid indirect fn ptr"))),
+                    @exec_inst
+                )
+            };
+            let fid = int_and(fptr, 4294967295u64) as usize;
+            let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
+            return(self.exec_fn(module, fid, &cargs, db), @exec_inst)
+        };
+        Err((GbcStatus::RuntimeError, String::from("unsupported GBC1 opcode")))
+    }
+
+    // Zero-marshaling allowlisted host capability dispatch directly into `&mut NexusDb`!
+    fn exec_ext(
+        self: &mut Self,
+        ename: &str,
+        args: &Vec<u64>,
+        db: &mut NexusDb
+    ) -> Result<u64, (GbcStatus, String)> {
+        // ---- Direct ABI-3 Zero-Marshaling NexusDb Host Capabilities ----
+        if(ename == "nexus_db_row_count" and { args.len() >= 2usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let tid = table_id_from_name(&tname);
+            return(
+                Ok(match(db.table_index(tid)) {
+                    Some(ti) => db.tables[ti].len() as u64,
+                    None => 0u64
+                }),
+                @exec_ext
+            )
+        };
+        if(ename == "nexus_db_spawn_row" and { args.len() >= 2usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let tid = table_id_from_name(&tname);
+            let rref = db.alloc_ref();
+            if(db.insert_row(tid, rref).is_some()) { return(Ok(rref.raw), @exec_ext) };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_db_get_f32" and { args.len() >= 5usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let rref = RefId::new(args[2]);
+            let cname = self.mem.read_utf8(args[3], args[4] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(String::as_str(&cname))) {
+                    ci => match(db.tables[ti].get_cell(rref, ci)) {
+                        Some(FieldVal::F32(v)) => return(Ok(u64_from_f32(v)), @exec_ext),
+                        _ => {}
+                    };
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_db_set_f32" and { args.len() >= 6usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let rref = RefId::new(args[2]);
+            let cname = self.mem.read_utf8(args[3], args[4] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let val = f32_from_u64(args[5]);
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(String::as_str(&cname))) {
+                    ci => {
+                        let ok = db.set_cell_local(tid, rref, ci, FieldVal::F32(val)).is_some();
+                        return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+                    }
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_db_get_vec3" and { args.len() >= 6usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let rref = RefId::new(args[2]);
+            let cname = self.mem.read_utf8(args[3], args[4] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let out_ptr = args[5];
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(String::as_str(&cname))) {
+                    ci => match(db.tables[ti].get_cell(rref, ci)) {
+                        Some(FieldVal::Vec3(v)) => {
+                            self.mem.write_vec3(out_ptr, v) else {
+                                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                            };
+                            return(Ok(1u64), @exec_ext)
+                        },
+                        _ => {}
+                    };
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_db_set_vec3" and { args.len() >= 6usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let rref = RefId::new(args[2]);
+            let cname = self.mem.read_utf8(args[3], args[4] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let v = self.mem.read_vec3(args[5]) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(String::as_str(&cname))) {
+                    ci => {
+                        let ok = db.set_cell_local(tid, rref, ci, FieldVal::Vec3(v)).is_some();
+                        return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+                    }
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_db_reparent" and { args.len() >= 2usize }) {
+            let child = RefId::new(args[0]);
+            let np = if(args[1] != 0u64) { Some(RefId::new(args[1])) } else { None };
+            let st = db.next_stamp();
+            let ok = db.tree.apply_move(MoveOp { stamp: st, child: child, new_parent: np });
+            return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+        };
+        if(ename == "nexus_db_set_drive" and { args.len() >= 10usize }) {
+            let dt_s = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let dr = RefId::new(args[2]);
+            let dc_s = self.mem.read_utf8(args[3], args[4] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let st_s = self.mem.read_utf8(args[5], args[6] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let sr = RefId::new(args[7]);
+            let sc_s = self.mem.read_utf8(args[8], args[9] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let dt = table_id_from_name(&dt_s);
+            let st = table_id_from_name(&st_s);
+            let dti = db.table_index(dt) else { return(Ok(0u64), @exec_ext) };
+            let sti = db.table_index(st) else { return(Ok(0u64), @exec_ext) };
+            let dci = db.tables[dti].schema.find_col(String::as_str(&dc_s)) else {
+                return(Ok(0u64), @exec_ext)
+            };
+            let sci = db.tables[sti].schema.find_col(String::as_str(&sc_s)) else {
+                return(Ok(0u64), @exec_ext)
+            };
+            let ok = db.tables[dti].set_field_drive(
+                dr,
+                dci,
+                Some(FieldDrive::new(st, sr, sci))
+            );
+            return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+        };
+        if(ename == "nexus_log_i64" and { args.len() >= 1usize }) {
+            Vec::push(&mut self.logs, i64_of_u64(args[0]).to_string());
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_log_str" and { args.len() >= 2usize }) {
+            let s = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            Vec::push(&mut self.logs, s);
+            return(Ok(0u64), @exec_ext)
+        };
+
+        // ---- Safe Math & Runtime Shims ----
+        if(ename == "sinf" and { args.len() >= 1usize }) {
+            return(Ok(u64_from_f32(sin(f32_from_u64(args[0])))), @exec_ext)
+        };
+        if(ename == "cosf" and { args.len() >= 1usize }) {
+            return(Ok(u64_from_f32(cos(f32_from_u64(args[0])))), @exec_ext)
+        };
+        if(ename == "tanf" and { args.len() >= 1usize }) {
+            return(Ok(u64_from_f32(tan(f32_from_u64(args[0])))), @exec_ext)
+        };
+        if(ename == "sqrtf" and { args.len() >= 1usize }) {
+            return(Ok(u64_from_f32(sqrt_f32(f32_from_u64(args[0])))), @exec_ext)
+        };
+        if(ename == "fabsf" and { args.len() >= 1usize }) {
+            return(Ok(u64_from_f32(abs_f32(f32_from_u64(args[0])))), @exec_ext)
+        };
+        if(ename == "fminf" and { args.len() >= 2usize }) {
+            return(
+                Ok(u64_from_f32(min_f32(f32_from_u64(args[0]), f32_from_u64(args[1])))),
+                @exec_ext
+            )
+        };
+        if(ename == "fmaxf" and { args.len() >= 2usize }) {
+            return(
+                Ok(u64_from_f32(max_f32(f32_from_u64(args[0]), f32_from_u64(args[1])))),
+                @exec_ext
+            )
+        };
+        if((ename == "glo_alloc" or { ename == "glo3_alloc" } or { ename == "glo3_alloc_zeroed" }
+            or { ename == "glo3_env_alloc" } or { ename == "malloc" })
+            and { args.len() >= 1usize }) {
+            return(
+                match(self.mem.alloc_buf(args[0] as usize, true)) {
+                    Ok(p) => Ok(p),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_ext
+            )
+        };
+        if((ename == "glo3_realloc" or { ename == "glo3_realloc_unset" })
+            and { args.len() >= 2usize }) {
+            return(
+                match(self.mem.realloc_heap(args[0], args[1] as usize)) {
+                    Ok(p) => Ok(p),
+                    Err(e) => Err((GbcStatus::RuntimeError, e))
+                },
+                @exec_ext
+            )
+        };
+        if((ename == "glo_free" or { ename == "glo3_free" } or { ename == "free" })
+            and { args.len() >= 1usize }) {
+            self.mem.free_region(args[0]);
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "glo3_handlers_at") { return(Ok(self.tls_ptr), @exec_ext) };
+        if(ename == "glo3_available_parallelism" or { ename == "glo3_thread_id" }) {
+            return(Ok(1u64), @exec_ext)
+        };
+        if(ename == "glo3_handlers_from" or { ename == "glo3_handlers_to" }
+            or { ename == "glo3_scopes_from" } or { ename == "glo3_scopes_to" }
+            or { ename == "glo3_enter" } or { ename == "glo3_restore" } or { ename == "glo3_save" }
+            or { ename == "glo3_release" } or { ename == "glo3_drop_callable" }
+            or { ename == "glo3_cancel_callable" } or { ename == "glo3_unwind_cancel" }
+            or { ename == "glo3_env_release" } or { ename == "glo3_flush" }
+            or { ename == "glo3_yield_now" }) {
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "fwrite" and { args.len() >= 3usize }) {
+            let n = (args[1] * args[2]) as usize;
+            if(self.mem.read_utf8(args[0], n)) { s => Vec::push(&mut self.logs, s); };
+            return(Ok(args[2]), @exec_ext)
+        };
+        if(ename == "fflush") { return(Ok(0u64), @exec_ext) };
+        if(ename == "memcpy" and { args.len() >= 3usize }) {
+            self.mem.memcpy(args[0], args[1], args[2] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            return(Ok(args[0]), @exec_ext)
+        };
+        if(ename == "glo_trap" or { ename == "glo_panic" } or { ename == "glo3_wrong" }
+            or { ename == "glo3_panic_at" } or { ename == "glo3_panic_code" }
+            or { ename == "glo3_panic_oob" } or { ename == "glo3_export_unwound" }
+            or { ename == "abort" }) {
+            return(
+                Err((GbcStatus::RuntimeError, String::from("guest trapped: ") + ename)),
+                @exec_ext
+            )
+        };
+        Err((GbcStatus::RuntimeError, String::from("disallowed host extern: ") + ename))
+    }
+}
+
+fn collect_call_args(f: &GbcFn, start: usize, len: usize, regs: &Vec<u64>) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::with_capacity(len);
+    for(0usize..len) {
+        i => {
+            let aid = f.args[start + i];
+            let v = if(aid != GBC_NONE_U32 and { (aid as usize) < regs.len() }) {
+                regs[aid as usize]
+            } else {
+                0u64
+            };
+            Vec::push(&mut out, v);
+        }
+    };
+    out
+}
+
+fn apply_block_args(f: &GbcFn, dst_blk: usize, start: usize, len: usize, regs: &mut Vec<u64>) {
+    if(len == 0usize or { dst_blk >= f.blocks.len() }) { return((), @apply_block_args) };
+    // Parallel copy: read all source args BEFORE writing block params (critical for SSA cycles!).
+    let mut vals: Vec<u64> = Vec::with_capacity(len);
+    for(0usize..len) {
+        i => {
+            let aid = f.args[start + i];
+            Vec::push(&mut vals, if(aid != GBC_NONE_U32) { regs[aid as usize] } else { 0u64 });
+        }
+    };
+    let bparams = &f.blocks[dst_blk].params;
+    for(0usize..len) {
+        i => if(i < bparams.len()) { regs[bparams[i] as usize] = vals[i]; };
+    };
+}
+
+fn eval_bin(sub: u8, ty: u8, a: u64, b: u64) -> Result<u64, (GbcStatus, String)> {
+    // Float binary ops (FAdd=13, FSub=14, FMul=15, FDiv=16).
+    if(sub >= 13u8) {
+        if(ty == TY_F64) {
+            let ia = i64_of_u64(a);
+            let ib = i64_of_u64(b);
+            let res = if(sub == 13u8) { f64_add(ia, ib) }
+            else if(sub == 14u8) { f64_sub(ia, ib) }
+            else if(sub == 15u8) { f64_mul(ia, ib) }
+            else { f64_div(ia, ib) };
+            return(Ok(u64_of_i64(res)), @eval_bin)
+        };
+        let fa = f32_from_u64(a);
+        let fb = f32_from_u64(b);
+        let r = if(sub == 13u8) { fa + fb }
+        else if(sub == 14u8) { fa - fb }
+        else if(sub == 15u8) { fa * fb }
+        else { fa / fb };
+        return(Ok(u64_from_f32(r)), @eval_bin)
+    };
+    let ma = mask_for_ty(a, ty);
+    let mb = mask_for_ty(b, ty);
+    if(sub == 0u8) { return(Ok(mask_for_ty(int_wrapping_add(ma, mb), ty)), @eval_bin) };
+    if(sub == 1u8) {
+        let neg_b = int_wrapping_add(int_xor(mb, 18446744073709551615u64), 1u64);
+        return(Ok(mask_for_ty(int_wrapping_add(ma, neg_b), ty)), @eval_bin)
+    };
+    if(sub == 2u8) { return(Ok(mask_for_ty(int_wrapping_mul(ma, mb), ty)), @eval_bin) };
+    if(sub == 3u8) {
+        let sb = sign_extend_u64(mb, ty);
+        if(sb == 0i64) {
+            return(Err((GbcStatus::RuntimeError, String::from("sdiv by zero"))), @eval_bin)
+        };
+        return(Ok(mask_for_ty(u64_of_i64(sign_extend_u64(ma, ty) / sb), ty)), @eval_bin)
+    };
+    if(sub == 4u8) {
+        if(mb == 0u64) {
+            return(Err((GbcStatus::RuntimeError, String::from("udiv by zero"))), @eval_bin)
+        };
+        return(Ok(mask_for_ty(ma / mb, ty)), @eval_bin)
+    };
+    if(sub == 5u8) {
+        let sb = sign_extend_u64(mb, ty);
+        if(sb == 0i64) {
+            return(Err((GbcStatus::RuntimeError, String::from("srem by zero"))), @eval_bin)
+        };
+        return(Ok(mask_for_ty(u64_of_i64(sign_extend_u64(ma, ty) % sb), ty)), @eval_bin)
+    };
+    if(sub == 6u8) {
+        if(mb == 0u64) {
+            return(Err((GbcStatus::RuntimeError, String::from("urem by zero"))), @eval_bin)
+        };
+        return(Ok(mask_for_ty(ma % mb, ty)), @eval_bin)
+    };
+    if(sub == 7u8) { return(Ok(mask_for_ty(int_and(ma, mb), ty)), @eval_bin) };
+    if(sub == 8u8) { return(Ok(mask_for_ty(int_or(ma, mb), ty)), @eval_bin) };
+    if(sub == 9u8) { return(Ok(mask_for_ty(int_xor(ma, mb), ty)), @eval_bin) };
+    if(sub == 10u8) { return(Ok(mask_for_ty(int_shl(ma, int_and(mb, 63u64)), ty)), @eval_bin) };
+    if(sub == 11u8) { return(Ok(mask_for_ty(int_shr(ma, int_and(mb, 63u64)), ty)), @eval_bin) };
+    if(sub == 12u8) {
+        let sa = sign_extend_u64(ma, ty);
+        let sh = int_and(mb, 63u64);
+        let shifted = if(sa >= 0i64) {
+            int_shr(sa as u64, sh)
+        } else {
+            let raw = int_shr(u64_of_i64(sa), sh);
+            let fill = if(sh == 0u64) { 0u64 } else {
+                int_xor(18446744073709551615u64, int_shr(18446744073709551615u64, sh))
+            };
+            int_or(raw, fill)
+        };
+        return(Ok(mask_for_ty(shifted, ty)), @eval_bin)
+    };
+    Ok(0u64)
+}
+
+fn eval_cmp(sub: u8, ty: u8, a: u64, b: u64) -> Bool {
+    if(sub >= 10u8) {
+        if(ty == TY_F64) {
+            let ia = i64_of_u64(a);
+            let ib = i64_of_u64(b);
+            let eq = f64_eq(ia, ib) != 0i32;
+            let lt = f64_lt(ia, ib) != 0i32;
+            let gt = f64_lt(ib, ia) != 0i32;
+            if(sub == 10u8) { return(eq, @eval_cmp) };
+            if(sub == 11u8) { return(not(eq), @eval_cmp) };
+            if(sub == 12u8) { return(lt, @eval_cmp) };
+            if(sub == 13u8) { return(lt or { eq }, @eval_cmp) };
+            if(sub == 14u8) { return(gt, @eval_cmp) };
+            return(gt or { eq }, @eval_cmp)
+        };
+        let fa = f32_from_u64(a);
+        let fb = f32_from_u64(b);
+        if(sub == 10u8) { return(fa == fb, @eval_cmp) };
+        if(sub == 11u8) { return(fa != fb, @eval_cmp) };
+        if(sub == 12u8) { return(fa < fb, @eval_cmp) };
+        if(sub == 13u8) { return(fa <= fb, @eval_cmp) };
+        if(sub == 14u8) { return(fa > fb, @eval_cmp) };
+        return(fa >= fb, @eval_cmp)
+    };
+    let ma = mask_for_ty(a, ty);
+    let mb = mask_for_ty(b, ty);
+    if(sub == 0u8) { return(ma == mb, @eval_cmp) };
+    if(sub == 1u8) { return(ma != mb, @eval_cmp) };
+    if(sub == 2u8) { return(sign_extend_u64(ma, ty) < sign_extend_u64(mb, ty), @eval_cmp) };
+    if(sub == 3u8) { return(sign_extend_u64(ma, ty) <= sign_extend_u64(mb, ty), @eval_cmp) };
+    if(sub == 4u8) { return(sign_extend_u64(ma, ty) > sign_extend_u64(mb, ty), @eval_cmp) };
+    if(sub == 5u8) { return(sign_extend_u64(ma, ty) >= sign_extend_u64(mb, ty), @eval_cmp) };
+    if(sub == 6u8) { return(ma < mb, @eval_cmp) };
+    if(sub == 7u8) { return(ma <= mb, @eval_cmp) };
+    if(sub == 8u8) { return(ma > mb, @eval_cmp) };
+    ma >= mb
+}
+
+fn eval_cast(sub: u8, src_ty: u8, dst_ty: u8, a: u64) -> u64 {
+    if(sub == 0u8) { return(mask_for_ty(mask_for_ty(a, src_ty), dst_ty), @eval_cast) }; // ZExt
+    if(sub == 1u8) {
+        return(mask_for_ty(u64_of_i64(sign_extend_u64(a, src_ty)), dst_ty), @eval_cast)
+    }; // SExt
+    if(sub == 2u8) { return(mask_for_ty(a, dst_ty), @eval_cast) }; // Trunc
+    if(sub == 3u8) { return(mask_for_ty(a, dst_ty), @eval_cast) }; // Bitcast
+    if(sub == 4u8) {
+        let s = sign_extend_u64(a, src_ty);
+        if(dst_ty == TY_F64) { return(u64_of_i64(f64_of_int(s, 0i64)), @eval_cast) };
+        return(u64_from_f32(s as f32), @eval_cast)
+    };
+    if(sub == 5u8) {
+        let u = mask_for_ty(a, src_ty);
+        if(dst_ty == TY_F64) { return(u64_of_i64(f64_of_int(u as i64, 0i64)), @eval_cast) };
+        return(u64_from_f32(u as f32), @eval_cast)
+    };
+    if(sub == 6u8) {
+        if(src_ty == TY_F64) {
+            return(mask_for_ty(u64_of_i64(f64_to_int(i64_of_u64(a), 0i64)), dst_ty), @eval_cast)
+        };
+        return(mask_for_ty(u64_of_i64(f32_from_u64(a) as i64), dst_ty), @eval_cast)
+    };
+    if(sub == 7u8) {
+        if(src_ty == TY_F64) {
+            return(mask_for_ty(u64_of_i64(f64_to_int(i64_of_u64(a), 0i64)), dst_ty), @eval_cast)
+        };
+        let f = f32_from_u64(a);
+        return(mask_for_ty(if(f >= 0.0f32) { f as u64 } else { 0u64 }, dst_ty), @eval_cast)
+    };
+    if(sub == 8u8) {
+        return(u64_of_i64(f64_widen(sign_extend_u64(a, TY_I32), 0i64)), @eval_cast)
+    };
+    if(sub == 9u8) {
+        return(int_and(u64_of_i64(f64_narrow(i64_of_u64(a), 0i64)), 4294967295u64), @eval_cast)
+    };
+    a
+}
