@@ -15,7 +15,9 @@ use covey_math::{Vec3, abs_f32, sqrt_f32};
 use nexus_terrain::{DEFAULT_TERRAIN_SEED, SANCTUARY_FLAT_RADIUS, SANCTUARY_ELEVATION, WATER_LEVEL,
     CHUNK_SIZE, NEAR_CHUNK_COUNT, NEAR_QUADS_PER_SIDE, HORIZON_RING_COUNT, WATER_PLANE_SIZE,
     MAX_PROPS_PER_CHUNK, TerrainBiome, PropKind, sample_terrain_height, sample_terrain_normal,
-    sample_biome, generate_chunk_props, build_all_prop_meshes, TerrainStreamer};
+    sample_biome, generate_chunk_props, build_all_prop_meshes, TerrainStreamer, MAX_GRASS_PER_CHUNK,
+    GRASS_VARIANT_COUNT, GRASS_MIN_NORMAL_Y, GRASS_MAX_HEIGHT, GrassInstance, generate_chunk_grass,
+    generate_chunk_grass_into, build_grass_tuft_meshes};
 use nexus_physics::{PhysicsWorld, TerrainFloor, CharacterController, CharacterInput, raycast_world};
 
 const DT: f32 = 0.016666668f32;
@@ -364,11 +366,122 @@ fn test_1500_frame_continuous_walk_and_far_coords() / Console + Process {
     );
 }
 
+fn test_meadow_grass() / Console + Process {
+    // 1. Sanctuary chunk: no tufts inside the exclusion radius.
+    let g0 = generate_chunk_grass(0i32, 0i32, CHUNK_SIZE, DEFAULT_TERRAIN_SEED);
+    for(0usize..Vec::len(&g0)) {
+        i =>
+            let r = sqrt_f32(g0[i].pos.x * g0[i].pos.x + g0[i].pos.z * g0[i].pos.z);
+            check(r > SANCTUARY_FLAT_RADIUS + 2.0f32, "grass excluded from central sanctuary");
+    };
+
+    // 2. Scan a wide block of chunks: deterministic, capped, grounded, dry, gentle, valid variants.
+    let mut total = 0usize;
+    let mut max_in_chunk = 0usize;
+    let mut reuse: Vec<GrassInstance> = Vec::with_capacity(MAX_GRASS_PER_CHUNK);
+    for(0usize..14usize) {
+        ix =>
+            for(0usize..14usize) {
+                iz =>
+                    let cx = -6i32 + (ix as i32);
+                    let cz = -6i32 + (iz as i32);
+                    let a = generate_chunk_grass(cx, cz, CHUNK_SIZE, DEFAULT_TERRAIN_SEED);
+                    let b = generate_chunk_grass(cx, cz, CHUNK_SIZE, DEFAULT_TERRAIN_SEED);
+                    check(Vec::len(&a) == Vec::len(&b), "grass deterministic count");
+                    check(Vec::len(&a) <= MAX_GRASS_PER_CHUNK, "grass bounded per chunk");
+                    // `_into` reuses capacity and matches the allocating wrapper exactly.
+                    generate_chunk_grass_into(
+                        cx, cz, CHUNK_SIZE, SANCTUARY_FLAT_RADIUS, WATER_LEVEL,
+                        DEFAULT_TERRAIN_SEED, &mut reuse
+                    );
+                    check(Vec::len(&reuse) == Vec::len(&a), "grass _into matches wrapper");
+                    if(Vec::len(&a) > max_in_chunk) { max_in_chunk = Vec::len(&a); };
+                    total = total + Vec::len(&a);
+                    let base_x = (cx as f32) * CHUNK_SIZE;
+                    let base_z = (cz as f32) * CHUNK_SIZE;
+                    for(0usize..Vec::len(&a)) {
+                        k =>
+                            let p = a[k];
+                            check(
+                                p.pos.x == b[k].pos.x and { p.pos.z == b[k].pos.z }
+                                    and { p.rot_y == b[k].rot_y } and { p.variant == b[k].variant },
+                                "grass deterministic placement"
+                            );
+                            check(
+                                p.pos.x >= base_x and { p.pos.x <= base_x + CHUNK_SIZE }
+                                    and { p.pos.z >= base_z }
+                                    and { p.pos.z <= base_z + CHUNK_SIZE },
+                                "grass inside its chunk"
+                            );
+                            let h = sample_terrain_height(p.pos.x, p.pos.z);
+                            let n = sample_terrain_normal(p.pos.x, p.pos.z);
+                            check_near(p.pos.y, h, 0.00001f32, "grass grounded on terrain");
+                            check(h >= WATER_LEVEL + 0.5f32, "grass never underwater");
+                            check(h <= GRASS_MAX_HEIGHT + 0.001f32, "grass not on highlands");
+                            check(
+                                n.y >= GRASS_MIN_NORMAL_Y - 0.001f32,
+                                "grass not on steep slopes/rock"
+                            );
+                            check(p.variant < GRASS_VARIANT_COUNT, "grass variant in range");
+                            check(p.scale > 0.5f32 and { p.scale < 1.7f32 }, "grass scale sane");
+                            check(
+                                sample_biome(p.pos.x, p.pos.z) != TerrainBiome::Shallows
+                                    and {
+                                        sample_biome(p.pos.x, p.pos.z)
+                                            != TerrainBiome::LimestoneRidge
+                                    },
+                                "grass not in shallows / on ridge rock"
+                            );
+                    };
+            };
+    };
+    check(total > 100usize, "meadow grass actually generated");
+    check(max_in_chunk <= MAX_GRASS_PER_CHUNK, "per-chunk grass cap");
+    // Different seed => different layout.
+    let sa = generate_chunk_grass(3i32, 2i32, CHUNK_SIZE, DEFAULT_TERRAIN_SEED);
+    let sb = generate_chunk_grass(3i32, 2i32, CHUNK_SIZE, DEFAULT_TERRAIN_SEED + 1u64);
+    let mut differs = Vec::len(&sa) != Vec::len(&sb);
+    if(not(differs) and { Vec::len(&sa) > 0usize }) { differs = sa[0].pos.x != sb[0].pos.x; };
+    check(differs, "grass depends on world seed");
+
+    // 3. Shared tuft meshes.
+    let meshes = build_grass_tuft_meshes();
+    check(Vec::len(&meshes) == GRASS_VARIANT_COUNT, "grass tuft mesh variants built");
+    for(0usize..Vec::len(&meshes)) {
+        i =>
+            check(Vec::len(&meshes[i].vertices) > 20usize, "grass mesh has vertices");
+            check(
+                Vec::len(&meshes[i].indices) % 3usize == 0usize,
+                "grass mesh indices tri multiple"
+            );
+    };
+
+    // 4. Streamer integration: grass present, O(1)-bounded, no growth after warm-up.
+    let mut streamer = TerrainStreamer::default_world();
+    let _w = streamer.warm_all(150.0f32, -90.0f32);
+    let g1 = streamer.total_grass_count();
+    check(
+        g1 > 0usize and { g1 <= NEAR_CHUNK_COUNT * MAX_GRASS_PER_CHUNK },
+        "streamer grass bounded"
+    );
+    for(0usize..NEAR_CHUNK_COUNT) {
+        i =>
+            check(Vec::len(&streamer.near_slots[i].grass) <= MAX_GRASS_PER_CHUNK, "slot grass cap");
+    };
+    let _w2 = streamer.warm_all(-3000.0f32, 2200.0f32);
+    check(
+        streamer.total_grass_count() <= NEAR_CHUNK_COUNT * MAX_GRASS_PER_CHUNK,
+        "grass bounded far away"
+    );
+    println("ok: deterministic meadow grass (cap <= 24/chunk, dry gentle ground only)");
+}
+
 fn main() {
     run_host() {
         test_heightfield_and_sanctuary();
         test_chunk_seams_horizon_and_water();
         test_procedural_props();
+        test_meadow_grass();
         test_1500_frame_continuous_walk_and_far_coords();
         println("nexus_terrain: all tests passed");
     }

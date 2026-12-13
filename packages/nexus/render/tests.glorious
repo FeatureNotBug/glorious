@@ -6,14 +6,17 @@
 use std::host::{run_host, println, eprintln, exit, Console, Process};
 use std::browser::{BrowserError, BrowserWebGpu, webgpu_dispatch_raw};
 use std::vec::{Vec};
-use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, Quat, Ray, Sphere, to_radians, approx_eq_f32};
-use nexus_render::scene::{RenderVertex, WrapMode, FilterMode, Texture2D, Material, DirectionalLight,
-    PointLight, ShadowUniforms, SkyConfig, CameraUniforms, SceneDrawList, MAT_UNLIT, MAT_MIRROR,
-    MAT_WATER, MAT_UI_SCREEN, MAT_TERRAIN, MAT_FOLIAGE, MAT_AVATAR_MTOON, MAT_DOUBLE_SIDED,
-    MAT_ALPHA_MASK, MAT_ALPHA_BLEND, aces_filmic, compute_mirror_camera};
+use covey_math::{Vec2, Vec3, Vec4, Color, Mat4, Quat, Ray, Sphere, to_radians, approx_eq_f32,
+    abs_f32};
+use nexus_render::scene::{RenderVertex, MeshData, WrapMode, FilterMode, Texture2D, Material,
+    DirectionalLight, PointLight, ShadowUniforms, SkyConfig, CameraUniforms, SceneDrawList,
+    MAT_UNLIT, MAT_MIRROR, MAT_WATER, MAT_UI_SCREEN, MAT_TERRAIN, MAT_FOLIAGE, MAT_AVATAR_MTOON,
+    MAT_DOUBLE_SIDED, MAT_ALPHA_MASK, MAT_ALPHA_BLEND, aces_filmic, compute_mirror_camera};
 use nexus_render::primitives::{make_box, make_cube, make_beveled_box, make_tapered_column,
     make_arch_span, make_curved_roof, make_icosphere, make_organic_canopy, make_torus_ring,
-    make_uv_sphere, make_plane, make_skinned_capsule};
+    make_uv_sphere, make_plane, make_skinned_capsule, make_grass_tuft_cluster, make_sun_shaft_quad,
+    make_world_lod1_landmark, make_world_lod2_beacon, GRASS_TUFT_MAX_TRIS, SUN_SHAFT_MAX_TRIS,
+    WORLD_LOD1_MAX_TRIS, WORLD_LOD2_MAX_TRIS};
 use nexus_render::raster::{SoftwareRenderer, RenderTarget, ClipVert, SKY_ID, project_to_screen,
     skin_vertex, clip_near, shade_fragment};
 use nexus_render::webgpu::{CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE, SHADOW_UNIFORM_SIZE,
@@ -24,7 +27,7 @@ use nexus_render::webgpu::{CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE, SHADOW_UNIFORM
     read_u16_le, put_f32, gpu_skin_mesh};
 use nexus_render::textures::{gen_travertine_tile, gen_cedar_wood, gen_maker_grid, gen_water_surface,
     gen_brushed_slate, gen_soft_particle, gen_compass_mosaic, gen_dark_glass_ui};
-use nexus_render::particles::{MAX_PARTICLES, PARTICLE_VERTEX_STRIDE, ParticlePool,
+use nexus_render::particles::{MAX_PARTICLES, PARTICLE_VERTEX_STRIDE, ParticlePool, ParticleKind,
     pack_particle_billboards_into, pack_particle_billboards, particle_vertex_layout_json};
 
 const W: u32 = 160u32;
@@ -1121,6 +1124,238 @@ fn test_sculpted_primitives_and_next_level_shaders() / Console + Process {
     );
 }
 
+fn finite_f32(x: f32) -> Bool { x == x and { abs_f32(x) < 1.0e7f32 } }
+
+// Mesh validity: finite positions/normals/uvs/colors, indices multiple of 3 and < vertex count,
+// non-empty, triangle count within `max_tris`.
+fn check_mesh_valid(m: &MeshData, max_tris: usize, label: &str) / Console + Process {
+    let vc = Vec::len(&m.vertices);
+    let ic = Vec::len(&m.indices);
+    check(vc > 0usize and { ic > 0usize }, label);
+    check(ic % 3usize == 0usize, label);
+    check(ic / 3usize <= max_tris, label);
+    for(0usize..vc) {
+        i =>
+            let v = m.vertices[i];
+            check(
+                finite_f32(v.pos.x) and { finite_f32(v.pos.y) } and { finite_f32(v.pos.z) }
+                    and { finite_f32(v.normal.x) } and { finite_f32(v.normal.y) }
+                    and { finite_f32(v.normal.z) } and { finite_f32(v.uv.x) }
+                    and { finite_f32(v.uv.y) } and { finite_f32(v.color.r) }
+                    and { finite_f32(v.color.g) } and { finite_f32(v.color.b) }
+                    and { finite_f32(v.color.a) },
+                label
+            )
+    };
+    for(0usize..ic) { k => check((m.indices[k] as usize) < vc, label) };
+}
+
+fn test_world_life_meshes() / Console + Process {
+    // Grass tufts: valid, bounded, deterministic per seed, root-pinned (uv.y = height fraction).
+    let seeds = [0u32, 1u32, 2u32, 7u32, 42u32, 1337u32, 99999u32, 4000000000u32];
+    for(0usize..8usize) {
+        i =>
+            let g = make_grass_tuft_cluster(seeds[i]);
+            check_mesh_valid(&g, GRASS_TUFT_MAX_TRIS, "grass tuft mesh valid");
+            let g2 = make_grass_tuft_cluster(seeds[i]);
+            check(
+                Vec::len(&g.vertices) == Vec::len(&g2.vertices)
+                    and { Vec::len(&g.indices) == Vec::len(&g2.indices) }
+                    and { g.bounds.max.y == g2.bounds.max.y },
+                "grass tuft deterministic"
+            );
+            check(
+                g.bounds.max.y > 0.25f32 and { g.bounds.max.y < 1.2f32 }
+                    and { g.bounds.max.x < 0.9f32 } and { g.bounds.min.x > -0.9f32 }
+                    and { g.bounds.min.y > -0.1f32 },
+                "grass tuft size plausible"
+            );
+            let mut roots = 0usize;
+            for(0usize..Vec::len(&g.vertices)) {
+                v => if(g.vertices[v].uv.y < 0.001f32) { roots = roots + 1usize; };
+            };
+            check(roots >= 14usize, "grass tuft has pinned roots")
+    };
+    let gd = make_grass_tuft_cluster(3u32);
+    let ge = make_grass_tuft_cluster(4u32);
+    check(
+        Vec::len(&gd.vertices) != Vec::len(&ge.vertices) or { gd.bounds.max.y != ge.bounds.max.y },
+        "grass tufts vary by seed"
+    );
+
+    // Sun shafts: valid, translucent, alpha fades at ends/edges, hangs below origin.
+    let dims = [
+        (2.0f32, 6.0f32), (0.5f32, 1.0f32), (8.0f32, 20.0f32), (0.0f32, 0.0f32),
+        (-3.0f32, 50.0f32)
+    ];
+    for(0usize..5usize) {
+        i =>
+            let (w, h) = dims[i];
+            let sh = make_sun_shaft_quad(w, h);
+            check_mesh_valid(&sh, SUN_SHAFT_MAX_TRIS, "sun shaft mesh valid");
+            let mut max_a = 0.0f32;
+            for(0usize..Vec::len(&sh.vertices)) {
+                v =>
+                    let c = sh.vertices[v].color;
+                    check(c.a >= 0.0f32 and { c.a <= 0.31f32 }, "sun shaft alpha range");
+                    if(c.a > max_a) { max_a = c.a; };
+                    // End and edge vertices are fully transparent.
+                    if(sh.vertices[v].uv.y < 0.001f32 or { sh.vertices[v].uv.x < 0.001f32 }
+                        or { sh.vertices[v].uv.x > 0.999f32 }) {
+                        check(c.a < 0.001f32, "sun shaft fades at ends/edges");
+                    };
+            };
+            check(max_a > 0.1f32, "sun shaft has visible core");
+            check(
+                sh.bounds.max.y <= 0.001f32 and { sh.bounds.min.y < -0.04f32 },
+                "sun shaft hangs down"
+            )
+    };
+
+    // LOD1 / LOD2 landmarks across all templates + unknown ids (fall back to pavilion).
+    let ids = [0u32, 1u32, 2u32, 3u32, 4u32, 99u32, 4000000000u32];
+    for(0usize..7usize) {
+        i =>
+            let l1 = make_world_lod1_landmark(ids[i]);
+            check_mesh_valid(&l1, WORLD_LOD1_MAX_TRIS, "lod1 landmark valid");
+            check(l1.bounds.max.x - l1.bounds.min.x <= 40.0f32, "lod1 footprint x <= 40m");
+            check(l1.bounds.max.z - l1.bounds.min.z <= 40.0f32, "lod1 footprint z <= 40m");
+            check(l1.bounds.max.y > 5.0f32, "lod1 has silhouette height");
+            let l2 = make_world_lod2_beacon(ids[i]);
+            check_mesh_valid(&l2, WORLD_LOD2_MAX_TRIS, "lod2 beacon valid");
+            check(l2.bounds.max.x - l2.bounds.min.x <= 40.0f32, "lod2 footprint x <= 40m");
+            check(l2.bounds.max.z - l2.bounds.min.z <= 40.0f32, "lod2 footprint z <= 40m");
+            check(l2.bounds.max.y > 100.0f32, "lod2 has tall sky-beacon spire");
+            check(
+                Vec::len(&l2.indices) < Vec::len(&l1.indices) or { ids[i] != 0u32 },
+                "lod2 lighter than lod1"
+            )
+    };
+    // Unknown ids fall back to the pavilion exactly.
+    let p0 = make_world_lod1_landmark(0u32);
+    let pu = make_world_lod1_landmark(77u32);
+    check(
+        Vec::len(&p0.vertices) == Vec::len(&pu.vertices)
+            and { Vec::len(&p0.indices) == Vec::len(&pu.indices) },
+        "unknown lod1 id falls back to pavilion"
+    );
+    let q0 = make_world_lod2_beacon(0u32);
+    let qu = make_world_lod2_beacon(77u32);
+    check(
+        Vec::len(&q0.vertices) == Vec::len(&qu.vertices),
+        "unknown lod2 id falls back to pavilion"
+    );
+    // Templates are visually distinct.
+    let isl = make_world_lod1_landmark(1u32);
+    let cab = make_world_lod1_landmark(2u32);
+    let stu = make_world_lod1_landmark(3u32);
+    check(
+        Vec::len(&isl.vertices) != Vec::len(&cab.vertices)
+            and { Vec::len(&cab.vertices) != Vec::len(&stu.vertices) }
+            and { Vec::len(&stu.vertices) != Vec::len(&p0.vertices) },
+        "lod1 templates distinct"
+    );
+    println("ok: grass / sun-shaft / LOD1 / LOD2 meshes valid, bounded, deterministic");
+}
+
+fn test_sakura_and_ripple_particles() / Console + Process {
+    let mut pool = ParticlePool::with_capacity(64usize);
+    let wind = Vec3::new(0.4f32, 0.0f32, 0.1f32);
+    // Far more spawns than capacity: pool never grows and stays at cap.
+    for(0..300) {
+        k => pool.spawn_sakura_petal(Vec3::new((k as f32) * 0.01f32, 6.0f32, 0.0f32), wind)
+    };
+    check(
+        Vec::len(&pool.particles) == 64usize and { pool.active_count() == 64usize },
+        "sakura pool at cap"
+    );
+    for(0..300) {
+        k => pool.spawn_water_ripple(Vec3::new((k as f32) * 0.01f32, -1.6f32, 2.0f32), 1.2f32)
+    };
+    check(
+        Vec::len(&pool.particles) == 64usize and { pool.active_count() == 64usize },
+        "ripple pool at cap"
+    );
+    pool.spawn_sakura_petals(Vec3::new(0.0f32, 5.0f32, 0.0f32), 4.0f32, wind, 500usize);
+    check(
+        Vec::len(&pool.particles) == 64usize and { pool.active_count() <= 64usize },
+        "petal batch bounded"
+    );
+
+    // Petals fall slowly and sway; ripples stay put and expand.
+    let mut small = ParticlePool::with_capacity(8usize);
+    small.spawn_sakura_petal(Vec3::new(0.0f32, 10.0f32, 0.0f32), Vec3::ZERO);
+    small.spawn_water_ripple(Vec3::new(3.0f32, -1.6f32, 3.0f32), 1.5f32);
+    let mut petal_y0 = 0.0f32;
+    let mut petal_x0 = 0.0f32;
+    let mut ripple_size0 = 0.0f32;
+    for(0usize..8usize) {
+        i =>
+            if(small.particles[i].alive
+                and { small.particles[i].kind == ParticleKind::SakuraPetal }) {
+                petal_y0 = small.particles[i].pos.y;
+                petal_x0 = small.particles[i].pos.x;
+            };
+            if(small.particles[i].alive
+                and { small.particles[i].kind == ParticleKind::WaterRipple }) {
+                ripple_size0 = small.particles[i].current_size();
+            };
+    };
+    for(0..12) { _ => small.step(0.05f32) };
+    let mut saw_petal = false;
+    let mut saw_ripple = false;
+    for(0usize..8usize) {
+        i =>
+            let p = small.particles[i];
+            if(p.alive and { p.kind == ParticleKind::SakuraPetal }) {
+                saw_petal = true;
+                check(p.pos.y < petal_y0 - 0.05f32, "petal falls");
+                check(p.pos.y > petal_y0 - 2.0f32, "petal falls slowly");
+                check(
+                    abs_f32(p.pos.x - petal_x0) > 0.0001f32 or { abs_f32(p.vel.x) > 0.0001f32 },
+                    "petal sways"
+                );
+                check(p.color.g > 0.72f32, "petal fades pink toward white");
+            };
+            if(p.alive and { p.kind == ParticleKind::WaterRipple }) {
+                saw_ripple = true;
+                check(abs_f32(p.pos.y + 1.6f32) < 0.0001f32, "ripple stays at water surface");
+                check(p.current_size() > ripple_size0 + 0.5f32, "ripple expands");
+            };
+    };
+    check(saw_petal and { saw_ripple }, "petal + ripple alive after 0.6s");
+
+    // Packing: ripples lie flat (z extent only in XZ), petals pack as 4-vertex quads; layout unchanged.
+    let buf = pack_particle_billboards(&small, Vec3::X, Vec3::Y);
+    check(
+        buf.particle_count == 2u32 and { buf.vertex_count == 8u32 },
+        "sakura/ripple billboard packing"
+    );
+    check(Vec::len(&buf.vertices) == 8usize * PARTICLE_VERTEX_STRIDE, "sakura/ripple vertex bytes");
+    let mut ripple_flat = false;
+    for(0usize..2usize) {
+        q =>
+            let y0 = read_f32_le(&buf.vertices, (q * 4usize) * PARTICLE_VERTEX_STRIDE + 4usize);
+            let y1 = read_f32_le(
+                &buf.vertices,
+                (q * 4usize + 2usize) * PARTICLE_VERTEX_STRIDE + 4usize
+            );
+            check(finite_f32(y0) and { finite_f32(y1) }, "billboard coords finite");
+            if(abs_f32(y0 - y1) < 0.0001f32) { ripple_flat = true; };
+    };
+    check(ripple_flat, "ripple quad is flat");
+
+    // Everything expires: 10s max lifetime.
+    for(0..200) { _ => pool.step(0.1f32) };
+    check(pool.active_count() == 0usize, "sakura/ripple particles expire cleanly");
+    for(0..200) { _ => small.step(0.1f32) };
+    check(
+        small.active_count() == 0usize and { Vec::len(&small.particles) == 8usize },
+        "small pool expires, no growth"
+    );
+    println("ok: sakura petals + water ripples (O(1) cap, flat ripples, expiry)");
+}
+
 fn main() {
     run_host() {
         test_texture_sampling();
@@ -1134,6 +1369,8 @@ fn main() {
         test_particle_pool();
         test_visual_polish_scene_and_wgsl();
         test_sculpted_primitives_and_next_level_shaders();
+        test_world_life_meshes();
+        test_sakura_and_ripple_particles();
         println("nexus_render: ALL_TESTS_PASSED");
     }
 }

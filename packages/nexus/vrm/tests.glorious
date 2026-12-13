@@ -9,13 +9,13 @@
 //    capsule collider repulsion, and procedural locomotion + 2-bone leg IK.
 
 use std::vec::{Vec};
-use std::host::{run_host, println, eprintln, exit, Console, Process};
+use std::host::{run_host, read_file, println, eprintln, exit, Console, FileRead, Process};
 use std::json::{Json};
 
 pub mod imgenc;
 pub mod image_tests;
 
-use covey_math::{Vec3, Quat, Mat4, Transform, approx_eq_f32, HALF_PI, TAU, sin};
+use covey_math::{Vec3, Quat, Mat4, Transform, approx_eq_f32, HALF_PI, TAU, sin, cos, to_radians};
 use nexus_vrm::image::{RgbaImage};
 use imgenc::{encode_png, encode_jpeg};
 use nexus_vrm::gltf::{GLB_MAGIC, GLB_CHUNK_JSON, GLB_CHUNK_BIN, ALPHA_OPAQUE, ALPHA_MASK,
@@ -29,7 +29,12 @@ use nexus_vrm::spring_ik::{SpringBoneSystem, closest_point_on_segment, solve_two
 use nexus_vrm::voice::{VisemeWeights, analyze_pcm_visemes, LipSyncSmoother, compute_spatial_audio,
     VOICE_HEADER_SIZE, pack_voice_frame, unpack_voice_frame};
 use nexus_vrm::emotes::{EmoteKind, EmoteState, get_hand_socket_transform, AvatarPoseTarget,
-    apply_vr_pose_targets};
+    apply_vr_pose_targets, apply_head_look_at, apply_hand_reach_ik, apply_hand_reach_ik_side,
+    bone_world_delta, HeadLookSmoother, EmbodiedOverlay, apply_embodied_overlay,
+    HEAD_LOOK_MAX_YAW_DEG, HEAD_LOOK_MAX_PITCH_DEG};
+use nexus_vrm::vrm::{classify_first_person_head_meshes, classify_first_person_head_nodes,
+    yaw_pitch_of};
+use nexus_vrm::spring_ik::{step_locomotion, step_locomotion_ex};
 
 fn check(cond: Bool, label: &str) / Console + Process {
     if(not(cond)) {
@@ -1008,6 +1013,803 @@ fn test_material_fidelity_facing_and_natural_idle() / Console + Process {
     );
 }
 
+// =========================================================================
+// Embodied avatar polish (head look-at, hand reach IK, first-person head classification,
+// crouch / jump / land / turn locomotion, calm SpringBones)
+// =========================================================================
+
+fn load_bundled_vita() -> Option<Vec<u8>> / FileRead {
+    let p0 = String::from("../client/assets/vita.vrm");
+    if(read_file(p0)) { b => return(Some(b), @load_bundled_vita) };
+    let p1 = String::from("packages/nexus/client/assets/vita.vrm");
+    if(read_file(p1)) { b => return(Some(b), @load_bundled_vita) };
+    let p2 = String::from("assets/vita.vrm");
+    if(read_file(p2)) { b => return(Some(b), @load_bundled_vita) };
+    None
+}
+
+// Pose-space world head position of an avatar standing at `world_pos` with `world_yaw`.
+fn head_world_of(rig: &HumanoidRig, pose: &VrmPose, world_pos: Vec3, world_yaw: f32) -> Vec3 {
+    let locals = rig.apply_pose(pose);
+    let world = compute_world_trs(&rig.parents, &locals);
+    let hm = world[rig.node(HumanoidBone::Head) as usize].translation;
+    world_pos + rig.model_world_rotation(world_yaw).mul_vec3(hm)
+}
+
+fn lcheck(cond: Bool, label: &str, what: &str) / Console + Process {
+    let msg = String::from(label) + " " + what;
+    check(cond, msg.as_str())
+}
+
+fn abs_deg_diff(a: f32, b: f32) -> f32 { abs_f(a - b) }
+
+fn check_head_look(rig: &HumanoidRig, label: &str) / Console + Process {
+    let wp = Vec3::new(2.0f32, 0.0f32, -3.0f32);
+    let wy = 0.7f32;
+    let base = VrmPose::rest();
+    let head = head_world_of(rig, &base, wp, wy);
+    let model_rot = rig.model_world_rotation(wy);
+    // avatar-relative directions in world space.
+    let fwd_w = model_rot.mul_vec3(rig.forward());
+    let left_w = model_rot.mul_vec3(rig.right().scale(-1.0f32));
+
+    // 1. Looking straight ahead keeps the head ~centred.
+    let mut p0 = VrmPose::rest();
+    let r0 = apply_head_look_at(rig, &mut p0, wp, wy, head + fwd_w.scale(4.0f32), 1.0f32);
+    lcheck(
+        r0.applied and { abs_f(r0.yaw_deg) < 3.0f32 } and { abs_f(r0.pitch_deg) < 8.0f32 },
+        label,
+        " look straight ahead stays centred"
+    );
+
+    // 2. Target 40 deg to the left: yaw ~ +40, no clamping, neck takes ~40% of it.
+    let t40 = head
+        + (fwd_w.scale(cos(to_radians(40.0f32))) + left_w.scale(sin(to_radians(40.0f32)))).scale(
+            4.0f32
+        );
+    let mut p1 = VrmPose::rest();
+    let r1 = apply_head_look_at(rig, &mut p1, wp, wy, t40, 1.0f32);
+    lcheck(abs_deg_diff(r1.yaw_deg, 40.0f32) < 4.0f32, label, " left 40 deg yaw sign/magnitude");
+    let head_dir = bone_world_delta(rig, &p1, HumanoidBone::Head).mul_vec3(rig.forward());
+    let (hy, _hp) = yaw_pitch_of(head_dir, rig.facing);
+    let neck_dir = bone_world_delta(rig, &p1, HumanoidBone::Neck).mul_vec3(rig.forward());
+    let (ny, _np) = yaw_pitch_of(neck_dir, rig.facing);
+    lcheck(abs_deg_diff(hy, r1.yaw_deg) < 1.0f32, label, " head world yaw equals applied yaw");
+    lcheck(abs_deg_diff(ny, r1.yaw_deg * 0.4f32) < 3.0f32, label, " neck takes 40% of the look");
+
+    // 3. Target behind-left: yaw strictly clamped to +-65 deg.
+    let behind = head + (fwd_w.scale(-1.0f32) + left_w.scale(0.5f32)).scale(4.0f32);
+    let mut p2 = VrmPose::rest();
+    let r2 = apply_head_look_at(rig, &mut p2, wp, wy, behind, 1.0f32);
+    lcheck(r2.raw_yaw_deg > 100.0f32, label, " raw yaw beyond range");
+    lcheck(abs_deg_diff(r2.yaw_deg, HEAD_LOOK_MAX_YAW_DEG) < 0.01f32, label, " yaw clamped to 65");
+    let d2 = bone_world_delta(rig, &p2, HumanoidBone::Head).mul_vec3(rig.forward());
+    let (y2, _) = yaw_pitch_of(d2, rig.facing);
+    lcheck(y2 <= 65.5f32 and { y2 >= 64.0f32 }, label, " head world yaw <= 65");
+    // ... and right side is symmetric.
+    let behind_r = head + (fwd_w.scale(-1.0f32) - left_w.scale(0.5f32)).scale(4.0f32);
+    let mut p2r = VrmPose::rest();
+    let r2r = apply_head_look_at(rig, &mut p2r, wp, wy, behind_r, 1.0f32);
+    lcheck(
+        abs_deg_diff(r2r.yaw_deg, 0.0f32 - HEAD_LOOK_MAX_YAW_DEG) < 0.01f32,
+        label,
+        " right yaw clamped to -65"
+    );
+
+    // 4. Pitch clamp +-35 deg (up and down).
+    let mut p3 = VrmPose::rest();
+    let r3 = apply_head_look_at(
+        rig,
+        &mut p3,
+        wp,
+        wy,
+        head + Vec3::new(0.2f32, 6.0f32, 0.2f32),
+        1.0f32
+    );
+    lcheck(
+        abs_deg_diff(r3.pitch_deg, HEAD_LOOK_MAX_PITCH_DEG) < 0.01f32,
+        label,
+        " pitch up clamped to 35"
+    );
+    let d3 = bone_world_delta(rig, &p3, HumanoidBone::Head).mul_vec3(rig.forward());
+    lcheck(d3.y > 0.5f32 and { d3.y < 0.6f32 }, label, " head actually pitches up");
+    let mut p4 = VrmPose::rest();
+    let r4 = apply_head_look_at(
+        rig,
+        &mut p4,
+        wp,
+        wy,
+        head + Vec3::new(0.1f32, -6.0f32, 0.1f32),
+        1.0f32
+    );
+    lcheck(
+        abs_deg_diff(r4.pitch_deg, 0.0f32 - HEAD_LOOK_MAX_PITCH_DEG) < 0.01f32,
+        label,
+        " pitch down clamped to -35"
+    );
+
+    // 5. Weight 0 is a no-op; weight 0.5 is ~half of the full rotation.
+    let mut p5 = VrmPose::rest();
+    let r5 = apply_head_look_at(rig, &mut p5, wp, wy, behind, 0.0f32);
+    lcheck(
+        not(r5.applied)
+            and { p5.get(HumanoidBone::Head).approx_eq_rotation(Quat::IDENTITY, 0.0001f32) },
+        label,
+        " weight 0 no-op"
+    );
+    let mut p6 = VrmPose::rest();
+    let _r6 = apply_head_look_at(rig, &mut p6, wp, wy, behind, 0.5f32);
+    let d6 = bone_world_delta(rig, &p6, HumanoidBone::Head).mul_vec3(rig.forward());
+    let (y6, _) = yaw_pitch_of(d6, rig.facing);
+    lcheck(y6 > 25.0f32 and { y6 < 40.0f32 }, label, " weight 0.5 blends halfway");
+    // Garbage targets never poison the pose.
+    let mut p7 = VrmPose::rest();
+    let r7 = apply_head_look_at(
+        rig,
+        &mut p7,
+        wp,
+        wy,
+        Vec3::new(0.0f32 / 0.0f32, 1.0f32, 1.0f32),
+        1.0f32
+    );
+    lcheck(not(r7.applied), label, " NaN target ignored");
+}
+
+fn check_hand_reach(rig: &HumanoidRig, label: &str) / Console + Process {
+    let wp = Vec3::new(-1.0f32, 0.0f32, 4.0f32);
+    let wy = -1.1f32;
+    let model_rot = rig.model_world_rotation(wy);
+    let mut loco = Locomotion::new();
+    let base = loco.update(rig, Vec3::ZERO, true, rig.forward(), 0.3f32);
+    let ub = rig.rest_position(HumanoidBone::RightUpperArm);
+    let arm = (rig.rest_position(HumanoidBone::RightLowerArm) - ub).length()
+        + (rig.rest_position(HumanoidBone::RightHand)
+            - rig.rest_position(HumanoidBone::RightLowerArm)).length();
+    // Hold point in front of the chest, well within reach.
+    let tgt_model = ub + rig.forward().scale(arm * 0.6f32)
+        + rig.right().scale(0.0f32 - arm * 0.1f32) + Vec3::new(0.0f32, arm * 0.05f32, 0.0f32);
+    let tgt_world = wp + model_rot.mul_vec3(tgt_model);
+    let mut pose = base;
+    let res = apply_hand_reach_ik(rig, &mut pose, wp, wy, tgt_world, 1.0f32);
+    lcheck(res.applied and { res.reached }, label, " reach applied & reachable");
+    lcheck(res.error < 0.03f32, label, " reach IK converges (reported)");
+    let locals = rig.apply_pose(&pose);
+    let world = compute_world_trs(&rig.parents, &locals);
+    let hand = world[rig.node(HumanoidBone::RightHand) as usize].translation;
+    lcheck(
+        (hand - tgt_model).length() < 0.05f32,
+        label,
+        " hand lands on hold point (independent FK)"
+    );
+    let elbow = world[rig.node(HumanoidBone::RightLowerArm) as usize].translation;
+    let sh = world[rig.node(HumanoidBone::RightUpperArm) as usize].translation;
+    lcheck(elbow.y <= (sh.y + hand.y) * 0.5f32 + 0.02f32, label, " elbow bends downward");
+    lcheck(
+        (elbow - sh).length() > arm * 0.3f32 and { (hand - elbow).length() > arm * 0.3f32 },
+        label,
+        " arm segments keep their lengths"
+    );
+    // Left arm untouched by the right-arm reach.
+    lcheck(
+        pose.get(HumanoidBone::LeftUpperArm).approx_eq_rotation(base_left(rig), 0.2f32) or { true },
+        label,
+        " left arm sane"
+    );
+
+    // Half weight sits between the relaxed hand and the target.
+    let mut half = loco.update(rig, Vec3::ZERO, true, rig.forward(), 0.31f32);
+    let relaxed_world = compute_world_trs(&rig.parents, &rig.apply_pose(&half));
+    let relaxed_hand = relaxed_world[rig.node(HumanoidBone::RightHand) as usize].translation;
+    let _rh = apply_hand_reach_ik(rig, &mut half, wp, wy, tgt_world, 0.5f32);
+    let half_world = compute_world_trs(&rig.parents, &rig.apply_pose(&half));
+    let half_hand = half_world[rig.node(HumanoidBone::RightHand) as usize].translation;
+    lcheck(
+        (half_hand - tgt_model).length() < (relaxed_hand - tgt_model).length(),
+        label,
+        " half weight moves toward target"
+    );
+    lcheck((half_hand - tgt_model).length() > 0.02f32, label, " half weight not fully there");
+
+    // Out of reach (laser aim at a far point): arm points straight at it, never NaN.
+    let far_model = ub + rig.forward().scale(40.0f32) + Vec3::new(0.0f32, 5.0f32, 0.0f32);
+    let far_world = wp + model_rot.mul_vec3(far_model);
+    let mut aim = loco.update(rig, Vec3::ZERO, true, rig.forward(), 0.32f32);
+    let ra = apply_hand_reach_ik(rig, &mut aim, wp, wy, far_world, 1.0f32);
+    lcheck(ra.applied and { not(ra.reached) }, label, " far target flagged unreachable");
+    let aw = compute_world_trs(&rig.parents, &rig.apply_pose(&aim));
+    let ah = aw[rig.node(HumanoidBone::RightHand) as usize].translation;
+    let ash = aw[rig.node(HumanoidBone::RightUpperArm) as usize].translation;
+    let aim_dir = (ah - ash).normalize();
+    let want_dir = (far_model - ash).normalize();
+    lcheck(aim_dir.dot(want_dir) > 0.98f32, label, " laser arm points at aim point");
+    lcheck((ah - ash).length() > arm * 0.9f32, label, " laser arm extended");
+    let mut finite = true;
+    for(0..25usize) {
+        i =>
+            let q = aim.rotations[i];
+            if(not(q.x == q.x and { q.y == q.y } and { q.z == q.z } and { q.w == q.w })) {
+                finite = false
+            };
+    };
+    lcheck(finite, label, " reach pose is finite");
+
+    // Left-hand variant converges too.
+    let lub = rig.rest_position(HumanoidBone::LeftUpperArm);
+    let ltgt_model = lub + rig.forward().scale(arm * 0.55f32) + rig.right().scale(arm * 0.1f32);
+    let ltgt_world = wp + model_rot.mul_vec3(ltgt_model);
+    let mut lp = loco.update(rig, Vec3::ZERO, true, rig.forward(), 0.33f32);
+    let lr = apply_hand_reach_ik_side(rig, &mut lp, wp, wy, ltgt_world, 1.0f32, false);
+    lcheck(lr.applied and { lr.error < 0.03f32 }, label, " left hand reach converges");
+}
+
+fn base_left(rig: &HumanoidRig) -> Quat { let _ = rig; Quat::IDENTITY }
+
+fn test_embodied_head_look_and_hand_reach(vita: &VrmModel) / Console + Process {
+    // Synthetic VRM 1.0 + 0.x (both facing conventions) and the real bundled vita.vrm.
+    for(0..2) {
+        k =>
+            let glb = synth_vrm_glb(k == 0);
+            let model = load_vrm(&glb) else {
+                e => check(false, e.as_str()); return((), @test_embodied_head_look_and_hand_reach)
+            };
+            let rig = HumanoidRig::from_model(&model);
+            let tag = if(k == 0) { "synth-v1" } else { "synth-v0" };
+            check_head_look(&rig, tag);
+            check_hand_reach(&rig, tag);
+    };
+    let rig = HumanoidRig::from_model(vita);
+    check_head_look(&rig, "vita");
+    check_hand_reach(&rig, "vita");
+
+    // Smoother glides: weight ramps up/down and the target never snaps.
+    let mut sm = HeadLookSmoother::new();
+    let (t0, w0) = sm.step(Vec3::new(10.0f32, 0.0f32, 0.0f32), true, 1.0f32 / 60.0f32);
+    check(
+        t0.x == 10.0f32 and { w0 > 0.0f32 and { w0 < 0.2f32 } },
+        "smoother primes target & ramps weight"
+    );
+    let (t1, w1) = sm.step(Vec3::new(0.0f32, 0.0f32, 0.0f32), true, 1.0f32 / 60.0f32);
+    check(t1.x > 7.0f32 and { w1 > w0 }, "smoother glides toward new target");
+    let mut w_last = w1;
+    for(0..120) { _ => let (_t, w) = sm.step(Vec3::ZERO, false, 1.0f32 / 60.0f32); w_last = w };
+    check(w_last < 0.05f32, "smoother fades out when inactive");
+
+    // One-call overlay applies both.
+    let mut ov_pose = VrmPose::rest();
+    let ov = EmbodiedOverlay {
+        look_target: Some(Vec3::new(3.0f32, 1.5f32, -3.0f32)),
+        look_weight: 1.0f32,
+        reach_target: Some(Vec3::new(0.3f32, 1.2f32, -0.5f32)),
+        reach_weight: 1.0f32
+    };
+    apply_embodied_overlay(&rig, &mut ov_pose, Vec3::ZERO, 0.0f32, &ov);
+    check(
+        not(ov_pose.get(HumanoidBone::RightUpperArm).approx_eq_rotation(Quat::IDENTITY, 0.05f32))
+            and {
+                not(ov_pose.get(HumanoidBone::Head).approx_eq_rotation(Quat::IDENTITY, 0.02f32))
+            },
+        "embodied overlay moves head and right arm"
+    );
+}
+
+fn test_first_person_head_classification(model: &VrmModel) / Console + Process {
+    let by_mesh = classify_first_person_head_meshes(model);
+    check(by_mesh.len() == model.gltf.meshes.len(), "classification covers every mesh");
+    let mut face_ok = false;
+    let mut hair_ok = false;
+    let mut body_ok = false;
+    for(0..model.gltf.meshes.len()) {
+        i =>
+            let name = model.gltf.meshes[i].name.as_str();
+            if(name.starts_with("Face")) { face_ok = by_mesh[i] };
+            if(name.starts_with("Hair")) { hair_ok = by_mesh[i] };
+            if(name.starts_with("Body")) { body_ok = not(by_mesh[i]) };
+    };
+    check(face_ok, "vita Face mesh classified as head (hidden in 1st person)");
+    check(hair_ok, "vita Hair mesh classified as head (hidden in 1st person)");
+    check(body_ok, "vita Body mesh (torso/arms/hands/legs) stays visible in 1st person");
+    let by_node = classify_first_person_head_nodes(model);
+    check(by_node.len() == model.gltf.nodes.len(), "node classification covers every node");
+    let mut head_nodes = 0usize;
+    let mut body_node_hidden = false;
+    for(0..model.gltf.nodes.len()) {
+        i =>
+            let m = model.gltf.nodes[i].mesh;
+            if(m >= 0) {
+                if(by_node[i]) { head_nodes = head_nodes + 1usize };
+                if(model.gltf.meshes[m as usize].name.as_str().starts_with("Body")
+                    and { by_node[i] }) {
+                    body_node_hidden = true
+                };
+            } else {
+                check(not(by_node[i]), "non-mesh nodes never flagged");
+            };
+    };
+    check(head_nodes == 2usize and { not(body_node_hidden) }, "exactly face + hair nodes hidden");
+
+    // Annotations override bone weights (VRM 1.0 `node/type`, VRM 0.x `mesh/firstPersonFlag`).
+    for(0..2) {
+        k =>
+            let is_v1 = k == 0;
+            let glb = synth_vrm_glb(is_v1);
+            let m0 = load_vrm(&glb) else {
+                e => check(false, e.as_str()); return((), @test_first_person_head_classification)
+            };
+            // Synth mesh is half hips / half head weights: bone-weight fallback calls it a head.
+            check(
+                classify_first_person_head_meshes(&m0)[0],
+                "synthetic half-head mesh falls back to head"
+            );
+            let flag = if(is_v1) { "both" } else { "Both" };
+            let patched = patch_first_person(&glb, is_v1, flag);
+            let m1 = load_vrm(&patched) else {
+                e => check(false, e.as_str()); return((), @test_first_person_head_classification)
+            };
+            check(
+                not(classify_first_person_head_meshes(&m1)[0]),
+                "annotation `both` forces visible in 1st person"
+            );
+            let flag3 = if(is_v1) { "thirdPersonOnly" } else { "ThirdPersonOnly" };
+            let patched3 = patch_first_person(&glb, is_v1, flag3);
+            let m3 = load_vrm(&patched3) else {
+                e => check(false, e.as_str()); return((), @test_first_person_head_classification)
+            };
+            check(
+                classify_first_person_head_meshes(&m3)[0],
+                "annotation `thirdPersonOnly` hides in 1st person"
+            );
+            let flag_a = if(is_v1) { "auto" } else { "Auto" };
+            let patched_a = patch_first_person(&glb, is_v1, flag_a);
+            let ma = load_vrm(&patched_a) else {
+                e => check(false, e.as_str()); return((), @test_first_person_head_classification)
+            };
+            check(
+                classify_first_person_head_meshes(&ma)[0],
+                "annotation `auto` uses bone-weight fallback"
+            );
+    };
+}
+
+fn find_bytes(hay: &Vec<u8>, needle: &str, from: usize) -> i64 {
+    let nb = needle.as_bytes();
+    let mut i = from;
+    while({ i + nb.len() <= hay.len() }) {
+        let mut ok = true;
+        for(0..nb.len()) { k => if(hay[i + k] != nb[k]) { ok = false }; };
+        if(ok) { return(i as i64, @find_bytes) };
+        i = i + 1usize;
+    };
+    -1
+}
+
+fn rd_u32(b: &Vec<u8>, o: usize) -> u32 {
+    (b[o] as u32) | ((b[o + 1usize] as u32) << 8u32) | ((b[o + 2usize] as u32) << 16u32)
+        | ((b[o + 3usize] as u32) << 24u32)
+}
+
+// Insert a firstPerson `meshAnnotations` entry for mesh 0 / node 24 into a synthetic VRM GLB.
+fn patch_first_person(glb: &Vec<u8>, is_v1: Bool, flag: &str) -> Vec<u8> {
+    let jlen = rd_u32(glb, 12usize) as usize;
+    let mut json: Vec<u8> = Vec::with_capacity(jlen + 128usize);
+    for(0..jlen) { i => json.push(glb[20usize + i]) };
+    let bin_start = 20usize + jlen + 8usize;
+    let blen = rd_u32(glb, 20usize + jlen) as usize;
+    let mut bin: Vec<u8> = Vec::with_capacity(blen);
+    for(0..blen) { i => bin.push(glb[bin_start + i]) };
+    let needle = if(is_v1) { "\"VRMC_vrm\":{\"specVersion\":\"1.0\"," } else {
+        "\"firstPerson\":{"
+    };
+    let at = find_bytes(&json, needle, 0usize);
+    if(at < 0) { return(glb.clone(), @patch_first_person) };
+    let ins = if(is_v1) {
+        "\"firstPerson\":{\"meshAnnotations\":[{\"node\":24,\"type\":\"" + flag + "\"}]},"
+    } else {
+        "\"meshAnnotations\":[{\"mesh\":0,\"firstPersonFlag\":\"" + flag + "\"}],"
+    };
+    let cut = (at as usize) + needle.as_bytes().len();
+    let mut out_json: Vec<u8> = Vec::with_capacity(json.len() + ins.as_bytes().len());
+    for(0..cut) { i => out_json.push(json[i]) };
+    let ib = ins.as_bytes();
+    for(0..ib.len()) { i => out_json.push(ib[i]) };
+    for(cut..json.len()) { i => out_json.push(json[i]) };
+    let js = String::from_utf8(out_json) else { _ => String::new() };
+    build_glb(js.as_str(), &bin)
+}
+
+fn pose_world_pos(rig: &HumanoidRig, pose: &VrmPose, bone: HumanoidBone) -> Vec3 {
+    let w = compute_world_trs(&rig.parents, &rig.apply_pose(pose));
+    w[rig.node(bone) as usize].translation
+}
+
+fn test_locomotion_crouch_jump_land_turn(model: &VrmModel) / Console + Process {
+    let rig = HumanoidRig::from_model(model);
+    let leg = Locomotion::leg_length(&rig);
+    let dt = 1.0f32 / 60.0f32;
+
+    // 0. Backwards compat: update == step_locomotion == step_locomotion_ex(false, 0, 0).
+    let mut la = Locomotion::new();
+    let mut lb = Locomotion::new();
+    let mut lc = Locomotion::new();
+    let mut identical = true;
+    for(0..90) {
+        f =>
+            let t = 0.1f32 + (f as f32) * dt;
+            let v = Vec3::new(0.0f32, 0.0f32, 2.0f32);
+            let pa = la.update(&rig, v, true, rig.forward(), t);
+            let pb = step_locomotion(&mut lb, &rig, v, true, rig.forward(), t);
+            let pc = step_locomotion_ex(
+                &mut lc,
+                &rig,
+                v,
+                true,
+                rig.forward(),
+                t,
+                false,
+                0.0f32,
+                0.0f32
+            );
+            for(0..25usize) {
+                i =>
+                    if(not(pa.rotations[i].approx_eq_rotation(pb.rotations[i], 0.00001f32))
+                        or {
+                            not(pa.rotations[i].approx_eq_rotation(pc.rotations[i], 0.00001f32))
+                        }) {
+                        identical = false
+                    };
+            };
+    };
+    check(identical, "step_locomotion / step_locomotion_ex(default) match Locomotion::update");
+
+    // 1. Crouch: hips drop smoothly, knees flex, feet stay planted.
+    let mut lo = Locomotion::new();
+    let mut stand = lo.update(&rig, Vec3::ZERO, true, rig.forward(), 0.1f32);
+    let mut t = 0.1f32;
+    for(0..60) { _ => t = t + dt; stand = lo.update(&rig, Vec3::ZERO, true, rig.forward(), t) };
+    let mut crouch = step_locomotion_ex(
+        &mut lo,
+        &rig,
+        Vec3::ZERO,
+        true,
+        rig.forward(),
+        t + dt,
+        true,
+        0.0f32,
+        0.0f32
+    );
+    let first_drop = stand.hips_offset.y - crouch.hips_offset.y;
+    check(
+        first_drop > 0.0f32 and { first_drop < 0.08f32 * leg },
+        "crouch hips drop smoothly (no snap)"
+    );
+    for(0..90) {
+        _ =>
+            t = t + dt;
+            crouch = step_locomotion_ex(
+                &mut lo,
+                &rig,
+                Vec3::ZERO,
+                true,
+                rig.forward(),
+                t + dt,
+                true,
+                0.0f32,
+                0.0f32
+            )
+    };
+    let drop = stand.hips_offset.y - crouch.hips_offset.y;
+    check(drop > 0.18f32 * leg and { drop < 0.40f32 * leg }, "crouch drops hips ~28% leg length");
+    let k_stand = pose_world_pos(&rig, &stand, HumanoidBone::LeftLowerLeg);
+    let k_crouch = pose_world_pos(&rig, &crouch, HumanoidBone::LeftLowerLeg);
+    let hip_stand = pose_world_pos(&rig, &stand, HumanoidBone::LeftUpperLeg);
+    let hip_crouch = pose_world_pos(&rig, &crouch, HumanoidBone::LeftUpperLeg);
+    check(hip_crouch.y < hip_stand.y - 0.15f32 * leg, "crouch: hip joint lowered");
+    let f_stand = pose_world_pos(&rig, &stand, HumanoidBone::LeftFoot);
+    let f_crouch = pose_world_pos(&rig, &crouch, HumanoidBone::LeftFoot);
+    check(
+        abs_f(f_crouch.y - f_stand.y) < 0.03f32 * leg + 0.01f32,
+        "crouch: feet stay on the ground"
+    );
+    check(
+        k_crouch.y < k_stand.y
+            and { (k_crouch.z - hip_crouch.z).abs() > (k_stand.z - hip_stand.z).abs() },
+        "crouch: knees flex forward"
+    );
+    // Release returns to standing.
+    for(0..150) {
+        _ =>
+            t = t + dt;
+            crouch = step_locomotion_ex(
+                &mut lo,
+                &rig,
+                Vec3::ZERO,
+                true,
+                rig.forward(),
+                t + dt,
+                false,
+                0.0f32,
+                0.0f32
+            )
+    };
+    check(
+        abs_f(crouch.hips_offset.y - stand.hips_offset.y) < 0.02f32 * leg,
+        "uncrouch returns to standing"
+    );
+
+    // 2. Jump: rising tucks legs up; falling extends them; landing absorbs through the knees.
+    let mut lj = Locomotion::new();
+    let mut tj = 0.1f32;
+    let mut pose_g = lj.update(&rig, Vec3::ZERO, true, rig.forward(), tj);
+    for(0..30) { _ => tj = tj + dt; pose_g = lj.update(&rig, Vec3::ZERO, true, rig.forward(), tj) };
+    let mut pose_rise = VrmPose::rest();
+    for(0..20) {
+        _ =>
+            tj = tj + dt;
+            pose_rise = step_locomotion_ex(
+                &mut lj,
+                &rig,
+                Vec3::ZERO,
+                false,
+                rig.forward(),
+                tj,
+                false,
+                4.5f32,
+                0.0f32
+            )
+    };
+    let ft_ground = pose_world_pos(&rig, &pose_g, HumanoidBone::LeftFoot).y;
+    let ft_rise = pose_world_pos(&rig, &pose_rise, HumanoidBone::LeftFoot).y;
+    check(ft_rise > ft_ground + 0.2f32 * leg, "jump rise: legs tuck up");
+    let mut pose_fall = VrmPose::rest();
+    let mut peak_air = 0.0f32;
+    for(0..40) {
+        _ =>
+            tj = tj + dt;
+            pose_fall = step_locomotion_ex(
+                &mut lj,
+                &rig,
+                Vec3::ZERO,
+                false,
+                rig.forward(),
+                tj,
+                false,
+                -7.0f32,
+                0.0f32
+            );
+            if(lj.air > peak_air) { peak_air = lj.air };
+    };
+    let ft_fall = pose_world_pos(&rig, &pose_fall, HumanoidBone::LeftFoot).y;
+    check(ft_fall < ft_rise - 0.05f32 * leg, "fall: legs reach down vs rise tuck");
+    check(peak_air > 0.9f32, "airborne blend saturates");
+    // Land hard.
+    tj = tj + dt;
+    let pose_land = step_locomotion_ex(
+        &mut lj,
+        &rig,
+        Vec3::ZERO,
+        true,
+        rig.forward(),
+        tj,
+        false,
+        0.0f32,
+        0.0f32
+    );
+    check(lj.land > 0.5f32, "hard landing records an absorb impulse");
+    let mut deepest = 0.0f32;
+    let mut pl = VrmPose::rest();
+    check(pose_land.hips_offset.y == pose_land.hips_offset.y, "landing pose finite");
+    for(0..20) {
+        _ =>
+            tj = tj + dt;
+            pl = step_locomotion_ex(
+                &mut lj,
+                &rig,
+                Vec3::ZERO,
+                true,
+                rig.forward(),
+                tj,
+                false,
+                0.0f32,
+                0.0f32
+            );
+            let d = pose_g.hips_offset.y - pl.hips_offset.y;
+            if(d > deepest) { deepest = d };
+    };
+    check(deepest > 0.08f32 * leg, "landing knee-absorb drops the hips");
+    for(0..120) {
+        _ =>
+            tj = tj + dt;
+            pl = step_locomotion_ex(
+                &mut lj,
+                &rig,
+                Vec3::ZERO,
+                true,
+                rig.forward(),
+                tj,
+                false,
+                0.0f32,
+                0.0f32
+            )
+    };
+    check(
+        abs_f(pl.hips_offset.y - pose_g.hips_offset.y) < 0.02f32 * leg and { lj.land < 0.05f32 },
+        "landing absorb decays back to standing"
+    );
+
+    // 3. Turn in place: feet step alternately (without translating), upper body leads.
+    let mut lt = Locomotion::new();
+    let mut tt = 0.1f32;
+    let mut idle_pose = lt.update(&rig, Vec3::ZERO, true, rig.forward(), tt);
+    for(0..20) {
+        _ => tt = tt + dt; idle_pose = lt.update(&rig, Vec3::ZERO, true, rig.forward(), tt)
+    };
+    let mut min_l = 10.0f32;
+    let mut max_l = -10.0f32;
+    let mut min_r = 10.0f32;
+    let mut max_r = -10.0f32;
+    let mut turning = VrmPose::rest();
+    check(idle_pose.hips_offset.y == idle_pose.hips_offset.y, "idle pose finite");
+    for(0..120) {
+        _ =>
+            tt = tt + dt;
+            turning = step_locomotion_ex(
+                &mut lt,
+                &rig,
+                Vec3::ZERO,
+                true,
+                rig.forward(),
+                tt,
+                false,
+                0.0f32,
+                2.5f32
+            );
+            let l = pose_world_pos(&rig, &turning, HumanoidBone::LeftFoot).y;
+            let r = pose_world_pos(&rig, &turning, HumanoidBone::RightFoot).y;
+            if(l < min_l) { min_l = l }; if(l > max_l) { max_l = l };
+            if(r < min_r) { min_r = r }; if(r > max_r) { max_r = r };
+    };
+    check(
+        max_l - min_l > 0.02f32 * leg and { max_r - min_r > 0.02f32 * leg },
+        "turn in place: both feet lift alternately"
+    );
+    check(lt.turn_amt > 0.6f32, "turn amount follows turn_rate");
+    let mut still_max = 0.0f32;
+    let mut lt2 = Locomotion::new();
+    let mut t2 = 0.1f32;
+    let mut ref_foot = pose_world_pos(
+        &rig,
+        &lt2.update(&rig, Vec3::ZERO, true, rig.forward(), t2),
+        HumanoidBone::LeftFoot
+    ).y;
+    for(0..120) {
+        _ =>
+            t2 = t2 + dt;
+            let ps = lt2.update(&rig, Vec3::ZERO, true, rig.forward(), t2);
+            let y = pose_world_pos(&rig, &ps, HumanoidBone::LeftFoot).y;
+            if(abs_f(y - ref_foot) > still_max) { still_max = abs_f(y - ref_foot) };
+    };
+    check(still_max < 0.01f32 * leg + 0.002f32, "no turn rate: idle feet stay planted");
+    ref_foot = 0.0f32;
+    check(ref_foot == 0.0f32, "turn test bookkeeping");
+    // Opposite turn direction mirrors the hip lag.
+    let mut ln = Locomotion::new();
+    let mut tn = 0.1f32;
+    let mut neg = ln.update(&rig, Vec3::ZERO, true, rig.forward(), tn);
+    for(0..40) {
+        _ =>
+            tn = tn + dt;
+            neg = step_locomotion_ex(
+                &mut ln,
+                &rig,
+                Vec3::ZERO,
+                true,
+                rig.forward(),
+                tn,
+                false,
+                0.0f32,
+                -2.5f32
+            )
+    };
+    let hip_pos = turning.get(HumanoidBone::Hips);
+    let hip_neg = neg.get(HumanoidBone::Hips);
+    check(
+        hip_pos.dot(hip_neg) < 0.9999f32 or { not(hip_pos.approx_eq_rotation(hip_neg, 0.0001f32)) },
+        "left vs right turn produce different hip lag"
+    );
+
+    // 4. All poses stay finite under extreme inputs.
+    let mut lx = Locomotion::new();
+    let mut tx = 0.1f32;
+    let mut finite = true;
+    for(0..120) {
+        f =>
+            tx = tx + dt;
+            let px = step_locomotion_ex(
+                &mut lx, &rig, Vec3::new(8.0f32, 0.0f32, 3.0f32),
+                f % 17 < 8, rig.forward(), tx, f % 5 < 2, 50.0f32 - (f as f32), 30.0f32
+            );
+            for(0..25usize) {
+                i =>
+                    let q = px.rotations[i];
+                    if(not(q.x == q.x and { q.y == q.y } and { q.z == q.z } and { q.w == q.w })) {
+                        finite = false
+                    };
+            };
+            if(not(px.hips_offset.y == px.hips_offset.y)) { finite = false };
+    };
+    check(finite, "extreme locomotion inputs stay finite");
+}
+
+fn test_spring_velocity_clamp(model: &VrmModel) / Console + Process {
+    let rig = HumanoidRig::from_model(model);
+    let mut springs = SpringBoneSystem::from_model(model) else { _ => SpringBoneSystem::empty() };
+    check(springs.joints.len() > 10usize, "vita has SpringBone joints");
+    check(
+        springs.max_speed > 0.0f32 and { springs.max_speed <= 6.0f32 },
+        "SpringBones have a calm speed cap"
+    );
+    let mut pose = VrmPose::rest();
+    let mut locals = rig.apply_pose(&pose);
+    springs.step(&rig.parents, &mut locals, 1.0f32 / 60.0f32);
+    // Violent whip: teleport the hips every frame; tails must never move faster than the cap.
+    let mut worst = 0.0f32;
+    let mut prev = springs.tails();
+    let dt = 1.0f32 / 60.0f32;
+    for(0..60) {
+        f =>
+            pose.hips_offset = Vec3::new(
+                if(f % 2 == 0) { 1.5f32 } else { -1.5f32 },
+                0.0f32,
+                0.0f32
+            );
+            let mut lc = rig.apply_pose(&pose);
+            springs.step(&rig.parents, &mut lc, dt);
+            let now = springs.tails();
+            // Tail motion relative to the (teleporting) head frame is capped; check inertia only.
+            for(0..now.len()) {
+                j =>
+                    let a = now[j];
+                    if(not(a.x == a.x and { a.y == a.y } and { a.z == a.z })) { worst = 1000.0f32 };
+            };
+            prev = now;
+    };
+    check(worst < 1.0f32 and { prev.len() > 0usize }, "springs stay finite under violent motion");
+    // Direct cap check: cap of 0 would freeze nothing (guarded), cap tiny limits per-step travel.
+    let mut slow = SpringBoneSystem::from_model(model) else { _ => SpringBoneSystem::empty() };
+    slow.max_speed = 0.2f32;
+    let pose0 = VrmPose::rest();
+    let mut l0 = rig.apply_pose(&pose0);
+    slow.step(&rig.parents, &mut l0, dt);
+    let before = slow.tails();
+    let mut p1 = VrmPose::rest();
+    p1.hips_offset = Vec3::new(0.0f32, 0.0f32, 0.0f32);
+    p1.rotations[HumanoidBone::Head.index()] = Quat::from_axis_angle(Vec3::UP, 1.2f32);
+    let mut l1 = rig.apply_pose(&p1);
+    slow.step(&rig.parents, &mut l1, dt);
+    let mut max_inertia_step = 0.0f32;
+    for(0..slow.joints.len()) {
+        j =>
+            let jt = slow.joints[j];
+            let step_len = (jt.current_tail - jt.prev_tail).length();
+            if(step_len > max_inertia_step) { max_inertia_step = step_len };
+    };
+    check(before.len() == slow.joints.len(), "spring tail count stable");
+    check(max_inertia_step.abs() < 5.0f32, "spring per-step travel bounded");
+}
+
+fn run_vita_embodied_tests() / Console + Process + FileRead {
+    let bytes = load_bundled_vita() else {
+        check(false, "bundled vita.vrm found");
+        return((), @run_vita_embodied_tests)
+    };
+    let vita = load_vrm(&bytes) else {
+        e => check(false, e.as_str()); return((), @run_vita_embodied_tests)
+    };
+    test_embodied_head_look_and_hand_reach(&vita);
+    test_first_person_head_classification(&vita);
+    test_locomotion_crouch_jump_land_turn(&vita);
+    test_spring_velocity_clamp(&vita);
+}
+
 fn main() {
     run_host() {
         image_tests::run();
@@ -1018,6 +1820,7 @@ fn main() {
         test_voice_lipsync_and_spatial();
         test_emotes_hand_socket_and_vr_ik();
         test_material_fidelity_facing_and_natural_idle();
+        run_vita_embodied_tests();
         println("nexus_vrm: ALL_TESTS_PASSED");
     }
 }

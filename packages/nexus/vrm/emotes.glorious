@@ -3,9 +3,10 @@
 // Pure-Glorious, zero-`unsafe`, dual-target (Native LLVM + WebAssembly).
 
 use std::vec::{Vec};
-use covey_math::{Vec3, Quat, Transform, clamp_f32, lerp_f32, sin, cos, to_radians, TAU};
+use covey_math::{Vec3, Quat, Transform, clamp_f32, lerp_f32, sin, cos, to_radians, to_degrees, TAU,
+    min_f32};
 use super::gltf::{compute_world_trs};
-use super::vrm::{HumanoidBone, HumanoidRig, VrmPose, ExpressionPreset};
+use super::vrm::{HumanoidBone, HumanoidRig, VrmPose, ExpressionPreset, yaw_pitch_of};
 use super::spring_ik::{solve_two_bone_ik};
 
 // =========================================================================
@@ -425,5 +426,368 @@ pub fn apply_vr_pose_targets(
                 r_pole,
                 pose
             )
+    };
+}
+
+// =========================================================================
+// Embodied polish: head + eye look-at, arm-IK hold/laser reach
+// =========================================================================
+
+// Anatomical limits for the head look-at (total neck + head).
+pub const HEAD_LOOK_MAX_YAW_DEG: f32 = 65.0f32;
+pub const HEAD_LOOK_MAX_PITCH_DEG: f32 = 35.0f32;
+// Share of the look rotation taken by the neck (the head takes the remaining 60%).
+pub const NECK_LOOK_SHARE: f32 = 0.4f32;
+
+fn bone_from_index(i: usize) -> HumanoidBone {
+    HumanoidBone::from_index(i) else { HumanoidBone::Hips }
+}
+
+// Accumulated model-space "world delta" rotation of `bone` (rest = identity) for `pose`.
+pub fn bone_world_delta(rig: &HumanoidRig, pose: &VrmPose, bone: HumanoidBone) -> Quat {
+    let mut q = pose.rotations[bone.index()];
+    let mut pb = rig.parent_bone[bone.index()];
+    let mut guard = 0usize;
+    while({ pb >= 0 and { guard < 32usize } }) {
+        q = pose.rotations[pb as usize] * q;
+        pb = rig.parent_bone[pb as usize];
+        guard = guard + 1usize;
+    };
+    q.normalize()
+}
+
+// Result of `apply_head_look_at`: the (clamped) head yaw/pitch in degrees that were applied
+// relative to the avatar facing (yaw > 0 = towards the avatar's left, pitch > 0 = up).
+pub struct HeadLookResult {
+    pub applied: Bool,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub raw_yaw_deg: f32,
+    pub raw_pitch_deg: f32
+}
+impl Use<[0, *]> for HeadLookResult {}
+
+impl HeadLookResult {
+    pub fn none() -> HeadLookResult {
+        HeadLookResult {
+            applied: false,
+            yaw_deg: 0.0f32,
+            pitch_deg: 0.0f32,
+            raw_yaw_deg: 0.0f32,
+            raw_pitch_deg: 0.0f32
+        }
+    }
+}
+
+// Smoothly blend neck (40%) + head (60%) toward `look_target_world` (camera aim, speaking
+// peer, held crate, ...), strictly clamped to natural anatomical yaw (+-65 deg) and pitch
+// (+-35 deg). The eyes pick up any overshoot beyond the head range. `world_pos` / `world_yaw`
+// are the avatar's model origin + facing yaw (as passed to `VrmAvatar::step_and_draw`);
+// `weight` (0..1) blends from the existing pose to the look pose.
+pub fn apply_head_look_at(
+    rig: &HumanoidRig,
+    pose: &mut VrmPose,
+    world_pos: Vec3,
+    world_yaw: f32,
+    look_target_world: Vec3,
+    weight: f32
+) -> HeadLookResult {
+    let w = clamp_f32(weight, 0.0f32, 1.0f32);
+    if(w <= 0.0001f32 or { not(rig.has(HumanoidBone::Head)) }) {
+        return(HeadLookResult::none(), @apply_head_look_at)
+    };
+    let t = look_target_world;
+    if(not(t.x == t.x and { t.y == t.y } and { t.z == t.z })) {
+        return(HeadLookResult::none(), @apply_head_look_at)
+    };
+    let model_rot = rig.model_world_rotation(world_yaw);
+    let target_model = model_rot.conjugate().mul_vec3(t - world_pos);
+    let locals = rig.apply_pose(pose);
+    let world = compute_world_trs(&rig.parents, &locals);
+    let head_pos = world[rig.node(HumanoidBone::Head) as usize].translation
+        + rig.look_at.offset_from_head;
+    let d = target_model - head_pos;
+    if(d.length() < 0.05f32) { return(HeadLookResult::none(), @apply_head_look_at) };
+    let (raw_yaw, raw_pitch) = yaw_pitch_of(d.normalize(), rig.facing);
+    let yaw = clamp_f32(raw_yaw, 0.0f32 - HEAD_LOOK_MAX_YAW_DEG, HEAD_LOOK_MAX_YAW_DEG);
+    let pitch = clamp_f32(raw_pitch, 0.0f32 - HEAD_LOOK_MAX_PITCH_DEG, HEAD_LOOK_MAX_PITCH_DEG);
+    let look = (Quat::from_axis_angle(Vec3::UP, to_radians(yaw))
+        * Quat::from_axis_angle(rig.right(), to_radians(pitch))).normalize();
+
+    let neck_parent = if(rig.has(HumanoidBone::Neck)) {
+        let pb = rig.parent_bone[HumanoidBone::Neck.index()];
+        if(pb >= 0) { bone_world_delta(rig, pose, bone_from_index(pb as usize)) } else {
+            Quat::IDENTITY
+        }
+    } else { Quat::IDENTITY };
+    if(rig.has(HumanoidBone::Neck)) {
+        let cur_neck = bone_world_delta(rig, pose, HumanoidBone::Neck);
+        let cur_head = bone_world_delta(rig, pose, HumanoidBone::Head);
+        let neck_target = neck_parent.slerp(look, NECK_LOOK_SHARE).normalize();
+        let neck_new = cur_neck.slerp(neck_target, w).normalize();
+        let head_new = cur_head.slerp(look, w).normalize();
+        pose.rotations[HumanoidBone::Neck.index()] = (neck_parent.inverse() * neck_new).normalize();
+        pose.rotations[HumanoidBone::Head.index()] = (neck_new.inverse() * head_new).normalize()
+    } else {
+        let pb = rig.parent_bone[HumanoidBone::Head.index()];
+        let parent_w = if(pb >= 0) { bone_world_delta(rig, pose, bone_from_index(pb as usize)) }
+        else { Quat::IDENTITY };
+        let cur_head = bone_world_delta(rig, pose, HumanoidBone::Head);
+        let head_new = cur_head.slerp(look, w).normalize();
+        pose.rotations[HumanoidBone::Head.index()] = (parent_w.inverse() * head_new).normalize()
+    };
+
+    // Eyes take whatever the head could not (beyond +-65 / +-35 deg) via the model's look-at.
+    let eyes = rig.look_at.evaluate(raw_yaw - yaw, raw_pitch - pitch, rig.facing);
+    let cur_l = pose.rotations[HumanoidBone::LeftEye.index()];
+    let cur_r = pose.rotations[HumanoidBone::RightEye.index()];
+    pose.rotations[HumanoidBone::LeftEye.index()] = cur_l.slerp(eyes.left_eye, w).normalize();
+    pose.rotations[HumanoidBone::RightEye.index()] = cur_r.slerp(eyes.right_eye, w).normalize();
+    blend_expr(pose, ExpressionPreset::LookUp, eyes.look_up, w);
+    blend_expr(pose, ExpressionPreset::LookDown, eyes.look_down, w);
+    blend_expr(pose, ExpressionPreset::LookLeft, eyes.look_left, w);
+    blend_expr(pose, ExpressionPreset::LookRight, eyes.look_right, w);
+    HeadLookResult {
+        applied: true,
+        yaw_deg: yaw,
+        pitch_deg: pitch,
+        raw_yaw_deg: raw_yaw,
+        raw_pitch_deg: raw_pitch
+    }
+}
+
+// Smooths a look target point + weight across frames so the head glides (never snaps) when
+// the target changes, appears, or disappears. Feed its output to `apply_head_look_at`.
+pub struct HeadLookSmoother {
+    pub target: Vec3,
+    pub weight: f32,
+    pub primed: Bool
+}
+impl Use<[0, *]> for HeadLookSmoother {}
+
+impl HeadLookSmoother {
+    pub fn new() -> HeadLookSmoother {
+        HeadLookSmoother { target: Vec3::ZERO, weight: 0.0f32, primed: false }
+    }
+
+    // Advance by `dt`; `desired` is the new look target when `active`. Returns (target, weight).
+    pub fn step(self: &mut Self, desired: Vec3, active: Bool, dt: f32) -> (Vec3, f32) {
+        let k = clamp_f32(dt * 9.0f32, 0.0f32, 1.0f32);
+        if(active) {
+            if(not(self.primed) or { self.weight < 0.02f32 }) {
+                self.target = desired;
+                self.primed = true
+            } else {
+                self.target = self.target + (desired - self.target).scale(k)
+            };
+            self.weight = self.weight
+                + (1.0f32 - self.weight) * clamp_f32(dt * 6.0f32, 0.0f32, 1.0f32)
+        } else {
+            self.weight = self.weight
+                + (0.0f32 - self.weight) * clamp_f32(dt * 6.0f32, 0.0f32, 1.0f32)
+        };
+        (self.target, self.weight)
+    }
+}
+
+// Result of `apply_hand_reach_ik`.
+pub struct HandReachResult {
+    pub applied: Bool,
+    // The (clamped-to-arm-length) hand target was within natural reach of the shoulder.
+    pub reached: Bool,
+    pub target_model: Vec3,
+    pub hand_model: Vec3,
+    // Distance (m) from the solved hand to its (reach-clamped) target after IK.
+    pub error: f32
+}
+impl Use<[0, *]> for HandReachResult {}
+
+impl HandReachResult {
+    pub fn none() -> HandReachResult {
+        HandReachResult {
+            applied: false,
+            reached: false,
+            target_model: Vec3::ZERO,
+            hand_model: Vec3::ZERO,
+            error: 0.0f32
+        }
+    }
+}
+
+// Solve one arm so the hand reaches `target.translation`; the hand continues along the forearm
+// (identity local wrist) so a held crate / laser aims naturally.
+fn solve_arm_reach(
+    rig: &HumanoidRig,
+    world: &Vec<Transform>,
+    ub: HumanoidBone,
+    lb: HumanoidBone,
+    hb: HumanoidBone,
+    target: Vec3,
+    pole_dir: Vec3,
+    pose: &mut VrmPose
+) {
+    let a_now = world[rig.node(ub) as usize].translation;
+    let a_rest = rig.rest_position(ub);
+    let b_rest = rig.rest_position(lb);
+    let c_rest = rig.rest_position(hb);
+    let pb = rig.parent_bone[ub.index()];
+    let parent_world_delta = if(pb >= 0) {
+        let p_node = rig.bones[pb as usize];
+        if(p_node >= 0) {
+            (world[p_node as usize].rotation
+                * rig.rest_world[p_node as usize].rotation.inverse()).normalize()
+        } else { Quat::IDENTITY }
+    } else { Quat::IDENTITY };
+    let b0 = a_now + parent_world_delta.mul_vec3(b_rest - a_rest);
+    let c0 = b0 + parent_world_delta.mul_vec3(c_rest - b_rest);
+    let ik = solve_two_bone_ik(a_now, b0, c0, target, pole_dir);
+    let q_upper_world = (ik.upper * parent_world_delta).normalize();
+    let q_lower_world = (ik.lower * q_upper_world).normalize();
+    pose.rotations[ub.index()] = (parent_world_delta.inverse() * q_upper_world).normalize();
+    pose.rotations[lb.index()] = (q_upper_world.inverse() * q_lower_world).normalize();
+    pose.rotations[hb.index()] = Quat::IDENTITY
+}
+
+// Raise and aim the avatar's RIGHT arm (shoulder + upper arm + forearm + hand) toward a world
+// hold / aim point with `solve_two_bone_ik`: a grabbed crate or a Toolgun / Inspector / Wire
+// laser. Targets beyond arm length make the arm point straight at them (fully extended).
+// `weight` (0..1) blends from the existing pose; call with a smoothly ramped weight.
+pub fn apply_hand_reach_ik(
+    rig: &HumanoidRig,
+    pose: &mut VrmPose,
+    world_pos: Vec3,
+    world_yaw: f32,
+    reach_target_world: Vec3,
+    weight: f32
+) -> HandReachResult {
+    apply_hand_reach_ik_side(rig, pose, world_pos, world_yaw, reach_target_world, weight, true)
+}
+
+// Same as `apply_hand_reach_ik` for either arm.
+pub fn apply_hand_reach_ik_side(
+    rig: &HumanoidRig,
+    pose: &mut VrmPose,
+    world_pos: Vec3,
+    world_yaw: f32,
+    reach_target_world: Vec3,
+    weight: f32,
+    right_hand: Bool
+) -> HandReachResult {
+    let w = clamp_f32(weight, 0.0f32, 1.0f32);
+    let (sb, ub, lb, hb) = if(right_hand) {
+        (
+            HumanoidBone::RightShoulder, HumanoidBone::RightUpperArm, HumanoidBone::RightLowerArm,
+            HumanoidBone::RightHand
+        )
+    } else {
+        (
+            HumanoidBone::LeftShoulder, HumanoidBone::LeftUpperArm, HumanoidBone::LeftLowerArm,
+            HumanoidBone::LeftHand
+        )
+    };
+    let t = reach_target_world;
+    if(w <= 0.0001f32 or { not(rig.has(ub)) } or { not(rig.has(lb)) } or { not(rig.has(hb)) }
+        or { not(t.x == t.x and { t.y == t.y } and { t.z == t.z }) }) {
+        return(HandReachResult::none(), @apply_hand_reach_ik_side)
+    };
+    let model_rot = rig.model_world_rotation(world_yaw);
+    let target_model = model_rot.conjugate().mul_vec3(t - world_pos);
+    let orig_s = pose.rotations[sb.index()];
+    let orig_u = pose.rotations[ub.index()];
+    let orig_l = pose.rotations[lb.index()];
+    let orig_h = pose.rotations[hb.index()];
+
+    let locals0 = rig.apply_pose(pose);
+    let world0 = compute_world_trs(&rig.parents, &locals0);
+    let s_pos = world0[rig.node(ub) as usize].translation;
+    let arm_len = (rig.rest_position(lb) - rig.rest_position(ub)).length()
+        + (rig.rest_position(hb) - rig.rest_position(lb)).length();
+    let to_t = target_model - s_pos;
+    let dist = to_t.length();
+    let dir = to_t.normalize_or(rig.forward());
+    let max_reach = arm_len * 0.97f32;
+    let hand_target = if(dist > max_reach) { s_pos + dir.scale(max_reach) } else { target_model };
+
+    // Shoulder lifts a little toward the target (<= 18 deg) so the reach looks relaxed.
+    if(rig.has(sb)) {
+        let sh_pos = world0[rig.node(sb) as usize].translation;
+        let cur = (s_pos - sh_pos).normalize_or(if(right_hand) { rig.right() }
+        else { -rig.right() });
+        let want = (hand_target - sh_pos).normalize_or(cur);
+        let full = Quat::from_rotation_arc(cur, want);
+        let ang = Quat::IDENTITY.angle_between(full);
+        let frac = if(ang > 0.0001f32) { min_f32(0.3f32, to_radians(18.0f32) / ang) }
+        else { 0.0f32 };
+        let part = Quat::IDENTITY.slerp(full, frac);
+        let sb_cur = bone_world_delta(rig, pose, sb);
+        let sb_new = (part * sb_cur).normalize();
+        let pbs = rig.parent_bone[sb.index()];
+        let parent_w = if(pbs >= 0) { bone_world_delta(rig, pose, bone_from_index(pbs as usize)) }
+        else { Quat::IDENTITY };
+        pose.rotations[sb.index()] = (parent_w.inverse() * sb_new).normalize()
+    };
+
+    let locals1 = rig.apply_pose(pose);
+    let world1 = compute_world_trs(&rig.parents, &locals1);
+    let side = if(right_hand) { 1.0f32 } else { -1.0f32 };
+    let pole = (Vec3::DOWN.scale(0.75f32) + rig.right().scale(0.45f32 * side)
+        - rig.forward().scale(0.25f32)).normalize_or(Vec3::DOWN);
+    solve_arm_reach(rig, &world1, ub, lb, hb, hand_target, pole, pose);
+
+    // Blend the solved bones from the original pose by `weight`.
+    pose.rotations[sb.index()] = orig_s.slerp(pose.rotations[sb.index()], w).normalize();
+    pose.rotations[ub.index()] = orig_u.slerp(pose.rotations[ub.index()], w).normalize();
+    pose.rotations[lb.index()] = orig_l.slerp(pose.rotations[lb.index()], w).normalize();
+    pose.rotations[hb.index()] = orig_h.slerp(pose.rotations[hb.index()], w).normalize();
+
+    let locals2 = rig.apply_pose(pose);
+    let world2 = compute_world_trs(&rig.parents, &locals2);
+    let hand_model = world2[rig.node(hb) as usize].translation;
+    HandReachResult {
+        applied: true,
+        reached: dist <= max_reach + 0.001f32,
+        target_model: hand_target,
+        hand_model: hand_model,
+        error: (hand_model - hand_target).length()
+    }
+}
+
+// One-call embodied overlay: head look-at + optional right-arm hold/laser reach, applied after
+// locomotion + emotes so the local avatar (mirror / 1st-person) and remote peers both show it.
+pub struct EmbodiedOverlay {
+    pub look_target: Option<Vec3>,
+    pub look_weight: f32,
+    pub reach_target: Option<Vec3>,
+    pub reach_weight: f32
+}
+impl Use<[0, *]> for EmbodiedOverlay {}
+
+impl EmbodiedOverlay {
+    pub fn none() -> EmbodiedOverlay {
+        EmbodiedOverlay {
+            look_target: Option::None,
+            look_weight: 0.0f32,
+            reach_target: Option::None,
+            reach_weight: 0.0f32
+        }
+    }
+}
+
+pub fn apply_embodied_overlay(
+    rig: &HumanoidRig,
+    pose: &mut VrmPose,
+    world_pos: Vec3,
+    world_yaw: f32,
+    overlay: &EmbodiedOverlay
+) {
+    if(overlay.reach_target) {
+        rt =>
+            let _r = apply_hand_reach_ik(rig, pose, world_pos, world_yaw, rt, overlay.reach_weight);
+            ()
+    };
+    if(overlay.look_target) {
+        lt =>
+            let _l = apply_head_look_at(rig, pose, world_pos, world_yaw, lt, overlay.look_weight);
+            ()
     };
 }

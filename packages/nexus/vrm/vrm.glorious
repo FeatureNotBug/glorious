@@ -1587,3 +1587,175 @@ impl HumanoidRig {
         };
     }
 }
+
+// =========================================================================
+// First-person head hiding
+// =========================================================================
+
+// First-person annotation of a glTF mesh: `1` = force-hide in first person
+// (`thirdPersonOnly`), `0` = force-show (`both` / `firstPersonOnly`), `-1` = unannotated /
+// `auto` (decide from bone weights).
+fn fp_annotation_kind(flag: &str) -> i64 {
+    let f = ascii_lower(flag);
+    if(f.as_str() == "thirdpersononly") { 1 }
+    else if(f.as_str() == "both" or { f.as_str() == "firstpersononly" }) { 0 }
+    else { -1 }
+}
+
+// Per glTF mesh: first-person annotation (`VRMC_vrm.firstPerson.meshAnnotations[].node/type`
+// for VRM 1.0, `VRM.firstPerson.meshAnnotations[].mesh/firstPersonFlag` for VRM 0.x).
+fn first_person_mesh_annotations(model: &VrmModel) -> Vec<i64> {
+    let nm = model.gltf.meshes.len();
+    let mut out: Vec<i64> = Vec::filled(nm, -1);
+    let ext = Json::get(&model.gltf.json, "extensions") else {
+        return(out, @first_person_mesh_annotations)
+    };
+    if(model.version.is_v0()) {
+        let v = Json::get(ext, "VRM") else { @first_person_mesh_annotations(out) };
+        let fp = Json::get(v, "firstPerson") else { @first_person_mesh_annotations(out) };
+        for(0..jarr_len(fp, "meshAnnotations")) {
+            i => if(jarr_at(fp, "meshAnnotations", i)) {
+                a =>
+                    let m = jget_i64(a, "mesh", -1);
+                    if(m >= 0 and { (m as usize) < nm }) {
+                        out[m as usize] = fp_annotation_kind(jget_str(
+                            a,
+                            "firstPersonFlag"
+                        ).as_str())
+                    };
+            };
+        }
+    } else {
+        let v = Json::get(ext, "VRMC_vrm") else { @first_person_mesh_annotations(out) };
+        let fp = Json::get(v, "firstPerson") else { @first_person_mesh_annotations(out) };
+        for(0..jarr_len(fp, "meshAnnotations")) {
+            i => if(jarr_at(fp, "meshAnnotations", i)) {
+                a =>
+                    let n = jget_i64(a, "node", -1);
+                    if(n >= 0 and { (n as usize) < model.gltf.nodes.len() }) {
+                        let m = model.gltf.nodes[n as usize].mesh;
+                        if(m >= 0 and { (m as usize) < nm }) {
+                            out[m as usize] = fp_annotation_kind(jget_str(a, "type").as_str())
+                        };
+                    };
+            };
+        }
+    };
+    out
+}
+
+// Per glTF node: `true` when the node is a head-region bone: the Head / Neck / Eye / Jaw
+// humanoid nodes or any descendant of the Head node (hair springs, ears, accessories).
+pub fn head_region_nodes(model: &VrmModel) -> Vec<Bool> {
+    let nn = model.gltf.nodes.len();
+    let mut out: Vec<Bool> = Vec::filled(nn, false);
+    let head = model.humanoid[HumanoidBone::Head.index()];
+    let extra = [
+        HumanoidBone::Neck,
+        HumanoidBone::LeftEye,
+        HumanoidBone::RightEye,
+        HumanoidBone::Jaw
+    ];
+    for(0..4usize) {
+        k =>
+            let n = model.humanoid[extra[k].index()];
+            if(n >= 0 and { (n as usize) < nn }) { out[n as usize] = true };
+    };
+    if(head >= 0 and { (head as usize) < nn }) { out[head as usize] = true };
+    let parents = model.gltf.parents();
+    for(0..nn) {
+        i =>
+            let mut p = parents[i];
+            let mut guard = 0usize;
+            while({ p >= 0 and { guard < 64usize } }) {
+                if(p == head) { out[i] = true; p = -1 } else { p = parents[p as usize] };
+                guard = guard + 1usize;
+            };
+    };
+    out
+}
+
+// Classify every glTF MESH (indexed like `model.gltf.meshes`): `true` = head mesh to HIDE in
+// the local avatar's first-person main-camera pass (keep torso / arms / hands visible; keep
+// the head in shadows and in the Avatar Mirror). Uses `firstPerson.meshAnnotations`
+// (`thirdPersonOnly` forces hide, `both` / `firstPersonOnly` force show) and otherwise
+// (`auto` / unannotated) a bone-weight fallback: a mesh skinned >= 50% to Head / Neck / Eye /
+// Jaw bones or their descendants (hair, ears) is a head mesh.
+pub fn classify_first_person_head_meshes(model: &VrmModel) -> Vec<Bool> {
+    let nm = model.gltf.meshes.len();
+    let nn = model.gltf.nodes.len();
+    let ann = first_person_mesh_annotations(model);
+    let head_nodes = head_region_nodes(model);
+    // First node instancing each mesh (for its skin / own node).
+    let mut mesh_node: Vec<i64> = Vec::filled(nm, -1);
+    for(0..nn) {
+        i =>
+            let m = model.gltf.nodes[i].mesh;
+            if(m >= 0 and { (m as usize) < nm } and { mesh_node[m as usize] < 0 }) {
+                mesh_node[m as usize] = i as i64
+            };
+    };
+    let mut out: Vec<Bool> = Vec::filled(nm, false);
+    for(0..nm) {
+        mi =>
+            if(ann[mi] == 1) { out[mi] = true }
+            else if(ann[mi] == 0) { out[mi] = false } else {
+                let ni = mesh_node[mi];
+                if(ni >= 0) {
+                    let node = &model.gltf.nodes[ni as usize];
+                    let mesh = &model.gltf.meshes[mi];
+                    let skin_ok = node.skin >= 0
+                        and { (node.skin as usize) < model.gltf.skins.len() };
+                    if(skin_ok) {
+                        let joints = &model.gltf.skins[node.skin as usize].joints;
+                        let mut head_w = 0.0f32;
+                        let mut total_w = 0.0f32;
+                        for(0..mesh.primitives.len()) {
+                            pi =>
+                                let prim = &mesh.primitives[pi];
+                                if(prim.skinned) {
+                                    for(0..prim.vertices.len()) {
+                                        vi =>
+                                            let v = prim.vertices[vi];
+                                            for(0..4usize) {
+                                                k =>
+                                                    let wk = if(k == 0) { v.weights.x }
+                                                    else if(k == 1) { v.weights.y }
+                                                    else if(k == 2) { v.weights.z }
+                                                    else { v.weights.w };
+                                                    if(wk > 0.0f32) {
+                                                        total_w = total_w + wk;
+                                                        let j = v.joints[k] as usize;
+                                                        if(j < joints.len()
+                                                            and { head_nodes[joints[j]] }) {
+                                                            head_w = head_w + wk
+                                                        };
+                                                    };
+                                            };
+                                    };
+                                };
+                        };
+                        out[mi] = total_w > 0.0f32 and { head_w >= total_w * 0.5f32 };
+                    } else {
+                        out[mi] = head_nodes[ni as usize];
+                    };
+                };
+            };
+    };
+    out
+}
+
+// Same classification indexed by glTF NODE (matches `VrmAvatar` mesh bindings' `node_idx`):
+// `true` for mesh nodes whose mesh is a head mesh (and unskinned nodes parented in the head).
+pub fn classify_first_person_head_nodes(model: &VrmModel) -> Vec<Bool> {
+    let nn = model.gltf.nodes.len();
+    let nm = model.gltf.meshes.len();
+    let by_mesh = classify_first_person_head_meshes(model);
+    let mut out: Vec<Bool> = Vec::filled(nn, false);
+    for(0..nn) {
+        i =>
+            let m = model.gltf.nodes[i].mesh;
+            if(m >= 0 and { (m as usize) < nm }) { out[i] = by_mesh[m as usize] };
+    };
+    out
+}

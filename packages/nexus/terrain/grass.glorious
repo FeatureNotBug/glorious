@@ -1,0 +1,146 @@
+// Deterministic meadow grass-tuft placement for near terrain chunks (`nexus_terrain::grass`).
+// For each streamed `(cx, cz)` chunk, scatters up to `MAX_GRASS_PER_CHUNK` jittered-grid tuft
+// instances on gentle, dry, low-lying ground (skipping the Home Sanctuary, water & beaches, steep
+// slopes, rock and highlands). Kept in a list SEPARATE from `ChunkPropInstance`s so existing prop
+// counts/kinds/mesh tables are untouched. Zero `unsafe`, fixed per-chunk upper bound, reuses the
+// caller's `Vec` capacity (no heap growth after warm-up).
+
+use std::vec::{Vec};
+use std::intrinsics::{int_wrapping_add};
+use covey_math::{TAU, Vec3, Color, sqrt_f32};
+use nexus_render::{MeshData, make_grass_tuft_cluster};
+use super::noise::{hash_2i, hash_2i_f32};
+use super::heightfield::{SANCTUARY_FLAT_RADIUS, WATER_LEVEL, sample_terrain_height_params,
+    sample_terrain_normal_params};
+use super::props::{PROP_SANCTUARY_EXCLUSION_RADIUS};
+
+// Hard per-chunk cap (7x7 near grid => <= 1,176 active tufts).
+pub const MAX_GRASS_PER_CHUNK: usize = 24usize;
+// Number of shared tuft mesh variants (`build_grass_tuft_meshes`).
+pub const GRASS_VARIANT_COUNT: usize = 4usize;
+// Placement rules.
+pub const GRASS_MIN_NORMAL_Y: f32 = 0.90f32;
+pub const GRASS_MIN_ABOVE_WATER: f32 = 0.90f32;
+pub const GRASS_MAX_HEIGHT: f32 = 9.5f32;
+
+// One meadow grass tuft: shared mesh `variant` (`< GRASS_VARIANT_COUNT`) grounded at `pos`.
+pub struct GrassInstance {
+    pub pos: Vec3,
+    pub rot_y: f32,
+    pub scale: f32,
+    pub variant: usize,
+    pub color_tint: Color
+}
+impl Use<[0, *]> for GrassInstance {}
+
+// Deterministically populate `out` with meadow tufts for chunk `(cx, cz)`.
+// Clears `out` first so fixed chunk slots reuse backing memory with zero growth.
+pub fn generate_chunk_grass_into(
+    cx: i32,
+    cz: i32,
+    chunk_size: f32,
+    sanctuary_radius: f32,
+    water_level: f32,
+    seed: u64,
+    out: &mut Vec<GrassInstance>
+) {
+    Vec::clear(out);
+    let base_x = (cx as f32) * chunk_size;
+    let base_z = (cz as f32) * chunk_size;
+    // 6 x 4 jittered cells == exactly MAX_GRASS_PER_CHUNK candidates.
+    let cells_x = 6usize;
+    let cells_z = 4usize;
+    let cw = chunk_size / (cells_x as f32);
+    let cd = chunk_size / (cells_z as f32);
+    let s_g = int_wrapping_add(seed, 8800u64);
+    let excl_base = if(sanctuary_radius + 2.0f32 > PROP_SANCTUARY_EXCLUSION_RADIUS) {
+        sanctuary_radius + 2.0f32
+    } else { PROP_SANCTUARY_EXCLUSION_RADIUS };
+    let excl = excl_base + 1.0f32;
+
+    for(0usize..cells_z) {
+        iz =>
+            for(0usize..cells_x) {
+                ix =>
+                    if(Vec::len(out) < MAX_GRASS_PER_CHUNK) {
+                        let cell = (iz * cells_x + ix) as u64;
+                        let sc = int_wrapping_add(s_g, cell * 131u64);
+                        let roll = hash_2i_f32(cx, cz, sc);
+                        // ~78% of cells host a tuft (natural gaps).
+                        if(roll < 0.78f32) {
+                            let jx = hash_2i_f32(cx, cz, int_wrapping_add(sc, 11u64));
+                            let jz = hash_2i_f32(cx, cz, int_wrapping_add(sc, 23u64));
+                            let wx = base_x + ((ix as f32) + 0.1f32 + jx * 0.8f32) * cw;
+                            let wz = base_z + ((iz as f32) + 0.1f32 + jz * 0.8f32) * cd;
+                            let r = sqrt_f32(wx * wx + wz * wz);
+                            if(r > excl) {
+                                let h = sample_terrain_height_params(
+                                    wx,
+                                    wz,
+                                    sanctuary_radius,
+                                    water_level,
+                                    seed
+                                );
+                                if(h >= water_level + GRASS_MIN_ABOVE_WATER
+                                    and { h <= GRASS_MAX_HEIGHT }) {
+                                    let n = sample_terrain_normal_params(
+                                        wx,
+                                        wz,
+                                        sanctuary_radius,
+                                        water_level,
+                                        seed
+                                    );
+                                    if(n.y >= GRASS_MIN_NORMAL_Y) {
+                                        let rot = hash_2i_f32(cx, cz, int_wrapping_add(sc, 37u64))
+                                            * TAU;
+                                        let scale = 0.80f32
+                                            + hash_2i_f32(cx, cz, int_wrapping_add(sc, 41u64))
+                                                * 0.70f32;
+                                        let variant = (hash_2i(cx, cz, int_wrapping_add(sc, 53u64))
+                                            % (GRASS_VARIANT_COUNT as u64)) as usize;
+                                        let hue = hash_2i_f32(cx, cz, int_wrapping_add(sc, 61u64));
+                                        let tint = Color::rgb(
+                                            0.88f32 + hue * 0.14f32,
+                                            0.92f32 + hue * 0.10f32,
+                                            0.80f32 + hue * 0.12f32
+                                        );
+                                        Vec::push(out, GrassInstance {
+                                            pos: Vec3::new(wx, h, wz),
+                                            rot_y: rot,
+                                            scale: scale,
+                                            variant: variant,
+                                            color_tint: tint
+                                        });
+                                    };
+                                };
+                            };
+                        };
+                    };
+            };
+    };
+}
+
+// Convenience wrapper allocating a fresh grass list for chunk `(cx, cz)` (default sanctuary/water).
+pub fn generate_chunk_grass(cx: i32, cz: i32, chunk_size: f32, seed: u64) -> Vec<GrassInstance> {
+    let mut out: Vec<GrassInstance> = Vec::with_capacity(MAX_GRASS_PER_CHUNK);
+    generate_chunk_grass_into(
+        cx,
+        cz,
+        chunk_size,
+        SANCTUARY_FLAT_RADIUS,
+        WATER_LEVEL,
+        seed,
+        &mut out
+    );
+    out
+}
+
+// Build the shared tuft meshes indexed by `GrassInstance::variant` (`GRASS_VARIANT_COUNT` entries,
+// each from `make_grass_tuft_cluster`; draw with `Material::foliage` for wind sway).
+pub fn build_grass_tuft_meshes() -> Vec<MeshData> {
+    let mut out: Vec<MeshData> = Vec::with_capacity(GRASS_VARIANT_COUNT);
+    for(0usize..GRASS_VARIANT_COUNT) {
+        v => Vec::push(&mut out, make_grass_tuft_cluster(3u32 + (v as u32) * 17u32));
+    };
+    out
+}

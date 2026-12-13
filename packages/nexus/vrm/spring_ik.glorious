@@ -6,13 +6,16 @@
 use std::vec::{Vec};
 use std::json::{Json};
 use covey_math::{Vec3, Quat, Transform, clamp_f32, lerp_f32, smoothstep, sin, cos, sqrt_f32,
-    to_radians, PI, TAU};
+    to_radians, PI, TAU, max_f32, min_f32};
 use super::gltf::{compute_world_trs, jget_f32, jget_i64, jget_str, jget_vec3, jarr_len, jarr_at,
     jhas, json_i64, json_xyz};
 use super::vrm::{VrmModel, HumanoidBone, HumanoidRig, VrmPose, ExpressionPreset, yaw_pitch_of,
     HUMANOID_BONE_COUNT};
 
 fn text(s: &str) -> String { String::from(s) }
+
+// Default calm SpringBone tail speed cap (m/s).
+pub const SPRING_MAX_SPEED: f32 = 4.5f32;
 
 // =========================================================================
 // SpringBone data
@@ -61,7 +64,10 @@ pub struct SpringBoneSystem {
     pub chains: Vec<SpringChain>,
     pub colliders: Vec<SpringCollider>,
     pub groups: Vec<ColliderGroup>,
-    pub initialized: Bool
+    pub initialized: Bool,
+    // Calm cap (m/s) on a spring tail's Verlet velocity so hair/skirts never whip wildly on
+    // sudden jumps, turns or teleports.
+    pub max_speed: f32
 }
 
 fn new_joint(
@@ -118,7 +124,8 @@ impl SpringBoneSystem {
             chains: Vec::new(),
             colliders: Vec::new(),
             groups: Vec::new(),
-            initialized: false
+            initialized: false,
+            max_speed: SPRING_MAX_SPEED
         }
     }
 
@@ -446,7 +453,13 @@ impl SpringBoneSystem {
                             let rest_rot = (parent_world.rotation
                                 * jt.initial_local_rot).normalize();
                             let rest_dir = rest_rot.mul_vec3(jt.bone_axis);
-                            let inertia = (jt.current_tail - jt.prev_tail).scale(1.0f32 - jt.drag);
+                            let raw_inertia = (jt.current_tail - jt.prev_tail).scale(1.0f32
+                                - jt.drag);
+                            let max_step = self.max_speed * step_dt;
+                            let inertia = if(raw_inertia.length() > max_step
+                                and { max_step > 0.0f32 }) {
+                                raw_inertia.normalize_or(Vec3::ZERO).scale(max_step)
+                            } else { raw_inertia };
                             let mut next = jt.current_tail + inertia
                                 + rest_dir.scale(jt.stiffness * step_dt)
                                 + jt.gravity_dir.scale(jt.gravity_power * step_dt);
@@ -472,6 +485,14 @@ impl SpringBoneSystem {
                                         it = it + 1usize;
                                     };
                                 };
+                            };
+                            // Guard against any non-finite state: fall back to the rest direction.
+                            if(
+                                not(next.x == next.x and { next.y == next.y }
+                                    and { next.z == next.z })
+                            ) {
+                                next = head + rest_dir.scale(jt.length);
+                                jt.current_tail = next;
                             };
                             jt.prev_tail = jt.current_tail;
                             jt.current_tail = next;
@@ -552,7 +573,17 @@ pub struct Locomotion {
     pub look_yaw: f32,
     pub look_pitch: f32,
     pub walk_speed: f32,
-    pub run_speed: f32
+    pub run_speed: f32,
+    // --- embodied polish state (crouch, landing absorb, airborne timing, turn-in-place).
+    pub crouch: f32,
+    pub land: f32,
+    pub land_smooth: f32,
+    pub prev_grounded: Bool,
+    pub air_time: f32,
+    pub peak_fall: f32,
+    pub turn_amt: f32,
+    pub turn_phase: f32,
+    pub vertical: f32
 }
 
 fn bone_at(i: usize) -> HumanoidBone { HumanoidBone::from_index(i) else { HumanoidBone::Hips } }
@@ -575,7 +606,16 @@ impl Locomotion {
             look_yaw: 0.0f32,
             look_pitch: 0.0f32,
             walk_speed: 1.4f32,
-            run_speed: 4.0f32
+            run_speed: 4.0f32,
+            crouch: 0.0f32,
+            land: 0.0f32,
+            land_smooth: 0.0f32,
+            prev_grounded: true,
+            air_time: 0.0f32,
+            peak_fall: 0.0f32,
+            turn_amt: 0.0f32,
+            turn_phase: 0.0f32,
+            vertical: 0.0f32
         }
     }
 
@@ -604,6 +644,24 @@ impl Locomotion {
         look_dir: Vec3,
         time: f32
     ) -> VrmPose {
+        self.update_ex(rig, velocity, grounded, look_dir, time, false, 0.0f32, 0.0f32)
+    }
+
+    // Extended locomotion: `update` plus smooth crouch (hip/knee drop), jump rise/fall pose
+    // driven by `vertical_vel` (m/s, +up), landing knee-absorb impulse, and turn-in-place
+    // foot stepping driven by `turn_rate` (rad/s of facing yaw, + = turning left / CCW from
+    // above). With `crouching = false, vertical_vel = 0, turn_rate = 0` it equals `update`.
+    pub fn update_ex(
+        self: &mut Self,
+        rig: &HumanoidRig,
+        velocity: Vec3,
+        grounded: Bool,
+        look_dir: Vec3,
+        time: f32,
+        crouching: Bool,
+        vertical_vel: f32,
+        turn_rate: f32
+    ) -> VrmPose {
         let dt = if(self.started) { clamp_f32(time - self.last_time, 0.0f32, 0.1f32) }
         else { 1.0f32 / 60.0f32 };
         self.started = true;
@@ -612,16 +670,55 @@ impl Locomotion {
         let s = planar.length();
         self.speed = approach(self.speed, s, dt * 8.0f32);
         self.air = approach(self.air, if(grounded) { 0.0f32 } else { 1.0f32 }, dt * 10.0f32);
+        // --- embodied polish state: crouch, jump rise/fall, landing absorb, turn-in-place.
+        let vy = if(vertical_vel == vertical_vel) { clamp_f32(vertical_vel, -30.0f32, 30.0f32) }
+        else { 0.0f32 };
+        self.vertical = approach(self.vertical, vy, dt * 10.0f32);
+        self.crouch = approach(self.crouch, if(crouching) { 1.0f32 } else { 0.0f32 }, dt * 9.0f32);
+        if(not(grounded)) {
+            self.air_time = self.air_time + dt;
+            self.peak_fall = max_f32(self.peak_fall, 0.0f32 - vy);
+        } else {
+            if(not(self.prev_grounded) and { self.air_time > 0.12f32 }) {
+                let est = if(self.peak_fall > 0.01f32) { self.peak_fall } else {
+                    5.0f32 * min_f32(self.air_time, 0.8f32)
+                };
+                self.land = max_f32(self.land, clamp_f32(est / 7.5f32, 0.0f32, 1.0f32));
+            };
+            self.air_time = 0.0f32;
+            self.peak_fall = 0.0f32;
+        };
+        self.prev_grounded = grounded;
+        self.land = approach(self.land, 0.0f32, dt * 4.5f32);
+        self.land_smooth = approach(self.land_smooth, self.land, dt * 16.0f32);
+        let turn_rate_ok = if(turn_rate == turn_rate) { turn_rate } else { 0.0f32 };
+        self.turn_amt = approach(
+            self.turn_amt,
+            clamp_f32(turn_rate_ok / 3.0f32, -1.0f32, 1.0f32),
+            dt * 8.0f32
+        );
+        let crouch_eff = self.crouch * (1.0f32 - self.air);
+        let land_s = self.land_smooth * (1.0f32 - self.air);
+        let rise = clamp_f32(self.vertical / 5.0f32, 0.0f32, 1.0f32) * self.air;
+        let fall = clamp_f32(0.0f32 - self.vertical / 8.0f32, 0.0f32, 1.0f32) * self.air;
+        let squat = clamp_f32(crouch_eff * 0.28f32 + land_s * 0.20f32, 0.0f32, 0.36f32);
         let fwd = rig.forward();
         let right = rig.right();
         let dir = planar.normalize_or(fwd);
         let leg = Locomotion::leg_length(rig);
         let run = smoothstep(self.walk_speed, self.run_speed, self.speed);
-        let amp = smoothstep(0.02f32, 0.35f32, self.speed) * (1.0f32 - self.air);
+        let amp = smoothstep(0.02f32, 0.35f32, self.speed) * (1.0f32 - self.air)
+            * (1.0f32 - 0.3f32 * crouch_eff);
+        let tp = self.turn_amt.abs() * (1.0f32 - smoothstep(0.02f32, 0.35f32, self.speed))
+            * (1.0f32 - self.air) * (1.0f32 - 0.3f32 * crouch_eff);
         let cycle = leg * lerp_f32(1.6f32, 2.6f32, run);
         if(grounded) {
             self.phase = self.phase + dt * self.speed / cycle;
             self.phase = self.phase - (self.phase as i64) as f32;
+        };
+        if(tp > 0.02f32) {
+            self.turn_phase = self.turn_phase + dt * (1.4f32 + 1.6f32 * self.turn_amt.abs());
+            self.turn_phase = self.turn_phase - (self.turn_phase as i64) as f32;
         };
         let mut deltas: Vec<Quat> = Vec::filled(HUMANOID_BONE_COUNT, Quat::IDENTITY);
         let mut set: Vec<Bool> = Vec::filled(HUMANOID_BONE_COUNT, false);
@@ -631,7 +728,8 @@ impl Locomotion {
         let sway_idle = sin(TAU * 0.14f32 * time);
         // --- torso: hips twist + bob, spine lean, chest/upperChest breathing & counter-twist.
         let twist = to_radians(6.0f32) * amp * sin(TAU * self.phase)
-            + to_radians(1.0f32) * idle * sway_idle;
+            + to_radians(1.0f32) * idle * sway_idle
+            - to_radians(7.0f32) * self.turn_amt * (1.0f32 - self.air);
         let hip_roll = to_radians(0.9f32) * idle * sway_idle;
         let q_hips = (Quat::from_axis_angle(Vec3::UP, twist)
             * Quat::from_axis_angle(fwd, hip_roll)).normalize();
@@ -640,8 +738,9 @@ impl Locomotion {
         let lean_axis = Vec3::UP.cross(dir).normalize_or(right);
         let lean = to_radians(lerp_f32(4.0f32, 14.0f32, run)) * amp;
         let spine_breath = to_radians(0.8f32) * idle * breath;
+        let squat_lean = to_radians(16.0f32) * crouch_eff + to_radians(9.0f32) * land_s;
         let q_spine = (Quat::from_axis_angle(lean_axis, lean)
-            * Quat::from_axis_angle(right, spine_breath)
+            * Quat::from_axis_angle(right, spine_breath - squat_lean)
             * Quat::from_axis_angle(fwd, 0.0f32 - hip_roll * 0.5f32) * q_hips).normalize();
         deltas[HumanoidBone::Spine.index()] = q_spine;
         set[HumanoidBone::Spine.index()] = true;
@@ -663,9 +762,10 @@ impl Locomotion {
         let idle_rise = 0.004f32 * leg * idle * breath;
         let hips_offset = Vec3::new(
             0.0f32,
-            0.0f32 - bob + idle_rise + self.air * 0.04f32 * leg,
+            0.0f32 - bob + idle_rise + self.air * 0.04f32 * leg - squat * leg
+                - fall * 0.03f32 * leg,
             0.0f32
-        );
+        ) + fwd.scale(0.0f32 - 0.12f32 * leg * squat);
         // --- head & eyes look-at + subtle natural idle head/neck sway.
         let (yaw, pitch) = yaw_pitch_of(look_dir.normalize_or(fwd), rig.facing);
         self.look_yaw = approach(
@@ -699,7 +799,11 @@ impl Locomotion {
         let swing_amp = to_radians(lerp_f32(16.0f32, 40.0f32, run)) * amp;
         let base_down_deg = lerp_f32(74.5f32, lerp_f32(72.0f32, 60.0f32, run), amp)
             - 1.0f32 * idle * breath;
-        let down = to_radians(lerp_f32(base_down_deg, 25.0f32, self.air));
+        let down = to_radians(lerp_f32(
+            base_down_deg - 36.0f32 * squat,
+            lerp_f32(25.0f32, 12.0f32, fall),
+            self.air
+        ));
         let elbow_deg = lerp_f32(15.0f32, lerp_f32(20.0f32, 68.0f32, run), amp)
             * (1.0f32 - self.air) + 35.0f32 * self.air;
         let elbow = to_radians(elbow_deg);
@@ -808,9 +912,29 @@ impl Locomotion {
                     )
                 };
                 let foot_rest = rig.rest_position(fb);
-                let tuck = Vec3::UP.scale(self.air * 0.35f32 * leg)
-                    + fwd.scale(self.air * 0.12f32 * leg);
-                let target = foot_rest + dir.scale(along) + Vec3::UP.scale(lift) + tuck;
+                let tuck = Vec3::UP.scale(self.air * (0.35f32 + 0.1f32 * rise - 0.2f32 * fall)
+                    * leg) + fwd.scale(self.air * 0.12f32 * leg)
+                    + fwd.scale((rise + fall) * 0.07f32 * leg
+                        * (if(side == 0) { 1.0f32 } else { -1.0f32 }));
+                let mut target = foot_rest + dir.scale(along) + Vec3::UP.scale(lift) + tuck;
+                if(tp > 0.02f32) {
+                    // Turn-in-place: alternate foot steps counter-rotating about the hips.
+                    let tph = if(side == 0) { self.turn_phase } else {
+                        let sub = if(self.turn_phase >= 0.5f32) { 1.0f32 } else { 0.0f32 };
+                        self.turn_phase + 0.5f32 - sub
+                    };
+                    let (ta, tl) = if(tph < 0.5f32) { (1.0f32 - 4.0f32 * tph, 0.0f32) } else {
+                        let tt = (tph - 0.5f32) * 2.0f32;
+                        (-1.0f32 + 2.0f32 * smoothstep(0.0f32, 1.0f32, tt), sin(PI * tt))
+                    };
+                    let turn_sign = if(self.turn_amt >= 0.0f32) { 1.0f32 } else { -1.0f32 };
+                    let hip_now = world[rig.node(HumanoidBone::Hips) as usize].translation;
+                    let c = Vec3::new(hip_now.x, foot_rest.y, hip_now.z);
+                    let rel = foot_rest - c;
+                    let rot = Quat::from_axis_angle(Vec3::UP, turn_sign * 0.2f32 * ta * tp);
+                    target = target + rot.mul_vec3(rel) - rel
+                        + Vec3::UP.scale(0.07f32 * leg * tl * tp);
+                };
                 let a_rest = rig.rest_position(ub);
                 let b_rest = rig.rest_position(lb);
                 let a_now = world[rig.node(ub) as usize].translation;
@@ -858,3 +982,36 @@ pub fn pose_expression_weights(model: &VrmModel, pose: &VrmPose) -> Vec<f32> {
 
 // Unused-bone helper kept public for callers iterating bones by index.
 pub fn humanoid_bone(i: usize) -> HumanoidBone { bone_at(i) }
+
+// =========================================================================
+// Free-function locomotion entry points (backwards-compatible `step_locomotion` +
+// extended `step_locomotion_ex` with crouch / vertical velocity / turn rate)
+// =========================================================================
+
+// Classic locomotion step (identical to `Locomotion::update`).
+pub fn step_locomotion(
+    loco: &mut Locomotion,
+    rig: &HumanoidRig,
+    velocity: Vec3,
+    grounded: Bool,
+    look_dir: Vec3,
+    time: f32
+) -> VrmPose {
+    loco.update(rig, velocity, grounded, look_dir, time)
+}
+
+// Extended locomotion step: `crouching`, `grounded`, `vertical_vel` (m/s, +up) and
+// `turn_rate` (rad/s facing-yaw rate, + = turning left).
+pub fn step_locomotion_ex(
+    loco: &mut Locomotion,
+    rig: &HumanoidRig,
+    velocity: Vec3,
+    grounded: Bool,
+    look_dir: Vec3,
+    time: f32,
+    crouching: Bool,
+    vertical_vel: f32,
+    turn_rate: f32
+) -> VrmPose {
+    loco.update_ex(rig, velocity, grounded, look_dir, time, crouching, vertical_vel, turn_rate)
+}

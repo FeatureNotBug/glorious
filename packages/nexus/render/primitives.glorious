@@ -5,6 +5,7 @@
 // All generated meshes use right-handed CCW outward-facing winding.
 
 use std::vec::{Vec};
+use std::intrinsics::{int_wrapping_mul, int_wrapping_add};
 use covey_math::{PI, TAU, HALF_PI, Vec2, Vec3, Vec4, Color, sin_cos, sin, cos, sqrt_f32, atan2,
     clamp_f32, min_f32, max_f32, abs_f32, lerp_f32, smoothstep};
 use super::scene::{RenderVertex, MeshData, DebugLine};
@@ -1396,6 +1397,791 @@ pub fn make_torus_ring(major_r: f32, minor_r: f32, segs_u: u32, segs_v: u32) -> 
                     Vec::push(&mut indices, c);
                     Vec::push(&mut indices, a);
                     Vec::push(&mut indices, c);
+                    Vec::push(&mut indices, b)
+            }
+    };
+
+    MeshData::new(verts, indices)
+}
+
+// =========================================================================
+// World-Life Builders: Meadow Grass Tufts, Sun Shafts, Multi-World LOD1/LOD2 Landmarks
+// =========================================================================
+//
+// Wind convention: grass uses `MAT_FOLIAGE` (see `Material::foliage`); the vertex shader sways by
+// world height, and `uv.y` of every grass vertex is the blade height fraction (`0` root -> `1` tip)
+// so any backend can derive a per-vertex sway weight directly from the mesh (roots stay pinned).
+
+// World template ids understood by `make_world_lod1_landmark` / `make_world_lod2_beacon`.
+// Unknown ids fall back to `WORLD_TEMPLATE_PAVILION`.
+pub const WORLD_TEMPLATE_PAVILION: u32 = 0u32;
+pub const WORLD_TEMPLATE_ISLAND: u32 = 1u32;
+pub const WORLD_TEMPLATE_CABIN: u32 = 2u32;
+pub const WORLD_TEMPLATE_STUDIO: u32 = 3u32;
+
+// Upper bounds on generated triangle counts (asserted by tests).
+pub const GRASS_TUFT_MAX_TRIS: usize = 128usize;
+pub const SUN_SHAFT_MAX_TRIS: usize = 96usize;
+pub const WORLD_LOD1_MAX_TRIS: usize = 512usize;
+pub const WORLD_LOD2_MAX_TRIS: usize = 192usize;
+
+// Deterministic 64-bit hash of `(seed, k)` (wrapping, native/WASM identical).
+fn wl_hash(seed: u32, k: u32) -> u64 {
+    let mut h = int_wrapping_add(
+        int_wrapping_mul(seed as u64, 11400714819323198485u64),
+        int_wrapping_mul(k as u64, 14029467366897019727u64)
+    );
+    h = int_wrapping_add(h, 7046029254386353131u64);
+    h = int_wrapping_mul(h ^ (h >> 30u64), 13787848793156543929u64);
+    h = int_wrapping_mul(h ^ (h >> 27u64), 10723151780598845931u64);
+    h ^ (h >> 31u64)
+}
+
+// Deterministic uniform float in `[0, 1)`.
+fn wl_rand(seed: u32, k: u32) -> f32 {
+    ((wl_hash(seed, k) & 16777215u64) as f32) * (1.0f32 / 16777216.0f32)
+}
+
+// One tapered, curved grass blade (3 stations + tip = 5 triangles). Returns the tip position.
+fn wl_push_blade(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    base: Vec3,
+    yaw: f32,
+    height: f32,
+    half_w: f32,
+    lean: f32,
+    c_base: Color,
+    c_tip: Color
+) -> Vec3 {
+    let (sy, cy) = sin_cos(yaw);
+    let d = Vec3::new(cy, 0.0f32, sy);
+    let wv = Vec3::new(0.0f32 - sy, 0.0f32, cy);
+    let ts: [f32; 3] = [0.0f32, 0.38f32, 0.72f32];
+    let ws: [f32; 3] = [1.0f32, 0.82f32, 0.50f32];
+    let first = Vec::len(verts) as u32;
+    for(0usize..3usize) {
+        i =>
+            let t = ts[i];
+            let p = base + Vec3::new(0.0f32, height * t, 0.0f32) + d.scale(lean * t * t);
+            let tan = Vec3::new(0.0f32, height, 0.0f32) + d.scale(2.0f32 * lean * t);
+            let n0 = wv.cross(tan).normalize_or(Vec3::UP);
+            let n = n0.lerp(Vec3::UP, 0.35f32).normalize_or(Vec3::UP);
+            let col = c_base.lerp(c_tip, t);
+            let hw = half_w * ws[i];
+            Vec::push(verts, RenderVertex::new(p - wv.scale(hw), n, Vec2::new(0.0f32, t), col));
+            Vec::push(verts, RenderVertex::new(p + wv.scale(hw), n, Vec2::new(1.0f32, t), col))
+    };
+    let tip = base + Vec3::new(0.0f32, height, 0.0f32) + d.scale(lean);
+    let tn = wv
+        .cross(Vec3::new(0.0f32, height, 0.0f32) + d.scale(2.0f32 * lean))
+        .normalize_or(Vec3::UP)
+        .lerp(Vec3::UP, 0.35f32)
+        .normalize_or(Vec3::UP);
+    Vec::push(verts, RenderVertex::new(tip, tn, Vec2::new(0.5f32, 1.0f32), c_tip));
+    for(0u32..2u32) {
+        s =>
+            let l0 = first + s * 2u32;
+            let r0 = l0 + 1u32;
+            let l1 = l0 + 2u32;
+            let r1 = l0 + 3u32;
+            Vec::push(indices, l0);
+            Vec::push(indices, r0);
+            Vec::push(indices, r1);
+            Vec::push(indices, l0);
+            Vec::push(indices, r1);
+            Vec::push(indices, l1)
+    };
+    Vec::push(indices, first + 4u32);
+    Vec::push(indices, first + 5u32);
+    Vec::push(indices, first + 6u32);
+    tip
+}
+
+// Ellipsoidal octahedron (8 triangles, outward CCW) with per-band vertex colors.
+fn wl_push_octa(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    c: Vec3,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    col_top: Color,
+    col_mid: Color,
+    col_bot: Color
+) {
+    let base = Vec::len(verts) as u32;
+    let pts: [Vec3; 6] = [
+        Vec3::new(0.0f32, ry, 0.0f32),
+        Vec3::new(rx, 0.0f32, 0.0f32),
+        Vec3::new(0.0f32, 0.0f32, rz),
+        Vec3::new(0.0f32 - rx, 0.0f32, 0.0f32),
+        Vec3::new(0.0f32, 0.0f32, 0.0f32 - rz),
+        Vec3::new(0.0f32, 0.0f32 - ry, 0.0f32)
+    ];
+    for(0usize..6usize) {
+        i =>
+            let p = pts[i];
+            let col = if(i == 0usize) { col_top } else if(i == 5usize) { col_bot } else { col_mid };
+            Vec::push(
+                verts,
+                RenderVertex::new(c + p, p.normalize_or(Vec3::UP), Vec2::new(0.5f32, 0.5f32), col)
+            )
+    };
+    let tris: [u32; 24] = [
+        0u32, 2u32, 1u32, 0u32, 3u32, 2u32, 0u32, 4u32, 3u32, 0u32, 1u32, 4u32,
+        5u32, 1u32, 2u32, 5u32, 2u32, 3u32, 5u32, 3u32, 4u32, 5u32, 4u32, 1u32
+    ];
+    for(0usize..24usize) { k => Vec::push(indices, base + tris[k]) }
+}
+
+// Lush wind-rippling meadow tuft: 7-9 crossed, curved, tapered blades fanning out from the root
+// (`y ~ 0`, radius <= ~0.3m, height 0.3-0.8m) plus 0-2 tiny golden / sakura wildflower tips.
+// Deterministic per `seed`; `MAT_FOLIAGE` + double-sided material recommended. <= 71 triangles.
+pub fn make_grass_tuft_cluster(seed: u32) -> MeshData {
+    let blade_count = 7u32 + ((wl_hash(seed, 1u32) % 3u64) as u32);
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(96);
+    let mut indices: Vec<u32> = Vec::with_capacity(216);
+
+    for(0u32..blade_count) {
+        b =>
+            let k = 16u32 + b * 8u32;
+            let ang = TAU * ((b as f32) / (blade_count as f32))
+                + (wl_rand(seed, k) - 0.5f32) * 0.5f32;
+            let rad = 0.02f32 + wl_rand(seed, k + 1u32) * 0.20f32;
+            let (sa, ca) = sin_cos(ang);
+            let base = Vec3::new(ca * rad, 0.0f32 - 0.02f32, sa * rad);
+            // Blades fan outward with jitter; every third blade crosses its neighbours.
+            let cross_turn = if(b % 3u32 == 0u32) { HALF_PI } else { 0.0f32 };
+            let yaw = ang + cross_turn + (wl_rand(seed, k + 2u32) - 0.5f32) * 1.6f32;
+            let centre_boost = 1.0f32
+                + 0.25f32 * (1.0f32 - clamp_f32(rad / 0.22f32, 0.0f32, 1.0f32));
+            let height = (0.34f32 + wl_rand(seed, k + 3u32) * 0.36f32) * centre_boost;
+            let half_w = 0.020f32 + wl_rand(seed, k + 4u32) * 0.012f32;
+            let lean = height * (0.25f32 + wl_rand(seed, k + 5u32) * 0.55f32);
+            let v = wl_rand(seed, k + 6u32);
+            let dry = wl_rand(seed, k + 7u32) > 0.86f32;
+            let c_base = Color::rgb(0.12f32 + 0.04f32 * v, 0.30f32 + 0.06f32 * v, 0.10f32);
+            let c_tip = if(dry) { Color::rgb(0.86f32, 0.78f32, 0.38f32) } else {
+                Color::rgb(0.55f32 + 0.15f32 * v, 0.78f32 + 0.10f32 * v, 0.26f32 + 0.08f32 * v)
+            };
+            wl_push_blade(&mut verts, &mut indices, base, yaw, height, half_w, lean, c_base, c_tip);
+    };
+
+    // Occasional tiny wildflowers: 45% none, 40% one, 15% two.
+    let roll = wl_rand(seed, 2u32);
+    let flowers: u32 = if(roll < 0.45f32) { 0u32 } else if(roll < 0.85f32) { 1u32 } else { 2u32 };
+    for(0u32..flowers) {
+        f =>
+            let k = 200u32 + f * 16u32;
+            let ang = wl_rand(seed, k) * TAU;
+            let rad = 0.05f32 + wl_rand(seed, k + 1u32) * 0.15f32;
+            let (sa, ca) = sin_cos(ang);
+            let base = Vec3::new(ca * rad, 0.0f32 - 0.02f32, sa * rad);
+            let height = 0.45f32 + wl_rand(seed, k + 2u32) * 0.25f32;
+            let yaw = wl_rand(seed, k + 3u32) * TAU;
+            let stem = Color::rgb(0.22f32, 0.46f32, 0.18f32);
+            let tip = wl_push_blade(
+                &mut verts,
+                &mut indices,
+                base,
+                yaw,
+                height,
+                0.007f32,
+                0.05f32 + wl_rand(seed, k + 4u32) * 0.05f32,
+                Color::rgb(0.14f32, 0.34f32, 0.12f32),
+                stem
+            );
+            let golden = wl_rand(seed, k + 5u32) < 0.5f32;
+            let (ct, cm, cb) = if(golden) {
+                (
+                    Color::rgb(1.0f32, 0.92f32, 0.55f32), Color::rgb(1.0f32, 0.80f32, 0.20f32),
+                    Color::rgb(0.86f32, 0.62f32, 0.12f32)
+                )
+            } else {
+                (
+                    Color::rgb(1.0f32, 0.92f32, 0.95f32), Color::rgb(1.0f32, 0.70f32, 0.80f32),
+                    Color::rgb(0.86f32, 0.50f32, 0.62f32)
+                )
+            };
+            wl_push_octa(&mut verts, &mut indices, tip, 0.042f32, 0.026f32, 0.042f32, ct, cm, cb);
+    };
+
+    MeshData::new(verts, indices)
+}
+
+// Soft translucent additive god-ray: two crossed vertical quads hanging DOWN from the origin
+// (top edge at `y = 0`, bottom at `y = -height`), widening from `width` to `1.6 * width`.
+// Vertex alpha (<= 0.30) fades at the top/bottom ends and the side edges; warm daylight color.
+// Intended for `MAT_UNLIT | MAT_ALPHA_BLEND` additive draws. 64 triangles.
+pub fn make_sun_shaft_quad(width: f32, height: f32) -> MeshData {
+    let w = clamp_f32(width, 0.05f32, 200.0f32);
+    let h = clamp_f32(height, 0.05f32, 400.0f32);
+    let cols = 6u32;
+    let rows = 4u32;
+    let stride = cols + 1u32;
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(((rows + 1u32) * stride * 2u32) as usize);
+    let mut indices: Vec<u32> = Vec::with_capacity((rows * cols * 12u32) as usize);
+
+    for(0u32..2u32) {
+        plane =>
+            let nrm = if(plane == 0u32) { Vec3::Z } else { Vec3::new(-1.0f32, 0.0f32, 0.0f32) };
+            let plane_base = Vec::len(&verts) as u32;
+            for(0u32..(rows + 1u32)) {
+                r =>
+                    let v = (r as f32) / (rows as f32);
+                    let half = w * 0.5f32 * (1.0f32 + 0.6f32 * v);
+                    let top = smoothstep(0.0f32, 0.22f32, v);
+                    let bottom = 1.0f32 - smoothstep(0.55f32, 1.0f32, v);
+                    for(0u32..(cols + 1u32)) {
+                        c =>
+                            let tu = (c as f32) / (cols as f32);
+                            let u = tu * 2.0f32 - 1.0f32;
+                            let edge = (1.0f32 - u * u) * (1.0f32 - u * u);
+                            let a = 0.30f32 * edge * top * bottom;
+                            let col = Color::rgba(
+                                1.0f32,
+                                0.93f32 - 0.05f32 * v,
+                                0.70f32 - 0.12f32 * v,
+                                a
+                            );
+                            let x = u * half;
+                            let p = if(plane == 0u32) { Vec3::new(x, 0.0f32 - v * h, 0.0f32) }
+                            else { Vec3::new(0.0f32, 0.0f32 - v * h, x) };
+                            Vec::push(&mut verts, RenderVertex::new(p, nrm, Vec2::new(tu, v), col))
+                    }
+            };
+            for(0u32..rows) {
+                r =>
+                    for(0u32..cols) {
+                        c =>
+                            let a = plane_base + r * stride + c;
+                            let b = a + stride;
+                            let cc = b + 1u32;
+                            let d = a + 1u32;
+                            if(plane == 0u32) {
+                                Vec::push(&mut indices, a);
+                                Vec::push(&mut indices, b);
+                                Vec::push(&mut indices, cc);
+                                Vec::push(&mut indices, a);
+                                Vec::push(&mut indices, cc);
+                                Vec::push(&mut indices, d)
+                            } else {
+                                Vec::push(&mut indices, a);
+                                Vec::push(&mut indices, cc);
+                                Vec::push(&mut indices, b);
+                                Vec::push(&mut indices, a);
+                                Vec::push(&mut indices, d);
+                                Vec::push(&mut indices, cc)
+                            }
+                    }
+            }
+    };
+
+    MeshData::new(verts, indices)
+}
+
+// Quad with per-vertex colors, wound CCW around `n`.
+fn lod_quad(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    p3: Vec3,
+    c0: Color,
+    c1: Color,
+    c2: Color,
+    c3: Color,
+    n: Vec3
+) {
+    let base = Vec::len(verts) as u32;
+    let face_n = (p1 - p0).cross(p2 - p0);
+    if(face_n.dot(n) >= 0.0f32) {
+        Vec::push(verts, RenderVertex::new(p0, n, Vec2::new(0.0f32, 0.0f32), c0));
+        Vec::push(verts, RenderVertex::new(p1, n, Vec2::new(1.0f32, 0.0f32), c1));
+        Vec::push(verts, RenderVertex::new(p2, n, Vec2::new(1.0f32, 1.0f32), c2));
+        Vec::push(verts, RenderVertex::new(p3, n, Vec2::new(0.0f32, 1.0f32), c3))
+    } else {
+        Vec::push(verts, RenderVertex::new(p0, n, Vec2::new(0.0f32, 0.0f32), c0));
+        Vec::push(verts, RenderVertex::new(p3, n, Vec2::new(0.0f32, 1.0f32), c3));
+        Vec::push(verts, RenderVertex::new(p2, n, Vec2::new(1.0f32, 1.0f32), c2));
+        Vec::push(verts, RenderVertex::new(p1, n, Vec2::new(1.0f32, 0.0f32), c1))
+    };
+    Vec::push(indices, base);
+    Vec::push(indices, base + 1u32);
+    Vec::push(indices, base + 2u32);
+    Vec::push(indices, base);
+    Vec::push(indices, base + 2u32);
+    Vec::push(indices, base + 3u32)
+}
+
+// Triangle with per-vertex colors, wound CCW around `n`.
+fn lod_tri(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    c0: Color,
+    c1: Color,
+    c2: Color,
+    n: Vec3
+) {
+    let base = Vec::len(verts) as u32;
+    let face_n = (p1 - p0).cross(p2 - p0);
+    if(face_n.dot(n) >= 0.0f32) {
+        Vec::push(verts, RenderVertex::new(p0, n, Vec2::new(0.0f32, 0.0f32), c0));
+        Vec::push(verts, RenderVertex::new(p1, n, Vec2::new(1.0f32, 0.0f32), c1));
+        Vec::push(verts, RenderVertex::new(p2, n, Vec2::new(0.5f32, 1.0f32), c2))
+    } else {
+        Vec::push(verts, RenderVertex::new(p0, n, Vec2::new(0.0f32, 0.0f32), c0));
+        Vec::push(verts, RenderVertex::new(p2, n, Vec2::new(0.5f32, 1.0f32), c2));
+        Vec::push(verts, RenderVertex::new(p1, n, Vec2::new(1.0f32, 0.0f32), c1))
+    };
+    Vec::push(indices, base);
+    Vec::push(indices, base + 1u32);
+    Vec::push(indices, base + 2u32)
+}
+
+fn lod_shade(c: Color, s: f32) -> Color {
+    Color::rgba(
+        clamp_f32(c.r * s, 0.0f32, 1.0f32),
+        clamp_f32(c.g * s, 0.0f32, 1.0f32),
+        clamp_f32(c.b * s, 0.0f32, 1.0f32),
+        c.a
+    )
+}
+
+// Closed axis-aligned box (12 triangles) with a lighter top and darker underside.
+fn lod_box(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    c: Vec3,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    col: Color
+) {
+    let x0 = c.x - hx;
+    let x1 = c.x + hx;
+    let y0 = c.y - hy;
+    let y1 = c.y + hy;
+    let z0 = c.z - hz;
+    let z1 = c.z + hz;
+    let lo = lod_shade(col, 0.72f32);
+    let hi = lod_shade(col, 1.08f32);
+    // +Z / -Z
+    lod_quad(
+        verts, indices, Vec3::new(x0, y0, z1), Vec3::new(x1, y0, z1), Vec3::new(x1, y1, z1),
+        Vec3::new(x0, y1, z1), lo, lo, col, col, Vec3::Z
+    );
+    lod_quad(
+        verts, indices, Vec3::new(x1, y0, z0), Vec3::new(x0, y0, z0), Vec3::new(x0, y1, z0),
+        Vec3::new(x1, y1, z0), lo, lo, col, col, Vec3::FORWARD
+    );
+    // +X / -X
+    lod_quad(
+        verts, indices, Vec3::new(x1, y0, z1), Vec3::new(x1, y0, z0), Vec3::new(x1, y1, z0),
+        Vec3::new(x1, y1, z1), lo, lo, col, col, Vec3::X
+    );
+    lod_quad(
+        verts, indices, Vec3::new(x0, y0, z0), Vec3::new(x0, y0, z1), Vec3::new(x0, y1, z1),
+        Vec3::new(x0, y1, z0), lo, lo, col, col, Vec3::new(-1.0f32, 0.0f32, 0.0f32)
+    );
+    // top / bottom
+    lod_quad(
+        verts, indices, Vec3::new(x0, y1, z1), Vec3::new(x1, y1, z1), Vec3::new(x1, y1, z0),
+        Vec3::new(x0, y1, z0), hi, hi, hi, hi, Vec3::UP
+    );
+    lod_quad(
+        verts, indices, Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0), Vec3::new(x1, y0, z1),
+        Vec3::new(x0, y0, z1), lo, lo, lo, lo, Vec3::DOWN
+    )
+}
+
+// Closed tapered prism / cone frustum from `base` (radius `r0`) up `h` to radius `r1`
+// (`sides >= 3`, rotated by `rot`). Top cap when `r1 > 0.02`; bottom cap always.
+fn lod_frustum(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    base: Vec3,
+    sides: usize,
+    r0: f32,
+    r1: f32,
+    h: f32,
+    rot: f32,
+    c_bot: Color,
+    c_top: Color
+) {
+    let sc = if(sides < 3usize) { 3usize } else { sides };
+    let slope_y = (r0 - r1) / max_f32(h, 0.001f32);
+    let top_c = base + Vec3::new(0.0f32, h, 0.0f32);
+    for(0usize..sc) {
+        i =>
+            let a0 = rot + (i as f32) * (TAU / (sc as f32));
+            let a1 = rot + ((i + 1usize) as f32) * (TAU / (sc as f32));
+            let (s0, c0) = sin_cos(a0);
+            let (s1, c1) = sin_cos(a1);
+            let am = (a0 + a1) * 0.5f32;
+            let (sm, cm) = sin_cos(am);
+            let n = Vec3::new(cm, slope_y, sm).normalize_or(Vec3::UP);
+            let b0 = base + Vec3::new(c0 * r0, 0.0f32, s0 * r0);
+            let b1 = base + Vec3::new(c1 * r0, 0.0f32, s1 * r0);
+            let t0 = base + Vec3::new(c0 * r1, h, s0 * r1);
+            let t1 = base + Vec3::new(c1 * r1, h, s1 * r1);
+            lod_quad(verts, indices, b0, b1, t1, t0, c_bot, c_bot, c_top, c_top, n);
+            if(r1 > 0.02f32) {
+                lod_tri(verts, indices, top_c, t1, t0, c_top, c_top, c_top, Vec3::UP)
+            };
+            lod_tri(verts, indices, base, b0, b1, c_bot, c_bot, c_bot, Vec3::DOWN)
+    }
+}
+
+// Gable (A-frame) roof: eaves at `c.y`, ridge along X at `c.y + rise`. Closed with gable ends.
+fn lod_gable_roof(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    c: Vec3,
+    hx: f32,
+    hz: f32,
+    rise: f32,
+    col: Color
+) {
+    let lo = lod_shade(col, 0.78f32);
+    let n_s = Vec3::new(0.0f32, hz, rise).normalize_or(Vec3::UP);
+    let n_n = Vec3::new(0.0f32, hz, 0.0f32 - rise).normalize_or(Vec3::UP);
+    lod_quad(
+        verts, indices, Vec3::new(c.x - hx, c.y, c.z + hz), Vec3::new(c.x + hx, c.y, c.z + hz),
+        Vec3::new(c.x + hx, c.y + rise, c.z),
+        Vec3::new(c.x - hx, c.y + rise, c.z),
+        lo,
+        lo,
+        col,
+        col,
+        n_s
+    );
+    lod_quad(
+        verts, indices, Vec3::new(c.x + hx, c.y, c.z - hz), Vec3::new(c.x - hx, c.y, c.z - hz),
+        Vec3::new(c.x - hx, c.y + rise, c.z),
+        Vec3::new(c.x + hx, c.y + rise, c.z),
+        lo,
+        lo,
+        col,
+        col,
+        n_n
+    );
+    lod_tri(
+        verts, indices, Vec3::new(c.x + hx, c.y, c.z + hz), Vec3::new(c.x + hx, c.y, c.z - hz),
+        Vec3::new(c.x + hx, c.y + rise, c.z), lo, lo, col, Vec3::X
+    );
+    lod_tri(
+        verts, indices, Vec3::new(c.x - hx, c.y, c.z - hz), Vec3::new(c.x - hx, c.y, c.z + hz),
+        Vec3::new(c.x - hx, c.y + rise, c.z), lo, lo, col, Vec3::new(-1.0f32, 0.0f32, 0.0f32)
+    );
+    lod_quad(
+        verts, indices, Vec3::new(c.x - hx, c.y, c.z - hz), Vec3::new(c.x + hx, c.y, c.z - hz),
+        Vec3::new(c.x + hx, c.y, c.z + hz), Vec3::new(c.x - hx, c.y, c.z + hz), lo, lo, lo, lo,
+        Vec3::DOWN
+    )
+}
+
+// Medium-detail silhouette for neighbouring worlds seen at ~55-180m. Local origin = ground
+// center, +Y up, footprint within ~36m. `template_id`: 0 pavilion, 1 island, 2 cabin, 3 studio;
+// unknown ids fall back to the pavilion. <= 512 triangles.
+pub fn make_world_lod1_landmark(template_id: u32) -> MeshData {
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(320);
+    let mut indices: Vec<u32> = Vec::with_capacity(960);
+    let trav = Color::rgb(0.88f32, 0.84f32, 0.77f32);
+    let cedar = Color::rgb(0.62f32, 0.44f32, 0.28f32);
+    let grass = Color::rgb(0.38f32, 0.64f32, 0.32f32);
+    let rock = Color::rgb(0.52f32, 0.46f32, 0.40f32);
+    let sakura = Color::rgb(1.0f32, 0.74f32, 0.84f32);
+    let sakura_dk = Color::rgb(0.86f32, 0.52f32, 0.66f32);
+    let glow = Color::rgb(1.0f32, 0.88f32, 0.55f32);
+
+    if(template_id == WORLD_TEMPLATE_ISLAND) {
+        // Floating sakura island: grassy disc, hanging rock keel, shrine, two blossom trees.
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 0.0f32, 0.0f32), 10usize, 15.0f32,
+            14.0f32, 1.4f32, 0.0f32, rock, grass
+        );
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, -11.0f32, 0.0f32), 10usize, 1.8f32,
+            15.0f32, 11.0f32, 0.3f32, lod_shade(rock, 0.7f32), rock
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 2.6f32, 0.0f32), 2.6f32, 1.2f32, 2.6f32,
+            trav
+        );
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 3.8f32, 0.0f32), 4usize, 5.2f32,
+            0.4f32, 2.8f32, 0.7853982f32, Color::rgb(0.24f32, 0.32f32, 0.36f32),
+            Color::rgb(0.30f32, 0.40f32, 0.44f32)
+        );
+        for(0usize..2usize) {
+            k =>
+                let sx = if(k == 0usize) { -8.0f32 } else { 7.0f32 };
+                let sz = if(k == 0usize) { 4.0f32 } else { -6.0f32 };
+                lod_frustum(
+                    &mut verts, &mut indices, Vec3::new(sx, 1.0f32, sz), 6usize, 0.5f32,
+                    0.3f32, 4.0f32, 0.0f32, cedar, cedar
+                );
+                wl_push_octa(
+                    &mut verts, &mut indices, Vec3::new(sx, 6.4f32, sz), 3.4f32, 2.4f32,
+                    3.4f32, sakura, sakura, sakura_dk
+                )
+        }
+    } else if(template_id == WORLD_TEMPLATE_CABIN) {
+        // Mountain cabin: grassy knoll, timber body, gable roof, chimney, porch, three pines.
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 0.0f32, 0.0f32), 8usize, 16.0f32,
+            12.0f32, 1.0f32, 0.0f32, rock, grass
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 3.1f32, 0.0f32), 5.0f32, 2.1f32, 3.6f32,
+            cedar
+        );
+        lod_gable_roof(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 5.2f32, 0.0f32), 6.0f32, 4.6f32,
+            3.2f32, Color::rgb(0.36f32, 0.24f32, 0.20f32)
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(3.0f32, 8.0f32, -1.0f32), 0.6f32, 1.6f32, 0.6f32,
+            Color::rgb(0.50f32, 0.46f32, 0.44f32)
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 1.4f32, 5.6f32), 3.0f32, 0.4f32, 1.6f32,
+            lod_shade(cedar, 0.9f32)
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(1.5f32, 3.4f32, 3.65f32), 0.9f32, 0.8f32, 0.06f32,
+            glow
+        );
+        for(0usize..3usize) {
+            k =>
+                let px = if(k == 0usize) { -10.0f32 }
+                else if(k == 1usize) { 9.5f32 } else { -7.0f32 };
+                let pz = if(k == 0usize) { -3.0f32 }
+                else if(k == 1usize) { 4.0f32 } else { 8.0f32 };
+                lod_frustum(
+                    &mut verts, &mut indices, Vec3::new(px, 1.0f32, pz), 6usize, 2.6f32,
+                    0.1f32, 8.5f32, 0.0f32, Color::rgb(0.14f32, 0.34f32, 0.20f32),
+                    Color::rgb(0.24f32, 0.50f32, 0.28f32)
+                )
+        }
+    } else if(template_id == WORLD_TEMPLATE_STUDIO) {
+        // Maker studio: slate deck, glowing skylit hall, arched gantry, antenna mast with beacon.
+        let slate = Color::rgb(0.30f32, 0.32f32, 0.36f32);
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 0.4f32, 0.0f32), 16.0f32, 0.4f32, 12.0f32,
+            slate
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(-4.0f32, 3.6f32, -3.0f32), 7.0f32, 2.8f32, 5.0f32,
+            Color::rgb(0.80f32, 0.78f32, 0.72f32)
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(-4.0f32, 6.5f32, -3.0f32), 7.4f32, 0.18f32,
+            5.4f32, Color::rgb(0.22f32, 0.26f32, 0.30f32)
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(-4.0f32, 6.8f32, -3.0f32), 3.0f32, 0.15f32,
+            2.2f32, Color::rgb(0.55f32, 0.85f32, 0.95f32)
+        );
+        // Gantry: two posts + cross beam + arch cap
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(8.0f32, 4.0f32, 5.0f32), 0.4f32, 3.6f32, 0.4f32,
+            cedar
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(13.0f32, 4.0f32, 5.0f32), 0.4f32, 3.6f32, 0.4f32,
+            cedar
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(10.5f32, 7.9f32, 5.0f32), 3.2f32, 0.35f32, 0.45f32,
+            cedar
+        );
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(12.0f32, 0.8f32, -7.0f32), 6usize, 0.55f32,
+            0.2f32, 15.0f32, 0.0f32, slate, Color::rgb(0.55f32, 0.58f32, 0.62f32)
+        );
+        wl_push_octa(
+            &mut verts, &mut indices, Vec3::new(12.0f32, 16.4f32, -7.0f32), 0.9f32, 1.3f32,
+            0.9f32, Color::rgb(0.75f32, 0.98f32, 1.0f32), Color::rgb(0.38f32, 0.84f32, 0.96f32),
+            Color::rgb(0.20f32, 0.55f32, 0.70f32)
+        )
+    } else {
+        // Pavilion (default): stone dais, ring of cedar columns, sweeping hipped roof, finial,
+        // flanking sakura trees.
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 0.0f32, 0.0f32), 8usize, 13.0f32,
+            12.0f32, 1.3f32, 0.0f32, lod_shade(trav, 0.8f32), trav
+        );
+        for(0usize..8usize) {
+            k =>
+                let a = (k as f32) * (TAU / 8.0f32) + 0.3926991f32;
+                let (sa, ca) = sin_cos(a);
+                lod_box(
+                    &mut verts, &mut indices, Vec3::new(ca * 8.5f32, 4.3f32, sa * 8.5f32), 0.38f32,
+                    3.0f32, 0.38f32, cedar
+                )
+        };
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 7.3f32, 0.0f32), 4usize, 16.5f32,
+            1.6f32, 5.2f32, 0.7853982f32, Color::rgb(0.22f32, 0.30f32, 0.34f32),
+            Color::rgb(0.30f32, 0.40f32, 0.44f32)
+        );
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 12.5f32, 0.0f32), 6usize, 0.5f32,
+            0.05f32, 2.6f32, 0.0f32, glow, glow
+        );
+        for(0usize..2usize) {
+            k =>
+                let sx = if(k == 0usize) { -16.0f32 } else { 15.0f32 };
+                let sz = if(k == 0usize) { 6.0f32 } else { -8.0f32 };
+                lod_frustum(
+                    &mut verts, &mut indices, Vec3::new(sx, 0.0f32, sz), 6usize, 0.5f32, 0.3f32,
+                    4.0f32, 0.0f32, cedar, cedar
+                );
+                wl_push_octa(
+                    &mut verts, &mut indices, Vec3::new(sx, 5.8f32, sz), 3.2f32, 2.3f32, 3.2f32,
+                    sakura, sakura, sakura_dk
+                )
+        }
+    };
+
+    MeshData::new(verts, indices)
+}
+
+// Atmospheric distant world marker for ~180-450m: hazy low-poly silhouette of the world template
+// topped by a luminous vertical sky-beacon spire (~130m tall), crossed soft halo quads (vertex
+// alpha) and an emissive base flare. Local origin = ground center, footprint within ~32m.
+// `template_id`: 0 pavilion, 1 island, 2 cabin, 3 studio; unknown ids fall back to the pavilion.
+// <= 192 triangles.
+pub fn make_world_lod2_beacon(template_id: u32) -> MeshData {
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(160);
+    let mut indices: Vec<u32> = Vec::with_capacity(480);
+    let haze = Color::rgb(0.46f32, 0.52f32, 0.66f32);
+    let haze_hi = Color::rgb(0.62f32, 0.66f32, 0.78f32);
+
+    // (silhouette top y, beacon hue)
+    let mut top_y = 9.0f32;
+    let mut hue = Color::rgb(1.0f32, 0.86f32, 0.52f32);
+    if(template_id == WORLD_TEMPLATE_ISLAND) {
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 0.0f32, 0.0f32), 8usize, 15.0f32,
+            14.0f32, 1.2f32, 0.0f32, haze, haze_hi
+        );
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, -10.0f32, 0.0f32), 8usize, 1.5f32,
+            15.0f32, 10.0f32, 0.0f32, lod_shade(haze, 0.7f32), haze
+        );
+        wl_push_octa(
+            &mut verts, &mut indices, Vec3::new(-5.0f32, 5.0f32, 2.0f32), 3.6f32, 3.6f32,
+            3.6f32, haze_hi, haze_hi, haze
+        );
+        top_y = 8.6f32;
+        hue = Color::rgb(1.0f32, 0.72f32, 0.88f32);
+    } else if(template_id == WORLD_TEMPLATE_CABIN) {
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 0.0f32, 0.0f32), 6usize, 15.0f32,
+            11.0f32, 1.0f32, 0.0f32, haze, haze_hi
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 3.0f32, 0.0f32), 5.0f32, 2.0f32, 3.6f32,
+            haze
+        );
+        lod_gable_roof(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 5.0f32, 0.0f32), 6.0f32, 4.6f32,
+            3.2f32, haze_hi
+        );
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(-10.0f32, 1.0f32, -3.0f32), 5usize, 2.4f32,
+            0.1f32, 8.0f32, 0.0f32, haze, haze
+        );
+        top_y = 8.2f32;
+        hue = Color::rgb(1.0f32, 0.78f32, 0.42f32);
+    } else if(template_id == WORLD_TEMPLATE_STUDIO) {
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 0.4f32, 0.0f32), 16.0f32, 0.4f32, 12.0f32,
+            haze
+        );
+        lod_box(
+            &mut verts, &mut indices, Vec3::new(-4.0f32, 3.6f32, -3.0f32), 7.0f32, 2.8f32, 5.0f32,
+            haze_hi
+        );
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(12.0f32, 0.8f32, -7.0f32), 4usize, 0.6f32,
+            0.2f32, 15.0f32, 0.0f32, haze, haze
+        );
+        top_y = 15.8f32;
+        hue = Color::rgb(0.52f32, 0.92f32, 1.0f32);
+    } else {
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 0.0f32, 0.0f32), 8usize, 13.0f32,
+            12.0f32, 1.3f32, 0.0f32, haze, haze_hi
+        );
+        lod_frustum(
+            &mut verts, &mut indices, Vec3::new(0.0f32, 5.0f32, 0.0f32), 4usize, 16.0f32,
+            1.4f32, 5.0f32, 0.7853982f32, lod_shade(haze, 0.8f32), haze_hi
+        );
+    };
+
+    // Luminous sky-beacon spire + emissive base flare.
+    let core = Color::rgb(
+        clamp_f32(hue.r * 0.4f32 + 0.6f32, 0.0f32, 1.0f32),
+        clamp_f32(hue.g * 0.4f32 + 0.6f32, 0.0f32, 1.0f32),
+        clamp_f32(hue.b * 0.4f32 + 0.6f32, 0.0f32, 1.0f32)
+    );
+    let spire_h = 130.0f32;
+    lod_frustum(
+        &mut verts, &mut indices, Vec3::new(0.0f32, top_y, 0.0f32), 4usize, 0.8f32, 0.06f32,
+        spire_h, 0.7853982f32, hue, core
+    );
+    lod_frustum(
+        &mut verts, &mut indices, Vec3::new(0.0f32, top_y - 0.4f32, 0.0f32), 8usize, 4.5f32,
+        2.2f32, 0.8f32, 0.0f32, hue, core
+    );
+
+    // Two crossed soft halo planes (alpha fades with height and toward the side edges).
+    for(0u32..2u32) {
+        plane =>
+            let nrm = if(plane == 0u32) { Vec3::Z } else { Vec3::X };
+            for(0usize..2usize) {
+                row =>
+                    let y = if(row == 0usize) { top_y } else { top_y + spire_h };
+                    let a_edge = 0.0f32;
+                    let a_mid = if(row == 0usize) { 0.45f32 } else { 0.0f32 };
+                    let half = if(row == 0usize) { 3.2f32 } else { 0.4f32 };
+                    for(0usize..3usize) {
+                        c =>
+                            let u = ((c as f32) - 1.0f32);
+                            let a = if(c == 1usize) { a_mid } else { a_edge };
+                            let col = Color::rgba(hue.r, hue.g, hue.b, a);
+                            let p = if(plane == 0u32) { Vec3::new(u * half, y, 0.0f32) }
+                            else { Vec3::new(0.0f32, y, u * half) };
+                            Vec::push(&mut verts, RenderVertex::new(
+                                p, nrm,
+                                Vec2::new(
+                                    (c as f32) * 0.5f32,
+                                    if(row == 0usize) { 1.0f32 } else { 0.0f32 }
+                                ),
+                                col
+                            ))
+                    }
+            };
+            // rows: verts[len-6 .. len-3] bottom row, [len-3 .. len] top row
+            let vb = (Vec::len(&verts) as u32) - 6u32;
+            for(0u32..2u32) {
+                c =>
+                    let a = vb + c;
+                    let b = vb + 3u32 + c;
+                    Vec::push(&mut indices, a);
+                    Vec::push(&mut indices, a + 1u32);
+                    Vec::push(&mut indices, b + 1u32);
+                    Vec::push(&mut indices, a);
+                    Vec::push(&mut indices, b + 1u32);
                     Vec::push(&mut indices, b)
             }
     };
