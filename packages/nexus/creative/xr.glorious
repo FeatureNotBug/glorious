@@ -1,0 +1,248 @@
+// WebXR / OpenXR 6DoF Session Adapter (`xr.glorious`):
+// Maps stereo XR frame poses (`XrFrameInput`, `XrHandState`) directly into
+// `nexus_vrm::AvatarPoseTarget` for 3-point VR avatar IK, and computes smooth
+// head-oriented thumbstick locomotion, smooth/snap turning, jump, and a dominant
+// hand laser pointer ray (`xr_locomotion_input`).
+//
+// Pure-Glorious, zero `unsafe`, Native + WASM compatible.
+
+use covey_math::{Vec3, Quat, Mat4, Transform, Ray, clamp_f32, abs_f32, max_f32};
+use nexus_vrm::{AvatarPoseTarget};
+
+pub const STICK_DEADZONE: f32 = 0.12f32;
+pub const TURN_DEADZONE: f32 = 0.15f32;
+pub const SNAP_TURN_THRESHOLD: f32 = 0.72f32;
+pub const SMOOTH_TURN_RAD_PER_SEC: f32 = 2.2f32;
+
+// =========================================================================
+// XR Session Input & Locomotion Types
+// =========================================================================
+
+pub struct XrHandState {
+    pub active: Bool,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub trigger: f32,
+    pub grip: f32,
+    pub thumbstick_x: f32,
+    pub thumbstick_y: f32,
+    pub primary_btn: Bool
+}
+impl Use<[0, *]> for XrHandState {}
+
+impl XrHandState {
+    pub fn inactive() -> XrHandState {
+        XrHandState {
+            active: false,
+            pos: Vec3::ZERO,
+            rot: Quat::IDENTITY,
+            trigger: 0.0f32,
+            grip: 0.0f32,
+            thumbstick_x: 0.0f32,
+            thumbstick_y: 0.0f32,
+            primary_btn: false
+        }
+    }
+
+    pub fn at(pos: Vec3, rot: Quat) -> XrHandState {
+        XrHandState {
+            active: true,
+            pos: pos,
+            rot: rot.normalize(),
+            trigger: 0.0f32,
+            grip: 0.0f32,
+            thumbstick_x: 0.0f32,
+            thumbstick_y: 0.0f32,
+            primary_btn: false
+        }
+    }
+}
+
+pub struct XrFrameInput {
+    pub active: Bool,
+    pub head_pos: Vec3,
+    pub head_rot: Quat,
+    pub left_eye_view: Mat4,
+    pub left_eye_proj: Mat4,
+    pub right_eye_view: Mat4,
+    pub right_eye_proj: Mat4,
+    pub left_hand: XrHandState,
+    pub right_hand: XrHandState
+}
+impl Use<[0, *]> for XrFrameInput {}
+
+impl XrFrameInput {
+    pub fn inactive() -> XrFrameInput {
+        XrFrameInput {
+            active: false,
+            head_pos: Vec3::new(0.0f32, 1.62f32, 0.0f32),
+            head_rot: Quat::IDENTITY,
+            left_eye_view: Mat4::IDENTITY,
+            left_eye_proj: Mat4::IDENTITY,
+            right_eye_view: Mat4::IDENTITY,
+            right_eye_proj: Mat4::IDENTITY,
+            left_hand: XrHandState::inactive(),
+            right_hand: XrHandState::inactive()
+        }
+    }
+}
+
+pub struct XrLocomotionInput {
+    pub move_world: Vec3,
+    pub turn_yaw_delta: f32,
+    pub snap_turn_dir: i32,
+    pub jump_pressed: Bool,
+    pub laser_ray: Option<Ray>,
+    pub laser_trigger: f32,
+    pub laser_from_right: Bool
+}
+impl Use<[0, *]> for XrLocomotionInput {}
+
+impl XrLocomotionInput {
+    pub fn idle() -> XrLocomotionInput {
+        XrLocomotionInput {
+            move_world: Vec3::ZERO,
+            turn_yaw_delta: 0.0f32,
+            snap_turn_dir: 0i32,
+            jump_pressed: false,
+            laser_ray: Option::None,
+            laser_trigger: 0.0f32,
+            laser_from_right: true
+        }
+    }
+}
+
+// =========================================================================
+// 6DoF XR -> VRM AvatarPoseTarget & Locomotion Mapping
+// =========================================================================
+
+fn apply_deadzone(v: f32, dz: f32) -> f32 {
+    let a = abs_f32(v);
+    if(a <= dz) {
+        0.0f32
+    } else {
+        let scaled = clamp_f32((a - dz) / (1.0f32 - dz), 0.0f32, 1.0f32);
+        if(v < 0.0f32) { -scaled } else { scaled }
+    }
+}
+
+// Convert a 6DoF WebXR/OpenXR `XrFrameInput` into avatar model-space 3-point IK targets
+// (`nexus_vrm::AvatarPoseTarget`) anchored on `floor_y` directly beneath the user's head.
+pub fn xr_to_avatar_pose(xr: &XrFrameInput, floor_y: f32) -> AvatarPoseTarget {
+    if(not(xr.active)) {
+        return(AvatarPoseTarget::none(), @xr_to_avatar_pose)
+    };
+
+    let root_origin = Vec3::new(xr.head_pos.x, floor_y, xr.head_pos.z);
+    let head_local_y = max_f32(0.40f32, xr.head_pos.y - floor_y);
+    let head_t = Transform {
+        translation: Vec3::new(0.0f32, head_local_y, 0.0f32),
+        rotation: xr.head_rot.normalize(),
+        scale: Vec3::ONE
+    };
+
+    let mut target = AvatarPoseTarget::none().with_head(head_t);
+
+    if(xr.left_hand.active) {
+        let lh_t = Transform {
+            translation: xr.left_hand.pos - root_origin,
+            rotation: xr.left_hand.rot.normalize(),
+            scale: Vec3::ONE
+        };
+        target = target.with_left_hand(lh_t)
+    };
+
+    if(xr.right_hand.active) {
+        let rh_t = Transform {
+            translation: xr.right_hand.pos - root_origin,
+            rotation: xr.right_hand.rot.normalize(),
+            scale: Vec3::ONE
+        };
+        target = target.with_right_hand(rh_t)
+    };
+
+    target
+}
+
+// Compute smooth head-oriented thumbstick locomotion, smooth/snap turning, jump,
+// and a dominant controller 3D laser ray from an `XrFrameInput`.
+pub fn xr_locomotion_input(xr: &XrFrameInput) -> XrLocomotionInput {
+    if(not(xr.active)) {
+        return(XrLocomotionInput::idle(), @xr_locomotion_input)
+    };
+
+    // Head-oriented horizontal basis on XZ plane (WebXR/OpenXR forward is -Z).
+    let raw_fwd = xr.head_rot.normalize().mul_vec3(Vec3::new(0.0f32, 0.0f32, -1.0f32));
+    let flat_fwd = Vec3::new(raw_fwd.x, 0.0f32, raw_fwd.z).normalize_or(Vec3::new(
+        0.0f32,
+        0.0f32,
+        -1.0f32
+    ));
+    let flat_right = flat_fwd.cross(Vec3::UP).normalize_or(Vec3::X);
+
+    // Left thumbstick controls planar movement (x = strafe right, y = move forward).
+    let mut move_world = Vec3::ZERO;
+    if(xr.left_hand.active) {
+        let sx = apply_deadzone(xr.left_hand.thumbstick_x, STICK_DEADZONE);
+        let sy = apply_deadzone(xr.left_hand.thumbstick_y, STICK_DEADZONE);
+        let combined = flat_right.scale(sx) + flat_fwd.scale(sy);
+        let mag = combined.length();
+        move_world = if(mag > 1.0f32) { combined.scale(1.0f32 / mag) } else { combined }
+    };
+
+    // Right thumbstick X controls smooth turning (rad/s) + snap-turn direction (-1 / 0 / +1).
+    let mut turn_yaw_delta = 0.0f32;
+    let mut snap_turn_dir = 0i32;
+    if(xr.right_hand.active) {
+        let tx = apply_deadzone(xr.right_hand.thumbstick_x, TURN_DEADZONE);
+        turn_yaw_delta = -tx * SMOOTH_TURN_RAD_PER_SEC;
+        if(xr.right_hand.thumbstick_x >= SNAP_TURN_THRESHOLD) {
+            snap_turn_dir = 1i32
+        } else if(xr.right_hand.thumbstick_x <= -SNAP_TURN_THRESHOLD) {
+            snap_turn_dir = -1i32
+        } else { () };
+    };
+
+    let jump_pressed = (xr.right_hand.active and { xr.right_hand.primary_btn })
+        or { xr.left_hand.active and { xr.left_hand.primary_btn } };
+
+    // Dominant controller laser ray: defaults to right hand when active, unless only
+    // left hand is active or left hand trigger clearly takes over.
+    let use_right = if(xr.right_hand.active and { xr.left_hand.active }) {
+        not(xr.left_hand.trigger > xr.right_hand.trigger + 0.15f32)
+    } else {
+        xr.right_hand.active
+    };
+
+    let mut laser_ray: Option<Ray> = Option::None;
+    let mut laser_trigger = 0.0f32;
+    if(use_right and { xr.right_hand.active }) {
+        let dir = xr
+            .right_hand
+            .rot
+            .normalize()
+            .mul_vec3(Vec3::new(0.0f32, 0.0f32, -1.0f32))
+            .normalize_or(Vec3::new(0.0f32, 0.0f32, -1.0f32));
+        laser_ray = Some(Ray::new(xr.right_hand.pos, dir));
+        laser_trigger = clamp_f32(xr.right_hand.trigger, 0.0f32, 1.0f32)
+    } else if(xr.left_hand.active) {
+        let dir = xr
+            .left_hand
+            .rot
+            .normalize()
+            .mul_vec3(Vec3::new(0.0f32, 0.0f32, -1.0f32))
+            .normalize_or(Vec3::new(0.0f32, 0.0f32, -1.0f32));
+        laser_ray = Some(Ray::new(xr.left_hand.pos, dir));
+        laser_trigger = clamp_f32(xr.left_hand.trigger, 0.0f32, 1.0f32)
+    } else { () };
+
+    XrLocomotionInput {
+        move_world: move_world,
+        turn_yaw_delta: turn_yaw_delta,
+        snap_turn_dir: snap_turn_dir,
+        jump_pressed: jump_pressed,
+        laser_ray: laser_ray,
+        laser_trigger: laser_trigger,
+        laser_from_right: use_right
+    }
+}

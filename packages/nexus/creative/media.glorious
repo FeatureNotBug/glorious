@@ -1,0 +1,380 @@
+// In-World Cinema & WebRTC Screen-Share Quad (`media.glorious`):
+// `MediaScreenState` model, 3D cinema frame + screen quad mesh builder (`MeshData`),
+// spatial audio falloff, 3D laser ray-quad intersection, and normalized UV transport
+// controls hit-testing (`Play/Pause`, `Mute`, `Share Screen`, `Volume`).
+//
+// Pure-Glorious, zero `unsafe`, Native + WASM compatible.
+
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Color, Ray, clamp_f32, abs_f32, smoothstep};
+use nexus_render::{RenderVertex, MeshData};
+
+// =========================================================================
+// Media Screen State & Transport Control Hit-Testing
+// =========================================================================
+
+pub enum MediaControlKind {
+    None,
+    PlayPause,
+    Mute,
+    ShareScreen,
+    Volume
+}
+impl Use<[0, *]> for MediaControlKind {}
+
+impl Eq for MediaControlKind {
+    fn ==(a: MediaControlKind, b: MediaControlKind) -> Bool {
+        match((a, b)) {
+            (MediaControlKind::None, MediaControlKind::None) => true,
+            (MediaControlKind::PlayPause, MediaControlKind::PlayPause) => true,
+            (MediaControlKind::Mute, MediaControlKind::Mute) => true,
+            (MediaControlKind::ShareScreen, MediaControlKind::ShareScreen) => true,
+            (MediaControlKind::Volume, MediaControlKind::Volume) => true,
+            _ => false
+        }
+    }
+}
+
+pub struct MediaControlHit {
+    pub kind: MediaControlKind,
+    // Normalized [0, 1] slider value when `kind == MediaControlKind::Volume`, else 0.0.
+    pub value: f32
+}
+impl Use<[0, *]> for MediaControlHit {}
+
+pub struct MediaScreenState {
+    pub slot_id: u64,
+    pub width: f32,
+    pub height: f32,
+    pub playing: Bool,
+    pub muted: Bool,
+    pub volume: f32,
+    pub spatial_radius: f32,
+    pub aspect_ratio: f32,
+    pub source_label: String,
+    pub is_screenshare: Bool
+}
+
+impl MediaScreenState {
+    pub fn new(slot_id: u64, width: f32, height: f32) -> MediaScreenState {
+        let w = if(width > 0.1f32) { width } else { 3.2f32 };
+        let h = if(height > 0.1f32) { height } else { 1.8f32 };
+        MediaScreenState {
+            slot_id: slot_id,
+            width: w,
+            height: h,
+            playing: false,
+            muted: false,
+            volume: 0.75f32,
+            spatial_radius: 14.0f32,
+            aspect_ratio: w / h,
+            source_label: String::from("Idle Cinema Screen"),
+            is_screenshare: false
+        }
+    }
+
+    pub fn apply_control(self: &mut Self, hit: MediaControlHit) -> Bool {
+        match(hit.kind) {
+            MediaControlKind::None => false,
+            MediaControlKind::PlayPause =>
+                self.playing = not(self.playing);
+                true,
+            MediaControlKind::Mute =>
+                self.muted = not(self.muted);
+                true,
+            MediaControlKind::ShareScreen =>
+                self.is_screenshare = not(self.is_screenshare);
+                if(self.is_screenshare) {
+                    self.playing = true;
+                    self.source_label = String::from("WebRTC Screen Share")
+                } else {
+                    self.source_label = String::from("Idle Cinema Screen")
+                };
+                true,
+            MediaControlKind::Volume =>
+                self.volume = clamp_f32(hit.value, 0.0f32, 1.0f32);
+                if(self.volume > 0.01f32) { self.muted = false };
+                true
+        }
+    }
+
+    // Distance-attenuated spatial audio gain in [0, 1] for this cinema screen.
+    pub fn effective_gain(self: &Self, listener_pos: Vec3, screen_pos: Vec3) -> f32 {
+        if(not(self.playing) or { self.muted } or { self.volume <= 0.0001f32 }) {
+            return(0.0f32, @effective_gain)
+        };
+        let radius = if(self.spatial_radius > 0.5f32) { self.spatial_radius } else { 1.0f32 };
+        let dist = (listener_pos - screen_pos).length();
+        let atten = 1.0f32 - smoothstep(radius * 0.15f32, radius, dist);
+        clamp_f32(self.volume * atten, 0.0f32, 1.0f32)
+    }
+}
+
+// Normalized UV layout for the bottom transport control bar (`u in [0, 1]` left->right,
+// `v in [0, 1]` top->bottom):
+//   - Transport strip: `v in [0.84, 0.98]`
+//   - `Play/Pause`:    `u in [0.03, 0.16]`
+//   - `Mute`:          `u in [0.18, 0.30]`
+//   - `Volume`:        `u in [0.32, 0.72]` (maps linearly to [0.0, 1.0])
+//   - `Share Screen`:  `u in [0.75, 0.97]`
+pub fn hit_test_media_controls(u: f32, v: f32) -> MediaControlHit {
+    if(v < 0.84f32 or { v > 0.98f32 } or { u < 0.0f32 } or { u > 1.0f32 }) {
+        return(
+            MediaControlHit { kind: MediaControlKind::None, value: 0.0f32 },
+            @hit_test_media_controls
+        )
+    };
+    if(u >= 0.03f32 and { u <= 0.16f32 }) {
+        MediaControlHit { kind: MediaControlKind::PlayPause, value: 0.0f32 }
+    } else if(u >= 0.18f32 and { u <= 0.30f32 }) {
+        MediaControlHit { kind: MediaControlKind::Mute, value: 0.0f32 }
+    } else if(u >= 0.32f32 and { u <= 0.72f32 }) {
+        let vol = clamp_f32((u - 0.32f32) / 0.40f32, 0.0f32, 1.0f32);
+        MediaControlHit { kind: MediaControlKind::Volume, value: vol }
+    } else if(u >= 0.75f32 and { u <= 0.97f32 }) {
+        MediaControlHit { kind: MediaControlKind::ShareScreen, value: 0.0f32 }
+    } else {
+        MediaControlHit { kind: MediaControlKind::None, value: 0.0f32 }
+    }
+}
+
+// Intersect a 3D laser `ray` with an oriented cinema screen quad centered at `center`
+// spanning `right * width` and `up * height`. Returns `Some((t, u, v))` with `u, v in [0, 1]`.
+pub fn ray_hit_media_screen(
+    ray: Ray,
+    center: Vec3,
+    right: Vec3,
+    up: Vec3,
+    width: f32,
+    height: f32
+) -> Option<(f32, f32, f32)> {
+    let r_n = right.normalize_or(Vec3::X);
+    let u_n = up.normalize_or(Vec3::Y);
+    let normal = r_n.cross(u_n).normalize_or(Vec3::Z);
+    let denom = ray.dir.dot(normal);
+    if(abs_f32(denom) < 0.00001f32) { return(Option::None, @ray_hit_media_screen) };
+    let t = (center - ray.origin).dot(normal) / denom;
+    if(t < 0.0f32) { return(Option::None, @ray_hit_media_screen) };
+    let hit_p = ray.at(t);
+    let rel = hit_p - center;
+    let half_w = width * 0.5f32;
+    let half_h = height * 0.5f32;
+    if(half_w <= 0.0001f32 or { half_h <= 0.0001f32 }) {
+        return(Option::None, @ray_hit_media_screen)
+    };
+    let local_x = rel.dot(r_n);
+    let local_y = rel.dot(u_n);
+    let u = (local_x + half_w) / width;
+    let v = (half_h - local_y) / height;
+    if(u >= 0.0f32 and { u <= 1.0f32 } and { v >= 0.0f32 } and { v <= 1.0f32 }) {
+        Some((t, u, v))
+    } else {
+        Option::None
+    }
+}
+
+// =========================================================================
+// 3D Cinema Frame & Screen Quad Mesh Builder
+// =========================================================================
+
+pub struct CinemaFrameMeshes {
+    pub screen_quad: MeshData,
+    pub bezel_frame: MeshData
+}
+
+fn append_box_mesh(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    center: Vec3,
+    size: Vec3,
+    color: Color
+) {
+    let hx = size.x * 0.5f32;
+    let hy = size.y * 0.5f32;
+    let hz = size.z * 0.5f32;
+    let cx = center.x;
+    let cy = center.y;
+    let cz = center.z;
+
+    let face_normals: [Vec3; 6] = [
+        Vec3::new(0.0f32, 0.0f32, 1.0f32),
+        Vec3::new(0.0f32, 0.0f32, -1.0f32),
+        Vec3::new(1.0f32, 0.0f32, 0.0f32),
+        Vec3::new(-1.0f32, 0.0f32, 0.0f32),
+        Vec3::new(0.0f32, 1.0f32, 0.0f32),
+        Vec3::new(0.0f32, -1.0f32, 0.0f32)
+    ];
+
+    let face_corners: [[Vec3; 4]; 6] = [
+        [
+            Vec3::new(cx - hx, cy - hy, cz + hz),
+            Vec3::new(cx + hx, cy - hy, cz + hz),
+            Vec3::new(cx + hx, cy + hy, cz + hz),
+            Vec3::new(cx - hx, cy + hy, cz + hz)
+        ],
+        [
+            Vec3::new(cx + hx, cy - hy, cz - hz),
+            Vec3::new(cx - hx, cy - hy, cz - hz),
+            Vec3::new(cx - hx, cy + hy, cz - hz),
+            Vec3::new(cx + hx, cy + hy, cz - hz)
+        ],
+        [
+            Vec3::new(cx + hx, cy - hy, cz + hz),
+            Vec3::new(cx + hx, cy - hy, cz - hz),
+            Vec3::new(cx + hx, cy + hy, cz - hz),
+            Vec3::new(cx + hx, cy + hy, cz + hz)
+        ],
+        [
+            Vec3::new(cx - hx, cy - hy, cz - hz),
+            Vec3::new(cx - hx, cy - hy, cz + hz),
+            Vec3::new(cx - hx, cy + hy, cz + hz),
+            Vec3::new(cx - hx, cy + hy, cz - hz)
+        ],
+        [
+            Vec3::new(cx - hx, cy + hy, cz + hz),
+            Vec3::new(cx + hx, cy + hy, cz + hz),
+            Vec3::new(cx + hx, cy + hy, cz - hz),
+            Vec3::new(cx - hx, cy + hy, cz - hz)
+        ],
+        [
+            Vec3::new(cx - hx, cy - hy, cz - hz),
+            Vec3::new(cx + hx, cy - hy, cz - hz),
+            Vec3::new(cx + hx, cy - hy, cz + hz),
+            Vec3::new(cx - hx, cy - hy, cz + hz)
+        ]
+    ];
+
+    let uvs: [Vec2; 4] = [
+        Vec2::new(0.0f32, 1.0f32),
+        Vec2::new(1.0f32, 1.0f32),
+        Vec2::new(1.0f32, 0.0f32),
+        Vec2::new(0.0f32, 0.0f32)
+    ];
+
+    for(0usize..6usize) {
+        f =>
+            let base = Vec::len(verts) as u32;
+            let nrm = face_normals[f];
+            for(0usize..4usize) {
+                k =>
+                    Vec::push(verts, RenderVertex::new(face_corners[f][k], nrm, uvs[k], color))
+            };
+            Vec::push(indices, base);
+            Vec::push(indices, base + 1u32);
+            Vec::push(indices, base + 2u32);
+            Vec::push(indices, base);
+            Vec::push(indices, base + 2u32);
+            Vec::push(indices, base + 3u32)
+    }
+}
+
+// Build a clean 3D cinema screen quad (`screen_quad`, front-facing `+Z`, UV `[0,1]x[0,1]`)
+// plus a 4-bar architectural bezel + dark rear chassis (`bezel_frame`).
+pub fn build_cinema_frame_meshes(
+    width: f32,
+    height: f32,
+    bezel_thickness: f32,
+    depth: f32
+) -> CinemaFrameMeshes {
+    let w = if(width > 0.2f32) { width } else { 3.2f32 };
+    let h = if(height > 0.2f32) { height } else { 1.8f32 };
+    let bz = clamp_f32(bezel_thickness, 0.02f32, 0.40f32);
+    let dp = clamp_f32(depth, 0.04f32, 0.50f32);
+
+    let hw = w * 0.5f32;
+    let hh = h * 0.5f32;
+    let screen_z = dp * 0.5f32 + 0.005f32;
+    let fwd = Vec3::new(0.0f32, 0.0f32, 1.0f32);
+
+    let mut q_verts: Vec<RenderVertex> = Vec::with_capacity(4usize);
+    Vec::push(
+        &mut q_verts,
+        RenderVertex::new(
+            Vec3::new(-hw, -hh, screen_z),
+            fwd,
+            Vec2::new(0.0f32, 1.0f32),
+            Color::WHITE
+        )
+    );
+    Vec::push(
+        &mut q_verts,
+        RenderVertex::new(
+            Vec3::new(hw, -hh, screen_z),
+            fwd,
+            Vec2::new(1.0f32, 1.0f32),
+            Color::WHITE
+        )
+    );
+    Vec::push(
+        &mut q_verts,
+        RenderVertex::new(Vec3::new(hw, hh, screen_z), fwd, Vec2::new(1.0f32, 0.0f32), Color::WHITE)
+    );
+    Vec::push(
+        &mut q_verts,
+        RenderVertex::new(
+            Vec3::new(-hw, hh, screen_z),
+            fwd,
+            Vec2::new(0.0f32, 0.0f32),
+            Color::WHITE
+        )
+    );
+
+    let mut q_idx: Vec<u32> = Vec::with_capacity(6usize);
+    Vec::push(&mut q_idx, 0u32);
+    Vec::push(&mut q_idx, 1u32);
+    Vec::push(&mut q_idx, 2u32);
+    Vec::push(&mut q_idx, 0u32);
+    Vec::push(&mut q_idx, 2u32);
+    Vec::push(&mut q_idx, 3u32);
+    let screen_quad = MeshData::new(q_verts, q_idx);
+
+    let frame_col = Color::rgb(0.10f32, 0.11f32, 0.14f32);
+    let back_col = Color::rgb(0.07f32, 0.08f32, 0.10f32);
+    let mut b_verts: Vec<RenderVertex> = Vec::with_capacity(120usize);
+    let mut b_idx: Vec<u32> = Vec::with_capacity(180usize);
+
+    let total_w = w + bz * 2.0f32;
+    // Top bezel bar
+    append_box_mesh(
+        &mut b_verts,
+        &mut b_idx,
+        Vec3::new(0.0f32, hh + bz * 0.5f32, 0.0f32),
+        Vec3::new(total_w, bz, dp),
+        frame_col
+    );
+    // Bottom bezel bar
+    append_box_mesh(
+        &mut b_verts,
+        &mut b_idx,
+        Vec3::new(0.0f32, -hh - bz * 0.5f32, 0.0f32),
+        Vec3::new(total_w, bz, dp),
+        frame_col
+    );
+    // Left bezel bar
+    append_box_mesh(
+        &mut b_verts,
+        &mut b_idx,
+        Vec3::new(-hw - bz * 0.5f32, 0.0f32, 0.0f32),
+        Vec3::new(bz, h, dp),
+        frame_col
+    );
+    // Right bezel bar
+    append_box_mesh(
+        &mut b_verts,
+        &mut b_idx,
+        Vec3::new(hw + bz * 0.5f32, 0.0f32, 0.0f32),
+        Vec3::new(bz, h, dp),
+        frame_col
+    );
+    // Rear chassis backing plate
+    append_box_mesh(
+        &mut b_verts,
+        &mut b_idx,
+        Vec3::new(0.0f32, 0.0f32, -dp * 0.25f32),
+        Vec3::new(w + bz, h + bz, dp * 0.5f32),
+        back_col
+    );
+
+    let bezel_frame = MeshData::new(b_verts, b_idx);
+    CinemaFrameMeshes { screen_quad: screen_quad, bezel_frame: bezel_frame }
+}

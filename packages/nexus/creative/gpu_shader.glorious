@@ -1,0 +1,1334 @@
+// Sandboxed Live In-World `@gpu` Material Shader Authoring (`gpu_shader.glorious`):
+// Safe lexer, recursive-descent expression parser, static typechecker, and dual-target
+// transpiler emitting BOTH valid WGSL (`wgsl_body`) and valid GLSL ES 3.00 (`glsl_body`)
+// fragment bodies from clean Glorious `@gpu` surface expressions.
+//
+// Zero `unsafe`, zero raw text pass-through (all codegen is emitted strictly from typed
+// AST nodes), zero loops, zero pointer/injection escapes. Native + WASM compatible.
+
+use std::vec::{Vec};
+
+pub const MAX_SHADER_BYTES: usize = 8192usize;
+pub const MAX_STATEMENTS: usize = 64usize;
+pub const MAX_LOCALS: usize = 32usize;
+pub const MAX_EXPR_DEPTH: usize = 24usize;
+pub const MAX_TOKENS: usize = 2048usize;
+
+// =========================================================================
+// Public Types
+// =========================================================================
+
+pub struct ShaderDiagnostic {
+    pub line: usize,
+    pub col: usize,
+    pub message: String
+}
+
+impl ShaderDiagnostic {
+    pub fn new(line: usize, col: usize, message: String) -> ShaderDiagnostic {
+        ShaderDiagnostic { line: line, col: col, message: message }
+    }
+}
+
+pub struct CompiledMaterialShader {
+    pub wgsl_body: String,
+    pub glsl_body: String,
+    pub uses_time: Bool,
+    pub uses_world_pos: Bool,
+    pub uses_view_dir: Bool,
+    pub has_emissive: Bool,
+    pub has_alpha: Bool,
+    pub statement_count: usize
+}
+
+pub struct LiveShaderPreset {
+    pub id: String,
+    pub label: String,
+    pub source: String
+}
+
+// =========================================================================
+// Built-in Live Shader Presets (5 Ready-to-Apply Surface Materials)
+// =========================================================================
+
+pub const PRESET_PORTAL_VORTEX: &str = "@gpu\nlet p = uv - vec2(0.5, 0.5);\nlet r = length(p);\nlet swirl = sin(r * 18.0 - time * 4.5 + p.x * 6.0);\nlet ring = smoothstep(0.46, 0.14, r);\nlet core = smoothstep(0.24, 0.02, r);\nlet col_a = vec3(0.08, 0.42, 0.95);\nlet col_b = vec3(0.75, 0.22, 0.98);\ncolor = mix(col_a, col_b, 0.5 + 0.5 * swirl) * ring;\nemissive = mix(col_b, vec3(1.0, 0.95, 1.0), core) * (0.65 + 0.35 * swirl) * ring;\nalpha = smoothstep(0.49, 0.28, r);\n";
+
+pub const PRESET_HOLOGRAM_GRID: &str = "@gpu\nlet gx = abs(fract(uv.x * 16.0) - 0.5);\nlet gy = abs(fract(uv.y * 16.0) - 0.5);\nlet line_x = smoothstep(0.08, 0.02, gx);\nlet line_y = smoothstep(0.08, 0.02, gy);\nlet grid = max(line_x, line_y);\nlet scan = 0.65 + 0.35 * sin(world_pos.y * 28.0 - time * 5.0);\nlet fres = 1.0 - clamp(abs(dot(normal, view_dir)), 0.0, 1.0);\nlet cyan = vec3(0.12, 0.88, 1.0);\ncolor = cyan * (0.25 + 0.75 * grid) * scan;\nemissive = cyan * (grid * 0.9 + fres * 0.7) * scan;\nalpha = clamp(0.28 + grid * 0.52 + fres * 0.35, 0.15, 0.95);\n";
+
+pub const PRESET_LAVA_CRYSTAL: &str = "@gpu\nlet wave1 = sin(world_pos.x * 4.2 + time * 1.4) * cos(world_pos.z * 3.8 - time * 1.1);\nlet wave2 = sin(uv.x * 12.0 + uv.y * 9.0 + time * 2.0);\nlet heat = clamp(0.5 + 0.35 * wave1 + 0.25 * wave2, 0.0, 1.0);\nlet crust = vec3(0.14, 0.08, 0.09);\nlet magma = vec3(1.0, 0.32, 0.04);\nlet hot = vec3(1.0, 0.86, 0.28);\nlet vein = smoothstep(0.48, 0.86, heat);\ncolor = mix(crust, magma, vein);\nemissive = mix(magma, hot, smoothstep(0.70, 0.96, heat)) * vein * 1.6;\nalpha = 1.0;\n";
+
+pub const PRESET_AURORA_GLOW: &str = "@gpu\nlet band1 = sin(uv.x * 6.28 + time * 0.9 + sin(uv.y * 5.0 - time * 0.5));\nlet band2 = cos(uv.x * 9.5 - time * 1.2 + uv.y * 4.0);\nlet veil = smoothstep(0.05, 0.85, 0.5 + 0.35 * band1 + 0.25 * band2);\nlet green = vec3(0.10, 0.96, 0.58);\nlet violet = vec3(0.45, 0.25, 0.95);\nlet sky_tint = mix(green, violet, smoothstep(0.2, 0.9, uv.y));\ncolor = sky_tint * (0.35 + 0.65 * veil);\nemissive = sky_tint * veil * 1.15;\nalpha = clamp(0.35 + 0.60 * veil, 0.25, 0.98);\n";
+
+pub const PRESET_IRIDESCENT_GLASS: &str = "@gpu\nlet ndv = clamp(abs(dot(normal, view_dir)), 0.0, 1.0);\nlet fres = (1.0 - ndv) * (1.0 - ndv);\nlet phase = fres * 6.28 + time * 0.8 + uv.x * 2.0;\nlet irid = vec3(0.5 + 0.5 * sin(phase), 0.5 + 0.5 * sin(phase + 2.094), 0.5 + 0.5 * sin(phase + 4.188));\ncolor = mix(vec3(0.86, 0.92, 0.98), irid, 0.45 + 0.55 * fres);\nemissive = irid * fres * 0.85;\nalpha = clamp(0.24 + 0.68 * fres, 0.20, 0.96);\n";
+
+pub fn builtin_shader_presets() -> Vec<LiveShaderPreset> {
+    let mut out: Vec<LiveShaderPreset> = Vec::with_capacity(5usize);
+    Vec::push(
+        &mut out,
+        LiveShaderPreset {
+            id: String::from("PortalVortex"),
+            label: String::from("Portal Vortex"),
+            source: String::from(PRESET_PORTAL_VORTEX)
+        }
+    );
+    Vec::push(
+        &mut out,
+        LiveShaderPreset {
+            id: String::from("HologramGrid"),
+            label: String::from("Hologram Grid"),
+            source: String::from(PRESET_HOLOGRAM_GRID)
+        }
+    );
+    Vec::push(
+        &mut out,
+        LiveShaderPreset {
+            id: String::from("LavaCrystal"),
+            label: String::from("Lava Crystal"),
+            source: String::from(PRESET_LAVA_CRYSTAL)
+        }
+    );
+    Vec::push(
+        &mut out,
+        LiveShaderPreset {
+            id: String::from("AuroraGlow"),
+            label: String::from("Aurora Glow"),
+            source: String::from(PRESET_AURORA_GLOW)
+        }
+    );
+    Vec::push(
+        &mut out,
+        LiveShaderPreset {
+            id: String::from("IridescentGlass"),
+            label: String::from("Iridescent Glass"),
+            source: String::from(PRESET_IRIDESCENT_GLASS)
+        }
+    );
+    out
+}
+
+pub fn shader_preset_by_name(name: &str) -> Option<LiveShaderPreset> {
+    let all = builtin_shader_presets();
+    for(0usize..Vec::len(&all)) {
+        i =>
+            if(all[i].id.as_str() == name) {
+                return(
+                    Some(LiveShaderPreset {
+                        id: String::from(all[i].id.as_str()),
+                        label: String::from(all[i].label.as_str()),
+                        source: String::from(all[i].source.as_str())
+                    }),
+                    @shader_preset_by_name
+                )
+            };
+    };
+    Option::None
+}
+
+// =========================================================================
+// Internal Types & Lexer
+// =========================================================================
+
+enum ValType {
+    F32,
+    Vec2,
+    Vec3,
+    Vec4
+}
+impl Use<[0, *]> for ValType {}
+
+impl Eq for ValType {
+    fn ==(a: ValType, b: ValType) -> Bool {
+        match((a, b)) {
+            (ValType::F32, ValType::F32) => true,
+            (ValType::Vec2, ValType::Vec2) => true,
+            (ValType::Vec3, ValType::Vec3) => true,
+            (ValType::Vec4, ValType::Vec4) => true,
+            _ => false
+        }
+    }
+}
+
+fn val_type_lanes(ty: ValType) -> usize {
+    match(ty) {
+        ValType::F32 => 1usize,
+        ValType::Vec2 => 2usize,
+        ValType::Vec3 => 3usize,
+        ValType::Vec4 => 4usize
+    }
+}
+
+fn val_type_from_lanes(n: usize) -> Option<ValType> {
+    if(n == 1usize) { Some(ValType::F32) }
+    else if(n == 2usize) { Some(ValType::Vec2) }
+    else if(n == 3usize) { Some(ValType::Vec3) }
+    else if(n == 4usize) { Some(ValType::Vec4) }
+    else { Option::None }
+}
+
+fn wgsl_type_name(ty: ValType) -> &str {
+    match(ty) {
+        ValType::F32 => "f32",
+        ValType::Vec2 => "vec2<f32>",
+        ValType::Vec3 => "vec3<f32>",
+        ValType::Vec4 => "vec4<f32>"
+    }
+}
+
+fn glsl_type_name(ty: ValType) -> &str {
+    match(ty) {
+        ValType::F32 => "float",
+        ValType::Vec2 => "vec2",
+        ValType::Vec3 => "vec3",
+        ValType::Vec4 => "vec4"
+    }
+}
+
+enum TokKind {
+    Ident,
+    Number,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Eq,
+    Semi,
+    Eof
+}
+impl Use<[0, *]> for TokKind {}
+
+impl Eq for TokKind {
+    fn ==(a: TokKind, b: TokKind) -> Bool {
+        match((a, b)) {
+            (TokKind::Ident, TokKind::Ident) => true,
+            (TokKind::Number, TokKind::Number) => true,
+            (TokKind::Plus, TokKind::Plus) => true,
+            (TokKind::Minus, TokKind::Minus) => true,
+            (TokKind::Star, TokKind::Star) => true,
+            (TokKind::Slash, TokKind::Slash) => true,
+            (TokKind::LParen, TokKind::LParen) => true,
+            (TokKind::RParen, TokKind::RParen) => true,
+            (TokKind::Comma, TokKind::Comma) => true,
+            (TokKind::Dot, TokKind::Dot) => true,
+            (TokKind::Eq, TokKind::Eq) => true,
+            (TokKind::Semi, TokKind::Semi) => true,
+            (TokKind::Eof, TokKind::Eof) => true,
+            _ => false
+        }
+    }
+}
+
+struct Token {
+    kind: TokKind,
+    text: String,
+    line: usize,
+    col: usize
+}
+
+fn is_alpha_or_us(b: u8) -> Bool {
+    (b >= 65u8 and { b <= 90u8 }) or { b >= 97u8 and { b <= 122u8 } } or { b == 95u8 }
+}
+
+fn is_digit_b(b: u8) -> Bool {
+    b >= 48u8 and { b <= 57u8 }
+}
+
+fn is_forbidden_keyword(w: &str) -> Bool {
+    w == "unsafe" or { w == "loop" } or { w == "while" } or { w == "for" } or { w == "return" }
+        or { w == "discard" } or { w == "extern" } or { w == "asm" } or { w == "fn" }
+        or { w == "struct" } or { w == "uniform" } or { w == "storage" } or { w == "texture" }
+        or { w == "sampler" } or { w == "atomic" } or { w == "workgroup" } or { w == "ptr" }
+        or { w == "var" } or { w == "const" } or { w == "mut" } or { w == "include" }
+        or { w == "define" } or { w == "pragma" } or { w == "version" } or { w == "layout" }
+        or { w == "import" } or { w == "use" }
+}
+
+fn is_builtin_var(w: &str) -> Bool {
+    w == "uv" or { w == "world_pos" } or { w == "normal" } or { w == "view_dir" } or { w == "time" }
+}
+
+fn is_output_var(w: &str) -> Bool {
+    w == "color" or { w == "emissive" } or { w == "alpha" }
+}
+
+fn tokenize_shader(source: &str) -> Result<Vec<Token>, ShaderDiagnostic> {
+    let bs = source.as_bytes();
+    let n = bs.len();
+    if(n == 0usize) {
+        return(
+            Err(ShaderDiagnostic::new(1usize, 1usize, String::from("empty @gpu shader source"))),
+            @tokenize_shader
+        )
+    };
+    if(n > MAX_SHADER_BYTES) {
+        return(
+            Err(ShaderDiagnostic::new(
+                1usize,
+                1usize,
+                String::from("@gpu shader exceeds 8192-byte limit")
+            )),
+            @tokenize_shader
+        )
+    };
+
+    let mut toks: Vec<Token> = Vec::new();
+    let mut i: usize = 0usize;
+    let mut line: usize = 1usize;
+    let mut col: usize = 1usize;
+
+    while({ i < n }) {
+        let b = bs[i];
+        // Whitespace
+        if(b == 32u8 or { b == 9u8 } or { b == 13u8 }) {
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 10u8) {
+            i = i + 1usize;
+            line = line + 1usize;
+            col = 1usize
+        } else if(b == 47u8 and { i + 1usize < n } and { bs[i + 1usize] == 47u8 }) {
+            // Line comment `// ...`
+            i = i + 2usize;
+            col = col + 2usize;
+            while({ i < n and { bs[i] != 10u8 } }) {
+                i = i + 1usize;
+                col = col + 1usize
+            }
+        } else if(b == 47u8 and { i + 1usize < n } and { bs[i + 1usize] == 42u8 }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    String::from("block comments `/* */` are forbidden in sandboxed @gpu shaders")
+                )),
+                @tokenize_shader
+            )
+        } else if(b == 64u8) {
+            // Allow ONLY `@gpu` header tag; reject `@builtin`, `@location`, `@group`, etc.
+            let start_col = col;
+            let mut j = i + 1usize;
+            while({ j < n and { is_alpha_or_us(bs[j]) or { is_digit_b(bs[j]) } } }) {
+                j = j + 1usize
+            };
+            let tag = source.slice(i + 1usize, j);
+            if(tag != "gpu") {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        line,
+                        start_col,
+                        "forbidden attribute `@" + tag + "` in sandboxed @gpu shader"
+                    )),
+                    @tokenize_shader
+                )
+            };
+            col = col + (j - i);
+            i = j
+        } else if(is_alpha_or_us(b)) {
+            let start_col = col;
+            let mut j = i + 1usize;
+            while({ j < n and { is_alpha_or_us(bs[j]) or { is_digit_b(bs[j]) } } }) {
+                j = j + 1usize
+            };
+            let w = source.slice(i, j);
+            if(is_forbidden_keyword(w)) {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        line,
+                        start_col,
+                        "forbidden keyword `" + w + "` in sandboxed @gpu shader"
+                    )),
+                    @tokenize_shader
+                )
+            };
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Ident, text: String::from(w), line: line, col: start_col }
+            );
+            col = col + (j - i);
+            i = j
+        } else if(is_digit_b(b)) {
+            let start_col = col;
+            let mut j = i;
+            let mut saw_dot = false;
+            while({ j < n and { is_digit_b(bs[j]) or { not(saw_dot) and { bs[j] == 46u8 } } } }) {
+                if(bs[j] == 46u8) { saw_dot = true };
+                j = j + 1usize
+            };
+            // Reject trailing alpha suffixes or hex literals like `0x...`
+            if(j < n and { is_alpha_or_us(bs[j]) }) {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        line,
+                        start_col,
+                        String::from("invalid numeric literal suffix in @gpu shader")
+                    )),
+                    @tokenize_shader
+                )
+            };
+            let raw = source.slice(i, j);
+            let mut normalized = String::from(raw);
+            if(not(saw_dot)) {
+                String::push_str(&mut normalized, ".0")
+            } else if(bs[j - 1usize] == 46u8) {
+                String::push_str(&mut normalized, "0")
+            } else { () };
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Number, text: normalized, line: line, col: start_col }
+            );
+            col = col + (j - i);
+            i = j
+        } else if(b == 43u8) {
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Plus, text: String::from("+"), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 45u8) {
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Minus, text: String::from("-"), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 42u8) {
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Star, text: String::from("*"), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 47u8) {
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Slash, text: String::from("/"), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 40u8) {
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::LParen, text: String::from("("), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 41u8) {
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::RParen, text: String::from(")"), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 44u8) {
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Comma, text: String::from(","), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 46u8) {
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Dot, text: String::from("."), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 61u8) {
+            if(i + 1usize < n and { bs[i + 1usize] == 61u8 }) {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        line,
+                        col,
+                        String::from(
+                            "comparison operator `==` is not supported in surface expressions"
+                        )
+                    )),
+                    @tokenize_shader
+                )
+            };
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Eq, text: String::from("="), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else if(b == 59u8) {
+            Vec::push(
+                &mut toks,
+                Token { kind: TokKind::Semi, text: String::from(";"), line: line, col: col }
+            );
+            i = i + 1usize;
+            col = col + 1usize
+        } else {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    String::from("forbidden character or syntax injection in sandboxed @gpu shader")
+                )),
+                @tokenize_shader
+            )
+        };
+        if(Vec::len(&toks) > MAX_TOKENS) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    String::from("@gpu shader exceeds token budget")
+                )),
+                @tokenize_shader
+            )
+        };
+    };
+
+    Vec::push(&mut toks, Token { kind: TokKind::Eof, text: String::new(), line: line, col: col });
+    Ok(toks)
+}
+
+// =========================================================================
+// Typed Expression & Parser/Transpiler State
+// =========================================================================
+
+struct TypedExpr {
+    ty: ValType,
+    wgsl: String,
+    glsl: String
+}
+
+struct LocalVar {
+    name: String,
+    ty: ValType
+}
+
+struct ShaderParser {
+    toks: Vec<Token>,
+    pos: usize,
+    locals: Vec<LocalVar>,
+    uses_time: Bool,
+    uses_world_pos: Bool,
+    uses_view_dir: Bool
+}
+
+impl ShaderParser {
+    fn peek_kind(self: &Self) -> TokKind {
+        self.toks[self.pos].kind
+    }
+
+    fn peek_line(self: &Self) -> usize {
+        self.toks[self.pos].line
+    }
+
+    fn peek_col(self: &Self) -> usize {
+        self.toks[self.pos].col
+    }
+
+    fn peek_text(self: &Self) -> &str {
+        self.toks[self.pos].text.as_str()
+    }
+
+    fn advance(self: &mut Self) -> usize {
+        let p = self.pos;
+        if(self.pos + 1usize < Vec::len(&self.toks)) {
+            self.pos = self.pos + 1usize
+        };
+        p
+    }
+
+    fn skip(self: &mut Self) {
+        if(self.pos + 1usize < Vec::len(&self.toks)) {
+            self.pos = self.pos + 1usize
+        };
+    }
+
+    fn lookup_local(self: &Self, name: &str) -> Option<ValType> {
+        for(0usize..Vec::len(&self.locals)) {
+            i =>
+                if(self.locals[i].name.as_str() == name) {
+                    return(Some(self.locals[i].ty), @lookup_local)
+                };
+        };
+        Option::None
+    }
+
+    fn parse_expr(self: &mut Self, depth: usize) -> Result<TypedExpr, ShaderDiagnostic> {
+        if(depth > MAX_EXPR_DEPTH) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    self.peek_line(),
+                    self.peek_col(),
+                    String::from("expression nesting too deep")
+                )),
+                @parse_expr
+            )
+        };
+        self.parse_additive(depth + 1usize)
+    }
+
+    fn parse_additive(self: &mut Self, depth: usize) -> Result<TypedExpr, ShaderDiagnostic> {
+        let mut lhs = self.parse_multiplicative(depth + 1usize)
+        else { d => return(Err(d), @parse_additive) };
+        while({ self.peek_kind() == TokKind::Plus or { self.peek_kind() == TokKind::Minus } }) {
+            let op_line = self.peek_line();
+            let op_col = self.peek_col();
+            let op = if(self.peek_kind() == TokKind::Plus) { "+" } else { "-" };
+            let _ = self.advance();
+            let rhs = self.parse_multiplicative(depth + 1usize)
+            else { d => return(Err(d), @parse_additive) };
+            let out_ty = combine_binary_types(lhs.ty, rhs.ty) else {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        op_line,
+                        op_col,
+                        String::from("incompatible operand types for additive operator")
+                    )),
+                    @parse_additive
+                )
+            };
+            let wgsl = format_binop(&lhs.wgsl, op, &rhs.wgsl);
+            let glsl = format_binop(&lhs.glsl, op, &rhs.glsl);
+            lhs = TypedExpr { ty: out_ty, wgsl: wgsl, glsl: glsl }
+        };
+        Ok(lhs)
+    }
+
+    fn parse_multiplicative(self: &mut Self, depth: usize) -> Result<TypedExpr, ShaderDiagnostic> {
+        let mut lhs = self.parse_unary(depth + 1usize)
+        else { d => return(Err(d), @parse_multiplicative) };
+        while({ self.peek_kind() == TokKind::Star or { self.peek_kind() == TokKind::Slash } }) {
+            let op_line = self.peek_line();
+            let op_col = self.peek_col();
+            let op = if(self.peek_kind() == TokKind::Star) { "*" } else { "/" };
+            let _ = self.advance();
+            let rhs = self.parse_unary(depth + 1usize)
+            else { d => return(Err(d), @parse_multiplicative) };
+            let out_ty = combine_binary_types(lhs.ty, rhs.ty) else {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        op_line,
+                        op_col,
+                        String::from("incompatible operand types for multiplicative operator")
+                    )),
+                    @parse_multiplicative
+                )
+            };
+            let wgsl = format_binop(&lhs.wgsl, op, &rhs.wgsl);
+            let glsl = format_binop(&lhs.glsl, op, &rhs.glsl);
+            lhs = TypedExpr { ty: out_ty, wgsl: wgsl, glsl: glsl }
+        };
+        Ok(lhs)
+    }
+
+    fn parse_unary(self: &mut Self, depth: usize) -> Result<TypedExpr, ShaderDiagnostic> {
+        if(self.peek_kind() == TokKind::Minus) {
+            let _ = self.advance();
+            let inner = self.parse_unary(depth + 1usize)
+            else { d => return(Err(d), @parse_unary) };
+            let mut wg = String::from("(-");
+            String::push_string(&mut wg, &inner.wgsl);
+            String::push_str(&mut wg, ")");
+            let mut gl = String::from("(-");
+            String::push_string(&mut gl, &inner.glsl);
+            String::push_str(&mut gl, ")");
+            Ok(TypedExpr { ty: inner.ty, wgsl: wg, glsl: gl })
+        } else {
+            self.parse_postfix(depth + 1usize)
+        }
+    }
+
+    fn parse_postfix(self: &mut Self, depth: usize) -> Result<TypedExpr, ShaderDiagnostic> {
+        let mut expr = self.parse_primary(depth + 1usize)
+        else { d => return(Err(d), @parse_postfix) };
+        while({ self.peek_kind() == TokKind::Dot }) {
+            let _ = self.advance();
+            let sw_line = self.peek_line();
+            let sw_col = self.peek_col();
+            if(self.peek_kind() != TokKind::Ident) {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        sw_line,
+                        sw_col,
+                        String::from("expected vector swizzle after `.`")
+                    )),
+                    @parse_postfix
+                )
+            };
+            let sw_idx = self.advance();
+            let sw = self.toks[sw_idx].text.as_str();
+            let sw_ty = validate_swizzle(expr.ty, sw) else {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        sw_line,
+                        sw_col,
+                        "invalid vector swizzle `." + sw + "`"
+                    )),
+                    @parse_postfix
+                )
+            };
+            let mut wg = String::new();
+            String::push_string(&mut wg, &expr.wgsl);
+            String::push_str(&mut wg, ".");
+            String::push_str(&mut wg, sw);
+            let mut gl = String::new();
+            String::push_string(&mut gl, &expr.glsl);
+            String::push_str(&mut gl, ".");
+            String::push_str(&mut gl, sw);
+            expr = TypedExpr { ty: sw_ty, wgsl: wg, glsl: gl }
+        };
+        Ok(expr)
+    }
+
+    fn parse_primary(self: &mut Self, depth: usize) -> Result<TypedExpr, ShaderDiagnostic> {
+        let k = self.peek_kind();
+        let line = self.peek_line();
+        let col = self.peek_col();
+        if(k == TokKind::Number) {
+            let idx = self.advance();
+            let lit = self.toks[idx].text.as_str();
+            Ok(TypedExpr { ty: ValType::F32, wgsl: String::from(lit), glsl: String::from(lit) })
+        } else if(k == TokKind::LParen) {
+            let _ = self.advance();
+            let inner = self.parse_expr(depth + 1usize)
+            else { d => return(Err(d), @parse_primary) };
+            if(self.peek_kind() != TokKind::RParen) {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        self.peek_line(),
+                        self.peek_col(),
+                        String::from("expected closing `)`")
+                    )),
+                    @parse_primary
+                )
+            };
+            let _ = self.advance();
+            let mut wg = String::from("(");
+            String::push_string(&mut wg, &inner.wgsl);
+            String::push_str(&mut wg, ")");
+            let mut gl = String::from("(");
+            String::push_string(&mut gl, &inner.glsl);
+            String::push_str(&mut gl, ")");
+            Ok(TypedExpr { ty: inner.ty, wgsl: wg, glsl: gl })
+        } else if(k == TokKind::Ident) {
+            let idx = self.advance();
+            let name = String::from(self.toks[idx].text.as_str());
+            if(self.peek_kind() == TokKind::LParen) {
+                self.parse_call(name.as_str(), line, col, depth + 1usize)
+            } else {
+                self.resolve_ident(name.as_str(), line, col)
+            }
+        } else {
+            Err(ShaderDiagnostic::new(line, col, String::from("expected expression")))
+        }
+    }
+
+    fn resolve_ident(
+        self: &mut Self,
+        name: &str,
+        line: usize,
+        col: usize
+    ) -> Result<TypedExpr, ShaderDiagnostic> {
+        if(name == "uv") {
+            Ok(TypedExpr {
+                ty: ValType::Vec2,
+                wgsl: String::from("in_uv"),
+                glsl: String::from("v_uv")
+            })
+        } else if(name == "world_pos") {
+            self.uses_world_pos = true;
+            Ok(TypedExpr {
+                ty: ValType::Vec3,
+                wgsl: String::from("in_world_pos"),
+                glsl: String::from("v_world_pos")
+            })
+        } else if(name == "normal") {
+            Ok(TypedExpr {
+                ty: ValType::Vec3,
+                wgsl: String::from("in_normal"),
+                glsl: String::from("v_normal")
+            })
+        } else if(name == "view_dir") {
+            self.uses_view_dir = true;
+            Ok(TypedExpr {
+                ty: ValType::Vec3,
+                wgsl: String::from("in_view_dir"),
+                glsl: String::from("v_view_dir")
+            })
+        } else if(name == "time") {
+            self.uses_time = true;
+            Ok(TypedExpr {
+                ty: ValType::F32,
+                wgsl: String::from("u_time"),
+                glsl: String::from("u_time")
+            })
+        } else {
+            match(self.lookup_local(name)) {
+                Some(ty) =>
+                    let mut safe_id = String::from("v_");
+                    String::push_str(&mut safe_id, name);
+                    Ok(TypedExpr {
+                        ty: ty,
+                        wgsl: String::from(safe_id.as_str()),
+                        glsl: safe_id
+                    }),
+                Option::None =>
+                    Err(ShaderDiagnostic::new(
+                        line,
+                        col,
+                        "unknown identifier `" + name + "` in @gpu shader"
+                    ))
+            }
+        }
+    }
+
+    fn parse_call(
+        self: &mut Self,
+        fn_name: &str,
+        line: usize,
+        col: usize,
+        depth: usize
+    ) -> Result<TypedExpr, ShaderDiagnostic> {
+        // Consume `(`
+        let _ = self.advance();
+        let mut args: Vec<TypedExpr> = Vec::new();
+        if(self.peek_kind() != TokKind::RParen) {
+            let mut more = true;
+            while({ more }) {
+                let arg = self.parse_expr(depth + 1usize)
+                else { d => return(Err(d), @parse_call) };
+                Vec::push(&mut args, arg);
+                if(self.peek_kind() == TokKind::Comma) {
+                    self.skip()
+                } else {
+                    more = false
+                }
+            }
+        };
+        if(self.peek_kind() != TokKind::RParen) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    self.peek_line(),
+                    self.peek_col(),
+                    String::from("expected `)` after function arguments")
+                )),
+                @parse_call
+            )
+        };
+        let _ = self.advance();
+        emit_checked_call(fn_name, &args, line, col)
+    }
+}
+
+fn combine_binary_types(a: ValType, b: ValType) -> Option<ValType> {
+    if(a == b) { Some(a) }
+    else if(a == ValType::F32) { Some(b) }
+    else if(b == ValType::F32) { Some(a) }
+    else { Option::None }
+}
+
+fn format_binop(lhs: &String, op: &str, rhs: &String) -> String {
+    let mut out = String::from("(");
+    String::push_string(&mut out, lhs);
+    String::push_str(&mut out, " ");
+    String::push_str(&mut out, op);
+    String::push_str(&mut out, " ");
+    String::push_string(&mut out, rhs);
+    String::push_str(&mut out, ")");
+    out
+}
+
+fn validate_swizzle(base: ValType, sw: &str) -> Option<ValType> {
+    let bs = sw.as_bytes();
+    let len = bs.len();
+    if(len < 1usize or { len > 4usize }) { return(Option::None, @validate_swizzle) };
+    let lanes = val_type_lanes(base);
+    if(lanes < 2usize) { return(Option::None, @validate_swizzle) };
+    for(0usize..len) {
+        i =>
+            let c = bs[i];
+            let idx = if(c == 120u8 or { c == 114u8 }) { 0usize }
+            else if(c == 121u8 or { c == 103u8 }) { 1usize }
+            else if(c == 122u8 or { c == 98u8 }) { 2usize }
+            else if(c == 119u8 or { c == 97u8 }) { 3usize }
+            else { 99usize };
+            if(idx >= lanes) { return(Option::None, @validate_swizzle) };
+    };
+    val_type_from_lanes(len)
+}
+
+fn join_args_wgsl(args: &Vec<TypedExpr>) -> String {
+    let mut out = String::new();
+    for(0usize..Vec::len(args)) {
+        i =>
+            if(i > 0usize) { String::push_str(&mut out, ", ") };
+            let s = &args[i].wgsl;
+            String::push_string(&mut out, s)
+    };
+    out
+}
+
+fn join_args_glsl(args: &Vec<TypedExpr>) -> String {
+    let mut out = String::new();
+    for(0usize..Vec::len(args)) {
+        i =>
+            if(i > 0usize) { String::push_str(&mut out, ", ") };
+            let s = &args[i].glsl;
+            String::push_string(&mut out, s)
+    };
+    out
+}
+
+fn build_call_expr(
+    wgsl_fn: &str,
+    glsl_fn: &str,
+    args: &Vec<TypedExpr>,
+    out_ty: ValType
+) -> TypedExpr {
+    let mut wg = String::from(wgsl_fn);
+    String::push_str(&mut wg, "(");
+    let wa = join_args_wgsl(args);
+    String::push_string(&mut wg, &wa);
+    String::push_str(&mut wg, ")");
+
+    let mut gl = String::from(glsl_fn);
+    String::push_str(&mut gl, "(");
+    let ga = join_args_glsl(args);
+    String::push_string(&mut gl, &ga);
+    String::push_str(&mut gl, ")");
+
+    TypedExpr { ty: out_ty, wgsl: wg, glsl: gl }
+}
+
+fn emit_checked_call(
+    fn_name: &str,
+    args: &Vec<TypedExpr>,
+    line: usize,
+    col: usize
+) -> Result<TypedExpr, ShaderDiagnostic> {
+    let argc = Vec::len(args);
+    // Vector constructors: vec2 / vec3 / vec4
+    if(fn_name == "vec2" or { fn_name == "vec3" } or { fn_name == "vec4" }) {
+        let target_lanes = if(fn_name == "vec2") { 2usize }
+        else if(fn_name == "vec3") { 3usize }
+        else { 4usize };
+        let target_ty = if(fn_name == "vec2") { ValType::Vec2 }
+        else if(fn_name == "vec3") { ValType::Vec3 }
+        else { ValType::Vec4 };
+        if(argc == 0usize) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    "vector constructor `" + fn_name + "` requires arguments"
+                )),
+                @emit_checked_call
+            )
+        };
+        if(argc == 1usize and { args[0].ty == ValType::F32 }) {
+            return(
+                Ok(build_call_expr(
+                    wgsl_type_name(target_ty),
+                    glsl_type_name(target_ty),
+                    args,
+                    target_ty
+                )),
+                @emit_checked_call
+            )
+        };
+        let mut total_lanes: usize = 0usize;
+        for(0usize..argc) { i => total_lanes = total_lanes + val_type_lanes(args[i].ty) };
+        if(total_lanes != target_lanes) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    "invalid component count for `" + fn_name + "` constructor"
+                )),
+                @emit_checked_call
+            )
+        };
+        return(
+            Ok(build_call_expr(
+                wgsl_type_name(target_ty),
+                glsl_type_name(target_ty),
+                args,
+                target_ty
+            )),
+            @emit_checked_call
+        )
+    };
+
+    // 1-arg component-wise math functions
+    if(fn_name == "sin" or { fn_name == "cos" } or { fn_name == "abs" } or { fn_name == "fract" }
+        or { fn_name == "floor" } or { fn_name == "ceil" } or { fn_name == "sqrt" }
+        or { fn_name == "exp" }) {
+        if(argc != 1usize) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    "function `" + fn_name + "` expects 1 argument"
+                )),
+                @emit_checked_call
+            )
+        };
+        return(Ok(build_call_expr(fn_name, fn_name, args, args[0].ty)), @emit_checked_call)
+    };
+
+    if(fn_name == "length") {
+        if(argc != 1usize or { args[0].ty == ValType::F32 }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    String::from("`length` expects 1 vector argument")
+                )),
+                @emit_checked_call
+            )
+        };
+        return(Ok(build_call_expr("length", "length", args, ValType::F32)), @emit_checked_call)
+    };
+
+    if(fn_name == "normalize") {
+        if(argc != 1usize or { args[0].ty == ValType::F32 }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    String::from("`normalize` expects 1 vector argument")
+                )),
+                @emit_checked_call
+            )
+        };
+        return(Ok(build_call_expr("normalize", "normalize", args, args[0].ty)), @emit_checked_call)
+    };
+
+    if(fn_name == "dot" or { fn_name == "distance" }) {
+        if(argc != 2usize or { args[0].ty != args[1].ty } or { args[0].ty == ValType::F32 }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    "function `" + fn_name + "` expects 2 matching vector arguments"
+                )),
+                @emit_checked_call
+            )
+        };
+        return(Ok(build_call_expr(fn_name, fn_name, args, ValType::F32)), @emit_checked_call)
+    };
+
+    if(fn_name == "cross") {
+        if(argc != 2usize or { args[0].ty != ValType::Vec3 } or { args[1].ty != ValType::Vec3 }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    String::from("`cross` expects 2 vec3 arguments")
+                )),
+                @emit_checked_call
+            )
+        };
+        return(Ok(build_call_expr("cross", "cross", args, ValType::Vec3)), @emit_checked_call)
+    };
+
+    if(fn_name == "reflect") {
+        if(argc != 2usize or { args[0].ty != args[1].ty } or { args[0].ty == ValType::F32 }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    String::from("`reflect` expects 2 matching vector arguments")
+                )),
+                @emit_checked_call
+            )
+        };
+        return(Ok(build_call_expr("reflect", "reflect", args, args[0].ty)), @emit_checked_call)
+    };
+
+    if(fn_name == "min" or { fn_name == "max" } or { fn_name == "pow" } or { fn_name == "step" }) {
+        if(argc != 2usize or { args[0].ty != args[1].ty }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    "function `" + fn_name + "` expects 2 matching arguments"
+                )),
+                @emit_checked_call
+            )
+        };
+        return(Ok(build_call_expr(fn_name, fn_name, args, args[0].ty)), @emit_checked_call)
+    };
+
+    if(fn_name == "clamp" or { fn_name == "smoothstep" }) {
+        if(argc != 3usize or { args[0].ty != args[1].ty } or { args[1].ty != args[2].ty }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    "function `" + fn_name + "` expects 3 matching arguments"
+                )),
+                @emit_checked_call
+            )
+        };
+        return(Ok(build_call_expr(fn_name, fn_name, args, args[0].ty)), @emit_checked_call)
+    };
+
+    if(fn_name == "mix") {
+        if(argc != 3usize or { args[0].ty != args[1].ty }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    String::from("`mix` expects (a, b, t) with matching a and b")
+                )),
+                @emit_checked_call
+            )
+        };
+        if(args[2].ty != ValType::F32 and { args[2].ty != args[0].ty }) {
+            return(
+                Err(ShaderDiagnostic::new(
+                    line,
+                    col,
+                    String::from("`mix` blend factor `t` must be scalar or match input type")
+                )),
+                @emit_checked_call
+            )
+        };
+        return(Ok(build_call_expr("mix", "mix", args, args[0].ty)), @emit_checked_call)
+    };
+
+    Err(ShaderDiagnostic::new(
+        line,
+        col,
+        "disallowed or unknown function `" + fn_name + "` in sandboxed @gpu shader"
+    ))
+}
+
+// =========================================================================
+// Public Entry Point: Dual-Target Sandboxed Compiler (WGSL + GLSL ES 3.00)
+// =========================================================================
+
+pub fn compile_live_material_shader(
+    source: &String
+) -> Result<CompiledMaterialShader, ShaderDiagnostic> {
+    compile_live_material_shader_str(source.as_str())
+}
+
+pub fn compile_live_material_shader_str(
+    source: &str
+) -> Result<CompiledMaterialShader, ShaderDiagnostic> {
+    let toks = tokenize_shader(source)
+    else { d => return(Err(d), @compile_live_material_shader_str) };
+
+    let mut parser = ShaderParser {
+        toks: toks,
+        pos: 0usize,
+        locals: Vec::new(),
+        uses_time: false,
+        uses_world_pos: false,
+        uses_view_dir: false
+    };
+
+    let mut wgsl = String::from(
+        "// Generated by nexus_creative::gpu_shader (WGSL)\nvar out_color: vec3<f32> = vec3<f32>(1.0, 1.0, 1.0);\nvar out_emissive: vec3<f32> = vec3<f32>(0.0, 0.0, 0.0);\nvar out_alpha: f32 = 1.0;\n"
+    );
+    let mut glsl = String::from(
+        "// Generated by nexus_creative::gpu_shader (GLSL ES 3.00)\nvec3 out_color = vec3(1.0, 1.0, 1.0);\nvec3 out_emissive = vec3(0.0, 0.0, 0.0);\nfloat out_alpha = 1.0;\n"
+    );
+
+    let mut stmt_count: usize = 0usize;
+    let mut has_color = false;
+    let mut has_emissive = false;
+    let mut has_alpha = false;
+
+    while({ parser.peek_kind() != TokKind::Eof }) {
+        if(parser.peek_kind() == TokKind::Semi) {
+            parser.skip()
+        } else {
+            if(stmt_count >= MAX_STATEMENTS) {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        parser.peek_line(),
+                        parser.peek_col(),
+                        String::from("@gpu shader exceeds maximum statement count (64)")
+                    )),
+                    @compile_live_material_shader_str
+                )
+            };
+            let line = parser.peek_line();
+            let col = parser.peek_col();
+            if(parser.peek_kind() != TokKind::Ident) {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        line,
+                        col,
+                        String::from(
+                            "expected `let` or output assignment (`color`, `emissive`, `alpha`)"
+                        )
+                    )),
+                    @compile_live_material_shader_str
+                )
+            };
+            let head_idx = parser.advance();
+            let head = String::from(parser.toks[head_idx].text.as_str());
+
+            if(head.as_str() == "let") {
+                let var_line = parser.peek_line();
+                let var_col = parser.peek_col();
+                if(parser.peek_kind() != TokKind::Ident) {
+                    return(
+                        Err(ShaderDiagnostic::new(
+                            var_line,
+                            var_col,
+                            String::from("expected variable name after `let`")
+                        )),
+                        @compile_live_material_shader_str
+                    )
+                };
+                let v_idx = parser.advance();
+                let vname = String::from(parser.toks[v_idx].text.as_str());
+                if(is_builtin_var(vname.as_str()) or { is_output_var(vname.as_str()) }
+                    or { vname.as_str() == "let" }) {
+                    return(
+                        Err(ShaderDiagnostic::new(
+                            var_line,
+                            var_col,
+                            "cannot shadow built-in name `" + vname.as_str() + "`"
+                        )),
+                        @compile_live_material_shader_str
+                    )
+                };
+                if(parser.lookup_local(vname.as_str()).is_some()) {
+                    return(
+                        Err(ShaderDiagnostic::new(
+                            var_line,
+                            var_col,
+                            "duplicate local variable `" + vname.as_str() + "`"
+                        )),
+                        @compile_live_material_shader_str
+                    )
+                };
+                if(Vec::len(&parser.locals) >= MAX_LOCALS) {
+                    return(
+                        Err(ShaderDiagnostic::new(
+                            var_line,
+                            var_col,
+                            String::from("too many local variables (max 32)")
+                        )),
+                        @compile_live_material_shader_str
+                    )
+                };
+                if(parser.peek_kind() != TokKind::Eq) {
+                    return(
+                        Err(ShaderDiagnostic::new(
+                            parser.peek_line(),
+                            parser.peek_col(),
+                            String::from("expected `=` in `let` binding")
+                        )),
+                        @compile_live_material_shader_str
+                    )
+                };
+                let _ = parser.advance();
+                let expr = parser.parse_expr(0usize)
+                else { d => return(Err(d), @compile_live_material_shader_str) };
+                if(parser.peek_kind() == TokKind::Semi) { parser.skip() };
+
+                String::push_str(&mut wgsl, "let v_");
+                String::push_string(&mut wgsl, &vname);
+                String::push_str(&mut wgsl, ": ");
+                String::push_str(&mut wgsl, wgsl_type_name(expr.ty));
+                String::push_str(&mut wgsl, " = ");
+                String::push_string(&mut wgsl, &expr.wgsl);
+                String::push_str(&mut wgsl, ";\n");
+
+                String::push_str(&mut glsl, glsl_type_name(expr.ty));
+                String::push_str(&mut glsl, " v_");
+                String::push_string(&mut glsl, &vname);
+                String::push_str(&mut glsl, " = ");
+                String::push_string(&mut glsl, &expr.glsl);
+                String::push_str(&mut glsl, ";\n");
+
+                Vec::push(&mut parser.locals, LocalVar { name: vname, ty: expr.ty });
+                stmt_count = stmt_count + 1usize
+            } else if(is_output_var(head.as_str())) {
+                if(parser.peek_kind() != TokKind::Eq) {
+                    return(
+                        Err(ShaderDiagnostic::new(
+                            parser.peek_line(),
+                            parser.peek_col(),
+                            "expected `=` after `" + head.as_str() + "`"
+                        )),
+                        @compile_live_material_shader_str
+                    )
+                };
+                let _ = parser.advance();
+                let expr = parser.parse_expr(0usize)
+                else { d => return(Err(d), @compile_live_material_shader_str) };
+                if(parser.peek_kind() == TokKind::Semi) { parser.skip() };
+
+                let expected_ty = if(head.as_str() == "alpha") { ValType::F32 }
+                else { ValType::Vec3 };
+                if(expr.ty != expected_ty) {
+                    return(
+                        Err(ShaderDiagnostic::new(
+                            line,
+                            col,
+                            "output `" + head.as_str() + "` has mismatched expression type"
+                        )),
+                        @compile_live_material_shader_str
+                    )
+                };
+                if(head.as_str() == "color") { has_color = true }
+                else if(head.as_str() == "emissive") { has_emissive = true }
+                else { has_alpha = true };
+
+                String::push_str(&mut wgsl, "out_");
+                String::push_string(&mut wgsl, &head);
+                String::push_str(&mut wgsl, " = ");
+                String::push_string(&mut wgsl, &expr.wgsl);
+                String::push_str(&mut wgsl, ";\n");
+
+                String::push_str(&mut glsl, "out_");
+                String::push_string(&mut glsl, &head);
+                String::push_str(&mut glsl, " = ");
+                String::push_string(&mut glsl, &expr.glsl);
+                String::push_str(&mut glsl, ";\n");
+
+                stmt_count = stmt_count + 1usize
+            } else {
+                return(
+                    Err(ShaderDiagnostic::new(
+                        line,
+                        col,
+                        "unexpected statement starting with `" + head.as_str() + "`"
+                    )),
+                    @compile_live_material_shader_str
+                )
+            }
+        }
+    };
+
+    if(not(has_color) and { not(has_emissive) }) {
+        return(
+            Err(ShaderDiagnostic::new(
+                1usize,
+                1usize,
+                String::from("@gpu material shader must assign `color` or `emissive`")
+            )),
+            @compile_live_material_shader_str
+        )
+    };
+
+    Ok(CompiledMaterialShader {
+        wgsl_body: wgsl,
+        glsl_body: glsl,
+        uses_time: parser.uses_time,
+        uses_world_pos: parser.uses_world_pos,
+        uses_view_dir: parser.uses_view_dir,
+        has_emissive: has_emissive,
+        has_alpha: has_alpha,
+        statement_count: stmt_count
+    })
+}

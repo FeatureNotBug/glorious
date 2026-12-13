@@ -1,0 +1,507 @@
+// End-to-end test suite for `nexus_creative` (Stage 3D):
+//   1. Live `@gpu` Material Shader Compiler: all 5 presets -> WGSL & GLSL ES 3.00 + sandbox escape rejections
+//   2. Laser Signal Wiring: event propagation, cycle termination, depth cap (8), wire cap (256), Bezier curves
+//   3. In-World Media Screen: cinema frame meshes, ray-quad UV hit-test, transport controls & spatial gain
+//   4. Ambient World Soundscape: shore/hilltop/hearth/water transitions + procedural footstep & chime PCM sanity
+//   5. WebXR/OpenXR 6DoF Bridge: `xr_to_avatar_pose` -> `AvatarPoseTarget` & `xr_locomotion_input`
+
+use std::vec::{Vec};
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+use covey_math::{Vec3, Quat, Mat4, Ray, abs_f32, to_radians};
+use nexus_render::{MeshData};
+use nexus_creative::{MAX_WIRES, MAX_PROPAGATION_DEPTH, builtin_shader_presets,
+    shader_preset_by_name, compile_live_material_shader, compile_live_material_shader_str,
+    SignalPort, SignalAction, SignalGraph, wire_curves_to_debug_lines, MediaControlKind,
+    MediaScreenState, hit_test_media_controls, ray_hit_media_screen, build_cinema_frame_meshes,
+    GroundMaterial, compute_ambient_mix, AmbientTracker, synth_footstep_pcm, synth_chime_pcm,
+    XrHandState, XrFrameInput, xr_to_avatar_pose, xr_locomotion_input};
+
+fn check(cond: Bool, label: &str) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label);
+        exit(1i32)
+    };
+}
+
+fn check_near(got: f32, want: f32, eps: f32, label: &str) / Console + Process {
+    if(abs_f32(got - want) > eps) {
+        eprintln("FAIL: " + label);
+        exit(1i32)
+    };
+}
+
+fn str_contains(haystack: &str, needle: &str) -> Bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    let hlen = hb.len();
+    let nlen = nb.len();
+    if(nlen == 0usize) { return(true, @str_contains) };
+    if(nlen > hlen) { return(false, @str_contains) };
+    let limit = hlen - nlen + 1usize;
+    for(0usize..limit) {
+        i =>
+            let mut matched = true;
+            for(0usize..nlen) {
+                j =>
+                    if(hb[i + j] != nb[j]) { matched = false };
+            };
+            if(matched) { return(true, @str_contains) };
+    };
+    false
+}
+
+fn test_gpu_shader_presets_and_sandbox() / Console + Process {
+    let presets = builtin_shader_presets();
+    check(Vec::len(&presets) == 5usize, "5 builtin @gpu shader presets");
+    check(shader_preset_by_name("PortalVortex").is_some(), "lookup PortalVortex");
+    check(shader_preset_by_name("HologramGrid").is_some(), "lookup HologramGrid");
+    check(shader_preset_by_name("LavaCrystal").is_some(), "lookup LavaCrystal");
+    check(shader_preset_by_name("AuroraGlow").is_some(), "lookup AuroraGlow");
+    check(shader_preset_by_name("IridescentGlass").is_some(), "lookup IridescentGlass");
+    check(shader_preset_by_name("DoesNotExist").is_none(), "lookup missing preset");
+
+    for(0usize..Vec::len(&presets)) {
+        i =>
+            let res = compile_live_material_shader(&presets[i].source);
+            check(res.is_ok(), "compile preset shader");
+            match(res) {
+                Ok(compiled) =>
+                    check(compiled.uses_time, "preset uses time");
+                    check(compiled.has_emissive, "preset has emissive");
+                    check(compiled.has_alpha, "preset has alpha");
+                    check(compiled.statement_count >= 5usize, "preset statement count");
+                    check(
+                        str_contains(compiled.wgsl_body.as_str(), "var out_color: vec3<f32>"),
+                        "WGSL header"
+                    );
+                    check(
+                        str_contains(compiled.wgsl_body.as_str(), "vec3<f32>("),
+                        "WGSL vec3<f32> ctor"
+                    );
+                    check(
+                        str_contains(compiled.wgsl_body.as_str(), "out_color ="),
+                        "WGSL out_color assign"
+                    );
+                    check(
+                        str_contains(compiled.wgsl_body.as_str(), "out_emissive ="),
+                        "WGSL out_emissive assign"
+                    );
+                    check(
+                        str_contains(compiled.glsl_body.as_str(), "vec3 out_color = vec3("),
+                        "GLSL ES 3.00 header"
+                    );
+                    check(
+                        str_contains(compiled.glsl_body.as_str(), "float out_alpha = 1.0;"),
+                        "GLSL alpha init"
+                    );
+                    check(
+                        str_contains(compiled.glsl_body.as_str(), "out_color ="),
+                        "GLSL out_color assign"
+                    );
+                    check(
+                        not(str_contains(compiled.glsl_body.as_str(), "vec3<f32>")),
+                        "GLSL has no WGSL generics"
+                    ),
+                Err(_) => check(false, "preset compile failed")
+            }
+    };
+
+    // Sandbox escape & security rejections
+    check(compile_live_material_shader_str("").is_err(), "reject empty shader");
+    check(
+        compile_live_material_shader_str("unsafe color = vec3(1.0);").is_err(),
+        "reject unsafe keyword"
+    );
+    check(
+        compile_live_material_shader_str("while (1) color = vec3(1.0);").is_err(),
+        "reject while loop"
+    );
+    check(
+        compile_live_material_shader_str("loop color = vec3(1.0);").is_err(),
+        "reject loop keyword"
+    );
+    check(
+        compile_live_material_shader_str("for i = 0; color = vec3(1.0);").is_err(),
+        "reject for loop"
+    );
+    check(
+        compile_live_material_shader_str("@builtin(position)\ncolor = vec3(1.0);").is_err(),
+        "reject @builtin attribute"
+    );
+    check(
+        compile_live_material_shader_str("#include <evil.glsl>\ncolor = vec3(1.0);").is_err(),
+        "reject #include injection"
+    );
+    check(
+        compile_live_material_shader_str("color = vec3(1.0); /* raw */").is_err(),
+        "reject block comment"
+    );
+    check(
+        compile_live_material_shader_str("color = textureSample(uv);").is_err(),
+        "reject disallowed fn"
+    );
+    check(
+        compile_live_material_shader_str("color = 1.0;").is_err(),
+        "reject scalar assigned to vec3 color"
+    );
+    check(
+        compile_live_material_shader_str("alpha = vec3(1.0, 0.0, 0.0);").is_err(),
+        "reject vec3 assigned to f32 alpha"
+    );
+    check(
+        compile_live_material_shader_str("let x = 0.5;").is_err(),
+        "reject shader without color/emissive output"
+    );
+    check(
+        compile_live_material_shader_str("let x = uv.z; color = vec3(x);").is_err(),
+        "reject out-of-bounds swizzle"
+    )
+}
+
+fn test_signal_wiring() / Console + Process {
+    let mut g = SignalGraph::new();
+    let w1 = g.connect(10u64, SignalPort::OnInteract, 20u64, SignalAction::ToggleLight, 1.0f32);
+    let w2 = g.connect(10u64, SignalPort::OnInteract, 30u64, SignalAction::PlayChime, 528.0f32);
+    let w3 = g.connect(10u64, SignalPort::OnGrab, 40u64, SignalAction::BurstParticles, 12.0f32);
+    check(w1.is_ok() and { w2.is_ok() } and { w3.is_ok() }, "connect 3 wires");
+    check(g.wire_count() == 3usize, "wire count is 3");
+
+    let d_int = g.fire_event(10u64, SignalPort::OnInteract, 1.0f32);
+    check(Vec::len(&d_int) == 2usize, "OnInteract fires 2 wires");
+    check(
+        d_int[0].dst_slot == 20u64 and { d_int[0].action == SignalAction::ToggleLight },
+        "first dispatch ToggleLight"
+    );
+    check(
+        d_int[1].dst_slot == 30u64 and { d_int[1].action == SignalAction::PlayChime },
+        "second dispatch PlayChime"
+    );
+
+    // Disconnect single wire
+    match(w2) {
+        Ok(id2) => check(g.disconnect(id2), "disconnect w2"),
+        Err(_) => check(false, "w2 ok")
+    };
+    check(g.wire_count() == 2usize, "wire count is 2 after disconnect");
+    check(
+        Vec::len(&g.fire_event(10u64, SignalPort::OnInteract, 1.0f32)) == 1usize,
+        "1 wire remains on OnInteract"
+    );
+
+    // Cycle guard: 100 -> 101 -> 102 -> 100 (all TriggerScript)
+    let mut cyc = SignalGraph::new();
+    check(
+        cyc
+            .connect(100u64, SignalPort::OnInteract, 101u64, SignalAction::TriggerScript, 0.0f32)
+            .is_ok(),
+        "cyc 1"
+    );
+    check(
+        cyc
+            .connect(101u64, SignalPort::OnInteract, 102u64, SignalAction::TriggerScript, 0.0f32)
+            .is_ok(),
+        "cyc 2"
+    );
+    check(
+        cyc
+            .connect(102u64, SignalPort::OnInteract, 100u64, SignalAction::TriggerScript, 0.0f32)
+            .is_ok(),
+        "cyc 3"
+    );
+    let cyc_d = cyc.fire_event(100u64, SignalPort::OnInteract, 1.0f32);
+    check(Vec::len(&cyc_d) == 3usize, "cycle terminates after visiting all 3 wires once");
+    check(
+        cyc_d[0].depth == 0usize and { cyc_d[1].depth == 1usize } and { cyc_d[2].depth == 2usize },
+        "cycle depths 0,1,2"
+    );
+
+    // Depth guard: 12-hop chain must stop at MAX_PROPAGATION_DEPTH (8)
+    let mut chain = SignalGraph::new();
+    for(0u64..12u64) {
+        s =>
+            check(
+                chain
+                    .connect(
+                        1000u64 + s,
+                        SignalPort::OnTimerPulse,
+                        1001u64 + s,
+                        SignalAction::TriggerScript,
+                        1.0f32
+                    )
+                    .is_ok(),
+                "connect chain hop"
+            )
+    };
+    let chain_d = chain.fire_event(1000u64, SignalPort::OnTimerPulse, 1.0f32);
+    check(Vec::len(&chain_d) == MAX_PROPAGATION_DEPTH, "chain capped at MAX_PROPAGATION_DEPTH (8)");
+    for(0usize..Vec::len(&chain_d)) {
+        i => check(chain_d[i].depth < MAX_PROPAGATION_DEPTH, "every dispatch depth < 8")
+    };
+
+    // Bezier curve builder + DebugLine conversion
+    let mut positions: Vec<(u64, Vec3)> = Vec::new();
+    Vec::push(&mut positions, (10u64, Vec3::new(0.0f32, 1.0f32, 0.0f32)));
+    Vec::push(&mut positions, (20u64, Vec3::new(4.0f32, 1.0f32, 0.0f32)));
+    let curves = g.build_wire_curves(&positions, 8usize);
+    check(Vec::len(&curves) == 1usize, "1 curve built for known positions");
+    check(Vec::len(&curves[0].points) == 9usize, "8 segments = 9 points");
+    check_near(curves[0].points[0].x, 0.0f32, 0.001f32, "curve start x");
+    check_near(curves[0].points[8].x, 4.0f32, 0.001f32, "curve end x");
+    check(curves[0].points[4].y > 1.3f32, "curve midpoint arcs upward");
+    let dbg_lines = wire_curves_to_debug_lines(&curves);
+    check(Vec::len(&dbg_lines) == 8usize, "8 debug lines for 8-segment curve");
+
+    // MAX_WIRES (256) enforcement
+    let mut full = SignalGraph::new();
+    for(0usize..MAX_WIRES) {
+        k =>
+            check(
+                full
+                    .connect(
+                        1u64,
+                        SignalPort::OnSliderChange,
+                        100u64 + (k as u64),
+                        SignalAction::SetColor,
+                        0.5f32
+                    )
+                    .is_ok(),
+                "fill up to MAX_WIRES"
+            )
+    };
+    check(
+        full
+            .connect(1u64, SignalPort::OnSliderChange, 9999u64, SignalAction::SetColor, 0.5f32)
+            .is_err(),
+        "reject 257th wire"
+    )
+}
+
+fn test_media_screen() / Console + Process {
+    let mut state = MediaScreenState::new(42u64, 4.0f32, 2.25f32);
+    check(not(state.playing), "initially paused");
+    check(not(state.muted), "initially unmuted");
+    check_near(state.aspect_ratio, 4.0f32 / 2.25f32, 0.001f32, "16:9 aspect ratio");
+
+    // UV transport control hit-tests
+    let h_miss = hit_test_media_controls(0.50f32, 0.40f32);
+    check(h_miss.kind == MediaControlKind::None, "center video area is not a control");
+
+    let h_play = hit_test_media_controls(0.08f32, 0.90f32);
+    check(h_play.kind == MediaControlKind::PlayPause, "hit Play/Pause");
+    check(state.apply_control(h_play), "apply Play/Pause");
+    check(state.playing, "now playing");
+
+    let h_vol = hit_test_media_controls(0.52f32, 0.91f32);
+    check(h_vol.kind == MediaControlKind::Volume, "hit Volume slider");
+    check_near(h_vol.value, 0.50f32, 0.005f32, "volume midpoint = 0.5");
+    check(state.apply_control(h_vol), "apply Volume");
+    check_near(state.volume, 0.50f32, 0.005f32, "state volume updated");
+
+    let h_mute = hit_test_media_controls(0.24f32, 0.92f32);
+    check(h_mute.kind == MediaControlKind::Mute, "hit Mute");
+    check(state.apply_control(h_mute), "apply Mute");
+    check(state.muted, "now muted");
+    check_near(state.effective_gain(Vec3::ZERO, Vec3::ZERO), 0.0f32, 0.0001f32, "muted gain = 0");
+
+    check(state.apply_control(h_mute), "unmute");
+    let near_g = state.effective_gain(Vec3::new(0.0f32, 0.0f32, 1.0f32), Vec3::ZERO);
+    let far_g = state.effective_gain(Vec3::new(0.0f32, 0.0f32, 20.0f32), Vec3::ZERO);
+    check(near_g > 0.45f32, "near screen audio audible");
+    check_near(far_g, 0.0f32, 0.001f32, "far beyond spatial radius is silent");
+
+    let h_share = hit_test_media_controls(0.86f32, 0.90f32);
+    check(h_share.kind == MediaControlKind::ShareScreen, "hit Share Screen");
+    check(state.apply_control(h_share), "apply Share Screen");
+    check(state.is_screenshare, "screenshare active");
+
+    // 3D ray intersection onto screen quad
+    let ray = Ray::new(Vec3::new(0.0f32, 0.0f32, 5.0f32), Vec3::new(0.0f32, 0.0f32, -1.0f32));
+    let hit = ray_hit_media_screen(ray, Vec3::ZERO, Vec3::X, Vec3::Y, 4.0f32, 2.25f32);
+    match(hit) {
+        Some((t, u, v)) =>
+            check_near(t, 5.0f32, 0.001f32, "ray hit distance 5.0");
+            check_near(u, 0.5f32, 0.001f32, "ray hit center u=0.5");
+            check_near(v, 0.5f32, 0.001f32, "ray hit center v=0.5"),
+        Option::None => check(false, "expected center ray hit")
+    };
+
+    // 3D cinema frame meshes
+    let meshes = build_cinema_frame_meshes(4.0f32, 2.25f32, 0.12f32, 0.16f32);
+    check(Vec::len(&meshes.screen_quad.vertices) == 4usize, "screen quad 4 verts");
+    check(MeshData::triangle_count(&meshes.screen_quad) == 2usize, "screen quad 2 tris");
+    check(MeshData::triangle_count(&meshes.bezel_frame) == 60usize, "bezel frame 5 boxes = 60 tris")
+}
+
+fn check_pcm_sanity(pcm: &Vec<f32>, min_len: usize, label: &str) / Console + Process {
+    let n = Vec::len(pcm);
+    check(n >= min_len, label);
+    let mut peak = 0.0f32;
+    for(0usize..n) {
+        i =>
+            let s = pcm[i];
+            check(s == s, "PCM sample not NaN");
+            check(s >= -1.0f32 and { s <= 1.0f32 }, "PCM sample bounded [-1, 1]");
+            let a = abs_f32(s);
+            if(a > peak) { peak = a };
+    };
+    check(peak > 0.05f32, "PCM buffer has audible energy")
+}
+
+fn test_ambient_and_pcm() / Console + Process {
+    let water_y = 0.0f32;
+    let hearth = Vec3::new(10.0f32, 4.0f32, 10.0f32);
+
+    // Shoreline
+    let shore = compute_ambient_mix(
+        Vec3::new(0.0f32, 0.6f32, 0.0f32), 0.5f32, water_y, hearth, 2.5f32, true,
+        GroundMaterial::Sand, 0.5f32
+    );
+    check(shore.ocean_surf > 0.90f32, "high ocean surf at shore");
+    check(shore.hilltop_wind < 0.15f32, "low wind at shore");
+    check(shore.hearth_crackle < 0.10f32, "distant hearth quiet at shore");
+    check(shore.footstep_trigger, "footstep triggers when striding");
+    check(shore.footstep_mat == GroundMaterial::Sand, "sand footstep mat");
+    check(shore.footstep_gain > 0.2f32, "positive footstep gain");
+
+    // Hilltop
+    let hill = compute_ambient_mix(
+        Vec3::new(0.0f32, 30.0f32, 0.0f32), 30.0f32, water_y, hearth, 0.0f32, true,
+        GroundMaterial::Grass, 0.016f32
+    );
+    check(hill.hilltop_wind > 0.95f32, "strong wind on hilltop");
+    check(hill.ocean_surf < 0.05f32, "ocean quiet on hilltop");
+    check(not(hill.footstep_trigger), "no footstep when standing still");
+
+    // Near hearth
+    let warm = compute_ambient_mix(
+        Vec3::new(10.5f32, 4.0f32, 10.0f32), 4.0f32, water_y, hearth, 0.0f32, true,
+        GroundMaterial::Wood, 0.016f32
+    );
+    check(warm.hearth_crackle > 0.95f32, "strong hearth crackle next to fire");
+
+    // Shallow water override + airborne suppression
+    let splash = compute_ambient_mix(
+        Vec3::new(1.0f32, 0.05f32, 0.0f32), 0.02f32, water_y, hearth, 3.0f32, true,
+        GroundMaterial::Sand, 0.5f32
+    );
+    check(
+        splash.footstep_mat == GroundMaterial::ShallowWater,
+        "shallow water overrides ground material"
+    );
+
+    let air = compute_ambient_mix(
+        Vec3::new(1.0f32, 2.0f32, 0.0f32), 0.5f32, water_y, hearth, 4.0f32, false,
+        GroundMaterial::Stone, 0.5f32
+    );
+    check(not(air.footstep_trigger), "no footsteps while airborne");
+    check_near(air.footstep_gain, 0.0f32, 0.0001f32, "zero footstep gain airborne");
+
+    // Stateful AmbientTracker cadence
+    let mut tracker = AmbientTracker::new();
+    let mut triggers: usize = 0usize;
+    for(0usize..60usize) {
+        _ =>
+            let m = tracker.step(
+                Vec3::new(2.0f32, 5.0f32, 2.0f32), 5.0f32, water_y, hearth, 3.5f32, true,
+                GroundMaterial::Stone, 0.033f32
+            );
+            if(m.footstep_trigger) { triggers = triggers + 1usize };
+    };
+    check(triggers >= 5usize and { triggers <= 10usize }, "steady footstep cadence over 2s walk");
+
+    // Procedural PCM buffers for all 5 materials + chime
+    check_pcm_sanity(&synth_footstep_pcm(GroundMaterial::Stone, 24000u32), 2000usize, "stone PCM");
+    check_pcm_sanity(&synth_footstep_pcm(GroundMaterial::Wood, 24000u32), 2500usize, "wood PCM");
+    check_pcm_sanity(&synth_footstep_pcm(GroundMaterial::Grass, 24000u32), 3000usize, "grass PCM");
+    check_pcm_sanity(&synth_footstep_pcm(GroundMaterial::Sand, 24000u32), 3500usize, "sand PCM");
+    check_pcm_sanity(
+        &synth_footstep_pcm(GroundMaterial::ShallowWater, 24000u32),
+        4500usize,
+        "water PCM"
+    );
+    check_pcm_sanity(&synth_chime_pcm(528.0f32, 24000u32), 10000usize, "chime PCM")
+}
+
+fn test_xr_adapter() / Console + Process {
+    // Inactive session
+    let idle_xr = XrFrameInput::inactive();
+    let idle_pose = xr_to_avatar_pose(&idle_xr, 0.0f32);
+    check(idle_pose.head_pose.is_none(), "inactive XR has no head_pose");
+    let idle_loco = xr_locomotion_input(&idle_xr);
+    check(idle_loco.laser_ray.is_none(), "inactive XR has no laser ray");
+    check_near(idle_loco.move_world.length(), 0.0f32, 0.0001f32, "inactive XR zero move");
+
+    // Active 6DoF session: head facing -X (yaw +90 deg), both hands tracked
+    let yaw90 = Quat::from_axis_angle(Vec3::UP, to_radians(90.0f32));
+    let mut left_h = XrHandState::at(Vec3::new(1.7f32, 1.15f32, 3.3f32), Quat::IDENTITY);
+    left_h.thumbstick_y = 1.0f32;
+    let mut right_h = XrHandState::at(Vec3::new(2.3f32, 1.20f32, 2.7f32), yaw90);
+    right_h.thumbstick_x = 0.85f32;
+    right_h.trigger = 0.90f32;
+    right_h.primary_btn = true;
+
+    let xr = XrFrameInput {
+        active: true,
+        head_pos: Vec3::new(2.0f32, 1.70f32, 3.0f32),
+        head_rot: yaw90,
+        left_eye_view: Mat4::IDENTITY,
+        left_eye_proj: Mat4::IDENTITY,
+        right_eye_view: Mat4::IDENTITY,
+        right_eye_proj: Mat4::IDENTITY,
+        left_hand: left_h,
+        right_hand: right_h
+    };
+
+    let pose = xr_to_avatar_pose(&xr, 0.10f32);
+    match(pose.head_pose) {
+        Some(hp) =>
+            check_near(hp.translation.x, 0.0f32, 0.001f32, "head local x=0");
+            check_near(hp.translation.y, 1.60f32, 0.001f32, "head local y=1.60 above floor"),
+        Option::None => check(false, "expected head_pose")
+    };
+    match(pose.left_hand_pose) {
+        Some(lh) =>
+            check_near(lh.translation.x, -0.30f32, 0.001f32, "left hand local x");
+            check_near(lh.translation.y, 1.05f32, 0.001f32, "left hand local y"),
+        Option::None => check(false, "expected left_hand_pose")
+    };
+    match(pose.right_hand_pose) {
+        Some(rh) =>
+            check_near(rh.translation.x, 0.30f32, 0.001f32, "right hand local x");
+            check_near(rh.translation.y, 1.10f32, 0.001f32, "right hand local y"),
+        Option::None => check(false, "expected right_hand_pose")
+    };
+
+    let loco = xr_locomotion_input(&xr);
+    // Head rotated +90 deg around Y maps -Z forward to -X world direction.
+    check_near(loco.move_world.x, -1.0f32, 0.02f32, "forward stick moves along head -X");
+    check_near(loco.move_world.z, 0.0f32, 0.02f32, "forward stick z ~ 0");
+    check(loco.turn_yaw_delta < -1.0f32, "right stick smooth turn negative yaw");
+    check(loco.snap_turn_dir == 1i32, "right stick triggers +1 snap turn");
+    check(loco.jump_pressed, "primary_btn triggers jump");
+    check(loco.laser_from_right, "right controller owns dominant laser");
+    check_near(loco.laser_trigger, 0.90f32, 0.001f32, "laser trigger value");
+    match(loco.laser_ray) {
+        Some(ray) =>
+            check_near(ray.origin.x, 2.3f32, 0.001f32, "laser origin matches right hand");
+            check_near(
+                ray.dir.x,
+                -1.0f32,
+                0.02f32,
+                "laser direction matches right hand -Z rotated +90Y"
+            ),
+        Option::None => check(false, "expected dominant laser ray")
+    }
+}
+
+fn main() {
+    run_host({
+        test_gpu_shader_presets_and_sandbox();
+        test_signal_wiring();
+        test_media_screen();
+        test_ambient_and_pcm();
+        test_xr_adapter();
+        println("nexus_creative: all Stage 3D tests passed!");
+        ()
+    })
+}
