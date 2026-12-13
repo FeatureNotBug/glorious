@@ -1,0 +1,912 @@
+// Multi-Hop Spatial Peer Relaying (`nexus_worlds::relay_gossip`).
+// Pure Glorious, zero `unsafe`, Native + WASM.
+//
+// Instead of an O(N^2) full mesh, every peer only talks to a handful of spatially-close
+// neighbours. Hosts publish a compact `WorldDigest` (< 1000 bytes, fits one Iroh relay datagram);
+// closer peers aggregate (latest-seq-wins coalescing + avatar blip thinning) and forward it with
+// a bounded TTL (`MAX_HOPS = 3`), deduplicated by `(world_id, seq)` and rate-limited per hop tier
+// (5 Hz -> 1 Hz -> 0.25 Hz) and per neighbour (token bucket). A peer can therefore render a
+// distant Horizon world it has ZERO direct connection to, purely from gossip relayed by closer
+// peers. All tables are strictly bounded (O(1) memory): `MAX_ACTIVE_WORLDS` digests,
+// `MAX_BLIPS_PER_WORLD` blips, `MAX_RELAY_NEIGHBORS` neighbours, `DEDUP_RING_SIZE` seen keys.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, sqrt_f32};
+use super::template::{WorldTemplate, template_tag, template_from_tag};
+use super::archipelago::{MAX_ACTIVE_WORLDS, ArchipelagoState, ArchipelagoWorldInfo};
+use super::wire::{WireReader, key_eq, key_is_zero, key_cmp, clone_str, hash_str64, mix64, push_u8,
+    push_u16, push_i16, push_u32, push_u64, push_f32, push_key, push_str_u8, read_u8, read_u16,
+    read_i16, read_u32, read_u64, read_f32, read_key, read_str_u8};
+
+// =========================================================================
+// Constants
+// =========================================================================
+
+pub const MAX_HOPS: u8 = 3u8;
+pub const MAX_BLIPS_PER_WORLD: usize = 16usize;
+pub const MAX_DIGEST_BYTES: usize = 1000usize;
+pub const DIGEST_WIRE_MAGIC: u8 = 0x57u8;
+pub const DIGEST_WIRE_VERSION: u8 = 1u8;
+pub const MAX_DIGEST_WORLD_ID_BYTES: usize = 40usize;
+pub const MAX_DIGEST_TITLE_BYTES: usize = 48usize;
+pub const MAX_DIGEST_RELAY_URL_BYTES: usize = 96usize;
+pub const DIGEST_FIXED_BYTES: usize = 113usize;
+
+pub const DEFAULT_DIGEST_TTL_MS: u64 = 15000u64;
+pub const MAX_RELAY_NEIGHBORS: usize = 8usize;
+pub const DEDUP_RING_SIZE: usize = 64usize;
+pub const NEIGHBOR_BUCKET_CAPACITY: f32 = 16.0f32;
+pub const NEIGHBOR_REFILL_PER_SEC: f32 = 8.0f32;
+pub const SPATIAL_FORWARD_RADIUS_M: f32 = 480.0f32;
+
+// Minimum interval between forwards of the same world digest, by outgoing hop count.
+pub fn forward_interval_ms(out_hop: u8) -> u64 {
+    if(out_hop == 0u8) { 50u64 }
+    else if(out_hop == 1u8) { 200u64 }
+    else if(out_hop == 2u8) { 1000u64 }
+    else { 4000u64 }
+}
+
+// Avatar blips carried at a given hop: full detail near, thinned toward the horizon.
+pub fn avatar_blip_budget(out_hop: u8) -> usize {
+    if(out_hop <= 1u8) { MAX_BLIPS_PER_WORLD }
+    else if(out_hop == 2u8) { 8usize }
+    else { 4usize }
+}
+
+// =========================================================================
+// Digest model
+// =========================================================================
+
+pub struct LandmarkBlip {
+    pub kind: u8,
+    pub dx_dm: i16,
+    pub dy_dm: i16,
+    pub dz_dm: i16,
+    pub scale_dm: u16,
+    pub color_rgb565: u16
+}
+impl Use<[0, *]> for LandmarkBlip {}
+
+pub struct AvatarBlip {
+    pub short_id: u32,
+    pub dx_dm: i16,
+    pub dy_dm: i16,
+    pub dz_dm: i16,
+    pub yaw_u8: u8,
+    pub flags: u8
+}
+impl Use<[0, *]> for AvatarBlip {}
+
+pub const LANDMARK_SPIRE: u8 = 0u8;
+pub const LANDMARK_ROOF: u8 = 1u8;
+pub const LANDMARK_LIGHT: u8 = 2u8;
+pub const LANDMARK_TREE: u8 = 3u8;
+pub const LANDMARK_PORTAL: u8 = 4u8;
+
+pub const AVATAR_FLAG_SPEAKING: u8 = 1u8;
+pub const AVATAR_FLAG_BUILDING: u8 = 2u8;
+
+// Quantise meters to signed decimeters (clamped to +-3276.7m).
+pub fn quantize_dm(m: f32) -> i16 {
+    let v = m * 10.0f32;
+    if(v >= 32767.0f32) { 32767i16 }
+    else if(v <= -32767.0f32) { -32767i16 }
+    else if(v >= 0.0f32) { (v + 0.5f32) as i16 }
+    else { (v - 0.5f32) as i16 }
+}
+
+pub fn dequantize_dm(v: i16) -> f32 {
+    (v as f32) * 0.1f32
+}
+
+impl LandmarkBlip {
+    pub fn at(
+        kind: u8,
+        world_pos: Vec3,
+        anchor: Vec3,
+        scale_m: f32,
+        color_rgb565: u16
+    ) -> LandmarkBlip {
+        let s = if(scale_m < 0.0f32) { 0.0f32 }
+        else if(scale_m > 6553.0f32) { 6553.0f32 } else { scale_m };
+        LandmarkBlip {
+            kind: kind,
+            dx_dm: quantize_dm(world_pos.x - anchor.x),
+            dy_dm: quantize_dm(world_pos.y - anchor.y),
+            dz_dm: quantize_dm(world_pos.z - anchor.z),
+            scale_dm: (s * 10.0f32) as u16,
+            color_rgb565: color_rgb565
+        }
+    }
+
+    pub fn world_pos(self: Self, anchor: Vec3) -> Vec3 {
+        Vec3::new(
+            anchor.x + dequantize_dm(self.dx_dm),
+            anchor.y + dequantize_dm(self.dy_dm),
+            anchor.z + dequantize_dm(self.dz_dm)
+        )
+    }
+}
+
+impl AvatarBlip {
+    pub fn at(short_id: u32, world_pos: Vec3, anchor: Vec3, yaw_u8: u8, flags: u8) -> AvatarBlip {
+        AvatarBlip {
+            short_id: short_id,
+            dx_dm: quantize_dm(world_pos.x - anchor.x),
+            dy_dm: quantize_dm(world_pos.y - anchor.y),
+            dz_dm: quantize_dm(world_pos.z - anchor.z),
+            yaw_u8: yaw_u8,
+            flags: flags
+        }
+    }
+
+    pub fn world_pos(self: Self, anchor: Vec3) -> Vec3 {
+        Vec3::new(
+            anchor.x + dequantize_dm(self.dx_dm),
+            anchor.y + dequantize_dm(self.dy_dm),
+            anchor.z + dequantize_dm(self.dz_dm)
+        )
+    }
+}
+
+pub struct WorldDigest {
+    pub world_id: String,
+    pub title: String,
+    pub template: WorldTemplate,
+    pub anchor_x: f32,
+    pub anchor_y: f32,
+    pub anchor_z: f32,
+    pub radius: f32,
+    pub sky_preset: u32,
+    pub peer_count: u32,
+    pub host_node_id: [u8; 32],
+    pub relay_url: String,
+    pub merkle_root: [u8; 32],
+    pub landmarks: Vec<LandmarkBlip>,
+    pub avatar_blips: Vec<AvatarBlip>,
+    pub hop_count: u8,
+    pub seq: u64,
+    pub timestamp_ms: u64
+}
+
+impl WorldDigest {
+    pub fn anchor(self: &Self) -> Vec3 {
+        Vec3::new(self.anchor_x, self.anchor_y, self.anchor_z)
+    }
+}
+
+pub fn clone_digest(d: &WorldDigest) -> WorldDigest {
+    let mut landmarks: Vec<LandmarkBlip> = Vec::with_capacity(d.landmarks.len());
+    for(0usize..d.landmarks.len()) { i => Vec::push(&mut landmarks, d.landmarks[i]) };
+    let mut avatars: Vec<AvatarBlip> = Vec::with_capacity(d.avatar_blips.len());
+    for(0usize..d.avatar_blips.len()) { i => Vec::push(&mut avatars, d.avatar_blips[i]) };
+    WorldDigest {
+        world_id: clone_str(&d.world_id),
+        title: clone_str(&d.title),
+        template: d.template,
+        anchor_x: d.anchor_x,
+        anchor_y: d.anchor_y,
+        anchor_z: d.anchor_z,
+        radius: d.radius,
+        sky_preset: d.sky_preset,
+        peer_count: d.peer_count,
+        host_node_id: d.host_node_id,
+        relay_url: clone_str(&d.relay_url),
+        merkle_root: d.merkle_root,
+        landmarks: landmarks,
+        avatar_blips: avatars,
+        hop_count: d.hop_count,
+        seq: d.seq,
+        timestamp_ms: d.timestamp_ms
+    }
+}
+
+// =========================================================================
+// Compact MTU-safe binary codec (worst case 665 bytes < MAX_DIGEST_BYTES)
+// =========================================================================
+
+pub fn encode_digest(d: &WorldDigest) -> Vec<u8> {
+    let n_land = if(d.landmarks.len() > MAX_BLIPS_PER_WORLD) { MAX_BLIPS_PER_WORLD } else {
+        d.landmarks.len()
+    };
+    let n_av = if(d.avatar_blips.len() > MAX_BLIPS_PER_WORLD) { MAX_BLIPS_PER_WORLD } else {
+        d.avatar_blips.len()
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(DIGEST_FIXED_BYTES + 200usize + n_land * 11usize
+        + n_av * 12usize);
+    push_u8(&mut out, DIGEST_WIRE_MAGIC);
+    push_u8(&mut out, DIGEST_WIRE_VERSION);
+    push_u8(&mut out, d.hop_count);
+    push_u8(&mut out, template_tag(d.template));
+    push_str_u8(&mut out, &d.world_id, MAX_DIGEST_WORLD_ID_BYTES);
+    push_str_u8(&mut out, &d.title, MAX_DIGEST_TITLE_BYTES);
+    push_f32(&mut out, d.anchor_x);
+    push_f32(&mut out, d.anchor_y);
+    push_f32(&mut out, d.anchor_z);
+    push_f32(&mut out, d.radius);
+    push_u32(&mut out, d.sky_preset);
+    push_u32(&mut out, d.peer_count);
+    push_key(&mut out, &d.host_node_id);
+    push_str_u8(&mut out, &d.relay_url, MAX_DIGEST_RELAY_URL_BYTES);
+    push_key(&mut out, &d.merkle_root);
+    push_u64(&mut out, d.seq);
+    push_u64(&mut out, d.timestamp_ms);
+    push_u8(&mut out, n_land as u8);
+    for(0usize..n_land) {
+        i => {
+            let l = d.landmarks[i];
+            push_u8(&mut out, l.kind);
+            push_i16(&mut out, l.dx_dm);
+            push_i16(&mut out, l.dy_dm);
+            push_i16(&mut out, l.dz_dm);
+            push_u16(&mut out, l.scale_dm);
+            push_u16(&mut out, l.color_rgb565);
+        }
+    };
+    push_u8(&mut out, n_av as u8);
+    for(0usize..n_av) {
+        i => {
+            let a = d.avatar_blips[i];
+            push_u32(&mut out, a.short_id);
+            push_i16(&mut out, a.dx_dm);
+            push_i16(&mut out, a.dy_dm);
+            push_i16(&mut out, a.dz_dm);
+            push_u8(&mut out, a.yaw_u8);
+            push_u8(&mut out, a.flags);
+        }
+    };
+    out
+}
+
+pub fn decode_digest(b: &Vec<u8>) -> Option<WorldDigest> {
+    if(b.len() < DIGEST_FIXED_BYTES or { b.len() >= MAX_DIGEST_BYTES }) {
+        return(None, @decode_digest)
+    };
+    let mut r = WireReader::new();
+    let magic = read_u8(b, &mut r) else { return(None, @decode_digest) };
+    let version = read_u8(b, &mut r) else { return(None, @decode_digest) };
+    if(magic != DIGEST_WIRE_MAGIC or { version != DIGEST_WIRE_VERSION }) {
+        return(None, @decode_digest)
+    };
+    let hop = read_u8(b, &mut r) else { return(None, @decode_digest) };
+    if(hop > MAX_HOPS) { return(None, @decode_digest) };
+    let t_tag = read_u8(b, &mut r) else { return(None, @decode_digest) };
+    let template = template_from_tag(t_tag) else { return(None, @decode_digest) };
+    let world_id = read_str_u8(b, &mut r, MAX_DIGEST_WORLD_ID_BYTES) else {
+        return(None, @decode_digest)
+    };
+    if(String::as_bytes(&world_id).len() == 0usize) { return(None, @decode_digest) };
+    let title = read_str_u8(b, &mut r, MAX_DIGEST_TITLE_BYTES) else {
+        return(None, @decode_digest)
+    };
+    let ax = read_f32(b, &mut r) else { return(None, @decode_digest) };
+    let ay = read_f32(b, &mut r) else { return(None, @decode_digest) };
+    let az = read_f32(b, &mut r) else { return(None, @decode_digest) };
+    let radius = read_f32(b, &mut r) else { return(None, @decode_digest) };
+    if(not(ax == ax) or { not(ay == ay) } or { not(az == az) } or { not(radius == radius) }) {
+        return(None, @decode_digest)
+    };
+    let sky = read_u32(b, &mut r) else { return(None, @decode_digest) };
+    let peers = read_u32(b, &mut r) else { return(None, @decode_digest) };
+    let host = read_key(b, &mut r) else { return(None, @decode_digest) };
+    let relay_url = read_str_u8(b, &mut r, MAX_DIGEST_RELAY_URL_BYTES) else {
+        return(None, @decode_digest)
+    };
+    let merkle = read_key(b, &mut r) else { return(None, @decode_digest) };
+    let seq = read_u64(b, &mut r) else { return(None, @decode_digest) };
+    let ts = read_u64(b, &mut r) else { return(None, @decode_digest) };
+    let n_land8 = read_u8(b, &mut r) else { return(None, @decode_digest) };
+    let n_land = n_land8 as usize;
+    if(n_land > MAX_BLIPS_PER_WORLD) { return(None, @decode_digest) };
+    let mut landmarks: Vec<LandmarkBlip> = Vec::with_capacity(n_land);
+    for(0usize..n_land) {
+        _ => {
+            let kind = read_u8(b, &mut r) else { return(None, @decode_digest) };
+            let dx = read_i16(b, &mut r) else { return(None, @decode_digest) };
+            let dy = read_i16(b, &mut r) else { return(None, @decode_digest) };
+            let dz = read_i16(b, &mut r) else { return(None, @decode_digest) };
+            let sc = read_u16(b, &mut r) else { return(None, @decode_digest) };
+            let col = read_u16(b, &mut r) else { return(None, @decode_digest) };
+            Vec::push(&mut landmarks, LandmarkBlip {
+                kind: kind,
+                dx_dm: dx,
+                dy_dm: dy,
+                dz_dm: dz,
+                scale_dm: sc,
+                color_rgb565: col
+            })
+        }
+    };
+    let n_av8 = read_u8(b, &mut r) else { return(None, @decode_digest) };
+    let n_av = n_av8 as usize;
+    if(n_av > MAX_BLIPS_PER_WORLD) { return(None, @decode_digest) };
+    let mut avatars: Vec<AvatarBlip> = Vec::with_capacity(n_av);
+    for(0usize..n_av) {
+        _ => {
+            let sid = read_u32(b, &mut r) else { return(None, @decode_digest) };
+            let dx = read_i16(b, &mut r) else { return(None, @decode_digest) };
+            let dy = read_i16(b, &mut r) else { return(None, @decode_digest) };
+            let dz = read_i16(b, &mut r) else { return(None, @decode_digest) };
+            let yaw = read_u8(b, &mut r) else { return(None, @decode_digest) };
+            let flags = read_u8(b, &mut r) else { return(None, @decode_digest) };
+            Vec::push(&mut avatars, AvatarBlip {
+                short_id: sid,
+                dx_dm: dx,
+                dy_dm: dy,
+                dz_dm: dz,
+                yaw_u8: yaw,
+                flags: flags
+            })
+        }
+    };
+    if(r.pos != b.len()) { return(None, @decode_digest) };
+    Some(WorldDigest {
+        world_id: world_id,
+        title: title,
+        template: template,
+        anchor_x: ax,
+        anchor_y: ay,
+        anchor_z: az,
+        radius: radius,
+        sky_preset: sky,
+        peer_count: peers,
+        host_node_id: host,
+        relay_url: relay_url,
+        merkle_root: merkle,
+        landmarks: landmarks,
+        avatar_blips: avatars,
+        hop_count: hop,
+        seq: seq,
+        timestamp_ms: ts
+    })
+}
+
+// =========================================================================
+// Host handoff
+// =========================================================================
+
+// Deterministic host election: the lowest non-zero NodeId among the remaining active peers.
+pub fn elect_next_host(active_peers: &Vec<[u8; 32]>) -> Option<[u8; 32]> {
+    let mut best: Option<[u8; 32]> = None;
+    for(0usize..active_peers.len()) {
+        i => {
+            let k = active_peers[i];
+            if(not(key_is_zero(&k))) {
+                best = match(best) {
+                    Some(b) => if(key_cmp(&k, &b) < 0i32) { Some(k) } else { Some(b) },
+                    None => Some(k)
+                }
+            };
+        }
+    };
+    best
+}
+
+pub struct HostHandoff {
+    pub world_id: String,
+    pub previous_host: [u8; 32],
+    pub new_host: [u8; 32],
+    pub resume_seq: u64
+}
+
+// =========================================================================
+// Spatial relay router
+// =========================================================================
+
+pub enum IngestResult {
+    Accepted,
+    Duplicate,
+    Stale,
+    HopLimit,
+    Malformed,
+    SelfOrigin,
+    TableFull
+}
+impl Use<[0, *]> for IngestResult {}
+
+impl Eq for IngestResult {
+    fn ==(a: IngestResult, b: IngestResult) -> Bool {
+        ingest_result_tag(a) == ingest_result_tag(b)
+    }
+}
+
+pub fn ingest_result_tag(r: IngestResult) -> u8 {
+    match(r) {
+        IngestResult::Accepted => 0u8,
+        IngestResult::Duplicate => 1u8,
+        IngestResult::Stale => 2u8,
+        IngestResult::HopLimit => 3u8,
+        IngestResult::Malformed => 4u8,
+        IngestResult::SelfOrigin => 5u8,
+        IngestResult::TableFull => 6u8
+    }
+}
+
+pub struct DigestEntry {
+    pub digest: WorldDigest,
+    pub from_peer: [u8; 32],
+    pub received_ms: u64,
+    pub last_forward_ms: u64,
+    pub forwarded_seq: u64,
+    pub has_forwarded: Bool,
+    pub local: Bool
+}
+
+pub struct RelayNeighbor {
+    pub node_id: [u8; 32],
+    pub pos: Vec3,
+    pub last_seen_ms: u64,
+    pub tokens: f32,
+    pub last_refill_ms: u64
+}
+impl Use<[0, *]> for RelayNeighbor {}
+
+pub struct RelayDatagram {
+    pub to: [u8; 32],
+    pub world_id: String,
+    pub hop_count: u8,
+    pub bytes: Vec<u8>
+}
+
+pub struct RelayStats {
+    pub accepted: u64,
+    pub duplicates: u64,
+    pub stale: u64,
+    pub hop_rejected: u64,
+    pub malformed: u64,
+    pub table_full: u64,
+    pub forwarded: u64,
+    pub rate_limited: u64,
+    pub evicted: u64,
+    pub expired: u64
+}
+impl Use<[0, *]> for RelayStats {}
+
+pub struct SpatialRelayRouter {
+    pub self_node_id: [u8; 32],
+    pub self_pos: Vec3,
+    pub entries: Vec<DigestEntry>,
+    pub neighbors: Vec<RelayNeighbor>,
+    pub seen: Vec<u64>,
+    pub seen_head: usize,
+    pub ttl_ms: u64,
+    pub stats: RelayStats
+}
+
+fn dist3(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x;
+    let dy = a.y - b.y;
+    let dz = a.z - b.z;
+    sqrt_f32(dx * dx + dy * dy + dz * dz)
+}
+
+fn dedup_key(world_id: &String, seq: u64) -> u64 {
+    let k = mix64(hash_str64(world_id, 0x646564757021u64) ^ mix64(seq));
+    if(k == 0u64) { 1u64 } else { k }
+}
+
+impl SpatialRelayRouter {
+    pub fn new(self_node_id: [u8; 32], self_pos: Vec3) -> SpatialRelayRouter {
+        let mut seen: Vec<u64> = Vec::with_capacity(DEDUP_RING_SIZE);
+        for(0usize..DEDUP_RING_SIZE) { _ => Vec::push(&mut seen, 0u64) };
+        SpatialRelayRouter {
+            self_node_id: self_node_id,
+            self_pos: self_pos,
+            entries: Vec::with_capacity(MAX_ACTIVE_WORLDS),
+            neighbors: Vec::with_capacity(MAX_RELAY_NEIGHBORS),
+            seen: seen,
+            seen_head: 0usize,
+            ttl_ms: DEFAULT_DIGEST_TTL_MS,
+            stats: RelayStats {
+                accepted: 0u64,
+                duplicates: 0u64,
+                stale: 0u64,
+                hop_rejected: 0u64,
+                malformed: 0u64,
+                table_full: 0u64,
+                forwarded: 0u64,
+                rate_limited: 0u64,
+                evicted: 0u64,
+                expired: 0u64
+            }
+        }
+    }
+
+    pub fn set_self_pos(self: &mut Self, pos: Vec3) {
+        self.self_pos = pos;
+    }
+
+    pub fn find(self: &Self, world_id: &str) -> Option<usize> {
+        for(0usize..self.entries.len()) {
+            i =>
+                if(String::as_str(&self.entries[i].digest.world_id) == world_id) {
+                    return(Some(i), @find)
+                };
+        };
+        None
+    }
+
+    pub fn knows_world(self: &Self, world_id: &str) -> Bool {
+        self.find(world_id).is_some()
+    }
+
+    pub fn find_neighbor(self: &Self, node_id: &[u8; 32]) -> Option<usize> {
+        for(0usize..self.neighbors.len()) {
+            i =>
+                if(key_eq(&self.neighbors[i].node_id, node_id)) { return(Some(i), @find_neighbor) };
+        };
+        None
+    }
+
+    // Add / refresh a spatial neighbour. Bounded: when full, the farthest neighbour is
+    // replaced only if the newcomer is closer (keeps the K closest peers).
+    pub fn upsert_neighbor(self: &mut Self, node_id: [u8; 32], pos: Vec3, now_ms: u64) -> Bool {
+        if(key_eq(&node_id, &self.self_node_id)) { return(false, @upsert_neighbor) };
+        match(self.find_neighbor(&node_id)) {
+            Some(i) => {
+                self.neighbors[i].pos = pos;
+                self.neighbors[i].last_seen_ms = now_ms;
+                true
+            },
+            None => {
+                let fresh = RelayNeighbor {
+                    node_id: node_id,
+                    pos: pos,
+                    last_seen_ms: now_ms,
+                    tokens: NEIGHBOR_BUCKET_CAPACITY,
+                    last_refill_ms: now_ms
+                };
+                if(self.neighbors.len() < MAX_RELAY_NEIGHBORS) {
+                    Vec::push(&mut self.neighbors, fresh);
+                    return(true, @upsert_neighbor)
+                };
+                let mut far_i = 0usize;
+                let mut far_d = -1.0f32;
+                for(0usize..self.neighbors.len()) {
+                    i => {
+                        let d = dist3(self.neighbors[i].pos, self.self_pos);
+                        if(d > far_d) {
+                            far_d = d;
+                            far_i = i
+                        };
+                    }
+                };
+                if(dist3(pos, self.self_pos) < far_d) {
+                    self.neighbors[far_i] = fresh;
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+    }
+
+    pub fn remove_neighbor(self: &mut Self, node_id: &[u8; 32]) -> Bool {
+        let i = self.find_neighbor(node_id) else { return(false, @remove_neighbor) };
+        let _ = Vec::remove(&mut self.neighbors, i);
+        true
+    }
+
+    fn seen_contains(self: &Self, k: u64) -> Bool {
+        for(0usize..self.seen.len()) {
+            i => if(self.seen[i] == k) { return(true, @seen_contains) };
+        };
+        false
+    }
+
+    fn seen_insert(self: &mut Self, k: u64) {
+        let h = self.seen_head;
+        self.seen[h] = k;
+        self.seen_head = (h + 1usize) % DEDUP_RING_SIZE;
+    }
+
+    // Index of the non-local entry whose anchor is farthest from us (eviction candidate).
+    fn farthest_remote_entry(self: &Self) -> Option<usize> {
+        let mut best: Option<usize> = None;
+        let mut best_d = -1.0f32;
+        for(0usize..self.entries.len()) {
+            i => if(not(self.entries[i].local)) {
+                let d = dist3(self.entries[i].digest.anchor(), self.self_pos);
+                if(d > best_d) {
+                    best_d = d;
+                    best = Some(i)
+                };
+            };
+        };
+        best
+    }
+
+    // Publish (or refresh) our own hosted world's digest (hop 0, host = self).
+    pub fn publish_local(self: &mut Self, mut digest: WorldDigest, now_ms: u64) -> Bool {
+        digest.hop_count = 0u8;
+        digest.host_node_id = self.self_node_id;
+        digest.timestamp_ms = now_ms;
+        let k = dedup_key(&digest.world_id, digest.seq);
+        match(self.find(String::as_str(&digest.world_id))) {
+            Some(i) => {
+                if(digest.seq <= self.entries[i].digest.seq) { return(false, @publish_local) };
+                self.entries[i].digest = digest;
+                self.entries[i].received_ms = now_ms;
+                self.entries[i].local = true;
+                self.seen_insert(k);
+                true
+            },
+            None => {
+                if(self.entries.len() >= MAX_ACTIVE_WORLDS) { self.expire(now_ms); };
+                if(self.entries.len() >= MAX_ACTIVE_WORLDS) {
+                    let v = self.farthest_remote_entry() else { return(false, @publish_local) };
+                    let _ = Vec::remove(&mut self.entries, v);
+                    self.stats.evicted = self.stats.evicted + 1u64
+                };
+                let me = self.self_node_id;
+                Vec::push(&mut self.entries, DigestEntry {
+                    digest: digest,
+                    from_peer: me,
+                    received_ms: now_ms,
+                    last_forward_ms: 0u64,
+                    forwarded_seq: 0u64,
+                    has_forwarded: false,
+                    local: true
+                });
+                self.seen_insert(k);
+                true
+            }
+        }
+    }
+
+    pub fn ingest_bytes(
+        self: &mut Self,
+        bytes: &Vec<u8>,
+        from_peer: [u8; 32],
+        now_ms: u64
+    ) -> IngestResult {
+        match(decode_digest(bytes)) {
+            Some(d) => self.ingest(d, from_peer, now_ms),
+            None => {
+                self.stats.malformed = self.stats.malformed + 1u64;
+                IngestResult::Malformed
+            }
+        }
+    }
+
+    // Accept a digest received from neighbour `from_peer` (after decode).
+    pub fn ingest(
+        self: &mut Self,
+        digest: WorldDigest,
+        from_peer: [u8; 32],
+        now_ms: u64
+    ) -> IngestResult {
+        if(digest.hop_count > MAX_HOPS) {
+            self.stats.hop_rejected = self.stats.hop_rejected + 1u64;
+            return(IngestResult::HopLimit, @ingest)
+        };
+        if(key_eq(&digest.host_node_id, &self.self_node_id)) {
+            return(IngestResult::SelfOrigin, @ingest)
+        };
+        if(self.find_neighbor(&from_peer)) { ni => self.neighbors[ni].last_seen_ms = now_ms };
+        let k = dedup_key(&digest.world_id, digest.seq);
+        if(self.seen_contains(k)) {
+            self.stats.duplicates = self.stats.duplicates + 1u64;
+            return(IngestResult::Duplicate, @ingest)
+        };
+        match(self.find(String::as_str(&digest.world_id))) {
+            Some(i) => {
+                if(self.entries[i].local) { return(IngestResult::SelfOrigin, @ingest) };
+                if(digest.seq <= self.entries[i].digest.seq) {
+                    self.stats.stale = self.stats.stale + 1u64;
+                    return(IngestResult::Stale, @ingest)
+                };
+                // Latest-seq-wins coalescing: pending forward will carry the newest summary.
+                self.entries[i].digest = digest;
+                self.entries[i].from_peer = from_peer;
+                self.entries[i].received_ms = now_ms;
+                self.seen_insert(k);
+                self.stats.accepted = self.stats.accepted + 1u64;
+                IngestResult::Accepted
+            },
+            None => {
+                if(self.entries.len() >= MAX_ACTIVE_WORLDS) { self.expire(now_ms); };
+                if(self.entries.len() >= MAX_ACTIVE_WORLDS) {
+                    let v = self.farthest_remote_entry() else {
+                        self.stats.table_full = self.stats.table_full + 1u64;
+                        return(IngestResult::TableFull, @ingest)
+                    };
+                    let vd = dist3(self.entries[v].digest.anchor(), self.self_pos);
+                    if(dist3(digest.anchor(), self.self_pos) >= vd) {
+                        self.stats.table_full = self.stats.table_full + 1u64;
+                        return(IngestResult::TableFull, @ingest)
+                    };
+                    let _ = Vec::remove(&mut self.entries, v);
+                    self.stats.evicted = self.stats.evicted + 1u64
+                };
+                Vec::push(&mut self.entries, DigestEntry {
+                    digest: digest,
+                    from_peer: from_peer,
+                    received_ms: now_ms,
+                    last_forward_ms: 0u64,
+                    forwarded_seq: 0u64,
+                    has_forwarded: false,
+                    local: false
+                });
+                self.seen_insert(k);
+                self.stats.accepted = self.stats.accepted + 1u64;
+                IngestResult::Accepted
+            }
+        }
+    }
+
+    // Drop remote digests not refreshed within `ttl_ms` and neighbours silent for 2x TTL.
+    pub fn expire(self: &mut Self, now_ms: u64) -> usize {
+        let mut removed = 0usize;
+        let mut i = 0usize;
+        while({ i < self.entries.len() }) {
+            let rx = self.entries[i].received_ms;
+            let old = not(self.entries[i].local) and { now_ms >= rx }
+                and { now_ms - rx >= self.ttl_ms };
+            if(old) {
+                let _ = Vec::remove(&mut self.entries, i);
+                removed = removed + 1usize
+            } else {
+                i = i + 1usize
+            };
+        };
+        let mut j = 0usize;
+        while({ j < self.neighbors.len() }) {
+            let ls = self.neighbors[j].last_seen_ms;
+            if(now_ms >= ls and { now_ms - ls >= self.ttl_ms * 2u64 }) {
+                let _ = Vec::remove(&mut self.neighbors, j);
+            } else {
+                j = j + 1usize
+            };
+        };
+        self.stats.expired = self.stats.expired + (removed as u64);
+        removed
+    }
+
+    fn refill(self: &mut Self, ni: usize, now_ms: u64) {
+        let last = self.neighbors[ni].last_refill_ms;
+        if(now_ms > last) {
+            let add = ((now_ms - last) as f32) * 0.001f32 * NEIGHBOR_REFILL_PER_SEC;
+            let t = self.neighbors[ni].tokens + add;
+            self.neighbors[ni].tokens = if(t > NEIGHBOR_BUCKET_CAPACITY) {
+                NEIGHBOR_BUCKET_CAPACITY
+            } else { t };
+            self.neighbors[ni].last_refill_ms = now_ms
+        };
+    }
+
+    // Emit the datagrams to send this tick: each fresh digest is forwarded (hop + 1) to every
+    // spatially-relevant neighbour except its sender and its host, rate-limited per hop tier
+    // and per neighbour, with avatar blips thinned for distant hops.
+    pub fn collect_forwards(self: &mut Self, now_ms: u64) -> Vec<RelayDatagram> {
+        let mut out: Vec<RelayDatagram> = Vec::new();
+        for(0usize..self.entries.len()) {
+            ei => {
+                let pending = not(self.entries[ei].has_forwarded)
+                    or { self.entries[ei].forwarded_seq < self.entries[ei].digest.seq };
+                let local = self.entries[ei].local;
+                let hop = self.entries[ei].digest.hop_count;
+                let out_hop = if(local) { 0u8 } else { hop + 1u8 };
+                let interval = forward_interval_ms(out_hop);
+                let last = self.entries[ei].last_forward_ms;
+                let due = not(self.entries[ei].has_forwarded) or { now_ms >= last + interval };
+                if(pending and { due } and { out_hop <= MAX_HOPS }) {
+                    let mut fwd = clone_digest(&self.entries[ei].digest);
+                    fwd.hop_count = out_hop;
+                    let budget = avatar_blip_budget(out_hop);
+                    while({ fwd.avatar_blips.len() > budget }) {
+                        let _ = Vec::pop(&mut fwd.avatar_blips);
+                    };
+                    let bytes = encode_digest(&fwd);
+                    let anchor = fwd.anchor();
+                    let from = self.entries[ei].from_peer;
+                    let host = fwd.host_node_id;
+                    for(0usize..self.neighbors.len()) {
+                        ni => {
+                            let nb = self.neighbors[ni].node_id;
+                            let skip = key_eq(&nb, &from) or { key_eq(&nb, &host) }
+                                or {
+                                    dist3(self.neighbors[ni].pos, anchor) > SPATIAL_FORWARD_RADIUS_M
+                                };
+                            if(not(skip)) {
+                                self.refill(ni, now_ms);
+                                if(self.neighbors[ni].tokens >= 1.0f32) {
+                                    self.neighbors[ni].tokens = self.neighbors[ni].tokens - 1.0f32;
+                                    let mut copy: Vec<u8> = Vec::with_capacity(bytes.len());
+                                    for(0usize..bytes.len()) {
+                                        bi => Vec::push(&mut copy, bytes[bi])
+                                    };
+                                    Vec::push(&mut out, RelayDatagram {
+                                        to: nb,
+                                        world_id: clone_str(&fwd.world_id),
+                                        hop_count: out_hop,
+                                        bytes: copy
+                                    });
+                                    self.stats.forwarded = self.stats.forwarded + 1u64
+                                } else {
+                                    self.stats.rate_limited = self.stats.rate_limited + 1u64
+                                };
+                            };
+                        }
+                    };
+                    self.entries[ei].has_forwarded = true;
+                    self.entries[ei].forwarded_seq = fwd.seq;
+                    self.entries[ei].last_forward_ms = now_ms
+                };
+            }
+        };
+        out
+    }
+
+    // Seamless host handoff: when `departed` leaves, every peer deterministically promotes the
+    // same successor (lowest remaining NodeId) and continues the digest sequence.
+    pub fn handle_host_departure(
+        self: &mut Self,
+        world_id: &str,
+        departed: &[u8; 32],
+        active_peers: &Vec<[u8; 32]>
+    ) -> Option<HostHandoff> {
+        let i = self.find(world_id) else { return(None, @handle_host_departure) };
+        if(not(key_eq(&self.entries[i].digest.host_node_id, departed))) {
+            return(None, @handle_host_departure)
+        };
+        let mut remaining: Vec<[u8; 32]> = Vec::with_capacity(active_peers.len());
+        for(0usize..active_peers.len()) {
+            p =>
+                if(not(key_eq(&active_peers[p], departed))) {
+                    Vec::push(&mut remaining, active_peers[p])
+                };
+        };
+        let next = elect_next_host(&remaining) else { return(None, @handle_host_departure) };
+        let resume = self.entries[i].digest.seq + 1u64;
+        self.entries[i].digest.host_node_id = next;
+        if(self.entries[i].digest.peer_count > 0u32) {
+            self.entries[i].digest.peer_count = self.entries[i].digest.peer_count - 1u32
+        };
+        if(key_eq(&next, &self.self_node_id)) { self.entries[i].local = true };
+        Some(HostHandoff {
+            world_id: String::from(world_id),
+            previous_host: *departed,
+            new_host: next,
+            resume_seq: resume
+        })
+    }
+
+    // Snapshot of every currently known world digest (bounded <= MAX_ACTIVE_WORLDS).
+    pub fn known_digests(self: &Self) -> Vec<WorldDigest> {
+        let mut out: Vec<WorldDigest> = Vec::with_capacity(self.entries.len());
+        for(0usize..self.entries.len()) {
+            i => {
+                let d = clone_digest(&self.entries[i].digest);
+                Vec::push(&mut out, d)
+            }
+        };
+        out
+    }
+}
+
+// Feed every gossiped world into the spatial archipelago so it is rendered persistently at the
+// right LOD even when we hold no direct connection to it. Returns how many were accepted.
+pub fn feed_archipelago(
+    router: &SpatialRelayRouter,
+    state: &mut ArchipelagoState,
+    now_ms: u64
+) -> usize {
+    let mut n = 0usize;
+    for(0usize..router.entries.len()) {
+        i => {
+            let e = &router.entries[i];
+            if(not(e.local)) {
+                let info = ArchipelagoWorldInfo {
+                    world_id: clone_str(&e.digest.world_id),
+                    template: e.digest.template,
+                    peer_count: e.digest.peer_count,
+                    host_node_id: e.digest.host_node_id
+                };
+                if(state.upsert_world(info, now_ms)) { n = n + 1usize };
+            };
+        }
+    };
+    n
+}

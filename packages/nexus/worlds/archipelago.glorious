@@ -1,0 +1,742 @@
+// Continuous Spatial Multi-World Placement + 3-Tier Distance LOD (`nexus_worlds::archipelago`).
+// Pure Glorious, zero `unsafe`, Native + WASM.
+//
+// Up to `MAX_ACTIVE_WORLDS = 16` live nearby Public Worlds are placed persistently *inside* the
+// continuous infinite terrain around the Home Sanctuary at `(0, 0)` on three concentric rings of
+// grounded coastal / valley / hilltop sites (~75m, ~165m, ~300m). Worlds are never "rendered
+// walkthroughs": every active world is rendered every frame at a distance-driven LOD tier with a
+// matching network subscription:
+//
+//   FullLod0     (enter < 55m, exit >= 65m)    direct P2P full-rate 20-30 Hz (avatars, physics,
+//                                              scripts, voice, full meshes)
+//   NeighborLod1 (enter < 180m, exit >= 195m)  medium landmarks/roofs/lights + 2-5 Hz avatar/prop
+//                                              summary relayed via ONE bridge peer
+//   HorizonLod2  (180m .. 450m+)               silhouette + beacon spire + 0.25 Hz multi-hop
+//                                              gossip summary, ZERO direct peer connection
+//
+// Slot assignment is a deterministic, collision-free function of the active `world_id` set and
+// a rotating epoch (rendezvous-style priority + linear probing), so every client derives the
+// same layout with zero coordination and nobody permanently squats prime inner-ring sites.
+
+use std::vec::{Vec};
+use covey_math::{TAU, Vec3, sin, cos, atan2, sqrt_f32, clamp_f32, lerp_f32};
+use nexus_terrain::{WATER_LEVEL, sample_terrain_height};
+use super::template::{WorldTemplate, template_footprint_radius};
+use super::wire::{zero_key, key_eq, key_is_zero, hash_str64, hash_key64, mix64, clone_str};
+
+// =========================================================================
+// Constants
+// =========================================================================
+
+pub const MAX_ACTIVE_WORLDS: usize = 16usize;
+pub const ARCHIPELAGO_RING_COUNT: usize = 3usize;
+pub const RING0_RADIUS: f32 = 75.0f32;
+pub const RING1_RADIUS: f32 = 165.0f32;
+pub const RING2_RADIUS: f32 = 300.0f32;
+pub const RING0_SLOTS: usize = 4usize;
+pub const RING1_SLOTS: usize = 6usize;
+pub const RING2_SLOTS: usize = 6usize;
+
+pub const LOD0_ENTER_M: f32 = 55.0f32;
+pub const LOD0_EXIT_M: f32 = 65.0f32;
+pub const LOD1_ENTER_M: f32 = 180.0f32;
+pub const LOD1_EXIT_M: f32 = 195.0f32;
+pub const HORIZON_MAX_M: f32 = 450.0f32;
+pub const HORIZON_CULL_EXIT_M: f32 = 480.0f32;
+
+pub const LOD0_MAX_HZ: f32 = 30.0f32;
+pub const LOD0_MIN_HZ: f32 = 20.0f32;
+pub const LOD1_MAX_HZ: f32 = 5.0f32;
+pub const LOD1_MIN_HZ: f32 = 2.0f32;
+pub const LOD2_HZ: f32 = 0.25f32;
+
+pub const SLOT_ROTATION_EPOCH_MS: u64 = 21600000u64;
+pub const DEFAULT_WORLD_STALE_MS: u64 = 20000u64;
+pub const MAX_BRIDGE_CANDIDATES: usize = 8usize;
+
+// =========================================================================
+// LOD tiers
+// =========================================================================
+
+pub enum WorldLod {
+    FullLod0,
+    NeighborLod1,
+    HorizonLod2
+}
+impl Use<[0, *]> for WorldLod {}
+
+impl Eq for WorldLod {
+    fn ==(a: WorldLod, b: WorldLod) -> Bool {
+        lod_tag(a) == lod_tag(b)
+    }
+}
+
+pub fn lod_tag(l: WorldLod) -> u8 {
+    match(l) {
+        WorldLod::FullLod0 => 0u8,
+        WorldLod::NeighborLod1 => 1u8,
+        WorldLod::HorizonLod2 => 2u8
+    }
+}
+
+pub fn lod_name(l: WorldLod) -> &'static str {
+    match(l) {
+        WorldLod::FullLod0 => "FullLod0",
+        WorldLod::NeighborLod1 => "NeighborLod1",
+        WorldLod::HorizonLod2 => "HorizonLod2"
+    }
+}
+
+// Stateless tier for a fresh world (no hysteresis history).
+pub fn classify_lod(dist: f32) -> WorldLod {
+    if(dist < LOD0_ENTER_M) { WorldLod::FullLod0 }
+    else if(dist < LOD1_ENTER_M) { WorldLod::NeighborLod1 }
+    else { WorldLod::HorizonLod2 }
+}
+
+// Hysteresis state machine: promote on the inner `enter` threshold, demote only past the
+// outer `exit` threshold, so a player loitering on a boundary never thrashes connections.
+pub fn next_lod(current: WorldLod, dist: f32) -> WorldLod {
+    match(current) {
+        WorldLod::FullLod0 => {
+            if(dist >= LOD1_EXIT_M) { WorldLod::HorizonLod2 }
+            else if(dist >= LOD0_EXIT_M) { WorldLod::NeighborLod1 }
+            else { WorldLod::FullLod0 }
+        },
+        WorldLod::NeighborLod1 => {
+            if(dist < LOD0_ENTER_M) { WorldLod::FullLod0 }
+            else if(dist >= LOD1_EXIT_M) { WorldLod::HorizonLod2 }
+            else { WorldLod::NeighborLod1 }
+        },
+        WorldLod::HorizonLod2 => {
+            if(dist < LOD0_ENTER_M) { WorldLod::FullLod0 }
+            else if(dist < LOD1_ENTER_M) { WorldLod::NeighborLod1 }
+            else { WorldLod::HorizonLod2 }
+        }
+    }
+}
+
+// Network sync rate for a tier at distance `dist`.
+pub fn lod_sync_hz(lod: WorldLod, dist: f32) -> f32 {
+    match(lod) {
+        WorldLod::FullLod0 => {
+            let t = clamp_f32(dist / LOD0_EXIT_M, 0.0f32, 1.0f32);
+            lerp_f32(LOD0_MAX_HZ, LOD0_MIN_HZ, t)
+        },
+        WorldLod::NeighborLod1 => {
+            let t = clamp_f32((dist - LOD0_ENTER_M) / (LOD1_EXIT_M - LOD0_ENTER_M), 0.0f32, 1.0f32);
+            lerp_f32(LOD1_MAX_HZ, LOD1_MIN_HZ, t)
+        },
+        WorldLod::HorizonLod2 => LOD2_HZ
+    }
+}
+
+// =========================================================================
+// Grounded archipelago slots
+// =========================================================================
+
+pub enum SiteKind {
+    Coastal,
+    Valley,
+    Hilltop
+}
+impl Use<[0, *]> for SiteKind {}
+
+impl Eq for SiteKind {
+    fn ==(a: SiteKind, b: SiteKind) -> Bool {
+        site_kind_tag(a) == site_kind_tag(b)
+    }
+}
+
+pub fn site_kind_tag(k: SiteKind) -> u8 {
+    match(k) {
+        SiteKind::Coastal => 0u8,
+        SiteKind::Valley => 1u8,
+        SiteKind::Hilltop => 2u8
+    }
+}
+
+pub fn site_kind_name(k: SiteKind) -> &'static str {
+    match(k) {
+        SiteKind::Coastal => "Coastal",
+        SiteKind::Valley => "Valley",
+        SiteKind::Hilltop => "Hilltop"
+    }
+}
+
+pub struct ArchipelagoSlot {
+    pub slot: usize,
+    pub ring: usize,
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub kind: SiteKind
+}
+impl Use<[0, *]> for ArchipelagoSlot {}
+
+pub fn ring_radius(ring: usize) -> f32 {
+    if(ring == 0usize) { RING0_RADIUS }
+    else if(ring == 1usize) { RING1_RADIUS } else { RING2_RADIUS }
+}
+
+pub fn ring_slot_count(ring: usize) -> usize {
+    if(ring == 0usize) { RING0_SLOTS } else if(ring == 1usize) { RING1_SLOTS } else { RING2_SLOTS }
+}
+
+fn ring_angle_offset(ring: usize) -> f32 {
+    if(ring == 0usize) { TAU / 8.0f32 } else if(ring == 1usize) { 0.0f32 } else { TAU / 12.0f32 }
+}
+
+// (ring, index-in-ring) for a global slot index `0..MAX_ACTIVE_WORLDS`.
+pub fn slot_ring(slot: usize) -> (usize, usize) {
+    if(slot < RING0_SLOTS) { (0usize, slot) }
+    else if(slot < RING0_SLOTS + RING1_SLOTS) { (1usize, slot - RING0_SLOTS) }
+    else { (2usize, slot - RING0_SLOTS - RING1_SLOTS) }
+}
+
+// Deterministic grounded site for slot `slot`: searches small radial offsets for dry ground,
+// falling back to a coastal platform at water level, and faces the Home Sanctuary.
+pub fn compute_archipelago_slot(slot: usize) -> ArchipelagoSlot {
+    let (ring, idx) = slot_ring(slot);
+    let n = ring_slot_count(ring);
+    let angle = ring_angle_offset(ring) + TAU * (idx as f32) / (n as f32);
+    let dir_x = sin(angle);
+    let dir_z = cos(angle);
+    let base_r = ring_radius(ring);
+    let offsets = [0.0f32, -10.0f32, 10.0f32, -20.0f32, 20.0f32];
+    let mut chosen_r = base_r;
+    let mut chosen_h = WATER_LEVEL + 0.5f32;
+    let mut found = false;
+    for(0usize..5usize) {
+        k => if(not(found)) {
+            let r = base_r + offsets[k];
+            let h = sample_terrain_height(dir_x * r, dir_z * r);
+            if(h >= WATER_LEVEL + 0.6f32) {
+                chosen_r = r;
+                chosen_h = h;
+                found = true
+            };
+        };
+    };
+    let kind = if(not(found) or { chosen_h < WATER_LEVEL + 2.5f32 }) {
+        SiteKind::Coastal
+    } else if(chosen_h > 7.0f32) {
+        SiteKind::Hilltop
+    } else {
+        SiteKind::Valley
+    };
+    let pos = Vec3::new(dir_x * chosen_r, chosen_h, dir_z * chosen_r);
+    ArchipelagoSlot {
+        slot: slot,
+        ring: ring,
+        pos: pos,
+        yaw: atan2(0.0f32 - pos.x, 0.0f32 - pos.z),
+        kind: kind
+    }
+}
+
+pub fn compute_all_archipelago_slots() -> Vec<ArchipelagoSlot> {
+    let mut out: Vec<ArchipelagoSlot> = Vec::with_capacity(MAX_ACTIVE_WORLDS);
+    for(0usize..MAX_ACTIVE_WORLDS) { s => Vec::push(&mut out, compute_archipelago_slot(s)) };
+    out
+}
+
+// Collision-free deterministic slot assignment. Input: per-world 64-bit id hashes. Output:
+// `slots[i]` for world `i`. Worlds are processed in rendezvous priority order (independent of
+// input order), each probing from its epoch-salted preferred slot to the next free one.
+pub fn assign_archipelago_slots(world_hashes: &Vec<u64>, epoch: u64) -> Vec<usize> {
+    let n = world_hashes.len();
+    let mut out: Vec<usize> = Vec::with_capacity(n);
+    for(0usize..n) { _ => Vec::push(&mut out, MAX_ACTIVE_WORLDS) };
+    let salt = mix64(epoch ^ 6149198123787417061u64);
+    // Priority order via insertion sort on (priority, hash) — n <= 16.
+    let mut order: Vec<usize> = Vec::with_capacity(n);
+    for(0usize..n) {
+        i => {
+            let pi = mix64(world_hashes[i] ^ salt);
+            let mut pos = order.len();
+            for(0usize..order.len()) {
+                j => if(pos == order.len()) {
+                    let oj = order[j];
+                    let pj = mix64(world_hashes[oj] ^ salt);
+                    if(pi < pj or { pi == pj and { world_hashes[i] < world_hashes[oj] } }) {
+                        pos = j
+                    };
+                };
+            };
+            Vec::push(&mut order, i);
+            let mut k = order.len() - 1usize;
+            while({ k > pos }) {
+                let tmp = order[k - 1usize];
+                order[k - 1usize] = order[k];
+                order[k] = tmp;
+                k = k - 1usize
+            };
+        }
+    };
+    let mut taken: [Bool; 16] = [false; 16];
+    for(0usize..order.len()) {
+        oi => {
+            let w = order[oi];
+            if(oi < MAX_ACTIVE_WORLDS) {
+                let pref = (mix64(world_hashes[w] ^ int_rotl_salt(salt))
+                    % (MAX_ACTIVE_WORLDS as u64)) as usize;
+                let mut s = pref;
+                let mut placed = false;
+                for(0usize..MAX_ACTIVE_WORLDS) {
+                    _ => if(not(placed)) {
+                        if(not(taken[s])) {
+                            taken[s] = true;
+                            out[w] = s;
+                            placed = true
+                        } else {
+                            s = (s + 1usize) % MAX_ACTIVE_WORLDS
+                        };
+                    };
+                };
+            };
+        }
+    };
+    out
+}
+
+fn int_rotl_salt(x: u64) -> u64 {
+    mix64(x + 40503u64)
+}
+
+// =========================================================================
+// Archipelago state
+// =========================================================================
+
+pub struct ArchipelagoWorldInfo {
+    pub world_id: String,
+    pub template: WorldTemplate,
+    pub peer_count: u32,
+    pub host_node_id: [u8; 32]
+}
+
+pub struct ArchipelagoWorld {
+    pub world_id: String,
+    pub world_hash: u64,
+    pub template: WorldTemplate,
+    pub radius: f32,
+    pub slot: usize,
+    pub anchor: Vec3,
+    pub yaw: f32,
+    pub lod: WorldLod,
+    pub lod_initialized: Bool,
+    pub direct_connected: Bool,
+    pub has_bridge: Bool,
+    pub bridge_node_id: [u8; 32],
+    pub host_node_id: [u8; 32],
+    pub bridge_candidates: Vec<[u8; 32]>,
+    pub peer_count: u32,
+    pub last_seen_ms: u64
+}
+
+pub struct WorldAnchorTransform {
+    pub world_id: String,
+    pub slot: usize,
+    pub pos: Vec3,
+    pub yaw: f32,
+    pub radius: f32,
+    pub lod: WorldLod,
+    pub sync_hz: f32,
+    pub distance: f32,
+    pub visible: Bool
+}
+
+pub struct LodChange {
+    pub world_id: String,
+    pub from: WorldLod,
+    pub to: WorldLod
+}
+
+pub struct DirectLink {
+    pub world_id: String,
+    pub node_id: [u8; 32]
+}
+
+pub struct BridgeSubscription {
+    pub world_id: String,
+    pub bridge_node_id: [u8; 32],
+    pub sync_hz: f32
+}
+
+pub struct LodTransitionPlan {
+    pub now_ms: u64,
+    pub anchors: Vec<WorldAnchorTransform>,
+    pub changes: Vec<LodChange>,
+    pub connect_direct: Vec<DirectLink>,
+    pub disconnect_direct: Vec<DirectLink>,
+    pub subscribe_bridge: Vec<BridgeSubscription>,
+    pub unsubscribe_bridge: Vec<BridgeSubscription>,
+    pub removed_worlds: Vec<String>,
+    pub direct_link_count: usize,
+    pub bridge_link_count: usize,
+    pub gossip_only_count: usize
+}
+
+impl LodTransitionPlan {
+    pub fn empty(now_ms: u64) -> LodTransitionPlan {
+        LodTransitionPlan {
+            now_ms: now_ms,
+            anchors: Vec::new(),
+            changes: Vec::new(),
+            connect_direct: Vec::new(),
+            disconnect_direct: Vec::new(),
+            subscribe_bridge: Vec::new(),
+            unsubscribe_bridge: Vec::new(),
+            removed_worlds: Vec::new(),
+            direct_link_count: 0usize,
+            bridge_link_count: 0usize,
+            gossip_only_count: 0usize
+        }
+    }
+
+    pub fn find_anchor(self: &Self, world_id: &str) -> Option<usize> {
+        for(0usize..self.anchors.len()) {
+            i =>
+                if(String::as_str(&self.anchors[i].world_id) == world_id) {
+                    return(Some(i), @find_anchor)
+                };
+        };
+        None
+    }
+}
+
+pub struct ArchipelagoState {
+    pub self_node_id: [u8; 32],
+    pub worlds: Vec<ArchipelagoWorld>,
+    pub slots: Vec<ArchipelagoSlot>,
+    pub epoch: u64,
+    pub epoch_ms: u64,
+    pub stale_ms: u64,
+    pub layout_dirty: Bool
+}
+
+impl ArchipelagoState {
+    pub fn new(self_node_id: [u8; 32]) -> ArchipelagoState {
+        ArchipelagoState {
+            self_node_id: self_node_id,
+            worlds: Vec::with_capacity(MAX_ACTIVE_WORLDS),
+            slots: compute_all_archipelago_slots(),
+            epoch: 0u64,
+            epoch_ms: SLOT_ROTATION_EPOCH_MS,
+            stale_ms: DEFAULT_WORLD_STALE_MS,
+            layout_dirty: true
+        }
+    }
+
+    pub fn len(self: &Self) -> usize { self.worlds.len() }
+
+    pub fn find(self: &Self, world_id: &str) -> Option<usize> {
+        for(0usize..self.worlds.len()) {
+            i =>
+                if(String::as_str(&self.worlds[i].world_id) == world_id) { return(Some(i), @find) };
+        };
+        None
+    }
+
+    // Insert / refresh a live nearby world. Bounded to `MAX_ACTIVE_WORLDS`: when full, stale
+    // worlds are pruned first, otherwise the newcomer is rejected (returns false).
+    pub fn upsert_world(self: &mut Self, info: ArchipelagoWorldInfo, now_ms: u64) -> Bool {
+        match(self.find(String::as_str(&info.world_id))) {
+            Some(i) => {
+                self.worlds[i].peer_count = info.peer_count;
+                self.worlds[i].host_node_id = info.host_node_id;
+                self.worlds[i].last_seen_ms = now_ms;
+                if(not(self.worlds[i].template == info.template)) {
+                    self.worlds[i].template = info.template;
+                    self.worlds[i].radius = template_footprint_radius(info.template)
+                };
+                true
+            },
+            None => {
+                if(self.worlds.len() >= MAX_ACTIVE_WORLDS) {
+                    self.prune_stale_silent(now_ms);
+                };
+                if(self.worlds.len() >= MAX_ACTIVE_WORLDS) { return(false, @upsert_world) };
+                let h = hash_str64(&info.world_id, 0x6e78776f726c64u64);
+                Vec::push(&mut self.worlds, ArchipelagoWorld {
+                    world_id: info.world_id,
+                    world_hash: h,
+                    template: info.template,
+                    radius: template_footprint_radius(info.template),
+                    slot: MAX_ACTIVE_WORLDS,
+                    anchor: Vec3::ZERO,
+                    yaw: 0.0f32,
+                    lod: WorldLod::HorizonLod2,
+                    lod_initialized: false,
+                    direct_connected: false,
+                    has_bridge: false,
+                    bridge_node_id: zero_key(),
+                    host_node_id: info.host_node_id,
+                    bridge_candidates: Vec::new(),
+                    peer_count: info.peer_count,
+                    last_seen_ms: now_ms
+                });
+                self.layout_dirty = true;
+                true
+            }
+        }
+    }
+
+    // Replace the set of known in-world peers that could act as a relay bridge (bounded).
+    pub fn set_bridge_candidates(
+        self: &mut Self,
+        world_id: &str,
+        candidates: &Vec<[u8; 32]>
+    ) -> Bool {
+        let i = self.find(world_id) else { return(false, @set_bridge_candidates) };
+        let mut next: Vec<[u8; 32]> = Vec::with_capacity(MAX_BRIDGE_CANDIDATES);
+        for(0usize..candidates.len()) {
+            c => if(next.len() < MAX_BRIDGE_CANDIDATES
+                and { not(key_eq(&candidates[c], &self.self_node_id)) }) {
+                Vec::push(&mut next, candidates[c])
+            };
+        };
+        self.worlds[i].bridge_candidates = next;
+        true
+    }
+
+    fn prune_stale_silent(self: &mut Self, now_ms: u64) -> usize {
+        let mut removed = 0usize;
+        let mut i = 0usize;
+        while({ i < self.worlds.len() }) {
+            let last = self.worlds[i].last_seen_ms;
+            if(now_ms >= last and { now_ms - last >= self.stale_ms }) {
+                let _ = Vec::remove(&mut self.worlds, i);
+                removed = removed + 1usize
+            } else {
+                i = i + 1usize
+            };
+        };
+        if(removed > 0usize) { self.layout_dirty = true };
+        removed
+    }
+
+    pub fn remove_world(self: &mut Self, world_id: &str) -> Bool {
+        let i = self.find(world_id) else { return(false, @remove_world) };
+        let _ = Vec::remove(&mut self.worlds, i);
+        self.layout_dirty = true;
+        true
+    }
+
+    fn relayout(self: &mut Self) {
+        let mut hashes: Vec<u64> = Vec::with_capacity(self.worlds.len());
+        for(0usize..self.worlds.len()) { i => Vec::push(&mut hashes, self.worlds[i].world_hash) };
+        let assigned = assign_archipelago_slots(&hashes, self.epoch);
+        for(0usize..self.worlds.len()) {
+            i => {
+                let s = assigned[i];
+                if(s < self.slots.len()) {
+                    let site = self.slots[s];
+                    self.worlds[i].slot = s;
+                    self.worlds[i].anchor = site.pos;
+                    self.worlds[i].yaw = site.yaw;
+                };
+            }
+        };
+        self.layout_dirty = false;
+    }
+}
+
+// Rendezvous bridge choice: each viewer hashes (self, candidate) so load spreads across peers.
+fn choose_bridge(self_node: &[u8; 32], w: &ArchipelagoWorld) -> [u8; 32] {
+    if(w.bridge_candidates.len() == 0usize) { return(w.host_node_id, @choose_bridge) };
+    let hs = hash_key64(self_node, 0x62726964676531u64);
+    let mut best = w.bridge_candidates[0];
+    let mut best_score = mix64(hs ^ hash_key64(&best, 7u64));
+    for(1usize..w.bridge_candidates.len()) {
+        c => {
+            let score = mix64(hs ^ hash_key64(&w.bridge_candidates[c], 7u64));
+            if(score > best_score) {
+                best_score = score;
+                best = w.bridge_candidates[c]
+            };
+        }
+    };
+    best
+}
+
+fn bridge_still_valid(w: &ArchipelagoWorld) -> Bool {
+    if(key_eq(&w.bridge_node_id, &w.host_node_id)) { return(true, @bridge_still_valid) };
+    for(0usize..w.bridge_candidates.len()) {
+        c =>
+            if(key_eq(&w.bridge_candidates[c], &w.bridge_node_id)) {
+                return(true, @bridge_still_valid)
+            };
+    };
+    false
+}
+
+fn horiz_dist(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x;
+    let dz = a.z - b.z;
+    sqrt_f32(dx * dx + dz * dz)
+}
+
+// Advance the archipelago one frame: prune departed worlds, (re)assign grounded slots on
+// membership/epoch change, run the hysteresis LOD machine per world, and emit exactly which
+// direct links to open/close and which bridge peers to (un)subscribe, plus every world's
+// render anchor transform `(pos, yaw, lod, sync_hz)`.
+pub fn step_archipelago_lod(
+    state: &mut ArchipelagoState,
+    player_pos: Vec3,
+    now_ms: u64
+) -> LodTransitionPlan {
+    let mut plan = LodTransitionPlan::empty(now_ms);
+
+    // 1. Prune stale worlds and tear down their links.
+    let mut i = 0usize;
+    while({ i < state.worlds.len() }) {
+        let last = state.worlds[i].last_seen_ms;
+        if(now_ms >= last and { now_ms - last >= state.stale_ms }) {
+            if(Vec::remove(&mut state.worlds, i)) {
+                w => {
+                    if(w.direct_connected) {
+                        Vec::push(
+                            &mut plan.disconnect_direct,
+                            DirectLink { world_id: clone_str(&w.world_id), node_id: w.host_node_id }
+                        )
+                    };
+                    if(w.has_bridge) {
+                        Vec::push(&mut plan.unsubscribe_bridge, BridgeSubscription {
+                            world_id: clone_str(&w.world_id),
+                            bridge_node_id: w.bridge_node_id,
+                            sync_hz: 0.0f32
+                        })
+                    };
+                    Vec::push(&mut plan.removed_worlds, w.world_id);
+                }
+            };
+            state.layout_dirty = true
+        } else {
+            i = i + 1usize
+        };
+    };
+
+    // 2. Epoch rotation / membership change => deterministic relayout.
+    let ep = if(state.epoch_ms == 0u64) { 0u64 } else { now_ms / state.epoch_ms };
+    if(ep != state.epoch) {
+        state.epoch = ep;
+        state.layout_dirty = true
+    };
+    if(state.layout_dirty) { state.relayout() };
+
+    // 3. Per-world hysteresis LOD + link transitions.
+    let self_node = state.self_node_id;
+    for(0usize..state.worlds.len()) {
+        wi => {
+            let wid = clone_str(&state.worlds[wi].world_id);
+            let host = state.worlds[wi].host_node_id;
+            let d = horiz_dist(player_pos, state.worlds[wi].anchor);
+            let prev = state.worlds[wi].lod;
+            let next = if(state.worlds[wi].lod_initialized) { next_lod(prev, d) }
+            else { classify_lod(d) };
+            let first = not(state.worlds[wi].lod_initialized);
+            state.worlds[wi].lod_initialized = true;
+            state.worlds[wi].lod = next;
+            if(first or { not(prev == next) }) {
+                Vec::push(&mut plan.changes, LodChange {
+                    world_id: clone_str(&wid),
+                    from: prev,
+                    to: next
+                })
+            };
+            let hz = lod_sync_hz(next, d);
+            match(next) {
+                WorldLod::FullLod0 => {
+                    if(state.worlds[wi].has_bridge) {
+                        let old_bridge = state.worlds[wi].bridge_node_id;
+                        Vec::push(&mut plan.unsubscribe_bridge, BridgeSubscription {
+                            world_id: clone_str(&wid),
+                            bridge_node_id: old_bridge,
+                            sync_hz: 0.0f32
+                        });
+                        state.worlds[wi].has_bridge = false;
+                        state.worlds[wi].bridge_node_id = zero_key()
+                    };
+                    if(not(state.worlds[wi].direct_connected)) {
+                        Vec::push(&mut plan.connect_direct, DirectLink {
+                            world_id: clone_str(&wid),
+                            node_id: host
+                        });
+                        state.worlds[wi].direct_connected = true
+                    };
+                },
+                WorldLod::NeighborLod1 => {
+                    if(state.worlds[wi].direct_connected) {
+                        Vec::push(&mut plan.disconnect_direct, DirectLink {
+                            world_id: clone_str(&wid),
+                            node_id: host
+                        });
+                        state.worlds[wi].direct_connected = false
+                    };
+                    if(state.worlds[wi].has_bridge
+                        and { not(bridge_still_valid(&state.worlds[wi])) }) {
+                        let old_bridge = state.worlds[wi].bridge_node_id;
+                        Vec::push(&mut plan.unsubscribe_bridge, BridgeSubscription {
+                            world_id: clone_str(&wid),
+                            bridge_node_id: old_bridge,
+                            sync_hz: 0.0f32
+                        });
+                        state.worlds[wi].has_bridge = false
+                    };
+                    if(not(state.worlds[wi].has_bridge)) {
+                        let b = choose_bridge(&self_node, &state.worlds[wi]);
+                        if(not(key_is_zero(&b))) {
+                            Vec::push(&mut plan.subscribe_bridge, BridgeSubscription {
+                                world_id: clone_str(&wid),
+                                bridge_node_id: b,
+                                sync_hz: hz
+                            });
+                            state.worlds[wi].has_bridge = true;
+                            state.worlds[wi].bridge_node_id = b
+                        };
+                    };
+                },
+                WorldLod::HorizonLod2 => {
+                    if(state.worlds[wi].direct_connected) {
+                        Vec::push(&mut plan.disconnect_direct, DirectLink {
+                            world_id: clone_str(&wid),
+                            node_id: host
+                        });
+                        state.worlds[wi].direct_connected = false
+                    };
+                    if(state.worlds[wi].has_bridge) {
+                        let old_bridge = state.worlds[wi].bridge_node_id;
+                        Vec::push(&mut plan.unsubscribe_bridge, BridgeSubscription {
+                            world_id: clone_str(&wid),
+                            bridge_node_id: old_bridge,
+                            sync_hz: 0.0f32
+                        });
+                        state.worlds[wi].has_bridge = false;
+                        state.worlds[wi].bridge_node_id = zero_key()
+                    };
+                }
+            };
+            if(state.worlds[wi].direct_connected) {
+                plan.direct_link_count = plan.direct_link_count + 1usize
+            };
+            if(state.worlds[wi].has_bridge) {
+                plan.bridge_link_count = plan.bridge_link_count + 1usize
+            };
+            if(next == WorldLod::HorizonLod2) {
+                plan.gossip_only_count = plan.gossip_only_count + 1usize
+            };
+            Vec::push(&mut plan.anchors, WorldAnchorTransform {
+                world_id: clone_str(&wid),
+                slot: state.worlds[wi].slot,
+                pos: state.worlds[wi].anchor,
+                yaw: state.worlds[wi].yaw,
+                radius: state.worlds[wi].radius,
+                lod: next,
+                sync_hz: hz,
+                distance: d,
+                visible: d < HORIZON_CULL_EXIT_M
+            });
+        }
+    };
+    plan
+}

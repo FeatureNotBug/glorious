@@ -1,0 +1,496 @@
+// Zero-Server Global Commons Directory (`nexus_worlds::directory`).
+// Pure Glorious, zero `unsafe`, Native + WASM.
+//
+// Every client derives the same well-known discovery key from `COMMONS_DIRECTORY_SLUG`
+// ("nexus-commons-v1") and announces / gossips `WorldListing`s under it; there is no central
+// server. Listings are bounded, TTL-expired and seq-ordered; Private worlds never enter the
+// directory and Unlisted worlds are reachable by id but hidden from search. A local
+// `SavedWorldsLibrary` keeps "My Saved Worlds" (`.nxworld` blobs for IndexedDB) and Bookmarks.
+
+use std::vec::{Vec};
+use super::template::{WorldTemplate, WorldVisibility, DefaultRole, WorldManifest, template_name};
+use super::relay_gossip::{WorldDigest};
+use super::wire::{zero_key, key_eq, clone_str, clone_byte_vec, blake3_32};
+
+// =========================================================================
+// Constants & discovery key
+// =========================================================================
+
+pub const COMMONS_DIRECTORY_SLUG: &str = "nexus-commons-v1";
+pub const MAX_DIRECTORY_LISTINGS: usize = 256usize;
+pub const DEFAULT_LISTING_TTL_MS: u64 = 60000u64;
+pub const MAX_SAVED_WORLDS: usize = 64usize;
+pub const MAX_SAVED_WORLD_BYTES: usize = 67108864usize;
+pub const MAX_BOOKMARKS: usize = 128usize;
+
+// Well-known 32-byte discovery key: BLAKE3("nexus-commons-v1").
+pub fn commons_discovery_key() -> [u8; 32] {
+    let s = String::from(COMMONS_DIRECTORY_SLUG);
+    let bs = String::as_bytes(&s);
+    let mut v: Vec<u8> = Vec::with_capacity(bs.len());
+    for(0usize..bs.len()) { i => Vec::push(&mut v, bs[i]) };
+    blake3_32(&v)
+}
+
+// =========================================================================
+// Listings
+// =========================================================================
+
+pub struct WorldListing {
+    pub world_id: String,
+    pub title: String,
+    pub template: WorldTemplate,
+    pub visibility: WorldVisibility,
+    pub default_role: DefaultRole,
+    pub owner_pubkey: [u8; 32],
+    pub host_node_id: [u8; 32],
+    pub peer_count: u32,
+    pub anchor_x: f32,
+    pub anchor_z: f32,
+    pub relay_url: String,
+    pub created_ms: u64,
+    pub last_seen_ms: u64,
+    pub seq: u64
+}
+
+impl WorldListing {
+    pub fn open_build(self: &Self) -> Bool {
+        self.default_role == DefaultRole::Builder
+    }
+}
+
+pub fn clone_listing(l: &WorldListing) -> WorldListing {
+    WorldListing {
+        world_id: clone_str(&l.world_id),
+        title: clone_str(&l.title),
+        template: l.template,
+        visibility: l.visibility,
+        default_role: l.default_role,
+        owner_pubkey: l.owner_pubkey,
+        host_node_id: l.host_node_id,
+        peer_count: l.peer_count,
+        anchor_x: l.anchor_x,
+        anchor_z: l.anchor_z,
+        relay_url: clone_str(&l.relay_url),
+        created_ms: l.created_ms,
+        last_seen_ms: l.last_seen_ms,
+        seq: l.seq
+    }
+}
+
+// Build a listing from a signed manifest (host-side announce).
+pub fn listing_from_manifest(
+    m: &WorldManifest,
+    host_node_id: [u8; 32],
+    peer_count: u32,
+    relay_url: &str,
+    seq: u64,
+    now_ms: u64
+) -> WorldListing {
+    WorldListing {
+        world_id: clone_str(&m.world_id),
+        title: clone_str(&m.title),
+        template: m.template,
+        visibility: m.visibility,
+        default_role: m.default_role,
+        owner_pubkey: m.owner_pubkey,
+        host_node_id: host_node_id,
+        peer_count: peer_count,
+        anchor_x: 0.0f32,
+        anchor_z: 0.0f32,
+        relay_url: String::from(relay_url),
+        created_ms: m.created_ms,
+        last_seen_ms: now_ms,
+        seq: seq
+    }
+}
+
+// Build a Public listing from a gossiped `WorldDigest` (relayed worlds are Public by definition).
+pub fn listing_from_digest(d: &WorldDigest, now_ms: u64) -> WorldListing {
+    WorldListing {
+        world_id: clone_str(&d.world_id),
+        title: clone_str(&d.title),
+        template: d.template,
+        visibility: WorldVisibility::Public,
+        default_role: DefaultRole::Visitor,
+        owner_pubkey: zero_key(),
+        host_node_id: d.host_node_id,
+        peer_count: d.peer_count,
+        anchor_x: d.anchor_x,
+        anchor_z: d.anchor_z,
+        relay_url: clone_str(&d.relay_url),
+        created_ms: 0u64,
+        last_seen_ms: now_ms,
+        seq: d.seq
+    }
+}
+
+pub enum ListingSort {
+    Distance,
+    LivePeers,
+    Title,
+    Newest
+}
+impl Use<[0, *]> for ListingSort {}
+
+pub struct WorldQuery {
+    pub text: String,
+    pub template: Option<WorldTemplate>,
+    pub open_build_only: Bool,
+    pub min_peers: u32,
+    pub sort: ListingSort,
+    pub origin_x: f32,
+    pub origin_z: f32,
+    pub limit: usize
+}
+
+impl WorldQuery {
+    pub fn all() -> WorldQuery {
+        WorldQuery {
+            text: String::from(""),
+            template: None,
+            open_build_only: false,
+            min_peers: 0u32,
+            sort: ListingSort::LivePeers,
+            origin_x: 0.0f32,
+            origin_z: 0.0f32,
+            limit: MAX_DIRECTORY_LISTINGS
+        }
+    }
+}
+
+fn ascii_lower(b: u8) -> u8 {
+    if(b >= 65u8 and { b <= 90u8 }) { b + 32u8 } else { b }
+}
+
+// ASCII case-insensitive substring match (empty needle matches everything).
+pub fn contains_ci(hay: &String, needle: &String) -> Bool {
+    let h = String::as_bytes(hay);
+    let n = String::as_bytes(needle);
+    if(n.len() == 0usize) { return(true, @contains_ci) };
+    if(n.len() > h.len()) { return(false, @contains_ci) };
+    for(0usize..(h.len() - n.len() + 1usize)) {
+        i => {
+            let mut ok = true;
+            for(0usize..n.len()) {
+                j => if(ok and { ascii_lower(h[i + j]) != ascii_lower(n[j]) }) { ok = false };
+            };
+            if(ok) { return(true, @contains_ci) };
+        }
+    };
+    false
+}
+
+fn str_cmp(a: &String, b: &String) -> i32 {
+    let x = String::as_bytes(a);
+    let y = String::as_bytes(b);
+    let n = if(x.len() < y.len()) { x.len() } else { y.len() };
+    for(0usize..n) {
+        i => {
+            let cx = ascii_lower(x[i]);
+            let cy = ascii_lower(y[i]);
+            if(cx < cy) { return(-1i32, @str_cmp) };
+            if(cx > cy) { return(1i32, @str_cmp) };
+        }
+    };
+    if(x.len() < y.len()) { -1i32 } else if(x.len() > y.len()) { 1i32 } else { 0i32 }
+}
+
+fn dist2(l: &WorldListing, ox: f32, oz: f32) -> f32 {
+    let dx = l.anchor_x - ox;
+    let dz = l.anchor_z - oz;
+    dx * dx + dz * dz
+}
+
+// True if `a` should sort before `b` under `q.sort` (ties broken by world_id for determinism).
+fn listing_before(a: &WorldListing, b: &WorldListing, q: &WorldQuery) -> Bool {
+    let primary = match(q.sort) {
+        ListingSort::Distance => {
+            let da = dist2(a, q.origin_x, q.origin_z);
+            let db = dist2(b, q.origin_x, q.origin_z);
+            if(da < db) { -1i32 } else if(da > db) { 1i32 } else { 0i32 }
+        },
+        ListingSort::LivePeers => {
+            if(a.peer_count > b.peer_count) { -1i32 }
+            else if(a.peer_count < b.peer_count) { 1i32 } else { 0i32 }
+        },
+        ListingSort::Title => str_cmp(&a.title, &b.title),
+        ListingSort::Newest => {
+            if(a.created_ms > b.created_ms) { -1i32 }
+            else if(a.created_ms < b.created_ms) { 1i32 } else { 0i32 }
+        }
+    };
+    if(primary != 0i32) { return(primary < 0i32, @listing_before) };
+    str_cmp(&a.world_id, &b.world_id) < 0i32
+}
+
+pub struct WorldDirectory {
+    pub listings: Vec<WorldListing>,
+    pub ttl_ms: u64,
+    pub discovery_key: [u8; 32]
+}
+
+impl WorldDirectory {
+    pub fn new() -> WorldDirectory {
+        WorldDirectory {
+            listings: Vec::with_capacity(64usize),
+            ttl_ms: DEFAULT_LISTING_TTL_MS,
+            discovery_key: commons_discovery_key()
+        }
+    }
+
+    pub fn len(self: &Self) -> usize { self.listings.len() }
+
+    pub fn find(self: &Self, world_id: &str) -> Option<usize> {
+        for(0usize..self.listings.len()) {
+            i =>
+                if(String::as_str(&self.listings[i].world_id) == world_id) {
+                    return(Some(i), @find)
+                };
+        };
+        None
+    }
+
+    pub fn get(self: &Self, world_id: &str) -> Option<WorldListing> {
+        let i = self.find(world_id) else { return(None, @get) };
+        Some(clone_listing(&self.listings[i]))
+    }
+
+    pub fn prune_expired(self: &mut Self, now_ms: u64) -> usize {
+        let mut removed = 0usize;
+        let mut i = 0usize;
+        while({ i < self.listings.len() }) {
+            let ls = self.listings[i].last_seen_ms;
+            if(now_ms >= ls and { now_ms - ls >= self.ttl_ms }) {
+                let _ = Vec::remove(&mut self.listings, i);
+                removed = removed + 1usize
+            } else {
+                i = i + 1usize
+            };
+        };
+        removed
+    }
+
+    // Insert / refresh a listing. Stale seqs are rejected; switching to Private removes it;
+    // when full (after pruning) the least-populated, oldest listing is evicted if the newcomer
+    // has more live peers.
+    pub fn upsert(self: &mut Self, mut listing: WorldListing, now_ms: u64) -> Bool {
+        listing.last_seen_ms = now_ms;
+        match(self.find(String::as_str(&listing.world_id))) {
+            Some(i) => {
+                if(listing.seq < self.listings[i].seq) { return(false, @upsert) };
+                if(listing.visibility == WorldVisibility::Private) {
+                    let _ = Vec::remove(&mut self.listings, i);
+                    return(true, @upsert)
+                };
+                if(key_eq(&listing.owner_pubkey, &zero_key())) {
+                    listing.owner_pubkey = self.listings[i].owner_pubkey;
+                    listing.created_ms = self.listings[i].created_ms;
+                    listing.visibility = self.listings[i].visibility;
+                    listing.default_role = self.listings[i].default_role
+                };
+                self.listings[i] = listing;
+                true
+            },
+            None => {
+                if(listing.visibility == WorldVisibility::Private) { return(false, @upsert) };
+                if(self.listings.len() >= MAX_DIRECTORY_LISTINGS) { self.prune_expired(now_ms); };
+                if(self.listings.len() >= MAX_DIRECTORY_LISTINGS) {
+                    let mut wi = 0usize;
+                    for(1usize..self.listings.len()) {
+                        i => {
+                            let a = &self.listings[i];
+                            let w = &self.listings[wi];
+                            if(a.peer_count < w.peer_count
+                                or {
+                                    a.peer_count == w.peer_count
+                                        and { a.last_seen_ms < w.last_seen_ms }
+                                }) {
+                                wi = i
+                            };
+                        }
+                    };
+                    if(listing.peer_count <= self.listings[wi].peer_count) {
+                        return(false, @upsert)
+                    };
+                    let _ = Vec::remove(&mut self.listings, wi);
+                };
+                Vec::push(&mut self.listings, listing);
+                true
+            }
+        }
+    }
+
+    pub fn remove(self: &mut Self, world_id: &str) -> Bool {
+        let i = self.find(world_id) else { return(false, @remove) };
+        let _ = Vec::remove(&mut self.listings, i);
+        true
+    }
+
+    // Search / filter / sort. Only Public listings appear; Unlisted are reachable via `get`.
+    pub fn search(self: &Self, q: &WorldQuery) -> Vec<WorldListing> {
+        let mut idx: Vec<usize> = Vec::new();
+        for(0usize..self.listings.len()) {
+            i => {
+                let l = &self.listings[i];
+                let mut keep = l.visibility == WorldVisibility::Public;
+                if(keep and { l.peer_count < q.min_peers }) { keep = false };
+                if(keep and { q.open_build_only } and { not(l.open_build()) }) { keep = false };
+                if(keep) {
+                    if(q.template) { t => if(not(l.template == t)) { keep = false } };
+                };
+                if(keep and { String::as_bytes(&q.text).len() > 0usize }) {
+                    let tname = String::from(template_name(l.template));
+                    if(not(contains_ci(&l.title, &q.text))
+                        and { not(contains_ci(&tname, &q.text)) }) {
+                        keep = false
+                    };
+                };
+                if(keep) {
+                    // Insertion into sorted position.
+                    let mut pos = idx.len();
+                    for(0usize..idx.len()) {
+                        j =>
+                            if(pos == idx.len()
+                                and { listing_before(l, &self.listings[idx[j]], q) }) { pos = j };
+                    };
+                    Vec::push(&mut idx, i);
+                    let mut k = idx.len() - 1usize;
+                    while({ k > pos }) {
+                        let tmp = idx[k - 1usize];
+                        idx[k - 1usize] = idx[k];
+                        idx[k] = tmp;
+                        k = k - 1usize
+                    };
+                };
+            }
+        };
+        let lim = if(q.limit == 0usize) { idx.len() }
+        else if(q.limit < idx.len()) { q.limit } else { idx.len() };
+        let mut out: Vec<WorldListing> = Vec::with_capacity(lim);
+        for(0usize..lim) {
+            i => {
+                let l = clone_listing(&self.listings[idx[i]]);
+                Vec::push(&mut out, l)
+            }
+        };
+        out
+    }
+}
+
+// =========================================================================
+// Local Saved Worlds Library (My Saved Worlds + Bookmarks)
+// =========================================================================
+
+pub struct SavedWorldEntry {
+    pub world_id: String,
+    pub title: String,
+    pub template: WorldTemplate,
+    pub content_hash: [u8; 32],
+    pub saved_ms: u64,
+    pub nxworld: Vec<u8>
+}
+
+pub struct WorldBookmark {
+    pub world_id: String,
+    pub title: String,
+    pub added_ms: u64
+}
+
+pub struct SavedWorldsLibrary {
+    pub saved: Vec<SavedWorldEntry>,
+    pub bookmarks: Vec<WorldBookmark>,
+    pub total_bytes: usize
+}
+
+impl SavedWorldsLibrary {
+    pub fn new() -> SavedWorldsLibrary {
+        SavedWorldsLibrary { saved: Vec::new(), bookmarks: Vec::new(), total_bytes: 0usize }
+    }
+
+    pub fn find_saved(self: &Self, world_id: &str) -> Option<usize> {
+        for(0usize..self.saved.len()) {
+            i =>
+                if(String::as_str(&self.saved[i].world_id) == world_id) {
+                    return(Some(i), @find_saved)
+                };
+        };
+        None
+    }
+
+    // Save (or overwrite) a world's `.nxworld` blob. Bounded by count and total bytes.
+    pub fn save_world(
+        self: &mut Self,
+        manifest: &WorldManifest,
+        nxworld: &Vec<u8>,
+        now_ms: u64
+    ) -> Bool {
+        if(nxworld.len() > MAX_SAVED_WORLD_BYTES) { return(false, @save_world) };
+        let existing = self.find_saved(String::as_str(&manifest.world_id));
+        let freed = match(existing) { Some(i) => self.saved[i].nxworld.len(), None => 0usize };
+        if(self.total_bytes - freed + nxworld.len() > MAX_SAVED_WORLD_BYTES) {
+            return(false, @save_world)
+        };
+        if(existing.is_none() and { self.saved.len() >= MAX_SAVED_WORLDS }) {
+            return(false, @save_world)
+        };
+        let entry = SavedWorldEntry {
+            world_id: clone_str(&manifest.world_id),
+            title: clone_str(&manifest.title),
+            template: manifest.template,
+            content_hash: blake3_32(nxworld),
+            saved_ms: now_ms,
+            nxworld: clone_byte_vec(nxworld)
+        };
+        match(existing) {
+            Some(i) => self.saved[i] = entry,
+            None => Vec::push(&mut self.saved, entry)
+        };
+        self.total_bytes = self.total_bytes - freed + nxworld.len();
+        true
+    }
+
+    pub fn load_world_bytes(self: &Self, world_id: &str) -> Option<Vec<u8>> {
+        let i = self.find_saved(world_id) else { return(None, @load_world_bytes) };
+        Some(clone_byte_vec(&self.saved[i].nxworld))
+    }
+
+    pub fn delete_world(self: &mut Self, world_id: &str) -> Bool {
+        let i = self.find_saved(world_id) else { return(false, @delete_world) };
+        let n = self.saved[i].nxworld.len();
+        let _ = Vec::remove(&mut self.saved, i);
+        self.total_bytes = self.total_bytes - n;
+        true
+    }
+
+    pub fn find_bookmark(self: &Self, world_id: &str) -> Option<usize> {
+        for(0usize..self.bookmarks.len()) {
+            i =>
+                if(String::as_str(&self.bookmarks[i].world_id) == world_id) {
+                    return(Some(i), @find_bookmark)
+                };
+        };
+        None
+    }
+
+    pub fn is_bookmarked(self: &Self, world_id: &str) -> Bool {
+        self.find_bookmark(world_id).is_some()
+    }
+
+    pub fn bookmark(self: &mut Self, world_id: &str, title: &str, now_ms: u64) -> Bool {
+        if(self.is_bookmarked(world_id)) { return(false, @bookmark) };
+        if(self.bookmarks.len() >= MAX_BOOKMARKS) { return(false, @bookmark) };
+        Vec::push(&mut self.bookmarks, WorldBookmark {
+            world_id: String::from(world_id),
+            title: String::from(title),
+            added_ms: now_ms
+        });
+        true
+    }
+
+    pub fn unbookmark(self: &mut Self, world_id: &str) -> Bool {
+        let i = self.find_bookmark(world_id) else { return(false, @unbookmark) };
+        let _ = Vec::remove(&mut self.bookmarks, i);
+        true
+    }
+}

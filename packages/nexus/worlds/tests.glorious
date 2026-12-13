@@ -1,0 +1,1255 @@
+// Comprehensive CPU-only tests for `nexus_worlds` (`packages/nexus/worlds/`).
+// Covers:
+//   1. Signed `.nxworld` encode/decode roundtrip, byte-exact determinism & tamper rejection
+//   2. All 5 world templates + 1-click visitor forking rules
+//   3. Grounded collision-free archipelago slots & deterministic epoch-rotating assignment
+//   4. 3-tier LOD promotion/demotion with hysteresis on a 400m -> 120m -> 20m -> 250m walk
+//   5. 3-hop peer-relayed `WorldDigest` propagation (A learns Horizon World C only via closer
+//      peers, ZERO direct A<->C link), MTU budget, dedup / stale / hop-limit rejection
+//   6. Deterministic seamless host handoff
+//   7. Zero-server Commons directory search/filter/sort + Saved Worlds Library & Bookmarks
+//   8. 1,000-tick O(1) bounded churn across router, archipelago and directory
+
+use std::vec::{Vec};
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+use covey_math::{Vec3, abs_f32, sqrt_f32};
+use nexus_terrain::{WATER_LEVEL, sample_terrain_height};
+use nexus_datamodel::{ComponentKind};
+use nexus_worlds::{MAX_ACTIVE_WORLDS, MAX_HOPS, MAX_BLIPS_PER_WORLD, MAX_DIGEST_BYTES,
+    MAX_RELAY_NEIGHBORS, DEDUP_RING_SIZE, MAX_DIRECTORY_LISTINGS, NXWORLD_HEADER_BYTES,
+    COMMONS_DIRECTORY_SLUG, LOD0_ENTER_M, LOD1_ENTER_M, WorldTemplate, WorldVisibility, DefaultRole,
+    WorldSnapshot, WorldScript, WorldShader, WorldLod, ArchipelagoState, ArchipelagoWorldInfo,
+    LodTransitionPlan, LandmarkBlip, AvatarBlip, WorldDigest, IngestResult, SpatialRelayRouter,
+    RelayDatagram, WorldListing, ListingSort, WorldQuery, WorldDirectory, SavedWorldsLibrary,
+    zero_key, key_eq, blake3_32, mix64, template_name, template_tag, template_landmark_id,
+    all_world_templates, owner_pubkey_from_seed, create_world_from_template, fork_world,
+    refresh_merkle_root, encode_nxworld, decode_nxworld, nxworld_content_hash, lod_name, next_lod,
+    compute_all_archipelago_slots, assign_archipelago_slots, step_archipelago_lod, encode_digest,
+    decode_digest, clone_digest, elect_next_host, feed_archipelago, commons_discovery_key,
+    listing_from_manifest, listing_from_digest, clone_snapshot};
+
+fn check(cond: Bool, label: &str) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label);
+        exit(1)
+    };
+}
+
+fn make_key(seed: u8) -> [u8; 32] {
+    let mut k = zero_key();
+    for(0usize..32usize) {
+        i => k[i] = ((seed as usize * 31usize + i * 7usize + 13usize) % 256usize) as u8
+    };
+    k[0] = seed;
+    k
+}
+
+fn node(seed: u8) -> [u8; 32] {
+    let mut k = make_key(seed);
+    k[0] = seed;
+    k[1] = 0xA5u8;
+    k
+}
+
+fn bytes_eq(a: &Vec<u8>, b: &Vec<u8>) -> Bool {
+    if(a.len() != b.len()) { return(false, @bytes_eq) };
+    for(0usize..a.len()) { i => if(a[i] != b[i]) { return(false, @bytes_eq) }; };
+    true
+}
+
+fn flip_byte(b: &Vec<u8>, idx: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    for(0usize..b.len()) { i => Vec::push(&mut out, if(i == idx) { b[i] ^ 0x40u8 } else { b[i] }) };
+    out
+}
+
+fn truncate_bytes(b: &Vec<u8>, n: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    for(0usize..n) { i => Vec::push(&mut out, b[i]) };
+    out
+}
+
+fn horiz(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x;
+    let dz = a.z - b.z;
+    sqrt_f32(dx * dx + dz * dz)
+}
+
+fn count_spawn_points(s: &WorldSnapshot) -> usize {
+    let mut n = 0usize;
+    for(0usize..s.world.components.len()) {
+        i => match(s.world.components[i].kind) {
+            ComponentKind::SpawnPoint(_, _) => n = n + 1usize,
+            _ => ()
+        }
+    };
+    n
+}
+
+// =========================================================================
+// 1. `.nxworld` codec
+// =========================================================================
+
+fn test_nxworld_codec() / Console + Process {
+    println(
+        "[1/8] Testing signed .nxworld encode/decode roundtrip, determinism & tamper rejection..."
+    );
+    let seed = make_key(7u8);
+    let owner = owner_pubkey_from_seed(&seed);
+    let mut snap = create_world_from_template(
+        WorldTemplate::StudioBuildGrid,
+        "Malek's Studio",
+        owner,
+        WorldVisibility::Public,
+        DefaultRole::Builder,
+        424242u64,
+        1700000000000u64
+    );
+    Vec::push(&mut snap.shaders, WorldShader {
+        name: String::from("glow"),
+        wgsl: String::from("@fragment fn fs() -> @location(0) vec4<f32> { return vec4(1.0); }")
+    });
+    Vec::push(
+        &mut snap.scripts,
+        WorldScript {
+            name: String::from("spinner"),
+            source: String::from("fn tick(dt) { spin(dt) }")
+        }
+    );
+    Vec::push(&mut snap.asset_hashes, make_key(99u8));
+    // Stale merkle root after edits => encode refuses.
+    check(encode_nxworld(&snap, &seed).is_none(), "encode must refuse a stale content merkle root");
+    refresh_merkle_root(&mut snap);
+
+    let bytes = encode_nxworld(&snap, &seed) else {
+        check(false, "encode_nxworld failed");
+        Vec::new()
+    };
+    check(bytes.len() > NXWORLD_HEADER_BYTES + 96usize, "nxworld has header + body + trailer");
+    check(
+        bytes[0] == 78u8 and { bytes[1] == 88u8 } and { bytes[2] == 87u8 } and { bytes[3] == 68u8 },
+        "NXWD magic"
+    );
+
+    let dec = decode_nxworld(&bytes) else {
+        check(false, "decode_nxworld failed");
+        clone_snapshot(&snap)
+    };
+    check(
+        String::as_str(&dec.manifest.world_id) == String::as_str(&snap.manifest.world_id),
+        "world_id roundtrip"
+    );
+    check(String::as_str(&dec.manifest.title) == "Malek's Studio", "title roundtrip");
+    check(key_eq(&dec.manifest.owner_pubkey, &owner), "owner roundtrip");
+    check(dec.manifest.template == WorldTemplate::StudioBuildGrid, "template roundtrip");
+    check(dec.manifest.visibility == WorldVisibility::Public, "visibility roundtrip");
+    check(dec.manifest.default_role == DefaultRole::Builder, "role roundtrip");
+    check(dec.manifest.terrain_seed == 424242u64, "seed roundtrip");
+    check(key_eq(&dec.manifest.merkle_root, &snap.manifest.merkle_root), "merkle roundtrip");
+    check(dec.world.slots.len() == snap.world.slots.len(), "slot count roundtrip");
+    check(dec.world.components.len() == snap.world.components.len(), "component count roundtrip");
+    check(dec.world.next_slot_raw == snap.world.next_slot_raw, "next_slot_raw roundtrip");
+    check(
+        dec.scripts.len() == 2usize and { dec.shaders.len() == 1usize }
+            and { dec.asset_hashes.len() == 1usize },
+        "scripts/shaders/assets roundtrip"
+    );
+    check(String::as_str(&dec.shaders[0].name) == "glow", "shader name roundtrip");
+    check(key_eq(&dec.asset_hashes[0], &make_key(99u8)), "asset hash roundtrip");
+    for(0usize..dec.world.slots.len()) {
+        i => {
+            check(dec.world.slots[i].id.raw == snap.world.slots[i].id.raw, "slot id preserved");
+            check(
+                dec.world.slots[i].children.len() == snap.world.slots[i].children.len(),
+                "children preserved"
+            );
+            check(
+                abs_f32(dec.world.slots[i].local_pos.x - snap.world.slots[i].local_pos.x)
+                    < 0.00001f32,
+                "pos preserved"
+            );
+        }
+    };
+
+    // Byte-exact deterministic re-encode.
+    let bytes2 = encode_nxworld(&dec, &seed) else { check(false, "re-encode failed"); Vec::new() };
+    check(bytes_eq(&bytes, &bytes2), "re-encode is byte-identical (deterministic)");
+    let ch = nxworld_content_hash(&bytes) else { check(false, "content hash"); zero_key() };
+    let body = truncate_bytes(&bytes, bytes.len() - 96usize);
+    check(key_eq(&ch, &blake3_32(&body)), "trailer is BLAKE3(header||body)");
+
+    // Tamper rejection: body byte, integrity hash, signature, magic, truncation, wrong signer.
+    check(
+        decode_nxworld(&flip_byte(&bytes, NXWORLD_HEADER_BYTES + 5usize)).is_none(),
+        "body tamper rejected"
+    );
+    check(
+        decode_nxworld(&flip_byte(&bytes, bytes.len() / 2usize)).is_none(),
+        "mid-body tamper rejected"
+    );
+    check(
+        decode_nxworld(&flip_byte(&bytes, bytes.len() - 80usize)).is_none(),
+        "integrity hash tamper rejected"
+    );
+    check(
+        decode_nxworld(&flip_byte(&bytes, bytes.len() - 1usize)).is_none(),
+        "signature tamper rejected"
+    );
+    check(decode_nxworld(&flip_byte(&bytes, 0usize)).is_none(), "magic tamper rejected");
+    check(
+        decode_nxworld(&truncate_bytes(&bytes, bytes.len() - 1usize)).is_none(),
+        "truncation rejected"
+    );
+    check(decode_nxworld(&Vec::new()).is_none(), "empty rejected");
+    let other_seed = make_key(8u8);
+    check(encode_nxworld(&snap, &other_seed).is_none(), "non-owner cannot sign");
+    println("  ok: .nxworld roundtrip/determinism/tamper-reject");
+}
+
+// =========================================================================
+// 2. Templates & forking
+// =========================================================================
+
+fn test_templates_and_fork() / Console + Process {
+    println("[2/8] Testing all 5 templates and 1-click visitor forking...");
+    let seed = make_key(11u8);
+    let owner = owner_pubkey_from_seed(&seed);
+    let templates = all_world_templates();
+    check(templates.len() == 5usize, "5 templates");
+    let mut roots: Vec<[u8; 32]> = Vec::new();
+    let mut ids: Vec<String> = Vec::new();
+    for(0usize..templates.len()) {
+        ti => {
+            let t = templates[ti];
+            check(template_tag(t) == ti as u8, "template tag order");
+            let snap = create_world_from_template(
+                t, template_name(t), owner, WorldVisibility::Public,
+                DefaultRole::Visitor, 1000u64 + ti as u64, 5000u64
+            );
+            check(snap.manifest.template == t, "template stored");
+            check(template_landmark_id(t) <= 3u32, "template maps to a renderer landmark id");
+            check(snap.world.slots.len() >= 3usize, "template has root + spawn + content");
+            check(count_spawn_points(&snap) == 1usize, "exactly one spawn point");
+            let bytes = encode_nxworld(&snap, &seed) else {
+                check(false, "template encode");
+                Vec::new()
+            };
+            let dec = decode_nxworld(&bytes) else {
+                check(false, "template decode");
+                clone_snapshot(&snap)
+            };
+            check(dec.manifest.template == t, "template decode roundtrip");
+            for(0usize..roots.len()) {
+                j =>
+                    check(
+                        not(key_eq(&roots[j], &dec.manifest.merkle_root)),
+                        "template contents distinct"
+                    )
+            };
+            for(0usize..ids.len()) {
+                j =>
+                    check(
+                        String::as_str(&ids[j]) != String::as_str(&dec.manifest.world_id),
+                        "world ids distinct"
+                    )
+            };
+            Vec::push(&mut roots, dec.manifest.merkle_root);
+            Vec::push(&mut ids, String::from(String::as_str(&dec.manifest.world_id)));
+        }
+    };
+
+    // Forking.
+    let src = create_world_from_template(
+        WorldTemplate::TwilightAlpineLake, "Lake", owner,
+        WorldVisibility::Public, DefaultRole::Visitor, 77u64, 9000u64
+    );
+    let visitor_seed = make_key(12u8);
+    let visitor = owner_pubkey_from_seed(&visitor_seed);
+    let fork = fork_world(&src, visitor, "My Lake Fork", 12000u64) else {
+        check(false, "fork allowed");
+        clone_snapshot(&src)
+    };
+    check(key_eq(&fork.manifest.owner_pubkey, &visitor), "fork owned by visitor");
+    check(fork.manifest.visibility == WorldVisibility::Private, "fork starts private");
+    check(fork.manifest.default_role == DefaultRole::Builder, "fork is open-build for owner");
+    check(
+        String::as_str(&fork.manifest.world_id) != String::as_str(&src.manifest.world_id),
+        "fork has new id"
+    );
+    check(key_eq(&fork.manifest.merkle_root, &src.manifest.merkle_root), "fork content identical");
+    check(fork.world.slots.len() == src.world.slots.len(), "fork deep-copies slots");
+    let fbytes = encode_nxworld(&fork, &visitor_seed) else {
+        check(false, "fork encode");
+        Vec::new()
+    };
+    check(decode_nxworld(&fbytes).is_some(), "fork decodes with visitor signature");
+    check(encode_nxworld(&fork, &seed).is_none(), "original owner cannot sign the fork");
+
+    let mut locked = create_world_from_template(
+        WorldTemplate::SanctuaryValley, "Locked", owner,
+        WorldVisibility::Public, DefaultRole::Visitor, 3u64, 1u64
+    );
+    locked.manifest.allow_fork = false;
+    check(
+        fork_world(&locked, visitor, "nope", 2u64).is_none(),
+        "fork forbidden when allow_fork=false"
+    );
+    check(fork_world(&locked, owner, "owner copy", 2u64).is_some(), "owner may always fork");
+    println("  ok: templates + forking");
+}
+
+// =========================================================================
+// 3. Archipelago layout
+// =========================================================================
+
+fn world_hashes(n: usize, salt: u64) -> Vec<u64> {
+    let mut out: Vec<u64> = Vec::new();
+    for(0usize..n) { i => Vec::push(&mut out, mix64((i as u64) * 7919u64 + salt)) };
+    out
+}
+
+fn wid(i: usize) -> String {
+    let d = String::from("0123456789abcdefghijklmnopqrstuvwxyz");
+    let bs = String::as_bytes(&d);
+    let mut raw: Vec<u8> = Vec::new();
+    Vec::push(&mut raw, 119u8);
+    Vec::push(&mut raw, 45u8);
+    let mut x = i;
+    let mut tmp: Vec<u8> = Vec::new();
+    if(x == 0usize) { Vec::push(&mut tmp, 48u8) };
+    while({ x > 0usize }) {
+        Vec::push(&mut tmp, bs[x % 36usize]);
+        x = x / 36usize
+    };
+    for(0usize..tmp.len()) { k => Vec::push(&mut raw, tmp[tmp.len() - 1usize - k]) };
+    String::from_utf8(raw) else { String::from("w-?") }
+}
+
+fn info(i: usize, host: [u8; 32]) -> ArchipelagoWorldInfo {
+    ArchipelagoWorldInfo {
+        world_id: wid(i),
+        template: WorldTemplate::SanctuaryValley,
+        peer_count: (i as u32) + 1u32,
+        host_node_id: host
+    }
+}
+
+fn test_archipelago_layout() / Console + Process {
+    println(
+        "[3/8] Testing grounded collision-free archipelago slots & deterministic assignment..."
+    );
+    let slots = compute_all_archipelago_slots();
+    check(slots.len() == MAX_ACTIVE_WORLDS, "16 slots");
+    for(0usize..slots.len()) {
+        i => {
+            let s = slots[i];
+            let r = sqrt_f32(s.pos.x * s.pos.x + s.pos.z * s.pos.z);
+            let target = if(s.ring == 0usize) { 75.0f32 }
+            else if(s.ring == 1usize) { 165.0f32 } else { 300.0f32 };
+            check(abs_f32(r - target) <= 20.5f32, "slot radius near its ring");
+            check(s.pos.y >= WATER_LEVEL, "slot grounded at/above water");
+            let h = sample_terrain_height(s.pos.x, s.pos.z);
+            check(
+                abs_f32(h - s.pos.y) < 0.001f32 or { s.pos.y > h },
+                "slot sits on terrain (or coastal platform)"
+            );
+            for(0usize..i) {
+                j =>
+                    check(
+                        horiz(s.pos, slots[j].pos) > 52.0f32,
+                        "slots never overlap (> 2x footprint)"
+                    )
+            };
+        }
+    };
+
+    let hashes = world_hashes(16usize, 1u64);
+    let a = assign_archipelago_slots(&hashes, 3u64);
+    let mut used: [Bool; 16] = [false; 16];
+    for(0usize..a.len()) {
+        i => {
+            check(a[i] < MAX_ACTIVE_WORLDS, "every world placed");
+            check(not(used[a[i]]), "collision-free slot assignment");
+            used[a[i]] = true;
+        }
+    };
+    // Order independence: reversed input yields identical per-world slots.
+    let mut rev: Vec<u64> = Vec::new();
+    for(0usize..hashes.len()) { i => Vec::push(&mut rev, hashes[hashes.len() - 1usize - i]) };
+    let b = assign_archipelago_slots(&rev, 3u64);
+    for(0usize..hashes.len()) {
+        i => check(a[i] == b[hashes.len() - 1usize - i], "assignment independent of input order")
+    };
+    // Epoch rotation: nobody permanently squats prime coordinates.
+    let mut moved = 0usize;
+    let mut prime_owners_changed = false;
+    let c = assign_archipelago_slots(&hashes, 4u64);
+    for(0usize..hashes.len()) {
+        i => {
+            if(a[i] != c[i]) { moved = moved + 1usize };
+            if(a[i] == 0usize and { c[i] != 0usize }) { prime_owners_changed = true };
+        }
+    };
+    check(moved > 0usize and { prime_owners_changed }, "epoch rotation reshuffles prime slots");
+
+    // Bounded state: 17th world rejected while all are fresh; stale worlds age out.
+    let mut st = ArchipelagoState::new(node(1u8));
+    for(0usize..MAX_ACTIVE_WORLDS) {
+        i => check(st.upsert_world(info(i, node(2u8)), 10u64), "upsert within bound")
+    };
+    check(
+        not(st.upsert_world(info(99usize, node(2u8)), 11u64)),
+        "17th world rejected while all fresh"
+    );
+    check(st.len() == MAX_ACTIVE_WORLDS, "bounded to 16");
+    let plan = step_archipelago_lod(&mut st, Vec3::ZERO, 12u64);
+    check(plan.anchors.len() == MAX_ACTIVE_WORLDS, "every active world rendered persistently");
+    let mut used2: [Bool; 16] = [false; 16];
+    for(0usize..plan.anchors.len()) {
+        i => {
+            let s = plan.anchors[i].slot;
+            check(s < MAX_ACTIVE_WORLDS and { not(used2[s]) }, "anchors on unique slots");
+            used2[s] = true;
+        }
+    };
+    let later = 10u64 + st.stale_ms + 1u64;
+    check(st.upsert_world(info(99usize, node(2u8)), later), "stale pruned to admit newcomer");
+    check(st.len() == 1usize, "all stale worlds pruned");
+    println("  ok: archipelago layout");
+}
+
+// =========================================================================
+// 4. LOD walk with hysteresis
+// =========================================================================
+
+fn walk_to(st: &mut ArchipelagoState, anchor: Vec3, d: f32, now: u64) -> LodTransitionPlan {
+    step_archipelago_lod(st, Vec3::new(anchor.x + d, 0.0f32, anchor.z), now)
+}
+
+fn test_lod_walk() / Console + Process {
+    println(
+        "[4/8] Testing 3-tier LOD promotion/demotion + hysteresis on a 400m->120m->20m->250m walk..."
+    );
+    let host = node(40u8);
+    let bridge_a = node(41u8);
+    let bridge_b = node(42u8);
+    let mut st = ArchipelagoState::new(node(1u8));
+    check(st.upsert_world(info(5usize, host), 0u64), "insert world");
+    let mut cands: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut cands, bridge_a);
+    Vec::push(&mut cands, bridge_b);
+    let w5 = wid(5usize);
+    check(st.set_bridge_candidates(String::as_str(&w5), &cands), "bridge candidates set");
+    let p0 = step_archipelago_lod(&mut st, Vec3::ZERO, 1u64);
+    let anchor = p0.anchors[0].pos;
+    let mut now = 2u64;
+
+    // 400m: Horizon, zero direct connections, gossip only at 0.25 Hz.
+    let p1 = walk_to(&mut st, anchor, 400.0f32, now);
+    check(p1.anchors[0].lod == WorldLod::HorizonLod2, "400m => HorizonLod2");
+    check(
+        p1.connect_direct.len() == 0usize and { p1.direct_link_count == 0usize },
+        "400m: zero direct links"
+    );
+    check(
+        p1.bridge_link_count == 0usize and { p1.gossip_only_count == 1usize },
+        "400m: gossip only"
+    );
+    check(abs_f32(p1.anchors[0].sync_hz - 0.25f32) < 0.0001f32, "400m: 0.25 Hz");
+    check(p1.anchors[0].visible, "400m: still rendered on horizon");
+    now = now + 1000u64;
+
+    // 120m: Neighbor via exactly one bridge peer at 2-5 Hz.
+    let p2 = walk_to(&mut st, anchor, 120.0f32, now);
+    check(p2.anchors[0].lod == WorldLod::NeighborLod1, "120m => NeighborLod1");
+    check(p2.subscribe_bridge.len() == 1usize, "120m: subscribe to one bridge");
+    let b = p2.subscribe_bridge[0].bridge_node_id;
+    check(
+        key_eq(&b, &bridge_a) or { key_eq(&b, &bridge_b) },
+        "bridge chosen from in-world candidates"
+    );
+    check(
+        p2.connect_direct.len() == 0usize and { p2.direct_link_count == 0usize },
+        "120m: still no direct link"
+    );
+    check(p2.anchors[0].sync_hz >= 2.0f32 and { p2.anchors[0].sync_hz <= 5.0f32 }, "120m: 2-5 Hz");
+    check(
+        p2.changes.len() == 1usize and { p2.changes[0].from == WorldLod::HorizonLod2 },
+        "120m: promotion recorded"
+    );
+    now = now + 1000u64;
+
+    // Hysteresis inside NeighborLod1 band: 185m (< 195 exit) stays Neighbor, no churn.
+    let ph = walk_to(&mut st, anchor, 185.0f32, now);
+    check(ph.anchors[0].lod == WorldLod::NeighborLod1, "185m: hysteresis keeps NeighborLod1");
+    check(
+        ph.subscribe_bridge.len() == 0usize and { ph.unsubscribe_bridge.len() == 0usize },
+        "185m: no link churn"
+    );
+    now = now + 1000u64;
+
+    // 20m: Full direct P2P at 20-30 Hz, bridge released.
+    let p3 = walk_to(&mut st, anchor, 20.0f32, now);
+    check(p3.anchors[0].lod == WorldLod::FullLod0, "20m => FullLod0");
+    check(
+        p3.connect_direct.len() == 1usize and { key_eq(&p3.connect_direct[0].node_id, &host) },
+        "20m: direct link to host"
+    );
+    check(p3.unsubscribe_bridge.len() == 1usize, "20m: bridge released");
+    check(
+        p3.anchors[0].sync_hz >= 20.0f32 and { p3.anchors[0].sync_hz <= 30.0f32 },
+        "20m: 20-30 Hz"
+    );
+    now = now + 1000u64;
+
+    // Hysteresis around the 55/65m boundary.
+    let p4 = walk_to(&mut st, anchor, 60.0f32, now);
+    check(p4.anchors[0].lod == WorldLod::FullLod0, "60m: hysteresis keeps FullLod0");
+    check(p4.disconnect_direct.len() == 0usize, "60m: no disconnect thrash");
+    now = now + 1000u64;
+    let p5 = walk_to(&mut st, anchor, 66.0f32, now);
+    check(p5.anchors[0].lod == WorldLod::NeighborLod1, "66m: demote to NeighborLod1");
+    check(
+        p5.disconnect_direct.len() == 1usize and { p5.subscribe_bridge.len() == 1usize },
+        "66m: direct->bridge"
+    );
+    now = now + 1000u64;
+    let p6 = walk_to(&mut st, anchor, 58.0f32, now);
+    check(p6.anchors[0].lod == WorldLod::NeighborLod1, "58m from Neighbor: stays (enter is < 55m)");
+    now = now + 1000u64;
+
+    // 250m: demote to Horizon, drop everything.
+    let p7 = walk_to(&mut st, anchor, 250.0f32, now);
+    check(p7.anchors[0].lod == WorldLod::HorizonLod2, "250m => HorizonLod2");
+    check(p7.unsubscribe_bridge.len() == 1usize, "250m: bridge unsubscribed");
+    check(
+        p7.direct_link_count == 0usize and { p7.bridge_link_count == 0usize },
+        "250m: zero links"
+    );
+
+    // Pure state machine sanity.
+    check(next_lod(WorldLod::FullLod0, 64.0f32) == WorldLod::FullLod0, "next_lod hysteresis 0");
+    check(next_lod(WorldLod::FullLod0, 200.0f32) == WorldLod::HorizonLod2, "next_lod jump 0->2");
+    check(
+        next_lod(WorldLod::HorizonLod2, LOD0_ENTER_M - 1.0f32) == WorldLod::FullLod0,
+        "next_lod teleport 2->0"
+    );
+    check(
+        next_lod(WorldLod::HorizonLod2, LOD1_ENTER_M + 5.0f32) == WorldLod::HorizonLod2,
+        "next_lod hysteresis 2"
+    );
+    println("  ok: LOD walk " + lod_name(p1.anchors[0].lod) + " -> " + lod_name(p2.anchors[0].lod)
+        + " -> " + lod_name(p3.anchors[0].lod) + " -> " + lod_name(p7.anchors[0].lod));
+}
+
+// =========================================================================
+// 5. Multi-hop relay
+// =========================================================================
+
+fn make_digest(
+    world: &str,
+    host: [u8; 32],
+    anchor: Vec3,
+    seq: u64,
+    n_land: usize,
+    n_av: usize
+) -> WorldDigest {
+    let mut landmarks: Vec<LandmarkBlip> = Vec::new();
+    for(0usize..n_land) {
+        i => Vec::push(&mut landmarks, LandmarkBlip::at(
+            (i % 5usize) as u8,
+            Vec3::new(anchor.x + (i as f32) * 1.5f32, anchor.y + 4.0f32, anchor.z - (i as f32)),
+            anchor,
+            3.5f32,
+            0xF800u16
+        ))
+    };
+    let mut avatars: Vec<AvatarBlip> = Vec::new();
+    for(0usize..n_av) {
+        i => Vec::push(&mut avatars, AvatarBlip::at(
+            1000u32 + i as u32,
+            Vec3::new(anchor.x - (i as f32), anchor.y, anchor.z + (i as f32) * 0.5f32),
+            anchor,
+            ((i * 16usize) % 256usize) as u8,
+            0u8
+        ))
+    };
+    WorldDigest {
+        world_id: String::from(world),
+        title: String::from("Horizon Castle"),
+        template: WorldTemplate::FloatingSkyIslands,
+        anchor_x: anchor.x,
+        anchor_y: anchor.y,
+        anchor_z: anchor.z,
+        radius: 26.0f32,
+        sky_preset: 3u32,
+        peer_count: 9u32,
+        host_node_id: host,
+        relay_url: String::from("https://use1-1.relay.iroh.network/"),
+        merkle_root: make_key(77u8),
+        landmarks: landmarks,
+        avatar_blips: avatars,
+        hop_count: 0u8,
+        seq: seq,
+        timestamp_ms: 0u64
+    }
+}
+
+fn index_of(ids: &Vec<[u8; 32]>, k: &[u8; 32]) -> usize {
+    for(0usize..ids.len()) { i => if(key_eq(&ids[i], k)) { return(i, @index_of) }; };
+    ids.len()
+}
+
+// Deliver one round of datagrams across all routers; returns datagrams delivered.
+fn pump(routers: &mut Vec<SpatialRelayRouter>, ids: &Vec<[u8; 32]>, now: u64) -> usize {
+    let mut outbox: Vec<RelayDatagram> = Vec::new();
+    let mut senders: Vec<[u8; 32]> = Vec::new();
+    for(0usize..routers.len()) {
+        r => {
+            let mut dgs = routers[r].collect_forwards(now);
+            let me = routers[r].self_node_id;
+            while({ dgs.len() > 0usize }) {
+                if(Vec::pop(&mut dgs)) {
+                    dg => {
+                        Vec::push(&mut senders, me);
+                        Vec::push(&mut outbox, dg)
+                    }
+                };
+            };
+        }
+    };
+    let n = outbox.len();
+    for(0usize..n) {
+        i => {
+            let to = outbox[i].to;
+            let ti = index_of(ids, &to);
+            if(ti < routers.len()) {
+                let from = senders[i];
+                let dg = &outbox[i];
+                let _ = routers[ti].ingest_bytes(&dg.bytes, from, now);
+            };
+        }
+    };
+    n
+}
+
+fn test_multi_hop_relay() / Console + Process {
+    println(
+        "[5/8] Testing 3-hop peer-relayed WorldDigest propagation with ZERO direct A<->C link..."
+    );
+    // MTU budget: worst-case digest (max strings, 16 + 16 blips) < 1000B, roundtrips exactly.
+    let mut big = make_digest(
+        "w-0123456789abcdef0123456789abcdef01234567",
+        node(9u8),
+        Vec3::new(10.0f32, 2.0f32, -30.0f32),
+        5u64,
+        16usize,
+        16usize
+    );
+    big.title = String::from("An Extremely Long World Title That Exceeds The Digest Cap By Far");
+    big.relay_url = String::from(
+        "https://a-very-long-relay-hostname.example.iroh.network/path/that/goes/on/and/on/and/on/forever/and/ever"
+    );
+    let wire = encode_digest(&big);
+    check(wire.len() < MAX_DIGEST_BYTES, "worst-case digest fits one relay datagram (< 1000B)");
+    let back = decode_digest(&wire) else { check(false, "digest decode"); clone_digest(&big) };
+    check(
+        back.landmarks.len() == MAX_BLIPS_PER_WORLD
+            and { back.avatar_blips.len() == MAX_BLIPS_PER_WORLD },
+        "blips roundtrip"
+    );
+    check(
+        back.seq == 5u64 and { key_eq(&back.host_node_id, &node(9u8)) },
+        "digest fields roundtrip"
+    );
+    let lp = back.landmarks[3].world_pos(back.anchor());
+    check(abs_f32(lp.x - (10.0f32 + 4.5f32)) < 0.06f32, "landmark position dequantizes within 5cm");
+    check(
+        decode_digest(&truncate_bytes(&wire, wire.len() - 1usize)).is_none(),
+        "truncated digest rejected"
+    );
+    let mut hop4 = clone_digest(&big);
+    hop4.hop_count = MAX_HOPS + 1u8;
+    check(decode_digest(&encode_digest(&hop4)).is_none(), "hop > MAX_HOPS rejected on the wire");
+
+    // Chain C - D - B - A - E - F (each only knows its immediate spatial neighbours).
+    let c = node(30u8);
+    let d = node(31u8);
+    let b = node(32u8);
+    let a = node(33u8);
+    let e = node(34u8);
+    let f = node(35u8);
+    let mut ids: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut ids, c);
+    Vec::push(&mut ids, d);
+    Vec::push(&mut ids, b);
+    Vec::push(&mut ids, a);
+    Vec::push(&mut ids, e);
+    Vec::push(&mut ids, f);
+    let positions = [440.0f32, 330.0f32, 160.0f32, 0.0f32, -40.0f32, -80.0f32];
+    let mut routers: Vec<SpatialRelayRouter> = Vec::new();
+    for(0usize..6usize) {
+        i =>
+            Vec::push(
+                &mut routers,
+                SpatialRelayRouter::new(ids[i], Vec3::new(positions[i], 0.0f32, 0.0f32))
+            )
+    };
+    for(0usize..6usize) {
+        i => {
+            if(i > 0usize) {
+                routers[i].upsert_neighbor(
+                    ids[i - 1usize],
+                    Vec3::new(positions[i - 1usize], 0.0f32, 0.0f32),
+                    0u64
+                );
+            };
+            if(i + 1usize < 6usize) {
+                routers[i].upsert_neighbor(
+                    ids[i + 1usize],
+                    Vec3::new(positions[i + 1usize], 0.0f32, 0.0f32),
+                    0u64
+                );
+            };
+        }
+    };
+    let world_anchor = Vec3::new(380.0f32, 3.0f32, 0.0f32);
+    check(
+        routers[0].publish_local(
+            make_digest("w-horizon-c", c, world_anchor, 1u64, 6usize, 16usize),
+            0u64
+        ),
+        "C publishes"
+    );
+    let mut now = 0u64;
+    for(0usize..12usize) {
+        _ => {
+            now = now + 1100u64;
+            pump(&mut routers, &ids, now);
+        }
+    };
+    let ai = routers[3].find("w-horizon-c") else {
+        check(false, "A must learn world C via relays");
+        0usize
+    };
+    let at_a = clone_digest(&routers[3].entries[ai].digest);
+    check(at_a.hop_count == 2u8, "A received C's digest after 3 links (2 relays)");
+    check(
+        key_eq(&routers[3].entries[ai].from_peer, &b),
+        "A heard about C solely from closer peer B"
+    );
+    check(routers[3].find_neighbor(&c).is_none(), "ZERO direct A<->C link");
+    check(at_a.avatar_blips.len() == 8usize, "avatar blips thinned at hop 2 (aggregation)");
+    check(at_a.landmarks.len() == 6usize, "landmarks preserved for horizon silhouette");
+    let ei = routers[4].find("w-horizon-c") else { check(false, "E learns C at MAX_HOPS"); 0usize };
+    check(routers[4].entries[ei].digest.hop_count == MAX_HOPS, "E holds C at hop == MAX_HOPS");
+    check(not(routers[5].knows_world("w-horizon-c")), "TTL: F (beyond MAX_HOPS) never learns C");
+
+    // Dedup / hop-limit / self-origin.
+    let dup = make_digest("w-horizon-c", c, world_anchor, 1u64, 0usize, 0usize);
+    check(
+        routers[3].ingest(dup, b, now) == IngestResult::Duplicate,
+        "duplicate (world, seq) rejected"
+    );
+    let mut over = make_digest("w-other", node(50u8), world_anchor, 1u64, 0usize, 0usize);
+    over.hop_count = 4u8;
+    check(routers[3].ingest(over, b, now) == IngestResult::HopLimit, "hop limit rejected");
+    let echo = make_digest("w-mine", a, world_anchor, 1u64, 0usize, 0usize);
+    check(routers[3].ingest(echo, b, now) == IngestResult::SelfOrigin, "own world echo ignored");
+
+    // Newer seq propagates (coalesced latest-wins), older seq is stale.
+    check(
+        routers[0].publish_local(
+            make_digest("w-horizon-c", c, world_anchor, 2u64, 6usize, 4usize),
+            now
+        ),
+        "C publishes seq 2"
+    );
+    for(0usize..12usize) {
+        _ => {
+            now = now + 1100u64;
+            pump(&mut routers, &ids, now);
+        }
+    };
+    let ai2 = routers[3].find("w-horizon-c") else { check(false, "A still knows C"); 0usize };
+    check(routers[3].entries[ai2].digest.seq == 2u64, "A converged to newest seq");
+    let mut stale_router = SpatialRelayRouter::new(node(60u8), Vec3::ZERO);
+    let _ = stale_router.ingest(make_digest("w-x", c, world_anchor, 9u64, 0usize, 0usize), b, 0u64);
+    check(
+        stale_router.ingest(make_digest("w-x", c, world_anchor, 4u64, 0usize, 0usize), b, 1u64)
+            == IngestResult::Stale,
+        "older seq rejected as stale"
+    );
+
+    // A renders world C persistently from gossip alone: Horizon tier, gossip-only, no direct link.
+    let mut arch = ArchipelagoState::new(a);
+    check(feed_archipelago(&routers[3], &mut arch, now) >= 1usize, "gossip feeds archipelago");
+    let p = step_archipelago_lod(&mut arch, Vec3::ZERO, now);
+    let wi = p.find_anchor("w-horizon-c") else {
+        check(false, "world C anchored in A's terrain");
+        0usize
+    };
+    let anchor_c = p.anchors[wi].pos;
+    let far = step_archipelago_lod(
+        &mut arch,
+        Vec3::new(anchor_c.x + 400.0f32, 0.0f32, anchor_c.z),
+        now + 1u64
+    );
+    let wj = far.find_anchor("w-horizon-c") else { check(false, "anchor persists"); 0usize };
+    check(
+        far.anchors[wj].lod == WorldLod::HorizonLod2 and { far.anchors[wj].visible },
+        "A renders C on its horizon"
+    );
+    check(
+        far.direct_link_count == 0usize and { far.bridge_link_count == 0usize },
+        "horizon world needs zero connections"
+    );
+    println("  ok: 3-hop relay (C -> D -> B -> A), worst-case digest < 1000B");
+}
+
+// =========================================================================
+// 6. Host handoff
+// =========================================================================
+
+fn test_host_handoff() / Console + Process {
+    println("[6/8] Testing deterministic seamless host handoff...");
+    let host = node(5u8);
+    let p1 = node(20u8);
+    let p2 = node(12u8);
+    let p3 = node(17u8);
+    let mut peers_a: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut peers_a, host);
+    Vec::push(&mut peers_a, p1);
+    Vec::push(&mut peers_a, p2);
+    Vec::push(&mut peers_a, p3);
+    let mut peers_b: Vec<[u8; 32]> = Vec::new();
+    Vec::push(&mut peers_b, p3);
+    Vec::push(&mut peers_b, p1);
+    Vec::push(&mut peers_b, host);
+    Vec::push(&mut peers_b, p2);
+    let el = elect_next_host(&peers_a) else { check(false, "elect"); zero_key() };
+    check(key_eq(&el, &host), "lowest NodeId elected");
+    check(elect_next_host(&Vec::new()).is_none(), "no peers => no host");
+
+    let anchor = Vec3::new(75.0f32, 1.0f32, 0.0f32);
+    let mut views: Vec<SpatialRelayRouter> = Vec::new();
+    Vec::push(&mut views, SpatialRelayRouter::new(p1, Vec3::ZERO));
+    Vec::push(&mut views, SpatialRelayRouter::new(p2, Vec3::ZERO));
+    Vec::push(&mut views, SpatialRelayRouter::new(p3, Vec3::ZERO));
+    for(0usize..3usize) {
+        i => check(
+            views[i].ingest(
+                make_digest("w-hand", host, anchor, 41u64, 2usize, 2usize),
+                host,
+                100u64
+            ) == IngestResult::Accepted,
+            "peer learns hosted world"
+        )
+    };
+    let h0 = views[0].handle_host_departure("w-hand", &host, &peers_a) else {
+        check(false, "handoff 0");
+        return((), @test_host_handoff)
+    };
+    let h1 = views[1].handle_host_departure("w-hand", &host, &peers_b) else {
+        check(false, "handoff 1");
+        return((), @test_host_handoff)
+    };
+    let h2 = views[2].handle_host_departure("w-hand", &host, &peers_a) else {
+        check(false, "handoff 2");
+        return((), @test_host_handoff)
+    };
+    check(
+        key_eq(&h0.new_host, &p2) and { key_eq(&h1.new_host, &p2) }
+            and { key_eq(&h2.new_host, &p2) },
+        "all peers agree on the same successor (lowest remaining NodeId)"
+    );
+    check(h0.resume_seq == 42u64, "successor resumes digest sequence");
+    check(key_eq(&h0.previous_host, &host), "previous host recorded");
+    let i1 = views[1].find("w-hand") else { check(false, "find"); 0usize };
+    check(views[1].entries[i1].local, "successor now publishes the world locally");
+    let i0 = views[0].find("w-hand") else { check(false, "find"); 0usize };
+    check(key_eq(&views[0].entries[i0].digest.host_node_id, &p2), "digest host updated");
+    check(
+        views[0].handle_host_departure("w-hand", &host, &peers_a).is_none(),
+        "second departure notice is a no-op"
+    );
+    println("  ok: host handoff");
+}
+
+// =========================================================================
+// 7. Directory & library
+// =========================================================================
+
+fn mk_listing(
+    id: &str,
+    title: &str,
+    t: WorldTemplate,
+    vis: WorldVisibility,
+    role: DefaultRole,
+    peers: u32,
+    x: f32,
+    seq: u64
+) -> WorldListing {
+    WorldListing {
+        world_id: String::from(id),
+        title: String::from(title),
+        template: t,
+        visibility: vis,
+        default_role: role,
+        owner_pubkey: make_key(peers as u8 + 1u8),
+        host_node_id: node(peers as u8 + 2u8),
+        peer_count: peers,
+        anchor_x: x,
+        anchor_z: 0.0f32,
+        relay_url: String::from("https://relay"),
+        created_ms: (peers as u64) * 10u64,
+        last_seen_ms: 0u64,
+        seq: seq
+    }
+}
+
+fn test_directory_and_library() / Console + Process {
+    println("[7/8] Testing zero-server Commons directory + Saved Worlds Library & Bookmarks...");
+    let slug = String::from(COMMONS_DIRECTORY_SLUG);
+    check(String::as_str(&slug) == "nexus-commons-v1", "commons slug");
+    let k1 = commons_discovery_key();
+    let k2 = commons_discovery_key();
+    check(key_eq(&k1, &k2) and { not(key_eq(&k1, &zero_key())) }, "deterministic discovery key");
+    let mut dir = WorldDirectory::new();
+    check(key_eq(&dir.discovery_key, &k1), "directory bound to commons key");
+    check(
+        dir.upsert(
+            mk_listing(
+                "w-a",
+                "Sunset Studio",
+                WorldTemplate::StudioBuildGrid,
+                WorldVisibility::Public,
+                DefaultRole::Builder,
+                12u32,
+                300.0f32,
+                1u64
+            ),
+            10u64
+        ),
+        "a"
+    );
+    check(
+        dir.upsert(
+            mk_listing(
+                "w-b",
+                "Quiet Lake",
+                WorldTemplate::TwilightAlpineLake,
+                WorldVisibility::Public,
+                DefaultRole::Visitor,
+                3u32,
+                50.0f32,
+                1u64
+            ),
+            10u64
+        ),
+        "b"
+    );
+    check(
+        dir.upsert(
+            mk_listing(
+                "w-c",
+                "Sky Hop",
+                WorldTemplate::FloatingSkyIslands,
+                WorldVisibility::Public,
+                DefaultRole::Builder,
+                30u32,
+                150.0f32,
+                1u64
+            ),
+            10u64
+        ),
+        "c"
+    );
+    check(
+        dir.upsert(
+            mk_listing(
+                "w-d",
+                "Secret Garden",
+                WorldTemplate::SanctuaryValley,
+                WorldVisibility::Unlisted,
+                DefaultRole::Visitor,
+                50u32,
+                10.0f32,
+                1u64
+            ),
+            10u64
+        ),
+        "d"
+    );
+    check(
+        not(dir.upsert(
+            mk_listing(
+                "w-e",
+                "Private",
+                WorldTemplate::SanctuaryValley,
+                WorldVisibility::Private,
+                DefaultRole::Visitor,
+                1u32,
+                0.0f32,
+                1u64
+            ),
+            10u64
+        )),
+        "private never listed"
+    );
+
+    let all = dir.search(&WorldQuery::all());
+    check(all.len() == 3usize, "unlisted hidden from search");
+    check(
+        String::as_str(&all[0].world_id) == "w-c" and { String::as_str(&all[2].world_id) == "w-b" },
+        "sorted by live peers desc"
+    );
+    check(dir.get("w-d").is_some(), "unlisted reachable by id");
+
+    let mut q = WorldQuery::all();
+    q.sort = ListingSort::Distance;
+    let by_dist = dir.search(&q);
+    check(
+        String::as_str(&by_dist[0].world_id) == "w-b"
+            and { String::as_str(&by_dist[2].world_id) == "w-a" },
+        "sorted by distance"
+    );
+    q.open_build_only = true;
+    let open = dir.search(&q);
+    check(open.len() == 2usize, "open-build filter");
+    let mut q2 = WorldQuery::all();
+    q2.text = String::from("lake");
+    let lake = dir.search(&q2);
+    check(
+        lake.len() == 1usize and { String::as_str(&lake[0].world_id) == "w-b" },
+        "case-insensitive text search"
+    );
+    let mut q3 = WorldQuery::all();
+    q3.template = Some(WorldTemplate::FloatingSkyIslands);
+    check(dir.search(&q3).len() == 1usize, "template filter");
+    let mut q4 = WorldQuery::all();
+    q4.min_peers = 10u32;
+    q4.sort = ListingSort::Title;
+    let busy = dir.search(&q4);
+    check(
+        busy.len() == 2usize and { String::as_str(&busy[0].world_id) == "w-c" },
+        "min peers + title sort"
+    );
+
+    check(
+        not(dir.upsert(
+            mk_listing(
+                "w-a",
+                "Old",
+                WorldTemplate::StudioBuildGrid,
+                WorldVisibility::Public,
+                DefaultRole::Builder,
+                1u32,
+                0.0f32,
+                0u64
+            ),
+            20u64
+        )),
+        "stale seq rejected"
+    );
+    check(
+        dir.upsert(
+            mk_listing(
+                "w-a",
+                "Sunset Studio",
+                WorldTemplate::StudioBuildGrid,
+                WorldVisibility::Private,
+                DefaultRole::Builder,
+                1u32,
+                0.0f32,
+                2u64
+            ),
+            20u64
+        ),
+        "toggle private"
+    );
+    check(dir.get("w-a").is_none(), "private toggle removes listing");
+    let gd = make_digest(
+        "w-gossip",
+        node(70u8),
+        Vec3::new(1.0f32, 0.0f32, 2.0f32),
+        3u64,
+        0usize,
+        0usize
+    );
+    check(dir.upsert(listing_from_digest(&gd, 30u64), 30u64), "gossip digest becomes listing");
+    let ttl = dir.ttl_ms;
+    check(dir.prune_expired(30u64 + ttl) == 4usize, "TTL prune removes all expired listings");
+    check(dir.len() == 0usize, "directory empty after TTL");
+
+    // Saved worlds library round trip through .nxworld.
+    let seed = make_key(21u8);
+    let owner = owner_pubkey_from_seed(&seed);
+    let snap = create_world_from_template(
+        WorldTemplate::BlankInfiniteMeadow, "Meadow Home", owner,
+        WorldVisibility::Unlisted, DefaultRole::Visitor, 5u64, 100u64
+    );
+    let bytes = encode_nxworld(&snap, &seed) else { check(false, "encode"); Vec::new() };
+    let mut lib = SavedWorldsLibrary::new();
+    check(lib.save_world(&snap.manifest, &bytes, 200u64), "save world");
+    check(lib.saved.len() == 1usize and { lib.total_bytes == bytes.len() }, "library accounting");
+    check(lib.save_world(&snap.manifest, &bytes, 300u64), "overwrite same world");
+    check(
+        lib.saved.len() == 1usize and { lib.total_bytes == bytes.len() },
+        "overwrite keeps one entry"
+    );
+    let loaded = lib.load_world_bytes(String::as_str(&snap.manifest.world_id)) else {
+        check(false, "load");
+        Vec::new()
+    };
+    let restored = decode_nxworld(&loaded) else {
+        check(false, "restore decode");
+        clone_snapshot(&snap)
+    };
+    check(String::as_str(&restored.manifest.title) == "Meadow Home", "restored from library");
+    let listing = listing_from_manifest(
+        &restored.manifest,
+        node(3u8),
+        1u32,
+        "https://relay",
+        1u64,
+        400u64
+    );
+    check(listing.visibility == WorldVisibility::Unlisted, "listing from manifest");
+    check(lib.bookmark("w-c", "Sky Hop", 10u64), "bookmark");
+    check(not(lib.bookmark("w-c", "Sky Hop", 11u64)), "no duplicate bookmark");
+    check(lib.is_bookmarked("w-c"), "is bookmarked");
+    check(lib.unbookmark("w-c") and { not(lib.is_bookmarked("w-c")) }, "unbookmark");
+    check(
+        lib.delete_world(String::as_str(&restored.manifest.world_id))
+            and { lib.total_bytes == 0usize },
+        "delete saved world"
+    );
+    println("  ok: directory + library");
+}
+
+// =========================================================================
+// 8. 1,000-tick bounded churn
+// =========================================================================
+
+fn test_1000_tick_churn() / Console + Process {
+    println("[8/8] Testing 1,000-tick O(1) bounded churn (router + archipelago + directory)...");
+    let me = node(1u8);
+    let mut router = SpatialRelayRouter::new(me, Vec3::ZERO);
+    let mut arch = ArchipelagoState::new(me);
+    let mut dir = WorldDirectory::new();
+    let mut max_entries = 0usize;
+    let mut total_forwards = 0usize;
+    for(0u64..1000u64) {
+        t => {
+            let now = 1000u64 + t * 250u64;
+            let h = mix64(t);
+            // Neighbour churn (more candidates than the bound).
+            let nb = node(((h % 40u64) + 100u64) as u8);
+            let npos = Vec3::new(
+                ((h >> 8u64) % 600u64) as f32 - 300.0f32,
+                0.0f32,
+                ((h >> 20u64) % 600u64) as f32 - 300.0f32
+            );
+            router.upsert_neighbor(nb, npos, now);
+            if(t % 7u64 == 0u64) {
+                router.remove_neighbor(&node(((h >> 3u64) % 40u64 + 100u64) as u8));
+            };
+            // World digest churn: 40 rotating worlds, increasing seqs.
+            let w = (t % 40u64) as usize;
+            let anchor = Vec3::new(
+                ((h >> 12u64) % 900u64) as f32 - 450.0f32,
+                1.0f32,
+                ((h >> 30u64) % 900u64) as f32 - 450.0f32
+            );
+            let id = wid(w + 1000usize);
+            let mut dg = make_digest(
+                String::as_str(&id),
+                node((w as u8) + 150u8),
+                anchor,
+                t + 1u64,
+                (t % 17u64) as usize,
+                (t % 19u64) as usize
+            );
+            dg.hop_count = (t % 4u64) as u8;
+            let bytes = encode_digest(&dg);
+            check(bytes.len() < MAX_DIGEST_BYTES, "churn digest < MTU");
+            let _ = router.ingest_bytes(&bytes, nb, now);
+            if(t % 5u64 == 0u64) { let _ = router.ingest_bytes(&bytes, nb, now); };
+            if(t % 50u64 == 0u64) {
+                router.publish_local(
+                    make_digest("w-home", me, Vec3::ZERO, t + 1u64, 4usize, 4usize),
+                    now
+                );
+            };
+            let fw = router.collect_forwards(now);
+            total_forwards = total_forwards + fw.len();
+            router.expire(now);
+            let _ = dir.upsert(listing_from_digest(&dg, now), now);
+            if(t % 25u64 == 0u64) { dir.prune_expired(now); };
+            feed_archipelago(&router, &mut arch, now);
+            let player = Vec3::new(
+                ((h >> 40u64) % 700u64) as f32 - 350.0f32,
+                0.0f32,
+                ((h >> 50u64) % 700u64) as f32 - 350.0f32
+            );
+            let plan = step_archipelago_lod(&mut arch, player, now);
+
+            check(router.entries.len() <= MAX_ACTIVE_WORLDS, "router digests bounded");
+            check(router.neighbors.len() <= MAX_RELAY_NEIGHBORS, "router neighbours bounded");
+            check(router.seen.len() == DEDUP_RING_SIZE, "dedup ring fixed size");
+            check(arch.worlds.len() <= MAX_ACTIVE_WORLDS, "archipelago bounded");
+            check(dir.len() <= MAX_DIRECTORY_LISTINGS, "directory bounded");
+            check(
+                plan.anchors.len() == arch.worlds.len(),
+                "every active world anchored every tick"
+            );
+            let mut used: [Bool; 16] = [false; 16];
+            let mut lod0 = 0usize;
+            let mut lod1 = 0usize;
+            for(0usize..plan.anchors.len()) {
+                i => {
+                    let s = plan.anchors[i].slot;
+                    check(s < MAX_ACTIVE_WORLDS and { not(used[s]) }, "unique slots under churn");
+                    used[s] = true;
+                    if(plan.anchors[i].lod == WorldLod::FullLod0) { lod0 = lod0 + 1usize };
+                    if(plan.anchors[i].lod == WorldLod::NeighborLod1) { lod1 = lod1 + 1usize };
+                    check(
+                        plan.anchors[i].sync_hz > 0.0f32 and { plan.anchors[i].sync_hz <= 30.0f32 },
+                        "sync rate in range"
+                    );
+                }
+            };
+            check(plan.direct_link_count == lod0, "direct links only for FullLod0 worlds");
+            check(plan.bridge_link_count == lod1, "exactly one bridge per NeighborLod1 world");
+            for(0usize..fw.len()) {
+                i =>
+                    check(
+                        fw[i].hop_count <= MAX_HOPS and { fw[i].bytes.len() < MAX_DIGEST_BYTES },
+                        "forward bounded"
+                    )
+            };
+            if(router.entries.len() > max_entries) { max_entries = router.entries.len() };
+        }
+    };
+    check(max_entries == MAX_ACTIVE_WORLDS, "router saturated its bound during churn");
+    check(router.stats.duplicates > 0u64, "duplicates observed and suppressed");
+    check(total_forwards > 0usize, "relay forwarded traffic during churn");
+    println("  ok: 1000 ticks, all tables stayed within their O(1) bounds");
+}
+
+fn main() {
+    run_host(
+        fn() {
+            test_nxworld_codec();
+            test_templates_and_fork();
+            test_archipelago_layout();
+            test_lod_walk();
+            test_multi_hop_relay();
+            test_host_handoff();
+            test_directory_and_library();
+            test_1000_tick_churn();
+            println("ALL nexus_worlds TESTS PASSED (8/8)!")
+        }
+    )
+}

@@ -1,0 +1,1357 @@
+// World Creation, Templates & Signed `.nxworld` Persistence (`nexus_worlds::template`).
+// Pure Glorious, zero `unsafe`, Native + WASM.
+//
+// A `WorldSnapshot` bundles a `WorldManifest` with the full live `DataModelWorld` (Slots,
+// Components), world scripts, shaders and referenced asset hashes. The deterministic `.nxworld`
+// binary codec is used for IndexedDB persistence, file export/import and 1-click visitor forking:
+//
+//   [0..4)   magic "NXWD"
+//   [4]      version (1)
+//   [5]      flags (bit0 = Ed25519 signed)
+//   [6..10)  body_len (u32 BE)
+//   body     manifest | datamodel | scripts | shaders | asset hashes
+//   +32      BLAKE3(header || body) integrity hash
+//   +64      Ed25519 signature of the integrity hash by `manifest.owner_pubkey`
+//
+// `manifest.merkle_root` is a 4-leaf BLAKE3 Merkle root over the datamodel / scripts / shaders /
+// assets sections, so a decoded world is rejected if any content was swapped under the manifest.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Color};
+use iroh::crypto::{ed25519_public, ed25519_sign, ed25519_verify};
+use nexus_datamodel::{SlotId, Slot, ComponentId, ComponentKind, Component, DataModelWorld,
+    clone_component_kind};
+use super::wire::{WireReader, zero_key, key_eq, key_to_vec, vec_to_key, clone_str, blake3_32,
+    key_hex_prefix, push_u8, push_bool, push_u32, push_i32, push_u64, push_f32, push_key,
+    push_str_u8, push_str_u32, read_u8, read_bool, read_u32, read_i32, read_u64, read_f32, read_key,
+    read_str_u8, read_str_u32};
+
+// =========================================================================
+// Constants
+// =========================================================================
+
+pub const NXWORLD_MAGIC_0: u8 = 78u8; // 'N'
+pub const NXWORLD_MAGIC_1: u8 = 88u8; // 'X'
+pub const NXWORLD_MAGIC_2: u8 = 87u8; // 'W'
+pub const NXWORLD_MAGIC_3: u8 = 68u8; // 'D'
+pub const NXWORLD_VERSION: u8 = 1u8;
+pub const NXWORLD_FLAG_SIGNED: u8 = 1u8;
+pub const NXWORLD_HEADER_BYTES: usize = 10usize;
+pub const NXWORLD_TRAILER_BYTES: usize = 96usize;
+
+pub const MAX_WORLD_ID_BYTES: usize = 64usize;
+pub const MAX_WORLD_TITLE_BYTES: usize = 96usize;
+pub const MAX_NXWORLD_SLOTS: usize = 4096usize;
+pub const MAX_NXWORLD_COMPONENTS: usize = 16384usize;
+pub const MAX_NXWORLD_SCRIPTS: usize = 256usize;
+pub const MAX_NXWORLD_SHADERS: usize = 128usize;
+pub const MAX_NXWORLD_ASSETS: usize = 4096usize;
+pub const MAX_NXWORLD_STRING_BYTES: usize = 1048576usize;
+pub const MAX_NXWORLD_CHILD_REFS: usize = 65536usize;
+
+// =========================================================================
+// Templates, Visibility & Roles
+// =========================================================================
+
+pub enum WorldTemplate {
+    SanctuaryValley,
+    BlankInfiniteMeadow,
+    StudioBuildGrid,
+    FloatingSkyIslands,
+    TwilightAlpineLake
+}
+impl Use<[0, *]> for WorldTemplate {}
+
+impl Eq for WorldTemplate {
+    fn ==(a: WorldTemplate, b: WorldTemplate) -> Bool {
+        template_tag(a) == template_tag(b)
+    }
+}
+
+pub const ALL_WORLD_TEMPLATE_COUNT: usize = 5usize;
+
+pub fn template_tag(t: WorldTemplate) -> u8 {
+    match(t) {
+        WorldTemplate::SanctuaryValley => 0u8,
+        WorldTemplate::BlankInfiniteMeadow => 1u8,
+        WorldTemplate::StudioBuildGrid => 2u8,
+        WorldTemplate::FloatingSkyIslands => 3u8,
+        WorldTemplate::TwilightAlpineLake => 4u8
+    }
+}
+
+pub fn template_from_tag(tag: u8) -> Option<WorldTemplate> {
+    if(tag == 0u8) { Some(WorldTemplate::SanctuaryValley) }
+    else if(tag == 1u8) { Some(WorldTemplate::BlankInfiniteMeadow) }
+    else if(tag == 2u8) { Some(WorldTemplate::StudioBuildGrid) }
+    else if(tag == 3u8) { Some(WorldTemplate::FloatingSkyIslands) }
+    else if(tag == 4u8) { Some(WorldTemplate::TwilightAlpineLake) }
+    else { None }
+}
+
+pub fn template_name(t: WorldTemplate) -> &'static str {
+    match(t) {
+        WorldTemplate::SanctuaryValley => "Sanctuary Valley",
+        WorldTemplate::BlankInfiniteMeadow => "Blank Infinite Meadow",
+        WorldTemplate::StudioBuildGrid => "Studio Build Grid",
+        WorldTemplate::FloatingSkyIslands => "Floating Sky Islands",
+        WorldTemplate::TwilightAlpineLake => "Twilight Alpine Lake"
+    }
+}
+
+// Default sky preset id per template (matches the renderer's sky preset table).
+pub fn template_default_sky(t: WorldTemplate) -> u32 {
+    match(t) {
+        WorldTemplate::SanctuaryValley => 0u32,
+        WorldTemplate::BlankInfiniteMeadow => 1u32,
+        WorldTemplate::StudioBuildGrid => 2u32,
+        WorldTemplate::FloatingSkyIslands => 3u32,
+        WorldTemplate::TwilightAlpineLake => 4u32
+    }
+}
+
+// Renderer LOD1 landmark / LOD2 beacon mesh id (`nexus_render::make_world_lod1_landmark`,
+// `make_world_lod2_beacon`): 0 = pavilion, 1 = island, 2 = cabin, 3 = studio.
+pub fn template_landmark_id(t: WorldTemplate) -> u32 {
+    match(t) {
+        WorldTemplate::SanctuaryValley => 0u32,
+        WorldTemplate::BlankInfiniteMeadow => 0u32,
+        WorldTemplate::StudioBuildGrid => 3u32,
+        WorldTemplate::FloatingSkyIslands => 1u32,
+        WorldTemplate::TwilightAlpineLake => 2u32
+    }
+}
+
+// Footprint radius (meters) of a template world when placed in the archipelago.
+pub fn template_footprint_radius(t: WorldTemplate) -> f32 {
+    match(t) {
+        WorldTemplate::SanctuaryValley => 22.0f32,
+        WorldTemplate::BlankInfiniteMeadow => 18.0f32,
+        WorldTemplate::StudioBuildGrid => 20.0f32,
+        WorldTemplate::FloatingSkyIslands => 26.0f32,
+        WorldTemplate::TwilightAlpineLake => 24.0f32
+    }
+}
+
+pub fn all_world_templates() -> Vec<WorldTemplate> {
+    let mut out: Vec<WorldTemplate> = Vec::with_capacity(ALL_WORLD_TEMPLATE_COUNT);
+    for(0usize..ALL_WORLD_TEMPLATE_COUNT) {
+        i => if(template_from_tag(i as u8)) { t => Vec::push(&mut out, t) };
+    };
+    out
+}
+
+pub enum WorldVisibility {
+    Public,
+    Unlisted,
+    Private
+}
+impl Use<[0, *]> for WorldVisibility {}
+
+impl Eq for WorldVisibility {
+    fn ==(a: WorldVisibility, b: WorldVisibility) -> Bool {
+        visibility_tag(a) == visibility_tag(b)
+    }
+}
+
+pub fn visibility_tag(v: WorldVisibility) -> u8 {
+    match(v) {
+        WorldVisibility::Public => 0u8,
+        WorldVisibility::Unlisted => 1u8,
+        WorldVisibility::Private => 2u8
+    }
+}
+
+pub fn visibility_from_tag(tag: u8) -> Option<WorldVisibility> {
+    if(tag == 0u8) { Some(WorldVisibility::Public) }
+    else if(tag == 1u8) { Some(WorldVisibility::Unlisted) }
+    else if(tag == 2u8) { Some(WorldVisibility::Private) }
+    else { None }
+}
+
+pub enum DefaultRole {
+    Visitor,
+    Builder
+}
+impl Use<[0, *]> for DefaultRole {}
+
+impl Eq for DefaultRole {
+    fn ==(a: DefaultRole, b: DefaultRole) -> Bool {
+        role_tag(a) == role_tag(b)
+    }
+}
+
+pub fn role_tag(r: DefaultRole) -> u8 {
+    match(r) {
+        DefaultRole::Visitor => 0u8,
+        DefaultRole::Builder => 1u8
+    }
+}
+
+pub fn role_from_tag(tag: u8) -> Option<DefaultRole> {
+    if(tag == 0u8) { Some(DefaultRole::Visitor) }
+    else if(tag == 1u8) { Some(DefaultRole::Builder) }
+    else { None }
+}
+
+// =========================================================================
+// Manifest & Snapshot
+// =========================================================================
+
+pub struct WorldManifest {
+    pub world_id: String,
+    pub title: String,
+    pub owner_pubkey: [u8; 32],
+    pub template: WorldTemplate,
+    pub visibility: WorldVisibility,
+    pub default_role: DefaultRole,
+    pub terrain_seed: u64,
+    pub sky_preset: u32,
+    pub allow_fork: Bool,
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub merkle_root: [u8; 32]
+}
+
+pub fn clone_manifest(m: &WorldManifest) -> WorldManifest {
+    WorldManifest {
+        world_id: clone_str(&m.world_id),
+        title: clone_str(&m.title),
+        owner_pubkey: m.owner_pubkey,
+        template: m.template,
+        visibility: m.visibility,
+        default_role: m.default_role,
+        terrain_seed: m.terrain_seed,
+        sky_preset: m.sky_preset,
+        allow_fork: m.allow_fork,
+        created_ms: m.created_ms,
+        updated_ms: m.updated_ms,
+        merkle_root: m.merkle_root
+    }
+}
+
+pub struct WorldScript {
+    pub name: String,
+    pub source: String
+}
+
+pub struct WorldShader {
+    pub name: String,
+    pub wgsl: String
+}
+
+pub struct WorldSnapshot {
+    pub manifest: WorldManifest,
+    pub world: DataModelWorld,
+    pub scripts: Vec<WorldScript>,
+    pub shaders: Vec<WorldShader>,
+    pub asset_hashes: Vec<[u8; 32]>
+}
+
+pub fn clone_datamodel_world(w: &DataModelWorld) -> DataModelWorld {
+    let mut slots: Vec<Slot> = Vec::with_capacity(w.slots.len());
+    for(0usize..w.slots.len()) {
+        i => {
+            let s = &w.slots[i];
+            let mut children: Vec<SlotId> = Vec::with_capacity(s.children.len());
+            for(0usize..s.children.len()) { c => Vec::push(&mut children, s.children[c]) };
+            let mut comps: Vec<ComponentId> = Vec::with_capacity(s.components.len());
+            for(0usize..s.components.len()) { c => Vec::push(&mut comps, s.components[c]) };
+            Vec::push(&mut slots, Slot {
+                id: s.id,
+                name: clone_str(&s.name),
+                parent: s.parent,
+                children: children,
+                local_pos: s.local_pos,
+                local_rot: s.local_rot,
+                local_scale: s.local_scale,
+                active: s.active,
+                persistent: s.persistent,
+                owner_peer: s.owner_peer,
+                components: comps,
+                version: s.version
+            })
+        }
+    };
+    let mut components: Vec<Component> = Vec::with_capacity(w.components.len());
+    for(0usize..w.components.len()) {
+        i => {
+            let c = &w.components[i];
+            Vec::push(&mut components, Component {
+                id: c.id,
+                slot: c.slot,
+                enabled: c.enabled,
+                version: c.version,
+                kind: clone_component_kind(&c.kind)
+            })
+        }
+    };
+    DataModelWorld {
+        slots: slots,
+        components: components,
+        next_slot_raw: w.next_slot_raw,
+        next_component_raw: w.next_component_raw,
+        revision: w.revision
+    }
+}
+
+pub fn clone_snapshot(s: &WorldSnapshot) -> WorldSnapshot {
+    let mut scripts: Vec<WorldScript> = Vec::with_capacity(s.scripts.len());
+    for(0usize..s.scripts.len()) {
+        i => {
+            let sc = &s.scripts[i];
+            let name = clone_str(&sc.name);
+            let source = clone_str(&sc.source);
+            Vec::push(&mut scripts, WorldScript { name: name, source: source })
+        }
+    };
+    let mut shaders: Vec<WorldShader> = Vec::with_capacity(s.shaders.len());
+    for(0usize..s.shaders.len()) {
+        i => {
+            let sh = &s.shaders[i];
+            let name = clone_str(&sh.name);
+            let wgsl = clone_str(&sh.wgsl);
+            Vec::push(&mut shaders, WorldShader { name: name, wgsl: wgsl })
+        }
+    };
+    let mut assets: Vec<[u8; 32]> = Vec::with_capacity(s.asset_hashes.len());
+    for(0usize..s.asset_hashes.len()) { i => Vec::push(&mut assets, s.asset_hashes[i]) };
+    WorldSnapshot {
+        manifest: clone_manifest(&s.manifest),
+        world: clone_datamodel_world(&s.world),
+        scripts: scripts,
+        shaders: shaders,
+        asset_hashes: assets
+    }
+}
+
+// Deterministic world id: `"w-" + hex(BLAKE3(owner || title || created_ms || nonce))[0..24]`.
+pub fn derive_world_id(
+    owner_pubkey: &[u8; 32],
+    title: &String,
+    created_ms: u64,
+    nonce: u64
+) -> String {
+    let mut buf: Vec<u8> = Vec::with_capacity(64usize);
+    push_key(&mut buf, owner_pubkey);
+    push_str_u32(&mut buf, title);
+    push_u64(&mut buf, created_ms);
+    push_u64(&mut buf, nonce);
+    let h = blake3_32(&buf);
+    String::from("w-") + String::as_str(&key_hex_prefix(&h, 12usize))
+}
+
+// Derive the Ed25519 public key for a 32-byte secret seed.
+pub fn owner_pubkey_from_seed(seed: &[u8; 32]) -> [u8; 32] {
+    vec_to_key(&ed25519_public(&key_to_vec(seed)))
+}
+
+// =========================================================================
+// Template world builders
+// =========================================================================
+
+fn add_slot(
+    w: &mut DataModelWorld,
+    name: &str,
+    parent: Option<SlotId>,
+    pos: Vec3,
+    scale: Vec3
+) -> SlotId {
+    let id = w.create_slot(name, parent, true, 0u64);
+    w.set_transform(id, pos, Quat::IDENTITY, scale);
+    id
+}
+
+fn add_mesh(w: &mut DataModelWorld, slot: SlotId, mesh: &str, col: Color) {
+    w.attach_component(
+        slot,
+        ComponentKind::MeshRenderer(String::from(mesh), col, 0.0f32, 0.8f32, true)
+    );
+}
+
+fn add_box_collider(w: &mut DataModelWorld, slot: SlotId, half: Vec3) {
+    w.attach_component(slot, ComponentKind::Collider(0u8, half, false, 0.6f32, 0.1f32));
+}
+
+fn add_light(w: &mut DataModelWorld, slot: SlotId, col: Color, intensity: f32, range: f32) {
+    w.attach_component(slot, ComponentKind::PointLight(col, intensity, range));
+}
+
+fn build_template_world(t: WorldTemplate) -> DataModelWorld {
+    let mut w = DataModelWorld::new();
+    let root = add_slot(&mut w, "World Root", None, Vec3::ZERO, Vec3::ONE);
+    let spawn = add_slot(
+        &mut w,
+        "Spawn Point",
+        Some(root),
+        Vec3::new(0.0f32, 0.2f32, 6.0f32),
+        Vec3::ONE
+    );
+    w.attach_component(spawn, ComponentKind::SpawnPoint(2.5f32, 0i32));
+    match(t) {
+        WorldTemplate::SanctuaryValley => {
+            let ground = add_slot(
+                &mut w,
+                "Valley Lawn",
+                Some(root),
+                Vec3::ZERO,
+                Vec3::new(40.0f32, 1.0f32, 40.0f32)
+            );
+            add_mesh(
+                &mut w,
+                ground,
+                "builtin:plane",
+                Color::rgba(0.36f32, 0.62f32, 0.30f32, 1.0f32)
+            );
+            add_box_collider(&mut w, ground, Vec3::new(20.0f32, 0.1f32, 20.0f32));
+            let pavilion = add_slot(
+                &mut w,
+                "Pavilion",
+                Some(root),
+                Vec3::new(0.0f32, 0.0f32, -4.0f32),
+                Vec3::ONE
+            );
+            add_mesh(
+                &mut w,
+                pavilion,
+                "builtin:pavilion",
+                Color::rgba(0.92f32, 0.88f32, 0.80f32, 1.0f32)
+            );
+            add_box_collider(&mut w, pavilion, Vec3::new(4.0f32, 3.0f32, 4.0f32));
+            let lantern = add_slot(
+                &mut w,
+                "Lantern",
+                Some(pavilion),
+                Vec3::new(0.0f32, 3.2f32, 0.0f32),
+                Vec3::ONE
+            );
+            add_light(
+                &mut w,
+                lantern,
+                Color::rgba(1.0f32, 0.82f32, 0.55f32, 1.0f32),
+                3.0f32,
+                14.0f32
+            );
+            let brook = add_slot(
+                &mut w,
+                "Brook Ambience",
+                Some(root),
+                Vec3::new(8.0f32, 0.5f32, 2.0f32),
+                Vec3::ONE
+            );
+            w.attach_component(
+                brook,
+                ComponentKind::AudioSource(String::from("asset:brook"), 0.5f32, true, true, 25.0f32)
+            );
+            let mirror = add_slot(
+                &mut w,
+                "Reflection Pool",
+                Some(root),
+                Vec3::new(-6.0f32, 0.05f32, 3.0f32),
+                Vec3::ONE
+            );
+            w.attach_component(
+                mirror,
+                ComponentKind::MirrorSurface(4.0f32, 4.0f32, 512u32, 0.85f32)
+            );
+        },
+        WorldTemplate::BlankInfiniteMeadow => {
+            let ground = add_slot(
+                &mut w,
+                "Meadow",
+                Some(root),
+                Vec3::ZERO,
+                Vec3::new(36.0f32, 1.0f32, 36.0f32)
+            );
+            add_mesh(
+                &mut w,
+                ground,
+                "builtin:plane",
+                Color::rgba(0.42f32, 0.70f32, 0.34f32, 1.0f32)
+            );
+            add_box_collider(&mut w, ground, Vec3::new(18.0f32, 0.1f32, 18.0f32));
+        },
+        WorldTemplate::StudioBuildGrid => {
+            let ground = add_slot(
+                &mut w,
+                "Build Grid",
+                Some(root),
+                Vec3::ZERO,
+                Vec3::new(40.0f32, 1.0f32, 40.0f32)
+            );
+            add_mesh(
+                &mut w,
+                ground,
+                "builtin:grid",
+                Color::rgba(0.20f32, 0.22f32, 0.26f32, 1.0f32)
+            );
+            add_box_collider(&mut w, ground, Vec3::new(20.0f32, 0.1f32, 20.0f32));
+            let panel = add_slot(
+                &mut w,
+                "Build Tools Panel",
+                Some(root),
+                Vec3::new(0.0f32, 1.6f32, -3.0f32),
+                Vec3::ONE
+            );
+            w.attach_component(
+                panel,
+                ComponentKind::UiScreen(1.6f32, 0.9f32, String::from("Build Tools"), true)
+            );
+            let cube = add_slot(
+                &mut w,
+                "Starter Cube",
+                Some(root),
+                Vec3::new(2.0f32, 0.5f32, 0.0f32),
+                Vec3::ONE
+            );
+            add_mesh(&mut w, cube, "builtin:cube", Color::rgba(0.95f32, 0.55f32, 0.20f32, 1.0f32));
+            add_box_collider(&mut w, cube, Vec3::new(0.5f32, 0.5f32, 0.5f32));
+            w.attach_component(
+                cube,
+                ComponentKind::RigidBody(1.0f32, false, true, 0.05f32, 0.05f32, 0u64)
+            );
+            w.attach_component(cube, ComponentKind::Grabbable(0i32, false, 0u64));
+            let key = add_slot(
+                &mut w,
+                "Key Light",
+                Some(root),
+                Vec3::new(0.0f32, 6.0f32, 0.0f32),
+                Vec3::ONE
+            );
+            add_light(&mut w, key, Color::WHITE, 4.0f32, 30.0f32);
+        },
+        WorldTemplate::FloatingSkyIslands => {
+            for(0usize..3usize) {
+                i => {
+                    let fi = i as f32;
+                    let island = add_slot(
+                        &mut w,
+                        "Sky Island",
+                        Some(root),
+                        Vec3::new(fi * 9.0f32 - 9.0f32, 4.0f32 + fi * 2.5f32, fi * 3.0f32 - 3.0f32),
+                        Vec3::new(6.0f32, 2.0f32, 6.0f32)
+                    );
+                    add_mesh(
+                        &mut w,
+                        island,
+                        "builtin:island",
+                        Color::rgba(0.55f32, 0.75f32, 0.45f32, 1.0f32)
+                    );
+                    add_box_collider(&mut w, island, Vec3::new(3.0f32, 1.0f32, 3.0f32));
+                    w.attach_component(
+                        island,
+                        ComponentKind::RigidBody(0.0f32, true, false, 0.0f32, 0.0f32, 0u64)
+                    );
+                }
+            };
+            let motes = add_slot(
+                &mut w,
+                "Cloud Motes",
+                Some(root),
+                Vec3::new(0.0f32, 8.0f32, 0.0f32),
+                Vec3::ONE
+            );
+            w.attach_component(
+                motes,
+                ComponentKind::ParticleEmitter(Color::WHITE, 12.0f32, 6.0f32, 0.4f32, 256u32)
+            );
+        },
+        WorldTemplate::TwilightAlpineLake => {
+            let shore = add_slot(
+                &mut w,
+                "Alpine Shore",
+                Some(root),
+                Vec3::ZERO,
+                Vec3::new(44.0f32, 1.0f32, 44.0f32)
+            );
+            add_mesh(
+                &mut w,
+                shore,
+                "builtin:plane",
+                Color::rgba(0.30f32, 0.40f32, 0.34f32, 1.0f32)
+            );
+            add_box_collider(&mut w, shore, Vec3::new(22.0f32, 0.1f32, 22.0f32));
+            let lake = add_slot(
+                &mut w,
+                "Twilight Lake",
+                Some(root),
+                Vec3::new(0.0f32, -0.3f32, -10.0f32),
+                Vec3::ONE
+            );
+            w.attach_component(
+                lake,
+                ComponentKind::MirrorSurface(18.0f32, 12.0f32, 1024u32, 0.92f32)
+            );
+            for(0usize..4usize) {
+                i => {
+                    let fi = i as f32;
+                    let torch = add_slot(
+                        &mut w,
+                        "Shore Torch",
+                        Some(root),
+                        Vec3::new(fi * 4.0f32 - 6.0f32, 1.2f32, -3.0f32),
+                        Vec3::ONE
+                    );
+                    add_light(
+                        &mut w,
+                        torch,
+                        Color::rgba(1.0f32, 0.62f32, 0.35f32, 1.0f32),
+                        2.0f32,
+                        9.0f32
+                    );
+                }
+            };
+            let fireflies = add_slot(
+                &mut w,
+                "Fireflies",
+                Some(root),
+                Vec3::new(0.0f32, 1.5f32, -4.0f32),
+                Vec3::ONE
+            );
+            w.attach_component(fireflies, ComponentKind::ParticleEmitter(
+                Color::rgba(0.9f32, 1.0f32, 0.5f32, 1.0f32), 6.0f32, 4.0f32, 0.2f32, 128u32
+            ));
+        }
+    };
+    w
+}
+
+// Create a brand-new world from a template, owned by `owner_pubkey`.
+pub fn create_world_from_template(
+    template: WorldTemplate,
+    title: &str,
+    owner_pubkey: [u8; 32],
+    visibility: WorldVisibility,
+    default_role: DefaultRole,
+    terrain_seed: u64,
+    now_ms: u64
+) -> WorldSnapshot {
+    let title_s = String::from(title);
+    let world_id = derive_world_id(&owner_pubkey, &title_s, now_ms, terrain_seed);
+    let world = build_template_world(template);
+    let mut scripts: Vec<WorldScript> = Vec::new();
+    Vec::push(&mut scripts, WorldScript {
+        name: String::from("welcome"),
+        source: String::from("fn on_join(p) { greet(p, \"Welcome to ") + title + "!\") }"
+    });
+    let mut snap = WorldSnapshot {
+        manifest: WorldManifest {
+            world_id: world_id,
+            title: title_s,
+            owner_pubkey: owner_pubkey,
+            template: template,
+            visibility: visibility,
+            default_role: default_role,
+            terrain_seed: terrain_seed,
+            sky_preset: template_default_sky(template),
+            allow_fork: true,
+            created_ms: now_ms,
+            updated_ms: now_ms,
+            merkle_root: zero_key()
+        },
+        world: world,
+        scripts: scripts,
+        shaders: Vec::new(),
+        asset_hashes: Vec::new()
+    };
+    refresh_merkle_root(&mut snap);
+    snap
+}
+
+// 1-click visitor fork: deep-copies the world into a new Private world owned by `new_owner`.
+// Returns `None` when the source manifest forbids forking (unless the forker is the owner).
+pub fn fork_world(
+    src: &WorldSnapshot,
+    new_owner: [u8; 32],
+    new_title: &str,
+    now_ms: u64
+) -> Option<WorldSnapshot> {
+    if(not(src.manifest.allow_fork) and { not(key_eq(&src.manifest.owner_pubkey, &new_owner)) }) {
+        return(None, @fork_world)
+    };
+    let mut snap = clone_snapshot(src);
+    let title_s = String::from(new_title);
+    snap.manifest.world_id = derive_world_id(
+        &new_owner,
+        &title_s,
+        now_ms,
+        src.manifest.terrain_seed
+    );
+    snap.manifest.title = title_s;
+    snap.manifest.owner_pubkey = new_owner;
+    snap.manifest.visibility = WorldVisibility::Private;
+    snap.manifest.default_role = DefaultRole::Builder;
+    snap.manifest.created_ms = now_ms;
+    snap.manifest.updated_ms = now_ms;
+    refresh_merkle_root(&mut snap);
+    Some(snap)
+}
+
+// =========================================================================
+// Section encoders
+// =========================================================================
+
+fn encode_manifest_into(out: &mut Vec<u8>, m: &WorldManifest) {
+    push_str_u8(out, &m.world_id, MAX_WORLD_ID_BYTES);
+    push_str_u8(out, &m.title, MAX_WORLD_TITLE_BYTES);
+    push_key(out, &m.owner_pubkey);
+    push_u8(out, template_tag(m.template));
+    push_u8(out, visibility_tag(m.visibility));
+    push_u8(out, role_tag(m.default_role));
+    push_u64(out, m.terrain_seed);
+    push_u32(out, m.sky_preset);
+    push_bool(out, m.allow_fork);
+    push_u64(out, m.created_ms);
+    push_u64(out, m.updated_ms);
+    push_key(out, &m.merkle_root);
+}
+
+fn push_vec3(out: &mut Vec<u8>, v: Vec3) {
+    push_f32(out, v.x);
+    push_f32(out, v.y);
+    push_f32(out, v.z);
+}
+
+fn push_quat(out: &mut Vec<u8>, q: Quat) {
+    push_f32(out, q.x);
+    push_f32(out, q.y);
+    push_f32(out, q.z);
+    push_f32(out, q.w);
+}
+
+fn push_color(out: &mut Vec<u8>, c: Color) {
+    push_f32(out, c.r);
+    push_f32(out, c.g);
+    push_f32(out, c.b);
+    push_f32(out, c.a);
+}
+
+fn encode_component_kind(out: &mut Vec<u8>, k: &ComponentKind) {
+    match(k) {
+        ComponentKind::MeshRenderer(mesh, col, met, rough, cast) => {
+            push_u8(out, 1u8);
+            push_str_u32(out, mesh);
+            push_color(out, *col);
+            push_f32(out, *met);
+            push_f32(out, *rough);
+            push_bool(out, *cast);
+        },
+        ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid) => {
+            push_u8(out, 2u8);
+            push_f32(out, *mass);
+            push_bool(out, *kin);
+            push_bool(out, *grav);
+            push_f32(out, *ld);
+            push_f32(out, *ad);
+            push_u64(out, *bid);
+        },
+        ComponentKind::Collider(sh, ext, trig, fr, rest) => {
+            push_u8(out, 3u8);
+            push_u8(out, *sh);
+            push_vec3(out, *ext);
+            push_bool(out, *trig);
+            push_f32(out, *fr);
+            push_f32(out, *rest);
+        },
+        ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest) => {
+            push_u8(out, 4u8);
+            push_u8(out, *jk);
+            match(*tgt) {
+                Some(t) => {
+                    push_u8(out, 1u8);
+                    push_u64(out, t.raw);
+                },
+                None => push_u8(out, 0u8)
+            };
+            push_vec3(out, *aa);
+            push_vec3(out, *ab);
+            push_vec3(out, *ax);
+            push_f32(out, *stiff);
+            push_f32(out, *damp);
+            push_f32(out, *rest);
+        },
+        ComponentKind::PointLight(col, inten, rng) => {
+            push_u8(out, 5u8);
+            push_color(out, *col);
+            push_f32(out, *inten);
+            push_f32(out, *rng);
+        },
+        ComponentKind::MirrorSurface(w, h, res, refl) => {
+            push_u8(out, 6u8);
+            push_f32(out, *w);
+            push_f32(out, *h);
+            push_u32(out, *res);
+            push_f32(out, *refl);
+        },
+        ComponentKind::AudioSource(hash, vol, sp, lp, maxd) => {
+            push_u8(out, 7u8);
+            push_str_u32(out, hash);
+            push_f32(out, *vol);
+            push_bool(out, *sp);
+            push_bool(out, *lp);
+            push_f32(out, *maxd);
+        },
+        ComponentKind::UiScreen(w, h, title, inter) => {
+            push_u8(out, 8u8);
+            push_f32(out, *w);
+            push_f32(out, *h);
+            push_str_u32(out, title);
+            push_bool(out, *inter);
+        },
+        ComponentKind::ScriptRunner(shash, entry, en) => {
+            push_u8(out, 9u8);
+            push_str_u32(out, shash);
+            push_str_u32(out, entry);
+            push_bool(out, *en);
+        },
+        ComponentKind::AvatarPedestal(vrm, lbl, sc) => {
+            push_u8(out, 10u8);
+            push_str_u32(out, vrm);
+            push_str_u32(out, lbl);
+            push_f32(out, *sc);
+        },
+        ComponentKind::ParticleEmitter(col, rate, life, spd, maxp) => {
+            push_u8(out, 11u8);
+            push_color(out, *col);
+            push_f32(out, *rate);
+            push_f32(out, *life);
+            push_f32(out, *spd);
+            push_u32(out, *maxp);
+        },
+        ComponentKind::Grabbable(prio, two_h, holder) => {
+            push_u8(out, 12u8);
+            push_i32(out, *prio);
+            push_bool(out, *two_h);
+            push_u64(out, *holder);
+        },
+        ComponentKind::SpawnPoint(rad, prio) => {
+            push_u8(out, 13u8);
+            push_f32(out, *rad);
+            push_i32(out, *prio);
+        }
+    };
+}
+
+fn encode_datamodel_section(w: &DataModelWorld) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(64usize + w.slots.len() * 96usize
+        + w.components.len() * 48usize);
+    push_u64(&mut out, w.next_slot_raw);
+    push_u64(&mut out, w.next_component_raw);
+    push_u64(&mut out, w.revision);
+    push_u32(&mut out, w.slots.len() as u32);
+    for(0usize..w.slots.len()) {
+        i => {
+            let s = &w.slots[i];
+            push_u64(&mut out, s.id.raw);
+            push_str_u32(&mut out, &s.name);
+            match(s.parent) {
+                Some(p) => {
+                    push_u8(&mut out, 1u8);
+                    push_u64(&mut out, p.raw);
+                },
+                None => push_u8(&mut out, 0u8)
+            };
+            push_u32(&mut out, s.children.len() as u32);
+            for(0usize..s.children.len()) { c => push_u64(&mut out, s.children[c].raw) };
+            push_vec3(&mut out, s.local_pos);
+            push_quat(&mut out, s.local_rot);
+            push_vec3(&mut out, s.local_scale);
+            push_bool(&mut out, s.active);
+            push_bool(&mut out, s.persistent);
+            push_u64(&mut out, s.owner_peer);
+            push_u32(&mut out, s.components.len() as u32);
+            for(0usize..s.components.len()) { c => push_u64(&mut out, s.components[c].raw) };
+            push_u64(&mut out, s.version);
+        }
+    };
+    push_u32(&mut out, w.components.len() as u32);
+    for(0usize..w.components.len()) {
+        i => {
+            let c = &w.components[i];
+            push_u64(&mut out, c.id.raw);
+            push_u64(&mut out, c.slot.raw);
+            push_bool(&mut out, c.enabled);
+            push_u64(&mut out, c.version);
+            encode_component_kind(&mut out, &c.kind);
+        }
+    };
+    out
+}
+
+fn encode_scripts_section(scripts: &Vec<WorldScript>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_u32(&mut out, scripts.len() as u32);
+    for(0usize..scripts.len()) {
+        i => {
+            let sc = &scripts[i];
+            push_str_u32(&mut out, &sc.name);
+            push_str_u32(&mut out, &sc.source);
+        }
+    };
+    out
+}
+
+fn encode_shaders_section(shaders: &Vec<WorldShader>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    push_u32(&mut out, shaders.len() as u32);
+    for(0usize..shaders.len()) {
+        i => {
+            let sh = &shaders[i];
+            push_str_u32(&mut out, &sh.name);
+            push_str_u32(&mut out, &sh.wgsl);
+        }
+    };
+    out
+}
+
+fn encode_assets_section(assets: &Vec<[u8; 32]>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(4usize + assets.len() * 32usize);
+    push_u32(&mut out, assets.len() as u32);
+    for(0usize..assets.len()) { i => push_key(&mut out, &assets[i]) };
+    out
+}
+
+fn hash_pair(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
+    let mut buf: Vec<u8> = Vec::with_capacity(65usize);
+    Vec::push(&mut buf, 1u8); // interior-node domain separator
+    push_key(&mut buf, a);
+    push_key(&mut buf, b);
+    blake3_32(&buf)
+}
+
+fn leaf_hash(section: &Vec<u8>) -> [u8; 32] {
+    let mut buf: Vec<u8> = Vec::with_capacity(section.len() + 1usize);
+    Vec::push(&mut buf, 0u8); // leaf domain separator
+    for(0usize..section.len()) { i => Vec::push(&mut buf, section[i]) };
+    blake3_32(&buf)
+}
+
+// 4-leaf BLAKE3 Merkle root over (datamodel, scripts, shaders, assets).
+pub fn compute_content_merkle_root(snap: &WorldSnapshot) -> [u8; 32] {
+    let l0 = leaf_hash(&encode_datamodel_section(&snap.world));
+    let l1 = leaf_hash(&encode_scripts_section(&snap.scripts));
+    let l2 = leaf_hash(&encode_shaders_section(&snap.shaders));
+    let l3 = leaf_hash(&encode_assets_section(&snap.asset_hashes));
+    hash_pair(&hash_pair(&l0, &l1), &hash_pair(&l2, &l3))
+}
+
+pub fn refresh_merkle_root(snap: &mut WorldSnapshot) {
+    let root = compute_content_merkle_root(snap);
+    snap.manifest.merkle_root = root;
+}
+
+fn append(out: &mut Vec<u8>, src: &Vec<u8>) {
+    for(0usize..src.len()) { i => Vec::push(out, src[i]) };
+}
+
+// Encode a signed `.nxworld`. Refreshes nothing: `snap.manifest.merkle_root` must be current
+// (call `refresh_merkle_root` after edits). Returns `None` when `signer_seed` does not belong
+// to `manifest.owner_pubkey` or the content root is stale.
+pub fn encode_nxworld(snap: &WorldSnapshot, signer_seed: &[u8; 32]) -> Option<Vec<u8>> {
+    let pk = owner_pubkey_from_seed(signer_seed);
+    if(not(key_eq(&pk, &snap.manifest.owner_pubkey))) { return(None, @encode_nxworld) };
+    let root = compute_content_merkle_root(snap);
+    if(not(key_eq(&root, &snap.manifest.merkle_root))) { return(None, @encode_nxworld) };
+
+    let mut body: Vec<u8> = Vec::new();
+    encode_manifest_into(&mut body, &snap.manifest);
+    append(&mut body, &encode_datamodel_section(&snap.world));
+    append(&mut body, &encode_scripts_section(&snap.scripts));
+    append(&mut body, &encode_shaders_section(&snap.shaders));
+    append(&mut body, &encode_assets_section(&snap.asset_hashes));
+
+    let mut out: Vec<u8> = Vec::with_capacity(NXWORLD_HEADER_BYTES + body.len()
+        + NXWORLD_TRAILER_BYTES);
+    push_u8(&mut out, NXWORLD_MAGIC_0);
+    push_u8(&mut out, NXWORLD_MAGIC_1);
+    push_u8(&mut out, NXWORLD_MAGIC_2);
+    push_u8(&mut out, NXWORLD_MAGIC_3);
+    push_u8(&mut out, NXWORLD_VERSION);
+    push_u8(&mut out, NXWORLD_FLAG_SIGNED);
+    push_u32(&mut out, body.len() as u32);
+    append(&mut out, &body);
+    let integrity = blake3_32(&out);
+    push_key(&mut out, &integrity);
+    let sig = ed25519_sign(&key_to_vec(signer_seed), &key_to_vec(&integrity));
+    if(sig.len() != 64usize) { return(None, @encode_nxworld) };
+    append(&mut out, &sig);
+    Some(out)
+}
+
+// BLAKE3 integrity hash stored in a `.nxworld` trailer (content address for IndexedDB / dedup).
+pub fn nxworld_content_hash(bytes: &Vec<u8>) -> Option<[u8; 32]> {
+    if(bytes.len() < NXWORLD_HEADER_BYTES + NXWORLD_TRAILER_BYTES) {
+        return(None, @nxworld_content_hash)
+    };
+    let mut r = WireReader::at(bytes.len() - NXWORLD_TRAILER_BYTES);
+    read_key(bytes, &mut r)
+}
+
+// =========================================================================
+// Decoder
+// =========================================================================
+
+fn read_vec3(b: &Vec<u8>, r: &mut WireReader) -> Option<Vec3> {
+    let x = read_f32(b, r) else { return(None, @read_vec3) };
+    let y = read_f32(b, r) else { return(None, @read_vec3) };
+    let z = read_f32(b, r) else { return(None, @read_vec3) };
+    Some(Vec3::new(x, y, z))
+}
+
+fn read_quat(b: &Vec<u8>, r: &mut WireReader) -> Option<Quat> {
+    let x = read_f32(b, r) else { return(None, @read_quat) };
+    let y = read_f32(b, r) else { return(None, @read_quat) };
+    let z = read_f32(b, r) else { return(None, @read_quat) };
+    let w = read_f32(b, r) else { return(None, @read_quat) };
+    Some(Quat { x: x, y: y, z: z, w: w })
+}
+
+fn read_color(b: &Vec<u8>, r: &mut WireReader) -> Option<Color> {
+    let cr = read_f32(b, r) else { return(None, @read_color) };
+    let cg = read_f32(b, r) else { return(None, @read_color) };
+    let cb = read_f32(b, r) else { return(None, @read_color) };
+    let ca = read_f32(b, r) else { return(None, @read_color) };
+    Some(Color { r: cr, g: cg, b: cb, a: ca })
+}
+
+fn read_text(b: &Vec<u8>, r: &mut WireReader) -> Option<String> {
+    read_str_u32(b, r, MAX_NXWORLD_STRING_BYTES)
+}
+
+fn decode_component_kind(b: &Vec<u8>, r: &mut WireReader) -> Option<ComponentKind> {
+    let tag = read_u8(b, r) else { return(None, @decode_component_kind) };
+    if(tag == 1u8) {
+        let mesh = read_text(b, r) else { return(None, @decode_component_kind) };
+        let col = read_color(b, r) else { return(None, @decode_component_kind) };
+        let met = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let rough = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let cast = read_bool(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::MeshRenderer(mesh, col, met, rough, cast))
+    } else if(tag == 2u8) {
+        let mass = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let kin = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let grav = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let ld = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let ad = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let bid = read_u64(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid))
+    } else if(tag == 3u8) {
+        let sh = read_u8(b, r) else { return(None, @decode_component_kind) };
+        let ext = read_vec3(b, r) else { return(None, @decode_component_kind) };
+        let trig = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let fr = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let rest = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::Collider(sh, ext, trig, fr, rest))
+    } else if(tag == 4u8) {
+        let jk = read_u8(b, r) else { return(None, @decode_component_kind) };
+        let has_tgt = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let tgt = if(has_tgt) {
+            let raw = read_u64(b, r) else { return(None, @decode_component_kind) };
+            Some(SlotId::new(raw))
+        } else { None };
+        let aa = read_vec3(b, r) else { return(None, @decode_component_kind) };
+        let ab = read_vec3(b, r) else { return(None, @decode_component_kind) };
+        let ax = read_vec3(b, r) else { return(None, @decode_component_kind) };
+        let stiff = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let damp = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let rest = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest))
+    } else if(tag == 5u8) {
+        let col = read_color(b, r) else { return(None, @decode_component_kind) };
+        let inten = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let rng = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::PointLight(col, inten, rng))
+    } else if(tag == 6u8) {
+        let w = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let h = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let res = read_u32(b, r) else { return(None, @decode_component_kind) };
+        let refl = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::MirrorSurface(w, h, res, refl))
+    } else if(tag == 7u8) {
+        let hash = read_text(b, r) else { return(None, @decode_component_kind) };
+        let vol = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let sp = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let lp = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let maxd = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::AudioSource(hash, vol, sp, lp, maxd))
+    } else if(tag == 8u8) {
+        let w = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let h = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let title = read_text(b, r) else { return(None, @decode_component_kind) };
+        let inter = read_bool(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::UiScreen(w, h, title, inter))
+    } else if(tag == 9u8) {
+        let shash = read_text(b, r) else { return(None, @decode_component_kind) };
+        let entry = read_text(b, r) else { return(None, @decode_component_kind) };
+        let en = read_bool(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::ScriptRunner(shash, entry, en))
+    } else if(tag == 10u8) {
+        let vrm = read_text(b, r) else { return(None, @decode_component_kind) };
+        let lbl = read_text(b, r) else { return(None, @decode_component_kind) };
+        let sc = read_f32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::AvatarPedestal(vrm, lbl, sc))
+    } else if(tag == 11u8) {
+        let col = read_color(b, r) else { return(None, @decode_component_kind) };
+        let rate = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let life = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let spd = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let maxp = read_u32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::ParticleEmitter(col, rate, life, spd, maxp))
+    } else if(tag == 12u8) {
+        let prio = read_i32(b, r) else { return(None, @decode_component_kind) };
+        let two_h = read_bool(b, r) else { return(None, @decode_component_kind) };
+        let holder = read_u64(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::Grabbable(prio, two_h, holder))
+    } else if(tag == 13u8) {
+        let rad = read_f32(b, r) else { return(None, @decode_component_kind) };
+        let prio = read_i32(b, r) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::SpawnPoint(rad, prio))
+    } else {
+        None
+    }
+}
+
+fn decode_manifest(b: &Vec<u8>, r: &mut WireReader) -> Option<WorldManifest> {
+    let world_id = read_str_u8(b, r, MAX_WORLD_ID_BYTES) else { return(None, @decode_manifest) };
+    let title = read_str_u8(b, r, MAX_WORLD_TITLE_BYTES) else { return(None, @decode_manifest) };
+    let owner = read_key(b, r) else { return(None, @decode_manifest) };
+    let t_tag = read_u8(b, r) else { return(None, @decode_manifest) };
+    let template = template_from_tag(t_tag) else { return(None, @decode_manifest) };
+    let v_tag = read_u8(b, r) else { return(None, @decode_manifest) };
+    let visibility = visibility_from_tag(v_tag) else { return(None, @decode_manifest) };
+    let r_tag = read_u8(b, r) else { return(None, @decode_manifest) };
+    let role = role_from_tag(r_tag) else { return(None, @decode_manifest) };
+    let seed = read_u64(b, r) else { return(None, @decode_manifest) };
+    let sky = read_u32(b, r) else { return(None, @decode_manifest) };
+    let allow_fork = read_bool(b, r) else { return(None, @decode_manifest) };
+    let created = read_u64(b, r) else { return(None, @decode_manifest) };
+    let updated = read_u64(b, r) else { return(None, @decode_manifest) };
+    let root = read_key(b, r) else { return(None, @decode_manifest) };
+    Some(WorldManifest {
+        world_id: world_id,
+        title: title,
+        owner_pubkey: owner,
+        template: template,
+        visibility: visibility,
+        default_role: role,
+        terrain_seed: seed,
+        sky_preset: sky,
+        allow_fork: allow_fork,
+        created_ms: created,
+        updated_ms: updated,
+        merkle_root: root
+    })
+}
+
+fn find_slot_pos(slots: &Vec<Slot>, raw: u64) -> Option<usize> {
+    for(0usize..slots.len()) {
+        i => if(slots[i].id.raw == raw) { return(Some(i), @find_slot_pos) };
+    };
+    None
+}
+
+fn decode_datamodel(b: &Vec<u8>, r: &mut WireReader) -> Option<DataModelWorld> {
+    let next_slot_raw = read_u64(b, r) else { return(None, @decode_datamodel) };
+    let next_component_raw = read_u64(b, r) else { return(None, @decode_datamodel) };
+    let revision = read_u64(b, r) else { return(None, @decode_datamodel) };
+    let n_slots32 = read_u32(b, r) else { return(None, @decode_datamodel) };
+    let n_slots = n_slots32 as usize;
+    if(n_slots > MAX_NXWORLD_SLOTS) { return(None, @decode_datamodel) };
+    let mut slots: Vec<Slot> = Vec::with_capacity(n_slots);
+    for(0usize..n_slots) {
+        _ => {
+            let id = read_u64(b, r) else { return(None, @decode_datamodel) };
+            if(id == 0u64 or { id >= next_slot_raw } or { find_slot_pos(&slots, id).is_some() }) {
+                return(None, @decode_datamodel)
+            };
+            let name = read_text(b, r) else { return(None, @decode_datamodel) };
+            let has_parent = read_bool(b, r) else { return(None, @decode_datamodel) };
+            let parent = if(has_parent) {
+                let p = read_u64(b, r) else { return(None, @decode_datamodel) };
+                Some(SlotId::new(p))
+            } else { None };
+            let n_children32 = read_u32(b, r) else { return(None, @decode_datamodel) };
+            let n_children = n_children32 as usize;
+            if(n_children > MAX_NXWORLD_SLOTS) { return(None, @decode_datamodel) };
+            let mut children: Vec<SlotId> = Vec::with_capacity(n_children);
+            for(0usize..n_children) {
+                _ => {
+                    let c = read_u64(b, r) else { return(None, @decode_datamodel) };
+                    Vec::push(&mut children, SlotId::new(c))
+                }
+            };
+            let pos = read_vec3(b, r) else { return(None, @decode_datamodel) };
+            let rot = read_quat(b, r) else { return(None, @decode_datamodel) };
+            let scale = read_vec3(b, r) else { return(None, @decode_datamodel) };
+            let active = read_bool(b, r) else { return(None, @decode_datamodel) };
+            let persistent = read_bool(b, r) else { return(None, @decode_datamodel) };
+            let owner_peer = read_u64(b, r) else { return(None, @decode_datamodel) };
+            let n_comps32 = read_u32(b, r) else { return(None, @decode_datamodel) };
+            let n_comps = n_comps32 as usize;
+            if(n_comps > MAX_NXWORLD_COMPONENTS) { return(None, @decode_datamodel) };
+            let mut comps: Vec<ComponentId> = Vec::with_capacity(n_comps);
+            for(0usize..n_comps) {
+                _ => {
+                    let c = read_u64(b, r) else { return(None, @decode_datamodel) };
+                    Vec::push(&mut comps, ComponentId::new(c))
+                }
+            };
+            let version = read_u64(b, r) else { return(None, @decode_datamodel) };
+            Vec::push(&mut slots, Slot {
+                id: SlotId::new(id),
+                name: name,
+                parent: parent,
+                children: children,
+                local_pos: pos,
+                local_rot: rot,
+                local_scale: scale,
+                active: active,
+                persistent: persistent,
+                owner_peer: owner_peer,
+                components: comps,
+                version: version
+            })
+        }
+    };
+    // Structural validation: every parent / child reference must resolve inside the world.
+    for(0usize..slots.len()) {
+        i => {
+            if(slots[i].parent) {
+                p => if(find_slot_pos(&slots, p.raw).is_none()) { return(None, @decode_datamodel) };
+            };
+            for(0usize..slots[i].children.len()) {
+                c => if(find_slot_pos(&slots, slots[i].children[c].raw).is_none()) {
+                    return(None, @decode_datamodel)
+                };
+            };
+        }
+    };
+    let n_c32 = read_u32(b, r) else { return(None, @decode_datamodel) };
+    let n_c = n_c32 as usize;
+    if(n_c > MAX_NXWORLD_COMPONENTS) { return(None, @decode_datamodel) };
+    let mut components: Vec<Component> = Vec::with_capacity(n_c);
+    for(0usize..n_c) {
+        _ => {
+            let id = read_u64(b, r) else { return(None, @decode_datamodel) };
+            if(id == 0u64 or { id >= next_component_raw }) { return(None, @decode_datamodel) };
+            let slot_raw = read_u64(b, r) else { return(None, @decode_datamodel) };
+            if(find_slot_pos(&slots, slot_raw).is_none()) { return(None, @decode_datamodel) };
+            let enabled = read_bool(b, r) else { return(None, @decode_datamodel) };
+            let version = read_u64(b, r) else { return(None, @decode_datamodel) };
+            let kind = decode_component_kind(b, r) else { return(None, @decode_datamodel) };
+            Vec::push(&mut components, Component {
+                id: ComponentId::new(id),
+                slot: SlotId::new(slot_raw),
+                enabled: enabled,
+                version: version,
+                kind: kind
+            })
+        }
+    };
+    Some(DataModelWorld {
+        slots: slots,
+        components: components,
+        next_slot_raw: next_slot_raw,
+        next_component_raw: next_component_raw,
+        revision: revision
+    })
+}
+
+fn decode_scripts(b: &Vec<u8>, r: &mut WireReader) -> Option<Vec<WorldScript>> {
+    let n32 = read_u32(b, r) else { return(None, @decode_scripts) };
+    let n = n32 as usize;
+    if(n > MAX_NXWORLD_SCRIPTS) { return(None, @decode_scripts) };
+    let mut out: Vec<WorldScript> = Vec::with_capacity(n);
+    for(0usize..n) {
+        _ => {
+            let name = read_text(b, r) else { return(None, @decode_scripts) };
+            let source = read_text(b, r) else { return(None, @decode_scripts) };
+            Vec::push(&mut out, WorldScript { name: name, source: source })
+        }
+    };
+    Some(out)
+}
+
+fn decode_shaders(b: &Vec<u8>, r: &mut WireReader) -> Option<Vec<WorldShader>> {
+    let n32 = read_u32(b, r) else { return(None, @decode_shaders) };
+    let n = n32 as usize;
+    if(n > MAX_NXWORLD_SHADERS) { return(None, @decode_shaders) };
+    let mut out: Vec<WorldShader> = Vec::with_capacity(n);
+    for(0usize..n) {
+        _ => {
+            let name = read_text(b, r) else { return(None, @decode_shaders) };
+            let wgsl = read_text(b, r) else { return(None, @decode_shaders) };
+            Vec::push(&mut out, WorldShader { name: name, wgsl: wgsl })
+        }
+    };
+    Some(out)
+}
+
+fn decode_assets(b: &Vec<u8>, r: &mut WireReader) -> Option<Vec<[u8; 32]>> {
+    let n32 = read_u32(b, r) else { return(None, @decode_assets) };
+    let n = n32 as usize;
+    if(n > MAX_NXWORLD_ASSETS) { return(None, @decode_assets) };
+    let mut out: Vec<[u8; 32]> = Vec::with_capacity(n);
+    for(0usize..n) {
+        _ => {
+            let k = read_key(b, r) else { return(None, @decode_assets) };
+            Vec::push(&mut out, k)
+        }
+    };
+    Some(out)
+}
+
+// Decode + fully verify a `.nxworld` (BLAKE3 integrity hash, Ed25519 owner signature, content
+// Merkle root, structural DataModel references). Any tampering yields `None`.
+pub fn decode_nxworld(bytes: &Vec<u8>) -> Option<WorldSnapshot> {
+    let total = bytes.len();
+    if(total < NXWORLD_HEADER_BYTES + NXWORLD_TRAILER_BYTES) { return(None, @decode_nxworld) };
+    if(bytes[0] != NXWORLD_MAGIC_0 or { bytes[1] != NXWORLD_MAGIC_1 }
+        or { bytes[2] != NXWORLD_MAGIC_2 } or { bytes[3] != NXWORLD_MAGIC_3 }) {
+        return(None, @decode_nxworld)
+    };
+    if(bytes[4] != NXWORLD_VERSION or { bytes[5] != NXWORLD_FLAG_SIGNED }) {
+        return(None, @decode_nxworld)
+    };
+    let mut hr = WireReader::at(6usize);
+    let body_len32 = read_u32(bytes, &mut hr) else { return(None, @decode_nxworld) };
+    let body_len = body_len32 as usize;
+    let body_end = NXWORLD_HEADER_BYTES + body_len;
+    if(body_end + NXWORLD_TRAILER_BYTES != total) { return(None, @decode_nxworld) };
+
+    // 1. BLAKE3 integrity hash over header || body.
+    let mut covered: Vec<u8> = Vec::with_capacity(body_end);
+    for(0usize..body_end) { i => Vec::push(&mut covered, bytes[i]) };
+    let computed = blake3_32(&covered);
+    let mut tr = WireReader::at(body_end);
+    let stored = read_key(bytes, &mut tr) else { return(None, @decode_nxworld) };
+    if(not(key_eq(&computed, &stored))) { return(None, @decode_nxworld) };
+    let mut sig: Vec<u8> = Vec::with_capacity(64usize);
+    for(0usize..64usize) { i => Vec::push(&mut sig, bytes[body_end + 32usize + i]) };
+
+    // 2. Parse body.
+    let mut r = WireReader::at(NXWORLD_HEADER_BYTES);
+    let manifest = decode_manifest(bytes, &mut r) else { return(None, @decode_nxworld) };
+    let world = decode_datamodel(bytes, &mut r) else { return(None, @decode_nxworld) };
+    let scripts = decode_scripts(bytes, &mut r) else { return(None, @decode_nxworld) };
+    let shaders = decode_shaders(bytes, &mut r) else { return(None, @decode_nxworld) };
+    let assets = decode_assets(bytes, &mut r) else { return(None, @decode_nxworld) };
+    if(r.pos != body_end) { return(None, @decode_nxworld) };
+
+    // 3. Ed25519 owner signature over the integrity hash.
+    if(not(ed25519_verify(&key_to_vec(&manifest.owner_pubkey), &key_to_vec(&computed), &sig))) {
+        return(None, @decode_nxworld)
+    };
+
+    let snap = WorldSnapshot {
+        manifest: manifest,
+        world: world,
+        scripts: scripts,
+        shaders: shaders,
+        asset_hashes: assets
+    };
+    // 4. Content Merkle root must match the signed manifest.
+    let root = compute_content_merkle_root(&snap);
+    if(not(key_eq(&root, &snap.manifest.merkle_root))) { return(None, @decode_nxworld) };
+    Some(snap)
+}
