@@ -1,0 +1,193 @@
+// Real-Time Walk-Through Portal Camera, Speculative Pre-Stream & Seamless Crossing.
+// Zero `unsafe`, portable Native + WASM.
+//
+// Transforms the viewer camera across the source -> destination portal affine transform
+// and emits the destination clip plane (`Vec4`) for planar render-to-texture passes,
+// plus exact plane-crossing + aperture bounds checks with velocity/yaw re-orientation.
+
+use covey_math::{Vec3, Vec4, Mat4, Frustum, sin, cos, atan2, abs_f32, clamp_f32, wrap_angle};
+use nexus_render::{CameraUniforms};
+use super::presence::{SpacePresence, clone_string};
+use super::docking::{DockPlacement, DEFAULT_PORTAL_WIDTH, DEFAULT_PORTAL_HEIGHT};
+
+pub struct PortalSpec {
+    pub id: u64,
+    pub src_pos: Vec3,
+    pub src_normal: Vec3,
+    pub src_up: Vec3,
+    pub width: f32,
+    pub height: f32,
+    pub dst_pos: Vec3,
+    pub dst_normal: Vec3,
+    pub dst_up: Vec3,
+    pub target_space_slug: String,
+    pub target_host_id: [u8; 32]
+}
+
+pub struct PortalCrossing {
+    pub new_pos: Vec3,
+    pub new_vel: Vec3,
+    pub new_yaw: f32,
+    pub target_space_slug: String
+}
+
+// Construct a right-handed orthonormal portal basis `(right, up, normal)` from
+// `(normal, up_hint)` with `right = up x normal` and `det = +1`.
+fn portal_basis(normal_in: Vec3, up_hint: Vec3) -> (Vec3, Vec3, Vec3) {
+    let n = normal_in.normalize_or(Vec3::Z);
+    let fallback_up = if(abs_f32(n.dot(Vec3::UP)) > 0.99f32) { Vec3::X } else { Vec3::UP };
+    let u_raw = up_hint - n.scale(up_hint.dot(n));
+    let u = u_raw.normalize_or(fallback_up);
+    let r = u.cross(n).normalize_or(Vec3::X);
+    let u_ortho = n.cross(r).normalize_or(u);
+    (r, u_ortho, n)
+}
+
+fn portal_frame_mat(pos: Vec3, normal: Vec3, up_hint: Vec3) -> Mat4 {
+    let (r, u, n) = portal_basis(normal, up_hint);
+    Mat4::from_cols(
+        r.extend(0.0f32),
+        u.extend(0.0f32),
+        n.extend(0.0f32),
+        pos.extend(1.0f32)
+    )
+}
+
+// Rigid affine transform `T_src_to_dst` mapping points & directions entering the
+// source portal (moving along `-src_normal`) to points & directions emerging from
+// the destination portal (moving along `+dst_normal`), preserving handedness (`det = +1`).
+pub fn compute_portal_transform(portal: &PortalSpec) -> Mat4 {
+    let m_src = portal_frame_mat(portal.src_pos, portal.src_normal, portal.src_up);
+    let m_dst = portal_frame_mat(portal.dst_pos, portal.dst_normal, portal.dst_up);
+    // 180-degree rotation about portal local Y (`-src_n -> +dst_n`, `+src_r -> -dst_r`, `+src_u -> +dst_u`).
+    let flip_y180 = Mat4::from_cols(
+        Vec4::new(-1.0f32, 0.0f32, 0.0f32, 0.0f32),
+        Vec4::new(0.0f32, 1.0f32, 0.0f32, 0.0f32),
+        Vec4::new(0.0f32, 0.0f32, -1.0f32, 0.0f32),
+        Vec4::W
+    );
+    m_dst * flip_y180 * m_src.inverse_rigid()
+}
+
+// Compute the destination clip plane `Vec4(n.x, n.y, n.z, d)` where
+// `dot(world_pos, n) + d >= 0` keeps geometry on the front (`+dst_normal`) side of the
+// destination portal and clips occluders behind it.
+pub fn compute_destination_clip_plane(portal: &PortalSpec) -> Vec4 {
+    let n = portal.dst_normal.normalize_or(Vec3::Z);
+    let d = 0.0f32 - n.dot(portal.dst_pos);
+    Vec4::new(n.x, n.y, n.z, d)
+}
+
+// Real-time walk-through portal camera transform for planar render-to-texture passes.
+// Returns `(portal_camera, destination_clip_plane)` where `portal_camera.clip_plane` is
+// also populated with `destination_clip_plane`.
+pub fn compute_portal_camera(
+    main_cam: CameraUniforms,
+    portal: &PortalSpec
+) -> (CameraUniforms, Vec4) {
+    let t_src_to_dst = compute_portal_transform(portal);
+    let t_dst_to_src = t_src_to_dst.inverse_rigid();
+
+    let portal_eye = t_src_to_dst.transform_point(main_cam.eye);
+    let portal_view = main_cam.view * t_dst_to_src;
+    let portal_vp = main_cam.proj * portal_view;
+    let clip_plane = compute_destination_clip_plane(portal);
+
+    let portal_cam = CameraUniforms {
+        eye: portal_eye,
+        view: portal_view,
+        proj: main_cam.proj,
+        view_proj: portal_vp,
+        frustum: Frustum::from_view_proj_zo(portal_vp),
+        clip_plane: clip_plane
+    };
+    (portal_cam, clip_plane)
+}
+
+// Speculative pre-stream trigger: returns `true` when the player is within `trigger_dist`
+// of the source portal and on its approach side, so the client can begin streaming the
+// adjacent Space's Merkle state & assets before the player steps through.
+pub fn should_prestream(player_pos: Vec3, portal: &PortalSpec, trigger_dist: f32) -> Bool {
+    if(trigger_dist <= 0.0f32) { return(false, @should_prestream) };
+    let delta = player_pos - portal.src_pos;
+    let dist_sq = delta.length_sq();
+    if(dist_sq > trigger_dist * trigger_dist) { return(false, @should_prestream) };
+    let n = portal.src_normal.normalize_or(Vec3::Z);
+    // Allow small negative tolerance (-0.5m) so pre-stream does not flicker right at the plane.
+    delta.dot(n) >= -0.5f32
+}
+
+// Exact plane-crossing + rectangular aperture bounds check with position, velocity,
+// and yaw re-orientation across the portal transform.
+pub fn check_portal_crossing(
+    prev_pos: Vec3,
+    cur_pos: Vec3,
+    cur_vel: Vec3,
+    cur_yaw: f32,
+    portal: &PortalSpec
+) -> Option<PortalCrossing> {
+    let (src_r, src_u, src_n) = portal_basis(portal.src_normal, portal.src_up);
+    let d_prev = (prev_pos - portal.src_pos).dot(src_n);
+    let d_cur = (cur_pos - portal.src_pos).dot(src_n);
+
+    // Must cross strictly from the front side (`>= 0`) to the back side (`< 0`).
+    if(d_prev < 0.0f32 or { d_cur >= 0.0f32 }) {
+        return(None, @check_portal_crossing)
+    };
+
+    let denom = d_prev - d_cur;
+    if(denom <= 0.000001f32) {
+        return(None, @check_portal_crossing)
+    };
+    let t = clamp_f32(d_prev / denom, 0.0f32, 1.0f32);
+    let hit_pos = prev_pos + (cur_pos - prev_pos).scale(t);
+
+    // Rectangular aperture bounds check in portal-local (right, up) coordinates.
+    let rel = hit_pos - portal.src_pos;
+    let local_x = rel.dot(src_r);
+    let local_y = rel.dot(src_u);
+    let half_w = portal.width * 0.5f32;
+    let half_h = portal.height * 0.5f32;
+    if(abs_f32(local_x) > half_w or { abs_f32(local_y) > half_h }) {
+        return(None, @check_portal_crossing)
+    };
+
+    let t_src_to_dst = compute_portal_transform(portal);
+    let new_pos = t_src_to_dst.transform_point(cur_pos);
+    let new_vel = t_src_to_dst.transform_dir(cur_vel);
+
+    // Re-orient horizontal yaw through the portal rotation.
+    let fwd = Vec3::new(sin(cur_yaw), 0.0f32, cos(cur_yaw));
+    let new_fwd = t_src_to_dst.transform_dir(fwd);
+    let new_yaw = wrap_angle(atan2(new_fwd.x, new_fwd.z));
+
+    Some(PortalCrossing {
+        new_pos: new_pos,
+        new_vel: new_vel,
+        new_yaw: new_yaw,
+        target_space_slug: clone_string(&portal.target_space_slug)
+    })
+}
+
+// Convenience builder connecting a live `DockPlacement` + `SpacePresence` to a
+// walk-through `PortalSpec` arriving at the docked Space's local `(0, portal_h/2, 0)`
+// arrival pad facing `+Z`.
+pub fn build_dock_portal_spec(
+    id: u64,
+    placement: &DockPlacement,
+    presence: &SpacePresence
+) -> PortalSpec {
+    PortalSpec {
+        id: id,
+        src_pos: placement.portal_pos,
+        src_normal: placement.portal_normal,
+        src_up: Vec3::UP,
+        width: DEFAULT_PORTAL_WIDTH,
+        height: DEFAULT_PORTAL_HEIGHT,
+        dst_pos: Vec3::new(0.0f32, DEFAULT_PORTAL_HEIGHT * 0.5f32, 0.0f32),
+        dst_normal: Vec3::Z,
+        dst_up: Vec3::UP,
+        target_space_slug: clone_string(&presence.space_slug),
+        target_host_id: presence.owner_pubkey
+    }
+}

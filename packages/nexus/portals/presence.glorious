@@ -1,0 +1,396 @@
+// Live Space Presence wire codec & bounded deterministic CommonsDirectory.
+// Zero `unsafe`, portable Native + WASM.
+//
+// Whenever a host publishes a public Space (signed by their Ed25519 key), their
+// `SpacePresence` beacon enters `CommonsDirectory` (bounded to `MAX_DOCKED_SPACES = 32`,
+// deterministically ordered by `owner_pubkey`). Going offline (TTL expiry) or toggling
+// Private undocks cleanly with zero ghost towns and zero coordinate squatting.
+
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, int_wrapping_mul};
+use std::vec::{Vec};
+
+pub const MAX_DOCKED_SPACES: usize = 32usize;
+pub const DEFAULT_PRESENCE_TTL_MS: u64 = 15000u64;
+
+pub const PRESENCE_WIRE_MAGIC: u8 = 0x50u8;
+pub const PRESENCE_WIRE_VERSION: u8 = 1u8;
+pub const PRESENCE_FIXED_HEADER_BYTES: usize = 87usize;
+
+pub const MAX_SLUG_BYTES: usize = 64usize;
+pub const MAX_TITLE_BYTES: usize = 128usize;
+pub const MAX_RELAY_URL_BYTES: usize = 256usize;
+
+pub struct SpacePresence {
+    pub owner_pubkey: [u8; 32],
+    pub space_slug: String,
+    pub title: String,
+    pub peer_count: u32,
+    pub merkle_root: [u8; 32],
+    pub relay_url: String,
+    pub is_public: Bool,
+    pub last_seen_ms: u64,
+    pub seq: u64
+}
+
+pub fn clone_string(s: &String) -> String {
+    String::from(String::as_str(s))
+}
+
+pub fn zero_bytes32() -> [u8; 32] {
+    [
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+    ]
+}
+
+pub fn eq_bytes32(a: &[u8; 32], b: &[u8; 32]) -> Bool {
+    for(0usize..32usize) {
+        i => if(a[i] != b[i]) { return(false, @eq_bytes32) };
+    };
+    true
+}
+
+// Deterministic lexicographic comparison of 32-byte Ed25519 public keys.
+// Returns -1 if a < b, 0 if a == b, +1 if a > b.
+pub fn cmp_bytes32(a: &[u8; 32], b: &[u8; 32]) -> i32 {
+    for(0usize..32usize) {
+        i => {
+            if(a[i] < b[i]) { return(-1i32, @cmp_bytes32) };
+            if(a[i] > b[i]) { return(1i32, @cmp_bytes32) };
+        }
+    };
+    0i32
+}
+
+pub fn clone_presence(p: &SpacePresence) -> SpacePresence {
+    SpacePresence {
+        owner_pubkey: p.owner_pubkey,
+        space_slug: clone_string(&p.space_slug),
+        title: clone_string(&p.title),
+        peer_count: p.peer_count,
+        merkle_root: p.merkle_root,
+        relay_url: clone_string(&p.relay_url),
+        is_public: p.is_public,
+        last_seen_ms: p.last_seen_ms,
+        seq: p.seq
+    }
+}
+
+// =========================================================================
+// Compact Big-Endian Binary Codec (`encode_presence` / `decode_presence`)
+// =========================================================================
+
+fn shl16(x: u16, s: u32) -> u16 {
+    int_wrapping_mul(x, int_shl(1u16, s as u16))
+}
+
+fn shr16(x: u16, s: u32) -> u16 {
+    int_shr(x, s as u16)
+}
+
+fn shl32(x: u32, s: u32) -> u32 {
+    int_wrapping_mul(x, int_shl(1u32, s))
+}
+
+fn shr32(x: u32, s: u32) -> u32 {
+    int_shr(x, s)
+}
+
+fn shl64(x: u64, s: u32) -> u64 {
+    int_wrapping_mul(x, int_shl(1u64, s as u64))
+}
+
+fn shr64(x: u64, s: u32) -> u64 {
+    int_shr(x, s as u64)
+}
+
+fn push_u16_be(out: &mut Vec<u8>, v: u16) {
+    Vec::push(out, int_and(shr16(v, 8u32), 255u16) as u8);
+    Vec::push(out, int_and(v, 255u16) as u8)
+}
+
+fn push_u32_be(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, int_and(shr32(v, 24u32), 255u32) as u8);
+    Vec::push(out, int_and(shr32(v, 16u32), 255u32) as u8);
+    Vec::push(out, int_and(shr32(v, 8u32), 255u32) as u8);
+    Vec::push(out, int_and(v, 255u32) as u8)
+}
+
+fn push_u64_be(out: &mut Vec<u8>, v: u64) {
+    push_u32_be(out, int_and(shr64(v, 32u32), 4294967295u64) as u32);
+    push_u32_be(out, int_and(v, 4294967295u64) as u32)
+}
+
+fn push_bytes32(out: &mut Vec<u8>, b: &[u8; 32]) {
+    for(0usize..32usize) { i => Vec::push(out, b[i]) };
+}
+
+fn push_capped_str(out: &mut Vec<u8>, s: &String, max_len: usize) {
+    let bs = String::as_bytes(s);
+    let n = if(bs.len() > max_len) { max_len } else { bs.len() };
+    push_u16_be(out, n as u16);
+    for(0usize..n) { i => Vec::push(out, bs[i]) };
+}
+
+struct WireReader {
+    pos: usize
+}
+impl Use<[0, *]> for WireReader {}
+
+fn read_u8(b: &Vec<u8>, r: &mut WireReader) -> Option<u8> {
+    if(r.pos >= b.len()) { return(None, @read_u8) };
+    let v = b[r.pos];
+    r.pos = r.pos + 1usize;
+    Some(v)
+}
+
+fn read_u16_be(b: &Vec<u8>, r: &mut WireReader) -> Option<u16> {
+    if(r.pos + 2usize > b.len()) { return(None, @read_u16_be) };
+    let o = r.pos;
+    r.pos = o + 2usize;
+    Some(int_or(shl16(b[o] as u16, 8u32), b[o + 1usize] as u16))
+}
+
+fn read_u32_be(b: &Vec<u8>, r: &mut WireReader) -> Option<u32> {
+    if(r.pos + 4usize > b.len()) { return(None, @read_u32_be) };
+    let o = r.pos;
+    r.pos = o + 4usize;
+    Some(int_or(
+        int_or(shl32(b[o] as u32, 24u32), shl32(b[o + 1usize] as u32, 16u32)),
+        int_or(shl32(b[o + 2usize] as u32, 8u32), b[o + 3usize] as u32)
+    ))
+}
+
+fn read_u64_be(b: &Vec<u8>, r: &mut WireReader) -> Option<u64> {
+    let hi = read_u32_be(b, r) else { return(None, @read_u64_be) };
+    let lo = read_u32_be(b, r) else { return(None, @read_u64_be) };
+    Some(int_or(shl64(hi as u64, 32u32), lo as u64))
+}
+
+fn read_bytes32(b: &Vec<u8>, r: &mut WireReader) -> Option<[u8; 32]> {
+    if(r.pos + 32usize > b.len()) { return(None, @read_bytes32) };
+    let mut out = zero_bytes32();
+    for(0usize..32usize) { i => out[i] = b[r.pos + i] };
+    r.pos = r.pos + 32usize;
+    Some(out)
+}
+
+fn read_capped_str(b: &Vec<u8>, r: &mut WireReader, max_len: usize) -> Option<String> {
+    let n_u16 = read_u16_be(b, r) else { return(None, @read_capped_str) };
+    let n = n_u16 as usize;
+    if(n > max_len or { r.pos + n > b.len() }) { return(None, @read_capped_str) };
+    let mut raw: Vec<u8> = Vec::with_capacity(n);
+    for(0usize..n) { i => Vec::push(&mut raw, b[r.pos + i]) };
+    r.pos = r.pos + n;
+    match(String::from_utf8(raw)) {
+        Ok(s) => Some(s),
+        Err(_) => None
+    }
+}
+
+pub fn encode_presence(p: &SpacePresence) -> Vec<u8> {
+    let cap = PRESENCE_FIXED_HEADER_BYTES + 6usize + String::as_bytes(&p.space_slug).len()
+        + String::as_bytes(&p.title).len() + String::as_bytes(&p.relay_url).len();
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    Vec::push(&mut out, PRESENCE_WIRE_MAGIC);
+    Vec::push(&mut out, PRESENCE_WIRE_VERSION);
+    Vec::push(&mut out, if(p.is_public) { 1u8 } else { 0u8 });
+    push_bytes32(&mut out, &p.owner_pubkey);
+    push_bytes32(&mut out, &p.merkle_root);
+    push_u32_be(&mut out, p.peer_count);
+    push_u64_be(&mut out, p.last_seen_ms);
+    push_u64_be(&mut out, p.seq);
+    push_capped_str(&mut out, &p.space_slug, MAX_SLUG_BYTES);
+    push_capped_str(&mut out, &p.title, MAX_TITLE_BYTES);
+    push_capped_str(&mut out, &p.relay_url, MAX_RELAY_URL_BYTES);
+    out
+}
+
+pub fn decode_presence(bytes: &Vec<u8>) -> Option<SpacePresence> {
+    if(bytes.len() < PRESENCE_FIXED_HEADER_BYTES + 6usize) {
+        return(None, @decode_presence)
+    };
+    let mut r = WireReader { pos: 0usize };
+    let magic = read_u8(bytes, &mut r) else { return(None, @decode_presence) };
+    let version = read_u8(bytes, &mut r) else { return(None, @decode_presence) };
+    if(magic != PRESENCE_WIRE_MAGIC or { version != PRESENCE_WIRE_VERSION }) {
+        return(None, @decode_presence)
+    };
+    let flags = read_u8(bytes, &mut r) else { return(None, @decode_presence) };
+    if(flags > 1u8) { return(None, @decode_presence) };
+    let owner_pubkey = read_bytes32(bytes, &mut r) else { return(None, @decode_presence) };
+    let merkle_root = read_bytes32(bytes, &mut r) else { return(None, @decode_presence) };
+    let peer_count = read_u32_be(bytes, &mut r) else { return(None, @decode_presence) };
+    let last_seen_ms = read_u64_be(bytes, &mut r) else { return(None, @decode_presence) };
+    let seq = read_u64_be(bytes, &mut r) else { return(None, @decode_presence) };
+    let space_slug = read_capped_str(bytes, &mut r, MAX_SLUG_BYTES) else {
+        return(None, @decode_presence)
+    };
+    let title = read_capped_str(bytes, &mut r, MAX_TITLE_BYTES) else {
+        return(None, @decode_presence)
+    };
+    let relay_url = read_capped_str(bytes, &mut r, MAX_RELAY_URL_BYTES) else {
+        return(None, @decode_presence)
+    };
+    if(r.pos != bytes.len()) { return(None, @decode_presence) };
+    Some(SpacePresence {
+        owner_pubkey: owner_pubkey,
+        space_slug: space_slug,
+        title: title,
+        peer_count: peer_count,
+        merkle_root: merkle_root,
+        relay_url: relay_url,
+        is_public: flags == 1u8,
+        last_seen_ms: last_seen_ms,
+        seq: seq
+    })
+}
+
+// =========================================================================
+// Bounded Deterministic CommonsDirectory (`MAX_DOCKED_SPACES = 32`)
+// =========================================================================
+
+pub struct CommonsDirectory {
+    pub entries: Vec<SpacePresence>,
+    pub ttl_ms: u64
+}
+
+impl CommonsDirectory {
+    pub fn new(ttl_ms: u64) -> CommonsDirectory {
+        let clamped_ttl = if(ttl_ms == 0u64) { 1u64 } else { ttl_ms };
+        CommonsDirectory {
+            entries: Vec::with_capacity(MAX_DOCKED_SPACES),
+            ttl_ms: clamped_ttl
+        }
+    }
+
+    pub fn with_default_ttl() -> CommonsDirectory {
+        CommonsDirectory::new(DEFAULT_PRESENCE_TTL_MS)
+    }
+
+    pub fn len(dir: &CommonsDirectory) -> usize {
+        dir.entries.len()
+    }
+
+    pub fn is_empty(dir: &CommonsDirectory) -> Bool {
+        dir.entries.len() == 0usize
+    }
+
+    // Locate an entry by `owner_pubkey` (O(1) bounded, <= 32 entries).
+    pub fn find_index(dir: &CommonsDirectory, owner_pubkey: &[u8; 32]) -> Option<usize> {
+        for(0usize..dir.entries.len()) {
+            i => if(eq_bytes32(&dir.entries[i].owner_pubkey, owner_pubkey)) {
+                return(Some(i), @find_index)
+            };
+        };
+        None
+    }
+
+    // Remove all entries whose `now_ms - last_seen_ms >= ttl_ms`.
+    // Preserves ascending `owner_pubkey` ordering and compacts the ring.
+    pub fn prune_expired(dir: &mut CommonsDirectory, now_ms: u64) -> usize {
+        let old_len = dir.entries.len();
+        if(old_len == 0usize) { return(0usize, @prune_expired) };
+        let mut kept: Vec<SpacePresence> = Vec::with_capacity(old_len);
+        let mut removed = 0usize;
+        for(0usize..old_len) {
+            i => {
+                let expired = now_ms >= dir.entries[i].last_seen_ms
+                    and { (now_ms - dir.entries[i].last_seen_ms) >= dir.ttl_ms };
+                if(expired) {
+                    removed = removed + 1usize
+                } else {
+                    Vec::push(&mut kept, clone_presence(&dir.entries[i]))
+                }
+            }
+        };
+        if(removed > 0usize) {
+            dir.entries = kept
+        };
+        removed
+    }
+
+    // Explicitly undock a Space by `owner_pubkey`.
+    pub fn undock(dir: &mut CommonsDirectory, owner_pubkey: &[u8; 32]) -> Bool {
+        let idx = CommonsDirectory::find_index(dir, owner_pubkey) else {
+            return(false, @undock)
+        };
+        let n = dir.entries.len();
+        let mut next: Vec<SpacePresence> = Vec::with_capacity(n - 1usize);
+        for(0usize..n) {
+            i => if(i != idx) { Vec::push(&mut next, clone_presence(&dir.entries[i])) };
+        };
+        dir.entries = next;
+        true
+    }
+
+    // Insert or update a live Space presence beacon at local receive time `now_ms`.
+    //
+    // Rules:
+    //   1. Stale `seq` (< existing `seq`) is rejected.
+    //   2. `is_public == false` immediately undocks the Space (zero ghost towns).
+    //   3. Directory stays strictly bounded to `MAX_DOCKED_SPACES` (32) and sorted
+    //      ascending by `owner_pubkey` so all clients derive identical dock layouts
+    //      without central coordination. When full after pruning, deterministic
+    //      pubkey ordering evicts the lexicographically highest key if the incoming
+    //      key sorts before it.
+    pub fn upsert(dir: &mut CommonsDirectory, mut presence: SpacePresence, now_ms: u64) -> Bool {
+        presence.last_seen_ms = now_ms;
+
+        match(CommonsDirectory::find_index(dir, &presence.owner_pubkey)) {
+            Some(idx) => {
+                if(presence.seq < dir.entries[idx].seq) {
+                    return(false, @upsert)
+                };
+                if(not(presence.is_public)) {
+                    return(CommonsDirectory::undock(dir, &presence.owner_pubkey), @upsert)
+                };
+                dir.entries[idx] = presence;
+                true
+            },
+            None => {
+                if(not(presence.is_public)) {
+                    return(false, @upsert)
+                };
+                if(dir.entries.len() >= MAX_DOCKED_SPACES) {
+                    CommonsDirectory::prune_expired(dir, now_ms);
+                };
+                if(dir.entries.len() >= MAX_DOCKED_SPACES) {
+                    let last_idx = dir.entries.len() - 1usize;
+                    if(cmp_bytes32(&presence.owner_pubkey, &dir.entries[last_idx].owner_pubkey)
+                        >= 0i32) {
+                        return(false, @upsert)
+                    };
+                };
+                // Insert into sorted position, capping total length at MAX_DOCKED_SPACES.
+                let n = dir.entries.len();
+                let mut next: Vec<SpacePresence> = Vec::with_capacity(MAX_DOCKED_SPACES);
+                let mut inserted = false;
+                for(0usize..n) {
+                    i => {
+                        if(not(inserted)
+                            and {
+                                cmp_bytes32(&presence.owner_pubkey, &dir.entries[i].owner_pubkey)
+                                    < 0i32
+                            }) {
+                            if(next.len() < MAX_DOCKED_SPACES) {
+                                Vec::push(&mut next, clone_presence(&presence))
+                            };
+                            inserted = true
+                        };
+                        if(next.len() < MAX_DOCKED_SPACES) {
+                            Vec::push(&mut next, clone_presence(&dir.entries[i]))
+                        };
+                    }
+                };
+                if(not(inserted) and { next.len() < MAX_DOCKED_SPACES }) {
+                    Vec::push(&mut next, presence)
+                };
+                dir.entries = next;
+                true
+            }
+        }
+    }
+}

@@ -1,0 +1,437 @@
+// Expandable Scenic Ring Docking & Procedural Glowing Bridge/Portal Archway Mesh.
+// Zero `unsafe`, portable Native + WASM.
+//
+// Live public Spaces in `CommonsDirectory` automatically dock around the outer
+// Sanctuary Commons perimeter (`DEFAULT_COMMONS_RADIUS = 30m`) with deterministic
+// angular spacing, smooth fade/slide-in (`smooth_alpha` 0 -> 1), graceful undock
+// (`smooth_alpha` 1 -> 0), and an outer `space_world_offset: Mat4` so no Space ever
+// shifts its own internal `(0, 0, 0)` `DataModel` coordinates.
+
+use std::vec::{Vec};
+use covey_math::{PI, TAU, Vec2, Vec3, Quat, Mat4, Color, sin, cos, clamp_f32, lerp_f32, smoothstep};
+use nexus_render::{RenderVertex, MeshData};
+use super::presence::{CommonsDirectory, eq_bytes32};
+
+pub const DEFAULT_COMMONS_RADIUS: f32 = 30.0f32;
+pub const DEFAULT_BRIDGE_LENGTH: f32 = 8.0f32;
+pub const DEFAULT_BRIDGE_WIDTH: f32 = 3.2f32;
+pub const DEFAULT_PORTAL_WIDTH: f32 = 2.6f32;
+pub const DEFAULT_PORTAL_HEIGHT: f32 = 3.4f32;
+pub const DEFAULT_SPACE_OFFSET_GAP: f32 = 2.0f32;
+pub const DOCK_FADE_IN_RATE: f32 = 2.0f32;
+pub const DOCK_FADE_OUT_RATE: f32 = 2.5f32;
+pub const DOCK_SLIDE_DROP_M: f32 = 1.6f32;
+
+pub struct DockPlacement {
+    pub space_key: [u8; 32],
+    pub dock_index: usize,
+    pub bridge_origin: Vec3,
+    pub bridge_yaw: f32,
+    pub portal_pos: Vec3,
+    pub portal_normal: Vec3,
+    pub space_world_offset: Mat4,
+    pub smooth_alpha: f32
+}
+impl Use<[0, *]> for DockPlacement {}
+
+fn build_placement_at_angle(
+    space_key: [u8; 32],
+    dock_index: usize,
+    angle: f32,
+    commons_radius: f32,
+    smooth_alpha: f32
+) -> DockPlacement {
+    let alpha = clamp_f32(smooth_alpha, 0.0f32, 1.0f32);
+    let ease = smoothstep(0.0f32, 1.0f32, alpha);
+    let y_slide = (0.0f32 - DOCK_SLIDE_DROP_M) * (1.0f32 - ease);
+
+    let dir_out = Vec3::new(sin(angle), 0.0f32, cos(angle));
+    let bridge_origin = Vec3::new(
+        dir_out.x * commons_radius,
+        y_slide,
+        dir_out.z * commons_radius
+    );
+    let portal_radius = commons_radius + DEFAULT_BRIDGE_LENGTH;
+    let portal_pos = Vec3::new(
+        dir_out.x * portal_radius,
+        y_slide + DEFAULT_PORTAL_HEIGHT * 0.5f32,
+        dir_out.z * portal_radius
+    );
+    // Portal normal faces inward toward the Sanctuary Commons so approaching walkers
+    // enter from the front side (`dot(p - portal_pos, portal_normal) > 0`).
+    let portal_normal = dir_out.scale(-1.0f32);
+
+    // Docked Space's local (0, 0, 0) sits beyond the portal archway, rotated to align
+    // with the radial bridge without modifying the Space's internal DataModel coordinates.
+    let space_radius = portal_radius + DEFAULT_SPACE_OFFSET_GAP;
+    let space_origin = Vec3::new(
+        dir_out.x * space_radius,
+        0.0f32,
+        dir_out.z * space_radius
+    );
+    let space_rot = Quat::from_axis_angle(Vec3::UP, angle);
+    let space_world_offset = Mat4::from_trs(space_origin, space_rot, Vec3::ONE);
+
+    DockPlacement {
+        space_key: space_key,
+        dock_index: dock_index,
+        bridge_origin: bridge_origin,
+        bridge_yaw: angle,
+        portal_pos: portal_pos,
+        portal_normal: portal_normal,
+        space_world_offset: space_world_offset,
+        smooth_alpha: alpha
+    }
+}
+
+// Compute deterministic perimeter dock placements for all live Spaces in `dir`.
+// Places Spaces evenly around `commons_radius` (typically 30m) in `dir`'s deterministic
+// `owner_pubkey` order. `dt` advances initial fade-in (`dt <= 0` snaps to `1.0`).
+pub fn compute_dock_placements(
+    dir: &CommonsDirectory,
+    commons_radius: f32,
+    dt: f32
+) -> Vec<DockPlacement> {
+    let n = dir.entries.len();
+    let mut out: Vec<DockPlacement> = Vec::with_capacity(n);
+    if(n == 0usize) { return(out, @compute_dock_placements) };
+
+    let r = if(commons_radius < 4.0f32) { 4.0f32 } else { commons_radius };
+    let angle_step = TAU / (n as f32);
+    let alpha = if(dt <= 0.0f32) {
+        1.0f32
+    } else {
+        clamp_f32(dt * DOCK_FADE_IN_RATE, 0.0f32, 1.0f32)
+    };
+
+    for(0usize..n) {
+        i => {
+            let angle = (i as f32) * angle_step;
+            Vec::push(
+                &mut out,
+                build_placement_at_angle(dir.entries[i].owner_pubkey, i, angle, r, alpha)
+            )
+        }
+    };
+    out
+}
+
+fn find_prev_placement(prev: &Vec<DockPlacement>, key: &[u8; 32]) -> Option<usize> {
+    for(0usize..prev.len()) {
+        i => if(eq_bytes32(&prev[i].space_key, key)) { return(Some(i), @find_prev_placement) };
+    };
+    None
+}
+
+// Stateful frame-to-frame dock ring animator:
+//   - Newly docked Spaces fade/slide in (`smooth_alpha`: 0 -> 1).
+//   - Active Spaces smoothly slide to their compacted ring angle when peers join/leave.
+//   - Undocked Spaces gracefully fade out (`smooth_alpha`: 1 -> 0) and are removed once 0.
+pub fn step_dock_placements(
+    prev: &Vec<DockPlacement>,
+    dir: &CommonsDirectory,
+    commons_radius: f32,
+    dt: f32
+) -> Vec<DockPlacement> {
+    let step_dt = if(dt < 0.0f32) { 0.0f32 } else { dt };
+    let r = if(commons_radius < 4.0f32) { 4.0f32 } else { commons_radius };
+    let n = dir.entries.len();
+    let mut out: Vec<DockPlacement> = Vec::with_capacity(n + prev.len());
+
+    // 1. Active live Spaces from `CommonsDirectory`.
+    if(n > 0usize) {
+        let angle_step = TAU / (n as f32);
+        let blend = clamp_f32(step_dt * 6.0f32, 0.0f32, 1.0f32);
+        for(0usize..n) {
+            i => {
+                let key = dir.entries[i].owner_pubkey;
+                let target_angle = (i as f32) * angle_step;
+                let (angle, alpha) = match(find_prev_placement(prev, &key)) {
+                    Some(pi) => {
+                        let prev_p = prev[pi];
+                        let next_a = clamp_f32(
+                            prev_p.smooth_alpha + step_dt * DOCK_FADE_IN_RATE,
+                            0.0f32,
+                            1.0f32
+                        );
+                        // Shortest-arc angular blend toward compacted ring slot.
+                        let mut diff = target_angle - prev_p.bridge_yaw;
+                        if(diff > PI) { diff = diff - TAU };
+                        if(diff < 0.0f32 - PI) { diff = diff + TAU };
+                        let next_yaw = prev_p.bridge_yaw + diff * blend;
+                        (next_yaw, next_a)
+                    },
+                    None => {
+                        let init_a = clamp_f32(step_dt * DOCK_FADE_IN_RATE, 0.0f32, 1.0f32);
+                        (target_angle, init_a)
+                    }
+                };
+                Vec::push(&mut out, build_placement_at_angle(key, i, angle, r, alpha))
+            }
+        }
+    };
+
+    // 2. Gracefully fade out undocked Spaces that were present in `prev` but left `dir`.
+    for(0usize..prev.len()) {
+        pi => {
+            let old = prev[pi];
+            match(CommonsDirectory::find_index(dir, &old.space_key)) {
+                Some(_) => (),
+                None => {
+                    let next_a = old.smooth_alpha - step_dt * DOCK_FADE_OUT_RATE;
+                    if(next_a > 0.001f32) {
+                        Vec::push(
+                            &mut out,
+                            build_placement_at_angle(
+                                old.space_key,
+                                old.dock_index,
+                                old.bridge_yaw,
+                                r,
+                                next_a
+                            )
+                        )
+                    };
+                }
+            }
+        }
+    };
+    out
+}
+
+// =========================================================================
+// Procedural Glowing Bridge & Portal Archway Mesh Builder
+// =========================================================================
+
+fn push_colored_quad(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    p3: Vec3,
+    normal: Vec3,
+    col: Color
+) {
+    let base = Vec::len(verts) as u32;
+    Vec::push(verts, RenderVertex::new(p0, normal, Vec2::new(0.0f32, 1.0f32), col));
+    Vec::push(verts, RenderVertex::new(p1, normal, Vec2::new(1.0f32, 1.0f32), col));
+    Vec::push(verts, RenderVertex::new(p2, normal, Vec2::new(1.0f32, 0.0f32), col));
+    Vec::push(verts, RenderVertex::new(p3, normal, Vec2::new(0.0f32, 0.0f32), col));
+    Vec::push(indices, base);
+    Vec::push(indices, base + 1u32);
+    Vec::push(indices, base + 2u32);
+    Vec::push(indices, base);
+    Vec::push(indices, base + 2u32);
+    Vec::push(indices, base + 3u32)
+}
+
+fn push_colored_box(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    center: Vec3,
+    half: Vec3,
+    col: Color
+) {
+    let x0 = center.x - half.x;
+    let x1 = center.x + half.x;
+    let y0 = center.y - half.y;
+    let y1 = center.y + half.y;
+    let z0 = center.z - half.z;
+    let z1 = center.z + half.z;
+
+    // +Z front
+    push_colored_quad(
+        verts, indices,
+        Vec3::new(x0, y0, z1), Vec3::new(x1, y0, z1),
+        Vec3::new(x1, y1, z1), Vec3::new(x0, y1, z1),
+        Vec3::Z, col
+    );
+    // -Z back
+    push_colored_quad(
+        verts, indices,
+        Vec3::new(x1, y0, z0), Vec3::new(x0, y0, z0),
+        Vec3::new(x0, y1, z0), Vec3::new(x1, y1, z0),
+        Vec3::FORWARD, col
+    );
+    // +X right
+    push_colored_quad(
+        verts, indices,
+        Vec3::new(x1, y0, z1), Vec3::new(x1, y0, z0),
+        Vec3::new(x1, y1, z0), Vec3::new(x1, y1, z1),
+        Vec3::X, col
+    );
+    // -X left
+    push_colored_quad(
+        verts, indices,
+        Vec3::new(x0, y0, z0), Vec3::new(x0, y0, z1),
+        Vec3::new(x0, y1, z1), Vec3::new(x0, y1, z0),
+        Vec3::new(-1.0f32, 0.0f32, 0.0f32), col
+    );
+    // +Y top
+    push_colored_quad(
+        verts, indices,
+        Vec3::new(x0, y1, z1), Vec3::new(x1, y1, z1),
+        Vec3::new(x1, y1, z0), Vec3::new(x0, y1, z0),
+        Vec3::UP, col
+    );
+    // -Y bottom
+    push_colored_quad(
+        verts, indices,
+        Vec3::new(x0, y0, z0), Vec3::new(x1, y0, z0),
+        Vec3::new(x1, y0, z1), Vec3::new(x0, y0, z1),
+        Vec3::DOWN, col
+    )
+}
+
+// Build a procedural glowing bridge + portal archway mesh in dock-local space:
+//   - Bridge starts at `z = 0` (Sanctuary perimeter) and extends to `z = bridge_length`.
+//   - Portal archway stands at `z = bridge_length`, centered in X, rising from `y = 0`
+//     to `y = portal_height` with twin stone pillars, glowing inner rim, and semicircular
+//     arch crown.
+pub fn build_portal_arch_mesh(
+    bridge_length: f32,
+    bridge_width: f32,
+    portal_width: f32,
+    portal_height: f32
+) -> MeshData {
+    let bl = if(bridge_length < 1.0f32) { 1.0f32 } else { bridge_length };
+    let bw = if(bridge_width < 1.0f32) { 1.0f32 } else { bridge_width };
+    let pw = if(portal_width < 1.0f32) { 1.0f32 } else { portal_width };
+    let ph = if(portal_height < 1.5f32) { 1.5f32 } else { portal_height };
+
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(512usize);
+    let mut indices: Vec<u32> = Vec::with_capacity(768usize);
+
+    let stone_col = Color::rgba(0.86f32, 0.83f32, 0.77f32, 1.0f32);
+    let trim_col = Color::rgba(0.32f32, 0.36f32, 0.42f32, 1.0f32);
+    let glow_cyan = Color::rgba(0.28f32, 0.88f32, 1.0f32, 1.0f32);
+    let glow_gold = Color::rgba(1.0f32, 0.82f32, 0.42f32, 1.0f32);
+
+    // 1. Walkable bridge deck (`z in [0, bl]`, top at `y = 0`).
+    let deck_h = 0.24f32;
+    push_colored_box(
+        &mut verts, &mut indices,
+        Vec3::new(0.0f32, 0.0f32 - deck_h * 0.5f32, bl * 0.5f32),
+        Vec3::new(bw * 0.5f32, deck_h * 0.5f32, bl * 0.5f32),
+        stone_col
+    );
+
+    // 2. Left & right glowing guide rails along the bridge perimeter.
+    let rail_x = bw * 0.5f32 - 0.12f32;
+    push_colored_box(
+        &mut verts, &mut indices,
+        Vec3::new(0.0f32 - rail_x, 0.06f32, bl * 0.5f32),
+        Vec3::new(0.08f32, 0.06f32, bl * 0.5f32),
+        glow_cyan
+    );
+    push_colored_box(
+        &mut verts, &mut indices,
+        Vec3::new(rail_x, 0.06f32, bl * 0.5f32),
+        Vec3::new(0.08f32, 0.06f32, bl * 0.5f32),
+        glow_cyan
+    );
+
+    // 3. Bridge threshold landing pad at `z = bl`.
+    push_colored_box(
+        &mut verts, &mut indices,
+        Vec3::new(0.0f32, 0.0f32 - deck_h * 0.5f32, bl + 0.4f32),
+        Vec3::new(pw * 0.65f32, deck_h * 0.5f32, 0.6f32),
+        trim_col
+    );
+
+    // 4. Twin portal pillars flanking the aperture (`x = +/- (pw * 0.5 + pillar_w * 0.5)`).
+    let pillar_w = 0.36f32;
+    let pillar_d = 0.44f32;
+    let spring_y = ph - pw * 0.5f32;
+    let pillar_h = if(spring_y < 0.8f32) { 0.8f32 } else { spring_y };
+    let pillar_x = pw * 0.5f32 + pillar_w * 0.5f32;
+
+    push_colored_box(
+        &mut verts, &mut indices,
+        Vec3::new(0.0f32 - pillar_x, pillar_h * 0.5f32, bl),
+        Vec3::new(pillar_w * 0.5f32, pillar_h * 0.5f32, pillar_d * 0.5f32),
+        stone_col
+    );
+    push_colored_box(
+        &mut verts, &mut indices,
+        Vec3::new(pillar_x, pillar_h * 0.5f32, bl),
+        Vec3::new(pillar_w * 0.5f32, pillar_h * 0.5f32, pillar_d * 0.5f32),
+        stone_col
+    );
+
+    // Inner glowing light strips on the pillars.
+    let strip_x = pw * 0.5f32 + 0.03f32;
+    push_colored_box(
+        &mut verts, &mut indices,
+        Vec3::new(0.0f32 - strip_x, pillar_h * 0.5f32, bl),
+        Vec3::new(0.04f32, pillar_h * 0.5f32, 0.14f32),
+        glow_gold
+    );
+    push_colored_box(
+        &mut verts, &mut indices,
+        Vec3::new(strip_x, pillar_h * 0.5f32, bl),
+        Vec3::new(0.04f32, pillar_h * 0.5f32, 0.14f32),
+        glow_gold
+    );
+
+    // 5. Segmented glowing semicircular arch crown spanning the portal top.
+    let arch_segs = 12usize;
+    let inner_r = pw * 0.5f32;
+    let outer_r = inner_r + pillar_w;
+    let half_d = pillar_d * 0.5f32;
+    for(0usize..arch_segs) {
+        s => {
+            let t0 = (s as f32) / (arch_segs as f32);
+            let t1 = ((s + 1usize) as f32) / (arch_segs as f32);
+            let a0 = lerp_f32(PI, 0.0f32, t0);
+            let a1 = lerp_f32(PI, 0.0f32, t1);
+            let c0 = cos(a0);
+            let s0 = sin(a0);
+            let c1 = cos(a1);
+            let s1 = sin(a1);
+
+            let i0f = Vec3::new(c0 * inner_r, pillar_h + s0 * inner_r, bl - half_d);
+            let i1f = Vec3::new(c1 * inner_r, pillar_h + s1 * inner_r, bl - half_d);
+            let o0f = Vec3::new(c0 * outer_r, pillar_h + s0 * outer_r, bl - half_d);
+            let o1f = Vec3::new(c1 * outer_r, pillar_h + s1 * outer_r, bl - half_d);
+
+            let i0b = Vec3::new(c0 * inner_r, pillar_h + s0 * inner_r, bl + half_d);
+            let i1b = Vec3::new(c1 * inner_r, pillar_h + s1 * inner_r, bl + half_d);
+            let o0b = Vec3::new(c0 * outer_r, pillar_h + s0 * outer_r, bl + half_d);
+            let o1b = Vec3::new(c1 * outer_r, pillar_h + s1 * outer_r, bl + half_d);
+
+            let mid_c = cos((a0 + a1) * 0.5f32);
+            let mid_s = sin((a0 + a1) * 0.5f32);
+            let out_n = Vec3::new(mid_c, mid_s, 0.0f32);
+            let in_n = Vec3::new(0.0f32 - mid_c, 0.0f32 - mid_s, 0.0f32);
+
+            // Front & back arch faces
+            push_colored_quad(
+                &mut verts,
+                &mut indices,
+                i0f,
+                o0f,
+                o1f,
+                i1f,
+                Vec3::FORWARD,
+                stone_col
+            );
+            push_colored_quad(&mut verts, &mut indices, o0b, i0b, i1b, o1b, Vec3::Z, stone_col);
+            // Outer stone rim
+            push_colored_quad(&mut verts, &mut indices, o0f, o0b, o1b, o1f, out_n, trim_col);
+            // Inner glowing soffit
+            push_colored_quad(&mut verts, &mut indices, i0b, i0f, i1f, i1b, in_n, glow_cyan)
+        }
+    };
+
+    MeshData::new(verts, indices)
+}
+
+pub fn build_default_portal_arch_mesh() -> MeshData {
+    build_portal_arch_mesh(
+        DEFAULT_BRIDGE_LENGTH,
+        DEFAULT_BRIDGE_WIDTH,
+        DEFAULT_PORTAL_WIDTH,
+        DEFAULT_PORTAL_HEIGHT
+    )
+}

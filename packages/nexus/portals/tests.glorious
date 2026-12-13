@@ -1,0 +1,587 @@
+// Comprehensive CPU-only tests for `nexus_portals` (`packages/nexus/portals/`).
+// Covers:
+//   1. SpacePresence binary codec roundtrip & corruption rejection
+//   2. CommonsDirectory TTL expiry, private-toggle undocking, stale-seq rejection,
+//      and order-independent deterministic pubkey sorting
+//   3. Dock ring layout (r=30m), smooth_alpha fade/slide-in, graceful undock,
+//      compaction, and procedural portal archway mesh validation
+//   4. Real-time portal camera transform & destination clip plane math
+//   5. Speculative pre-stream & exact plane-crossing + aperture bounds + yaw/vel re-orientation
+//   6. 1,000-tick O(1) bounded presence churn stress test
+
+use std::vec::{Vec};
+use std::host::{run_host, println, eprintln, exit, Console, Process};
+use covey_math::{PI, HALF_PI, Vec3, Vec4, to_radians, abs_f32, approx_eq_f32, sqrt_f32};
+use nexus_render::{CameraUniforms};
+use nexus_portals::{MAX_DOCKED_SPACES, DEFAULT_COMMONS_RADIUS, DEFAULT_BRIDGE_LENGTH, SpacePresence,
+    CommonsDirectory, DockPlacement, PortalSpec, zero_bytes32, eq_bytes32, cmp_bytes32,
+    encode_presence, decode_presence, compute_dock_placements, step_dock_placements,
+    build_portal_arch_mesh, build_default_portal_arch_mesh, compute_portal_transform,
+    compute_portal_camera, should_prestream, check_portal_crossing, build_dock_portal_spec};
+
+fn check(cond: Bool, label: &str) / Console + Process {
+    if(not(cond)) {
+        eprintln("FAIL: " + label);
+        exit(1)
+    };
+}
+
+fn make_key(seed: u8) -> [u8; 32] {
+    let mut k = zero_bytes32();
+    for(0usize..32usize) {
+        i => k[i] = ((seed as usize * 31usize + i * 7usize + 13usize) % 256usize) as u8
+    };
+    k[0] = seed;
+    k
+}
+
+fn make_presence(seed: u8, slug: &str, title: &str, is_public: Bool, seq: u64) -> SpacePresence {
+    SpacePresence {
+        owner_pubkey: make_key(seed),
+        space_slug: String::from(slug),
+        title: String::from(title),
+        peer_count: (seed as u32) + 1u32,
+        merkle_root: make_key(seed ^ 0x5Au8),
+        relay_url: String::from("https://relay.nexus.example/v1"),
+        is_public: is_public,
+        last_seen_ms: 1000u64,
+        seq: seq
+    }
+}
+
+fn is_finite_f32(x: f32) -> Bool {
+    x == x and { abs_f32(x) < 1000000000.0f32 }
+}
+
+fn test_presence_codec() / Console + Process {
+    println("[1/6] Testing SpacePresence binary codec roundtrip & malformed input rejection...");
+
+    let p = SpacePresence {
+        owner_pubkey: make_key(42u8),
+        space_slug: String::from("sunset-atelier"),
+        title: String::from("Sunset Atelier & Music Lounge"),
+        peer_count: 17u32,
+        merkle_root: make_key(99u8),
+        relay_url: String::from("https://us-west.relay.iroh.network"),
+        is_public: true,
+        last_seen_ms: 1734051234567u64,
+        seq: 88u64
+    };
+    let wire = encode_presence(&p);
+    check(wire.len() > 93usize, "encoded presence has header + strings");
+    check(wire.len() < 256usize, "encoded presence stays compact");
+
+    let decoded = decode_presence(&wire) else {
+        check(false, "decode_presence succeeds on valid payload");
+        return((), @test_presence_codec)
+    };
+    check(eq_bytes32(&decoded.owner_pubkey, &p.owner_pubkey), "owner_pubkey roundtrip");
+    check(eq_bytes32(&decoded.merkle_root, &p.merkle_root), "merkle_root roundtrip");
+    check(String::as_str(&decoded.space_slug) == "sunset-atelier", "space_slug roundtrip");
+    check(
+        String::as_str(&decoded.title) == "Sunset Atelier & Music Lounge",
+        "title roundtrip"
+    );
+    check(
+        String::as_str(&decoded.relay_url) == "https://us-west.relay.iroh.network",
+        "relay_url roundtrip"
+    );
+    check(decoded.peer_count == 17u32, "peer_count roundtrip");
+    check(decoded.is_public, "is_public=true roundtrip");
+    check(decoded.last_seen_ms == 1734051234567u64, "last_seen_ms roundtrip");
+    check(decoded.seq == 88u64, "seq roundtrip");
+
+    // Private flag roundtrip
+    let p_priv = make_presence(7u8, "priv", "Private Den", false, 3u64);
+    let wire_priv = encode_presence(&p_priv);
+    let dec_priv = decode_presence(&wire_priv) else {
+        check(false, "decode_presence private payload");
+        return((), @test_presence_codec)
+    };
+    check(not(dec_priv.is_public), "is_public=false roundtrip");
+
+    // Bad magic rejected
+    let mut bad_magic = encode_presence(&p);
+    bad_magic[0] = 0xFFu8;
+    check(
+        match(decode_presence(&bad_magic)) { None => true, Some(_) => false },
+        "bad magic rejected"
+    );
+
+    // Truncated payload rejected
+    let mut trunc: Vec<u8> = Vec::new();
+    for(0usize..40usize) { ti => Vec::push(&mut trunc, wire[ti]) };
+    check(
+        match(decode_presence(&trunc)) { None => true, Some(_) => false },
+        "truncated payload rejected"
+    );
+
+    // Trailing garbage rejected
+    let mut trailing = encode_presence(&p);
+    Vec::push(&mut trailing, 0u8);
+    check(
+        match(decode_presence(&trailing)) { None => true, Some(_) => false },
+        "trailing garbage rejected"
+    )
+}
+
+fn test_directory_ttl_and_determinism() / Console + Process {
+    println(
+        "[2/6] Testing CommonsDirectory TTL expiry, private undock, and deterministic order..."
+    );
+
+    let mut dir_a = CommonsDirectory::new(5000u64);
+    let mut dir_b = CommonsDirectory::new(5000u64);
+
+    // Insert in opposite orders into two independent clients
+    let seeds_a = [40u8, 10u8, 30u8, 20u8];
+    let seeds_b = [20u8, 30u8, 10u8, 40u8];
+    for(0usize..4usize) {
+        i => {
+            CommonsDirectory::upsert(
+                &mut dir_a,
+                make_presence(seeds_a[i], "s", "Title", true, 1u64),
+                1000u64
+            );
+            CommonsDirectory::upsert(
+                &mut dir_b,
+                make_presence(seeds_b[i], "s", "Title", true, 1u64),
+                1000u64
+            );
+        }
+    };
+
+    check(CommonsDirectory::len(&dir_a) == 4usize, "dir_a has 4 docked spaces");
+    check(CommonsDirectory::len(&dir_b) == 4usize, "dir_b has 4 docked spaces");
+
+    // Exact identical ascending pubkey order on both clients
+    for(0usize..4usize) {
+        i => {
+            check(
+                eq_bytes32(&dir_a.entries[i].owner_pubkey, &dir_b.entries[i].owner_pubkey),
+                "deterministic pubkey ordering matches across clients"
+            );
+            if(i > 0usize) {
+                check(
+                    cmp_bytes32(
+                        &dir_a.entries[i - 1usize].owner_pubkey,
+                        &dir_a.entries[i].owner_pubkey
+                    ) < 0i32,
+                    "entries strictly ascending by owner_pubkey"
+                )
+            };
+        }
+    };
+
+    // Stale seq update is rejected
+    let ok_update = CommonsDirectory::upsert(
+        &mut dir_a,
+        make_presence(20u8, "updated", "Updated", true, 5u64),
+        2000u64
+    );
+    check(ok_update, "newer seq accepted");
+    let stale_update = CommonsDirectory::upsert(
+        &mut dir_a,
+        make_presence(20u8, "stale", "Stale", true, 4u64),
+        2500u64
+    );
+    check(not(stale_update), "stale seq rejected");
+
+    // Toggling Private undocks immediately
+    let priv_undock = CommonsDirectory::upsert(
+        &mut dir_a,
+        make_presence(30u8, "s", "Title", false, 2u64),
+        2500u64
+    );
+    check(priv_undock, "private toggle undocks space");
+    check(CommonsDirectory::len(&dir_a) == 3usize, "count dropped to 3 after private toggle");
+    check(
+        match(CommonsDirectory::find_index(&dir_a, &make_key(30u8))) {
+            None => true,
+            Some(_) => false
+        },
+        "undocked space removed cleanly"
+    );
+
+    // TTL expiry: entries at t=1000 expire at t=6000 (ttl=5000), while seed 20 (refreshed at t=2000) survives
+    let pruned = CommonsDirectory::prune_expired(&mut dir_a, 6000u64);
+    check(pruned == 2usize, "2 stale entries pruned at TTL boundary");
+    check(CommonsDirectory::len(&dir_a) == 1usize, "1 refreshed entry remains");
+    check(eq_bytes32(&dir_a.entries[0].owner_pubkey, &make_key(20u8)), "surviving entry is seed 20")
+}
+
+fn test_docking_ring_and_mesh() / Console + Process {
+    println("[3/6] Testing perimeter dock ring layout, smooth fade/undock & archway mesh...");
+
+    let mut dir = CommonsDirectory::with_default_ttl();
+    CommonsDirectory::upsert(&mut dir, make_presence(1u8, "a", "A", true, 1u64), 1000u64);
+    CommonsDirectory::upsert(&mut dir, make_presence(2u8, "b", "B", true, 1u64), 1000u64);
+    CommonsDirectory::upsert(&mut dir, make_presence(3u8, "c", "C", true, 1u64), 1000u64);
+    CommonsDirectory::upsert(&mut dir, make_presence(4u8, "d", "D", true, 1u64), 1000u64);
+
+    let placements = compute_dock_placements(&dir, DEFAULT_COMMONS_RADIUS, 0.0f32);
+    check(placements.len() == 4usize, "4 dock placements generated");
+
+    // Verify perimeter radius (30m), portal radius (30+8=38m), inward normal, and 90-deg spacing
+    for(0usize..4usize) {
+        i => {
+            let p = placements[i];
+            check(p.dock_index == i, "dock_index matches slot");
+            check(approx_eq_f32(p.smooth_alpha, 1.0f32, 0.001f32), "dt=0 snaps alpha to 1");
+            let br = sqrt_f32(
+                p.bridge_origin.x * p.bridge_origin.x + p.bridge_origin.z * p.bridge_origin.z
+            );
+            check(
+                approx_eq_f32(br, DEFAULT_COMMONS_RADIUS, 0.01f32),
+                "bridge origin on r=30m ring"
+            );
+            let pr = sqrt_f32(p.portal_pos.x * p.portal_pos.x + p.portal_pos.z * p.portal_pos.z);
+            check(
+                approx_eq_f32(pr, DEFAULT_COMMONS_RADIUS + DEFAULT_BRIDGE_LENGTH, 0.01f32),
+                "portal stands at outer end of bridge"
+            );
+            // Normal must point inward toward Sanctuary origin
+            let radial_dot = p.portal_normal.x * p.bridge_origin.x
+                + p.portal_normal.z * p.bridge_origin.z;
+            check(radial_dot < -29.0f32, "portal normal points inward toward Commons");
+            // Space world offset places Space's local (0,0,0) outside the portal
+            let space_origin = p.space_world_offset.transform_point(Vec3::ZERO);
+            let sr = sqrt_f32(space_origin.x * space_origin.x + space_origin.z * space_origin.z);
+            check(sr > pr, "space_world_offset sits beyond portal")
+        }
+    };
+    check(
+        approx_eq_f32(placements[1].bridge_yaw - placements[0].bridge_yaw, HALF_PI, 0.001f32),
+        "90-deg spacing for 4 spaces"
+    );
+
+    // Smooth fade-in (0 -> 1) and graceful undock (1 -> 0)
+    let empty_prev: Vec<DockPlacement> = Vec::new();
+    let frame1 = step_dock_placements(&empty_prev, &dir, DEFAULT_COMMONS_RADIUS, 0.1f32);
+    check(frame1.len() == 4usize, "frame1 has 4 fading-in spaces");
+    check(
+        frame1[0].smooth_alpha > 0.0f32 and { frame1[0].smooth_alpha < 1.0f32 },
+        "alpha fades in smoothly"
+    );
+
+    let mut anim = frame1;
+    for(0usize..10usize) {
+        _ => anim = step_dock_placements(&anim, &dir, DEFAULT_COMMONS_RADIUS, 0.1f32)
+    };
+    check(approx_eq_f32(anim[0].smooth_alpha, 1.0f32, 0.001f32), "alpha reaches 1.0 after fade-in");
+
+    // Undock seed 2 -> graceful fade-out while remaining 3 compact cleanly
+    CommonsDirectory::undock(&mut dir, &make_key(2u8));
+    let undock_1 = step_dock_placements(&anim, &dir, DEFAULT_COMMONS_RADIUS, 0.1f32);
+    check(undock_1.len() == 4usize, "undocked space stays briefly while fading out");
+    check(
+        undock_1[3].smooth_alpha < 1.0f32 and { undock_1[3].smooth_alpha > 0.0f32 },
+        "undocked alpha decreasing"
+    );
+
+    let mut undock_done = undock_1;
+    for(0usize..10usize) {
+        _ => undock_done = step_dock_placements(&undock_done, &dir, DEFAULT_COMMONS_RADIUS, 0.1f32)
+    };
+    check(undock_done.len() == 3usize, "undocked space cleanly removed after fade-out");
+
+    // Procedural portal archway mesh validation
+    let mesh = build_default_portal_arch_mesh();
+    check(mesh.vertices.len() >= 100usize, "portal archway mesh has rich vertex geometry");
+    check(
+        mesh.indices.len() >= 150usize and { mesh.indices.len() % 3usize == 0usize },
+        "valid triangle index list"
+    );
+    for(0usize..mesh.vertices.len()) {
+        vi => {
+            let v = mesh.vertices[vi];
+            check(
+                is_finite_f32(v.pos.x) and { is_finite_f32(v.pos.y) }
+                    and { is_finite_f32(v.pos.z) },
+                "arch vertex position finite"
+            );
+            let nlen = v.normal.length();
+            check(approx_eq_f32(nlen, 1.0f32, 0.01f32), "arch vertex normal is unit length")
+        }
+    };
+    for(0usize..mesh.indices.len()) {
+        ii => check((mesh.indices[ii] as usize) < mesh.vertices.len(), "arch index in bounds")
+    };
+    let custom_mesh = build_portal_arch_mesh(10.0f32, 4.0f32, 3.0f32, 4.0f32);
+    check(custom_mesh.vertices.len() == mesh.vertices.len(), "custom arch mesh builds cleanly")
+}
+
+fn test_portal_camera_math() / Console + Process {
+    println("[4/6] Testing real-time portal camera transform & destination clip plane...");
+
+    // Case A: Straight-through portal (`src` at (0, 2, 0) facing +Z, `dst` at (100, 2, 0) facing -Z).
+    let portal_a = PortalSpec {
+        id: 1u64,
+        src_pos: Vec3::new(0.0f32, 2.0f32, 0.0f32),
+        src_normal: Vec3::Z,
+        src_up: Vec3::UP,
+        width: 2.6f32,
+        height: 3.4f32,
+        dst_pos: Vec3::new(100.0f32, 2.0f32, 0.0f32),
+        dst_normal: Vec3::FORWARD,
+        dst_up: Vec3::UP,
+        target_space_slug: String::from("space-a"),
+        target_host_id: make_key(1u8)
+    };
+
+    let main_cam = CameraUniforms::perspective(
+        Vec3::new(0.5f32, 2.0f32, 3.0f32),
+        Vec3::new(0.0f32, 2.0f32, 0.0f32),
+        Vec3::UP,
+        to_radians(60.0f32),
+        16.0f32 / 9.0f32,
+        0.1f32,
+        200.0f32
+    );
+
+    let (pcam_a, clip_a) = compute_portal_camera(main_cam, &portal_a);
+    check(
+        pcam_a.eye.approx_eq(Vec3::new(100.5f32, 2.0f32, 3.0f32), 0.001f32),
+        "straight portal virtual eye preserves lateral offset without mirror flip"
+    );
+    // Virtual camera view matrix must map its own eye to origin (0, 0, 0)
+    let eye_in_view = pcam_a.view.transform_point(pcam_a.eye);
+    check(eye_in_view.approx_eq(Vec3::ZERO, 0.001f32), "portal view maps portal eye to origin");
+
+    // Destination clip plane keeps points on +dst_normal (-Z) side and clips points behind (+Z)
+    let p_in_dest = Vec3::new(100.0f32, 2.0f32, -5.0f32);
+    let p_behind_dest = Vec3::new(100.0f32, 2.0f32, 2.0f32);
+    let d_in = clip_a.x * p_in_dest.x + clip_a.y * p_in_dest.y + clip_a.z * p_in_dest.z + clip_a.w;
+    let d_behind = clip_a.x * p_behind_dest.x + clip_a.y * p_behind_dest.y
+        + clip_a.z * p_behind_dest.z + clip_a.w;
+    check(d_in > 4.9f32, "destination clip plane keeps geometry in front of dst portal");
+    check(d_behind < -1.9f32, "destination clip plane clips occluders behind dst portal");
+    check(pcam_a.clip_plane.approx_eq(clip_a, 0.0001f32), "portal cam stores clip plane");
+
+    // Case B: 90-degree rotated portal (`src` facing +Z at origin, `dst` facing +X at (50, 2, 10)).
+    let portal_b = PortalSpec {
+        id: 2u64,
+        src_pos: Vec3::new(0.0f32, 2.0f32, 0.0f32),
+        src_normal: Vec3::Z,
+        src_up: Vec3::UP,
+        width: 2.6f32,
+        height: 3.4f32,
+        dst_pos: Vec3::new(50.0f32, 2.0f32, 10.0f32),
+        dst_normal: Vec3::X,
+        dst_up: Vec3::UP,
+        target_space_slug: String::from("space-b"),
+        target_host_id: make_key(2u8)
+    };
+    let cam_b = CameraUniforms::perspective(
+        Vec3::new(1.0f32, 2.0f32, 4.0f32),
+        Vec3::new(0.0f32, 2.0f32, 0.0f32),
+        Vec3::UP,
+        to_radians(60.0f32),
+        16.0f32 / 9.0f32,
+        0.1f32,
+        200.0f32
+    );
+    let (pcam_b, clip_b) = compute_portal_camera(cam_b, &portal_b);
+    // 4m in front of src (+Z) -> 4m behind dst (-X => x = 46), 1m to viewer's right (+X) -> +Z (z = 11)
+    check(
+        pcam_b.eye.approx_eq(Vec3::new(46.0f32, 2.0f32, 11.0f32), 0.001f32),
+        "90-deg portal virtual eye rotated cleanly with proper handedness"
+    );
+    check(
+        pcam_b.view.transform_point(pcam_b.eye).approx_eq(Vec3::ZERO, 0.001f32),
+        "90-deg portal view maps virtual eye to origin"
+    );
+    // A point 5m into destination along +dst_normal (+X -> (55, 2, 10)) maps to exact view pos of (0, 2, -5) in main_cam
+    let view_dst = pcam_b.view.transform_point(Vec3::new(55.0f32, 2.0f32, 10.0f32));
+    let view_src = cam_b.view.transform_point(Vec3::new(0.0f32, 2.0f32, -5.0f32));
+    check(
+        view_dst.approx_eq(view_src, 0.002f32),
+        "destination point projects identically to seamless walk-through depth"
+    );
+    let d_b = clip_b.x * 55.0f32 + clip_b.y * 2.0f32 + clip_b.z * 10.0f32 + clip_b.w;
+    check(approx_eq_f32(d_b, 5.0f32, 0.001f32), "90-deg clip plane distance exact")
+}
+
+fn test_prestream_and_crossing() / Console + Process {
+    println("[5/6] Testing speculative pre-stream, plane crossing, aperture bounds & yaw/vel...");
+
+    // 90-degree portal: src at (0, 1.7, 0) facing +Z, dst at (20, 1.7, 5) facing +X.
+    let portal = PortalSpec {
+        id: 7u64,
+        src_pos: Vec3::new(0.0f32, 1.7f32, 0.0f32),
+        src_normal: Vec3::Z,
+        src_up: Vec3::UP,
+        width: 2.6f32,
+        height: 3.4f32,
+        dst_pos: Vec3::new(20.0f32, 1.7f32, 5.0f32),
+        dst_normal: Vec3::X,
+        dst_up: Vec3::UP,
+        target_space_slug: String::from("maker-loft"),
+        target_host_id: make_key(7u8)
+    };
+
+    // Pre-stream triggers inside radius on front side, not far away or far behind
+    check(
+        should_prestream(Vec3::new(0.0f32, 1.7f32, 5.0f32), &portal, 8.0f32),
+        "prestream triggers inside radius"
+    );
+    check(
+        not(should_prestream(Vec3::new(0.0f32, 1.7f32, 12.0f32), &portal, 8.0f32)),
+        "prestream off outside radius"
+    );
+    check(
+        not(should_prestream(Vec3::new(0.0f32, 1.7f32, -3.0f32), &portal, 8.0f32)),
+        "prestream off behind portal"
+    );
+
+    // Walk straight through center of aperture moving along -Z (yaw = PI) at 4 m/s
+    let hit = check_portal_crossing(
+        Vec3::new(0.2f32, 1.7f32, 0.3f32),
+        Vec3::new(0.2f32, 1.7f32, -0.2f32),
+        Vec3::new(0.0f32, 0.0f32, -4.0f32),
+        PI,
+        &portal
+    );
+    let crossing = hit else {
+        check(false, "valid portal crossing detected");
+        return((), @test_prestream_and_crossing)
+    };
+    // Emerges 0.2m past dst along +X (20.2), shifted +0.2m to viewer's right (+Z -> 5.2)
+    check(
+        crossing.new_pos.approx_eq(Vec3::new(20.2f32, 1.7f32, 5.2f32), 0.002f32),
+        "crossed position smoothly emerges on front of dst"
+    );
+    // Velocity (0, 0, -4) re-oriented to (+4, 0, 0)
+    check(
+        crossing.new_vel.approx_eq(Vec3::new(4.0f32, 0.0f32, 0.0f32), 0.002f32),
+        "velocity re-oriented across 90-deg portal"
+    );
+    // Yaw PI (-Z) re-oriented to +HALF_PI (+X)
+    check(
+        approx_eq_f32(crossing.new_yaw, HALF_PI, 0.002f32),
+        "yaw re-oriented cleanly across 90-deg portal"
+    );
+    check(
+        String::as_str(&crossing.target_space_slug) == "maker-loft",
+        "target_space_slug preserved"
+    );
+
+    // Reverse crossing (back -> front) must NOT trigger
+    let rev = check_portal_crossing(
+        Vec3::new(0.0f32, 1.7f32, -0.3f32),
+        Vec3::new(0.0f32, 1.7f32, 0.3f32),
+        Vec3::new(0.0f32, 0.0f32, 4.0f32),
+        0.0f32,
+        &portal
+    );
+    check(match(rev) { None => true, Some(_) => false }, "back-to-front does not cross");
+
+    // Outside horizontal aperture bounds (|x| = 2.0 > 1.3) must NOT trigger
+    let miss_x = check_portal_crossing(
+        Vec3::new(2.0f32, 1.7f32, 0.3f32),
+        Vec3::new(2.0f32, 1.7f32, -0.2f32),
+        Vec3::new(0.0f32, 0.0f32, -4.0f32),
+        PI,
+        &portal
+    );
+    check(match(miss_x) { None => true, Some(_) => false }, "outside width aperture rejected");
+
+    // Outside vertical aperture bounds (y = 4.0 -> |local_y| = 2.3 > 1.7) must NOT trigger
+    let miss_y = check_portal_crossing(
+        Vec3::new(0.0f32, 4.0f32, 0.3f32),
+        Vec3::new(0.0f32, 4.0f32, -0.2f32),
+        Vec3::new(0.0f32, 0.0f32, -4.0f32),
+        PI,
+        &portal
+    );
+    check(match(miss_y) { None => true, Some(_) => false }, "outside height aperture rejected");
+
+    // Verify dock -> portal spec convenience builder
+    let mut dir = CommonsDirectory::with_default_ttl();
+    let pres = make_presence(11u8, "garden", "Sky Garden", true, 1u64);
+    CommonsDirectory::upsert(&mut dir, pres, 1000u64);
+    let docks = compute_dock_placements(&dir, DEFAULT_COMMONS_RADIUS, 0.0f32);
+    let dock_portal = build_dock_portal_spec(101u64, &docks[0], &dir.entries[0]);
+    check(String::as_str(&dock_portal.target_space_slug) == "garden", "dock portal slug set");
+    let t_mat = compute_portal_transform(&dock_portal);
+    check(
+        t_mat.transform_point(dock_portal.src_pos).approx_eq(dock_portal.dst_pos, 0.001f32),
+        "dock portal transform maps src_pos to dst_pos"
+    )
+}
+
+fn test_1000_tick_bounded_churn() / Console + Process {
+    println("[6/6] Running 1,000-tick O(1) bounded presence churn stress test...");
+
+    let mut dir = CommonsDirectory::new(2500u64);
+    let mut anim: Vec<DockPlacement> = Vec::new();
+    let mut max_seen_len = 0usize;
+    let mut total_pruned = 0usize;
+
+    for(0usize..1000usize) {
+        tick => {
+            let now_ms = ((tick as u64) + 1u64) * 100u64;
+            // Inject 2 beacons per tick across 128 rotating host keys with joins, heartbeats & private toggles
+            let seed_a = ((tick * 17usize + 3usize) % 128usize) as u8;
+            let seed_b = ((tick * 29usize + 11usize) % 128usize) as u8;
+            let pub_b = (tick % 5usize) != 0usize;
+
+            CommonsDirectory::upsert(
+                &mut dir,
+                make_presence(seed_a, "live-space", "Live Space", true, (tick as u64) + 1u64),
+                now_ms
+            );
+            CommonsDirectory::upsert(
+                &mut dir,
+                make_presence(seed_b, "churn-space", "Churn Space", pub_b, (tick as u64) + 1u64),
+                now_ms
+            );
+
+            total_pruned = total_pruned + CommonsDirectory::prune_expired(&mut dir, now_ms);
+
+            let cur_len = CommonsDirectory::len(&dir);
+            check(cur_len <= MAX_DOCKED_SPACES, "directory strictly bounded <= MAX_DOCKED_SPACES");
+            if(cur_len > max_seen_len) { max_seen_len = cur_len };
+
+            // Verify strict ascending pubkey invariant at every tick
+            for(1usize..cur_len) {
+                j => check(
+                    cmp_bytes32(
+                        &dir.entries[j - 1usize].owner_pubkey,
+                        &dir.entries[j].owner_pubkey
+                    ) < 0i32,
+                    "directory remains strictly sorted under churn"
+                )
+            };
+
+            anim = step_dock_placements(&anim, &dir, DEFAULT_COMMONS_RADIUS, 0.1f32);
+            // Bounded active + fading out
+            check(anim.len() <= MAX_DOCKED_SPACES * 3usize, "animated ring placements stay bounded")
+        }
+    };
+
+    check(max_seen_len == MAX_DOCKED_SPACES, "churn exercised full 32-slot cap");
+    check(total_pruned > 0usize, "TTL pruning actively compacted expired spaces");
+
+    // Advance far past TTL -> zero ghost towns!
+    CommonsDirectory::prune_expired(&mut dir, 200000u64);
+    check(CommonsDirectory::is_empty(&dir), "zero ghost towns after all hosts go offline");
+    for(0usize..10usize) {
+        _ => anim = step_dock_placements(&anim, &dir, DEFAULT_COMMONS_RADIUS, 0.1f32)
+    };
+    check(anim.len() == 0usize, "all faded-out docks cleaned up after offline drain")
+}
+
+fn main() {
+    run_host(
+        fn() {
+            test_presence_codec();
+            test_directory_ttl_and_determinism();
+            test_docking_ring_and_mesh();
+            test_portal_camera_math();
+            test_prestream_and_crossing();
+            test_1000_tick_bounded_churn();
+            println("ALL nexus_portals TESTS PASSED (6/6)!")
+        }
+    )
+}
