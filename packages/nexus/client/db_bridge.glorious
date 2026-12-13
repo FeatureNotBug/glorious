@@ -3,9 +3,9 @@
 // Kleppmann `MoveTree` Cycle-Free Reparenting, and 1-RTT 64-Bucket BLAKE3 Merkle Anti-Entropy.
 // Pure Glorious, zero `unsafe`, Native + WASM.
 
-use std::intrinsics::{int_and, int_or, int_shl, int_shr};
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, f32_bits, f32_of};
 use std::vec::{Vec};
-use covey_math::{Vec3, Quat};
+use covey_math::{Vec3, Quat, Color};
 use nexus_db::{NexusDb, U64Map, RefId, TableId, LamportStamp, FieldVal, CellDelta, MoveOp,
     ReconcileOutcome, table_id_from_name, register_builtin_schemas, encode_field_val,
     decode_field_val, clone_cell_delta};
@@ -15,6 +15,19 @@ use nexus_db::schema::{push_u16, push_u32, push_u64, read_u16, read_u32, read_u6
 pub const NX_MSG_DB_DELTA: u8 = 10u8;
 pub const NX_MSG_DB_MOVE: u8 = 11u8;
 pub const NX_MSG_DB_MERKLE: u8 = 12u8;
+pub const NX_MSG_LASER_BEAM: u8 = 13u8;
+pub const NX_MSG_SCRIPT_SYNC: u8 = 14u8;
+
+fn push_f32_le(out: &mut Vec<u8>, v: f32) {
+    let bits = f32_bits(v) as u32;
+    push_u32(out, bits);
+}
+
+fn read_f32_le(buf: &Vec<u8>, pos: &mut usize) -> Option<f32> {
+    let bits = read_u32(buf, pos) else { return(None, @read_f32_le) };
+    let signed = if(bits >= 2147483648u32) { (bits as i64) - 4294967296i64 } else { bits as i64 };
+    Some(f32_of(signed))
+}
 
 // Built-in column indices matching `nexus_db::schema_*`.
 pub const COL_SLOT_NAME: u16 = 0u16;
@@ -35,6 +48,7 @@ pub struct NexusDbBridge {
     pub lights_tid: TableId,
     pub bodies_tid: TableId,
     pub avatars_tid: TableId,
+    pub script_tiles_tid: TableId,
     pub prop_to_idx: U64Map,
     pub slot_to_prop: U64Map,
     pub reconcile_fast_paths: u64,
@@ -46,6 +60,7 @@ pub struct NexusDbBridge {
     pub merkle_sync_requests: u64,
     pub merkle_matches: u64,
     pub merkle_mismatches: u64,
+    pub auth_rejected: u64,
     pub local_peer_tag: u32
 }
 
@@ -87,12 +102,14 @@ impl NexusDbBridge {
         let lights_tid = table_id_from_name(&String::from("PointLight"));
         let bodies_tid = table_id_from_name(&String::from("DynamicBody"));
         let avatars_tid = table_id_from_name(&String::from("AvatarPose"));
+        let script_tiles_tid = table_id_from_name(&String::from("ScriptTiles"));
         NexusDbBridge {
             db: db,
             slots_tid: slots_tid,
             lights_tid: lights_tid,
             bodies_tid: bodies_tid,
             avatars_tid: avatars_tid,
+            script_tiles_tid: script_tiles_tid,
             prop_to_idx: U64Map::new(),
             slot_to_prop: U64Map::new(),
             reconcile_fast_paths: 0u64,
@@ -104,8 +121,185 @@ impl NexusDbBridge {
             merkle_sync_requests: 0u64,
             merkle_matches: 0u64,
             merkle_mismatches: 0u64,
+            auth_rejected: 0u64,
             local_peer_tag: tag
         }
+    }
+
+    // Cryptographic `WorldAuthDag` + Role write gate (rejects unauthorized Visitor writes!).
+    pub fn check_write_auth(self: &mut Self, sender_pk: &[u8; 32], role_rank: u8) -> Bool {
+        if(role_rank == 0u8) {
+            self.auth_rejected = self.auth_rejected + 1u64;
+            return(false, @check_write_auth)
+        };
+        if(self.db.auth.events.len() > 0usize
+            and { not(self.db.auth.state.can_edit_slot(sender_pk, RefId::zero())) }) {
+            self.auth_rejected = self.auth_rejected + 1u64;
+            return(false, @check_write_auth)
+        };
+        true
+    }
+
+    // Store/update a 3D Script-Graph tile in the `ScriptTiles` CRDT table for P2P + persistence.
+    pub fn upsert_script_tile(
+        self: &mut Self,
+        tile_ref: u64,
+        slot_id: u64,
+        name: &str,
+        kind: &str,
+        source: &str,
+        col: i64,
+        pinned: Bool
+    ) -> Vec<CellDelta> {
+        let mut out: Vec<CellDelta> = Vec::new();
+        let tid = self.script_tiles_tid;
+        let rref = RefId::new(tile_ref);
+        let _ = self.db.insert_row(tid, rref);
+        if(self.db.set_cell_local(tid, rref, 0u16, FieldVal::RefId(RefId::new(slot_id)))) {
+            d => Vec::push(&mut out, d);
+        };
+        if(self.db.set_cell_local(tid, rref, 1u16, FieldVal::String(String::from(name)))) {
+            d => Vec::push(&mut out, d);
+        };
+        if(self.db.set_cell_local(tid, rref, 2u16, FieldVal::String(String::from(kind)))) {
+            d => Vec::push(&mut out, d);
+        };
+        if(self.db.set_cell_local(tid, rref, 3u16, FieldVal::String(String::from(source)))) {
+            d => Vec::push(&mut out, d);
+        };
+        if(self.db.set_cell_local(tid, rref, 4u16, FieldVal::I64(col))) {
+            d => Vec::push(&mut out, d);
+        };
+        if(self.db.set_cell_local(tid, rref, 5u16, FieldVal::Bool(pinned))) {
+            d => Vec::push(&mut out, d);
+        };
+        out
+    }
+
+    // Export full persistent CRDT snapshot blob (for Web IndexedDB / Desktop disk auto-save!).
+    pub fn export_snapshot_blob(self: &Self) -> Vec<u8> {
+        let mut deltas: Vec<CellDelta> = Vec::new();
+        for(0usize..self.db.tables.len()) {
+            ti => {
+                let td = self.db.tables[ti].export_crdt_deltas();
+                for(0usize..td.len()) { k => Vec::push(&mut deltas, clone_cell_delta(&td[k])); };
+            }
+        };
+        let mut out: Vec<u8> = Vec::with_capacity(16usize + deltas.len() * 32usize);
+        Vec::push(&mut out, 78u8); // 'N'
+        Vec::push(&mut out, 88u8); // 'X'
+        Vec::push(&mut out, 68u8); // 'D'
+        Vec::push(&mut out, 66u8); // 'B'
+        push_u32(&mut out, deltas.len() as u32);
+        for(0usize..deltas.len()) {
+            i => {
+                let d = &deltas[i];
+                push_u64(&mut out, d.table_id.raw);
+                push_u64(&mut out, d.row_ref.raw);
+                push_u16(&mut out, d.col_idx);
+                push_u64(&mut out, d.stamp.clock);
+                push_u32(&mut out, d.stamp.peer_tag);
+                encode_field_val(&mut out, &d.val);
+            }
+        };
+        out
+    }
+
+    pub fn import_snapshot_blob(self: &mut Self, sender_pk: &[u8; 32], blob: &Vec<u8>) -> usize {
+        if(blob.len() < 8usize or { blob[0] != 78u8 } or { blob[1] != 88u8 } or { blob[2] != 68u8 }
+            or { blob[3] != 66u8 }) {
+            return(0usize, @import_snapshot_blob)
+        };
+        let mut pos = 4usize;
+        let cnt = read_u32(blob, &mut pos) else { return(0usize, @import_snapshot_blob) };
+        let mut incoming: Vec<CellDelta> = Vec::with_capacity(cnt as usize);
+        for(0usize..(cnt as usize)) {
+            _ => {
+                let tid = read_u64(blob, &mut pos) else { break(()) };
+                let rref = read_u64(blob, &mut pos) else { break(()) };
+                let col = read_u16(blob, &mut pos) else { break(()) };
+                let clk = read_u64(blob, &mut pos) else { break(()) };
+                let peer = read_u32(blob, &mut pos) else { break(()) };
+                let val = decode_field_val(blob, &mut pos) else { break(()) };
+                Vec::push(&mut incoming, CellDelta {
+                    table_id: TableId::new(tid),
+                    row_ref: RefId::new(rref),
+                    col_idx: col,
+                    stamp: LamportStamp::new(clk, peer),
+                    val: val
+                });
+            }
+        };
+        self.db.apply_crdt_deltas(sender_pk, &incoming)
+    }
+
+    pub fn encode_laser_packet(
+        active: Bool,
+        origin: Vec3,
+        hit: Vec3,
+        color: Color
+    ) -> Vec<u8> {
+        let mut pkt: Vec<u8> = Vec::with_capacity(40);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_LASER_BEAM);
+        Vec::push(&mut pkt, if(active) { 1u8 } else { 0u8 });
+        push_f32_le(&mut pkt, origin.x);
+        push_f32_le(&mut pkt, origin.y);
+        push_f32_le(&mut pkt, origin.z);
+        push_f32_le(&mut pkt, hit.x);
+        push_f32_le(&mut pkt, hit.y);
+        push_f32_le(&mut pkt, hit.z);
+        push_f32_le(&mut pkt, color.r);
+        push_f32_le(&mut pkt, color.g);
+        push_f32_le(&mut pkt, color.b);
+        pkt
+    }
+
+    pub fn decode_laser_packet(pkt: &Vec<u8>) -> Option<(Bool, Vec3, Vec3, Color)> {
+        if(pkt.len() < 40usize or { pkt[2] != NX_MSG_LASER_BEAM }) {
+            return(None, @decode_laser_packet)
+        };
+        let active = pkt[3] != 0u8;
+        let mut pos = 4usize;
+        let ox = read_f32_le(pkt, &mut pos) else { return(None, @decode_laser_packet) };
+        let oy = read_f32_le(pkt, &mut pos) else { return(None, @decode_laser_packet) };
+        let oz = read_f32_le(pkt, &mut pos) else { return(None, @decode_laser_packet) };
+        let hx = read_f32_le(pkt, &mut pos) else { return(None, @decode_laser_packet) };
+        let hy = read_f32_le(pkt, &mut pos) else { return(None, @decode_laser_packet) };
+        let hz = read_f32_le(pkt, &mut pos) else { return(None, @decode_laser_packet) };
+        let r = read_f32_le(pkt, &mut pos) else { return(None, @decode_laser_packet) };
+        let g = read_f32_le(pkt, &mut pos) else { return(None, @decode_laser_packet) };
+        let b = read_f32_le(pkt, &mut pos) else { return(None, @decode_laser_packet) };
+        Some((active, Vec3::new(ox, oy, oz), Vec3::new(hx, hy, hz), Color::rgb(r, g, b)))
+    }
+
+    pub fn encode_script_sync_packet(slot_id: u64, source: &str) -> Vec<u8> {
+        let sb = source.as_bytes();
+        let n = if(sb.len() > 1080usize) { 1080usize } else { sb.len() };
+        let mut pkt: Vec<u8> = Vec::with_capacity(13usize + n);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_SCRIPT_SYNC);
+        push_u64(&mut pkt, slot_id);
+        push_u16(&mut pkt, n as u16);
+        for(0usize..n) { i => Vec::push(&mut pkt, sb[i]); };
+        pkt
+    }
+
+    pub fn decode_script_sync_packet(pkt: &Vec<u8>) -> Option<(u64, String)> {
+        if(pkt.len() < 13usize or { pkt[2] != NX_MSG_SCRIPT_SYNC }) {
+            return(None, @decode_script_sync_packet)
+        };
+        let mut pos = 3usize;
+        let sid = read_u64(pkt, &mut pos) else { return(None, @decode_script_sync_packet) };
+        let slen = read_u16(pkt, &mut pos) else { return(None, @decode_script_sync_packet) };
+        let nu = slen as usize;
+        if(pos + nu > pkt.len()) { return(None, @decode_script_sync_packet) };
+        let mut bs: Vec<u8> = Vec::with_capacity(nu);
+        for(0usize..nu) { i => Vec::push(&mut bs, pkt[pos + i]); };
+        let src = String::from_utf8(bs) else { _ => return(None, @decode_script_sync_packet) };
+        Some((sid, src))
     }
 
     pub fn set_local_peer(self: &mut Self, local_peer_id: u64, local_pubkey: [u8; 32]) {
@@ -616,6 +810,8 @@ impl NexusDbBridge {
         s.push_str(self.merkle_mismatches.to_string().as_str());
         s.push_str(",\"auth_events\":");
         s.push_str(self.db.auth.events.len().to_string().as_str());
+        s.push_str(",\"auth_rejected\":");
+        s.push_str(self.auth_rejected.to_string().as_str());
         s.push('}');
         s
     }

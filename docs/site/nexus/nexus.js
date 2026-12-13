@@ -875,6 +875,30 @@ export class NexusWasmHost {
     if (typeof this.ex.nexus_play_ui_tone === "function") this.ex.nexus_play_ui_tone(freq, dur);
   }
 
+  setLocalLaser(active, hx, hy, hz, r, g, b) {
+    if (typeof this.ex.nexus_set_local_laser === "function") {
+      this.ex.nexus_set_local_laser(active ? 1 : 0, hx, hy, hz, r, g, b);
+    }
+  }
+
+  dbExportSnapshot() {
+    if (typeof this.ex.nexus_db_export_snapshot !== "function") return new Uint8Array(0);
+    const n = this.ex.nexus_db_export_snapshot();
+    return n > 0 ? this.readOutBytes().slice() : new Uint8Array(0);
+  }
+
+  dbImportSnapshot(bytes) {
+    if (typeof this.ex.nexus_db_import_snapshot !== "function" || !bytes || bytes.byteLength === 0) return 0;
+    const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+    return this.withBytes(u8, (p, len) => this.ex.nexus_db_import_snapshot(p, len));
+  }
+
+  mountedWorldsJson() {
+    if (typeof this.ex.nexus_mounted_worlds_json !== "function") return { activeWorld: "", islands: [] };
+    const n = this.ex.nexus_mounted_worlds_json();
+    return n > 0 ? (this.readOutJson() || { activeWorld: "", islands: [] }) : { activeWorld: "", islands: [] };
+  }
+
   // Settings
   setQuality(level) {
     if (typeof this.ex.nexus_set_quality === "function") {
@@ -6941,6 +6965,69 @@ async function bootBrowserApp() {
   };
 
   // =========================================================================
+  // IndexedDB Auto-Persistence for `NexusDb` Sanctuary & ScriptTiles State
+  // =========================================================================
+  let lastSavedMerkle = "";
+  let lastAutoSaveMs = 0;
+
+  function openNexusIdb() {
+    return new Promise((resolve) => {
+      if (typeof indexedDB === "undefined") { resolve(null); return; }
+      try {
+        const req = indexedDB.open("nexus_sanctuary_db_v1", 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains("worlds")) db.createObjectStore("worlds");
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+      } catch (_e) { resolve(null); }
+    });
+  }
+
+  async function saveNexusDbSnapshot(quiet = false) {
+    const blob = wasm.dbExportSnapshot();
+    if (!blob || blob.byteLength < 8) return false;
+    const idb = await openNexusIdb();
+    if (!idb) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = idb.transaction("worlds", "readwrite");
+        tx.objectStore("worlds").put(blob, `room:${activeRoomSlug}`);
+        tx.oncomplete = () => {
+          const st = wasm.dbStats();
+          if (st && st.merkle) lastSavedMerkle = String(st.merkle);
+          if (!quiet) showToast(`Saved NexusDb (${blob.byteLength}B) to IndexedDB`);
+          resolve(true);
+        };
+        tx.onerror = () => resolve(false);
+      } catch (_e) { resolve(false); }
+    });
+  }
+
+  async function restoreNexusDbSnapshot() {
+    const idb = await openNexusIdb();
+    if (!idb) return 0;
+    return new Promise((resolve) => {
+      try {
+        const tx = idb.transaction("worlds", "readonly");
+        const req = tx.objectStore("worlds").get(`room:${activeRoomSlug}`);
+        req.onsuccess = () => {
+          const val = req.result;
+          if (val && val.byteLength >= 8) {
+            const applied = wasm.dbImportSnapshot(val);
+            resolve(applied);
+          } else { resolve(0); }
+        };
+        req.onerror = () => resolve(0);
+      } catch (_e) { resolve(0); }
+    });
+  }
+  restoreNexusDbSnapshot().then((n) => {
+    if (n > 0) showToast(`Restored ${n} NexusDb cells from IndexedDB`);
+  });
+
+  // =========================================================================
   // All-Worldspace 3D UX Engine (3D Circular Radial Menu, 3D Curved Dash,
   // 3D Niri-Tiled Script-Graph + Real 3D Glowing Bézier Ribbon Wires, 3D Chat)
   // =========================================================================
@@ -7036,6 +7123,7 @@ async function bootBrowserApp() {
         }
       },
       triggerAssetUpload: () => { if (fileInput) fileInput.click(); },
+      saveWorldSnapshot: () => { saveNexusDbSnapshot(false); },
     },
   });
 
@@ -7522,6 +7610,9 @@ async function bootBrowserApp() {
           hoverLabel: String(hud.hoverLabel || ""),
           wasmMemMB: Number(((wasm.mem ? wasm.mem.buffer.byteLength : 0) / 1048576).toFixed(2)),
           dbStats: () => (typeof wasm.dbStats === "function" ? wasm.dbStats() : null),
+          mountedWorlds: () => (typeof wasm.mountedWorldsJson === "function" ? wasm.mountedWorldsJson() : null),
+          saveSnapshot: () => saveNexusDbSnapshot(true),
+          restoreSnapshot: () => restoreNexusDbSnapshot(),
           scriptGraph: () => (typeof wasm.scriptGraphJson === "function" ? wasm.scriptGraphJson() : null),
           wsUi: () => wsUi.getDebugSummary(),
           setRadialOpen: (v, m) => { wsUi.setRadialOpen(v, m); syncWsUiBodyClass(); },
@@ -7539,6 +7630,14 @@ async function bootBrowserApp() {
           if (liveSg && liveSg.anchor) updateSgTetherGeom(liveSg.anchor);
         }
         if (btnCopyRoom) btnCopyRoom.textContent = `?room=${activeRoomSlug}`;
+        // Auto-persist NexusDb CRDT snapshot to IndexedDB every ~15s when Merkle changes
+        if (now - lastAutoSaveMs >= 15000) {
+          lastAutoSaveMs = now;
+          const curDb = wasm.dbStats();
+          if (curDb && curDb.merkle && String(curDb.merkle) !== lastSavedMerkle) {
+            saveNexusDbSnapshot(true);
+          }
+        }
         if (worldsCurrentRoom) worldsCurrentRoom.textContent = `?room=${activeRoomSlug}`;
         if (hudCam) hudCam.textContent = hud.firstPerson ? "1P" : "3P";
         if (hudAvatarLabel) hudAvatarLabel.textContent = hud.vrmName;

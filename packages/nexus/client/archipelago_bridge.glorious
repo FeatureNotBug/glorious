@@ -4,8 +4,9 @@
 
 use std::vec::{Vec};
 use covey_math::{Vec3, Quat, Mat4, Color, abs_f32, sqrt_f32};
-use nexus_render::{SceneDrawList, Material, make_world_lod1_landmark, make_world_lod2_beacon,
-    make_uv_sphere, MAT_UNLIT, MAT_DOUBLE_SIDED};
+use nexus_render::{SceneDrawList, Material, PointLight, make_world_lod1_landmark,
+    make_world_lod2_beacon, make_uv_sphere, make_box, MAT_UNLIT, MAT_DOUBLE_SIDED};
+use nexus_db::{NexusDb, RefId, FieldVal, register_builtin_schemas, table_id_from_name};
 use nexus_datamodel::{DataModelWorld};
 use nexus_worlds::{WorldTemplate, WorldVisibility, DefaultRole, WorldManifest, WorldScript,
     WorldShader, WorldSnapshot, WorldLod, ArchipelagoWorldInfo, ArchipelagoState, LodTransitionPlan,
@@ -24,6 +25,52 @@ pub struct AmbientWorldMeta {
     pub template: WorldTemplate
 }
 
+// Live mounted neighbor world backed by its own `NexusDb` at `(anchor_x, anchor_z)`!
+pub struct MountedIslandDb {
+    pub world_id: String,
+    pub title: String,
+    pub anchor: Vec3,
+    pub lod: u8,
+    pub db: NexusDb,
+    pub bodies_tid: nexus_db::TableId,
+    pub lights_tid: nexus_db::TableId,
+    pub sync_accum: f32
+}
+
+fn seed_mounted_island_db(wid: &str, title: &str, idx: usize) -> MountedIslandDb {
+    let mut db = NexusDb::new((100u32 + (idx as u32)), [0u8; 32]);
+    register_builtin_schemas(&mut db);
+    let btid = table_id_from_name(&String::from("DynamicBody"));
+    let ltid = table_id_from_name(&String::from("PointLight"));
+    // Seed 3 live interactive island props + 1 beacon light inside each neighbor's NexusDb!
+    for(0usize..3usize) {
+        k => {
+            let r = db.alloc_ref();
+            let _ = db.insert_row(btid, r);
+            let ang = (k as f32) * 2.094f32;
+            let px = (if(k == 0usize) { 4.2f32 } else if(k == 1usize) { -3.5f32 } else { 0.0f32 });
+            let pz = (if(k == 0usize) { 2.0f32 } else if(k == 1usize) { 3.2f32 } else { -4.4f32 });
+            let _ = ang;
+            let _ = db.set_cell_local(btid, r, 0u16, FieldVal::Vec3(Vec3::new(px, 1.3f32, pz)));
+            let _ = db.set_cell_local(btid, r, 1u16, FieldVal::Quat(Quat::IDENTITY));
+        }
+    };
+    let lr = db.alloc_ref();
+    let _ = db.insert_row(ltid, lr);
+    let _ = db.set_cell_local(ltid, lr, 0u16, FieldVal::Vec3(Vec3::new(0.0f32, 4.2f32, 0.0f32)));
+    let _ = db.set_cell_local(ltid, lr, 1u16, FieldVal::F32(3.6f32));
+    MountedIslandDb {
+        world_id: String::from(wid),
+        title: String::from(title),
+        anchor: Vec3::ZERO,
+        lod: 2u8,
+        db: db,
+        bodies_tid: btid,
+        lights_tid: ltid,
+        sync_accum: 0.0f32
+    }
+}
+
 pub struct ArchipelagoBridge {
     pub archipelago: ArchipelagoState,
     pub relay_router: SpatialRelayRouter,
@@ -34,6 +81,10 @@ pub struct ArchipelagoBridge {
     pub autosave_dirty: Bool,
     pub last_autosave_hash: [u8; 32],
     pub ambient_worlds: Vec<AmbientWorldMeta>,
+    pub mounted_dbs: Vec<MountedIslandDb>,
+    pub active_world_id: String,
+    pub island_prop_mesh_id: usize,
+    pub island_prop_mat_id: usize,
     pub lod1_mesh_ids: [usize; 4],
     pub lod2_mesh_ids: [usize; 4],
     pub lod1_mat_id: usize,
@@ -145,6 +196,17 @@ impl ArchipelagoBridge {
                 1.6f32
             ).with_flags(MAT_UNLIT)
         );
+        let island_prop_mesh_id = SceneDrawList::add_mesh(
+            scene,
+            make_box(Vec3::new(0.85f32, 1.85f32, 0.85f32))
+        );
+        let island_prop_mat_id = SceneDrawList::add_material(
+            scene,
+            Material::default_pbr(Color::rgb(0.32f32, 0.68f32, 0.92f32)).with_emissive(
+                Vec3::new(0.18f32, 0.56f32, 0.92f32),
+                0.55f32
+            )
+        );
 
         let mut archipelago = ArchipelagoState::new(self_node_id);
         let relay_router = SpatialRelayRouter::new(self_node_id, Vec3::ZERO);
@@ -220,6 +282,23 @@ impl ArchipelagoBridge {
         };
 
         let last_plan = step_archipelago_lod(&mut archipelago, Vec3::ZERO, 1u64);
+        let mut mounted_dbs: Vec<MountedIslandDb> = Vec::with_capacity(ambient_worlds.len());
+        for(0usize..ambient_worlds.len()) {
+            i => {
+                let mut mi = seed_mounted_island_db(
+                    ambient_worlds[i].world_id.as_str(),
+                    ambient_worlds[i].title.as_str(),
+                    i
+                );
+                if(last_plan.find_anchor(mi.world_id.as_str())) {
+                    ai => {
+                        mi.anchor = last_plan.anchors[ai].pos;
+                        mi.lod = lod_tag(last_plan.anchors[ai].lod);
+                    }
+                };
+                Vec::push(&mut mounted_dbs, mi);
+            }
+        };
         ArchipelagoBridge {
             archipelago: archipelago,
             relay_router: relay_router,
@@ -230,6 +309,10 @@ impl ArchipelagoBridge {
             autosave_dirty: false,
             last_autosave_hash: zero_key(),
             ambient_worlds: ambient_worlds,
+            mounted_dbs: mounted_dbs,
+            active_world_id: String::from(room_slug),
+            island_prop_mesh_id: island_prop_mesh_id,
+            island_prop_mat_id: island_prop_mat_id,
             lod1_mesh_ids: [lod1_0, lod1_1, lod1_2, lod1_3],
             lod2_mesh_ids: [lod2_0, lod2_1, lod2_2, lod2_3],
             lod1_mat_id: lod1_mat_id,
@@ -355,6 +438,41 @@ impl ArchipelagoBridge {
                     };
                 }
             };
+            // Sync mounted multi-world NexusDb island anchors, LOD rates, and active island handoff!
+            let mut nearest_active = String::from(self.current_manifest.world_id.as_str());
+            for(0usize..self.mounted_dbs.len()) {
+                mi => {
+                    let wid = String::from(self.mounted_dbs[mi].world_id.as_str());
+                    if(self.last_plan.find_anchor(wid.as_str())) {
+                        ai => {
+                            let anc = self.last_plan.anchors[ai].pos;
+                            self.mounted_dbs[mi].anchor = anc;
+                            let d = (player_pos - anc).length();
+                            let nl = if(d < 42.0f32) { 0u8 }
+                            else if(d < 110.0f32) { 1u8 }
+                            else { 2u8 };
+                            self.mounted_dbs[mi].lod = nl;
+                            if(d < 34.0f32) { nearest_active = wid; };
+                        }
+                    };
+                }
+            };
+            self.active_world_id = nearest_active;
+        };
+
+        // Step mounted neighbor NexusDb worlds at their distance-tiered LOD cadence!
+        for(0usize..self.mounted_dbs.len()) {
+            mi => {
+                let interval = if(self.mounted_dbs[mi].lod == 0u8) { 0.05f32 }
+                else if(self.mounted_dbs[mi].lod == 1u8) { 0.25f32 }
+                else { 2.0f32 };
+                self.mounted_dbs[mi].sync_accum = self.mounted_dbs[mi].sync_accum + dt;
+                if(self.mounted_dbs[mi].sync_accum >= interval) {
+                    let step_dt = self.mounted_dbs[mi].sync_accum;
+                    self.mounted_dbs[mi].sync_accum = 0.0f32;
+                    let _ = self.mounted_dbs[mi].db.step_frame(step_dt);
+                };
+            }
         };
 
         self.digest_accum = self.digest_accum + dt;
@@ -476,6 +594,58 @@ impl ArchipelagoBridge {
                                 model,
                                 None
                             )
+                        }
+                    };
+                };
+            }
+        };
+
+        // Render live entities from continuously mounted neighbor `NexusDb` worlds (LOD 0 / LOD 1)!
+        for(0usize..self.mounted_dbs.len()) {
+            mi => {
+                if(self.mounted_dbs[mi].lod <= 1u8) {
+                    let anc = self.mounted_dbs[mi].anchor;
+                    let btid = self.mounted_dbs[mi].bodies_tid;
+                    if(self.mounted_dbs[mi].db.table_index(btid)) {
+                        ti => {
+                            let tbl = &self.mounted_dbs[mi].db.tables[ti];
+                            let n = tbl.len();
+                            for(0usize..n) {
+                                ri => {
+                                    let lp = tbl.cols[0].get_vec3(ri);
+                                    let lr = tbl.cols[1].get_quat(ri);
+                                    let wp = anc + lp;
+                                    SceneDrawList::draw_mesh(
+                                        scene,
+                                        self.island_prop_mesh_id,
+                                        self.island_prop_mat_id,
+                                        Mat4::from_trs(wp, lr, Vec3::ONE),
+                                        None
+                                    );
+                                }
+                            };
+                        }
+                    };
+                    let ltid = self.mounted_dbs[mi].lights_tid;
+                    if(self.mounted_dbs[mi].db.table_index(ltid)) {
+                        ti => {
+                            let tbl = &self.mounted_dbs[mi].db.tables[ti];
+                            if(tbl.len() > 0usize) {
+                                let lp = anc + tbl.cols[0].get_vec3(0usize);
+                                let inten = match(tbl.get_cell(tbl.refs[0], 1u16)) {
+                                    Some(FieldVal::F32(v)) => v,
+                                    _ => 3.6f32
+                                };
+                                SceneDrawList::add_point_light(
+                                    scene,
+                                    PointLight::new(
+                                        lp,
+                                        Color::rgb(0.42f32, 0.84f32, 1.0f32),
+                                        inten,
+                                        26.0f32
+                                    )
+                                );
+                            };
                         }
                     };
                 };
@@ -793,5 +963,40 @@ impl ArchipelagoBridge {
         };
         j.push(']');
         j
+    }
+
+    pub fn mounted_worlds_json(self: &mut Self) -> String {
+        let mut s = String::with_capacity(512);
+        s.push_str("{\"activeWorld\":\"");
+        s.push_str(json_esc(self.active_world_id.as_str()).as_str());
+        s.push_str("\",\"islands\":[");
+        for(0usize..self.mounted_dbs.len()) {
+            i => {
+                if(i > 0usize) { s.push(','); };
+                let root = self.mounted_dbs[i].db.world_merkle_root();
+                let mut rows = 0usize;
+                for(0usize..self.mounted_dbs[i].db.tables.len()) {
+                    ti => rows = rows + self.mounted_dbs[i].db.tables[ti].len();
+                };
+                s.push_str("{\"id\":\"");
+                s.push_str(json_esc(self.mounted_dbs[i].world_id.as_str()).as_str());
+                s.push_str("\",\"title\":\"");
+                s.push_str(json_esc(self.mounted_dbs[i].title.as_str()).as_str());
+                s.push_str("\",\"x\":");
+                s.push_str(fmt_f1(self.mounted_dbs[i].anchor.x).as_str());
+                s.push_str(",\"z\":");
+                s.push_str(fmt_f1(self.mounted_dbs[i].anchor.z).as_str());
+                s.push_str(",\"lod\":");
+                s.push_str((self.mounted_dbs[i].lod as i64).to_string().as_str());
+                s.push_str(",\"rows\":");
+                s.push_str((rows as i64).to_string().as_str());
+                s.push_str(",\"merkle\":\"");
+                let hx = hex_of_32(&root);
+                s.push_str(hx.as_str().slice(0usize, 12usize));
+                s.push_str("\"}");
+            }
+        };
+        s.push_str("]}");
+        s
     }
 }

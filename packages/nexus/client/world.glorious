@@ -70,7 +70,8 @@ use super::hud::{HudTelemetry, draw_hud_overlay};
 use super::archipelago_bridge::{ArchipelagoBridge};
 use super::social_bridge::{SocialBridge, role_label};
 use super::builder_bridge::{BuilderBridge, gadget_display_name, gadget_color};
-use super::db_bridge::{NexusDbBridge, NX_MSG_DB_DELTA, NX_MSG_DB_MOVE, NX_MSG_DB_MERKLE};
+use super::db_bridge::{NexusDbBridge, NX_MSG_DB_DELTA, NX_MSG_DB_MOVE, NX_MSG_DB_MERKLE,
+    NX_MSG_LASER_BEAM, NX_MSG_SCRIPT_SYNC};
 use super::world_life::{WorldLife};
 
 // Bit 10 of `Material.material_flags`: skip in 1st-person main pass only (still drawn in shadow & mirror).
@@ -1488,6 +1489,15 @@ fn fmt_f32_milli(v: f32) -> String {
     s
 }
 
+pub struct RemoteLaserBeam {
+    pub peer_id: u64,
+    pub active: Bool,
+    pub origin: Vec3,
+    pub hit: Vec3,
+    pub color: Color,
+    pub last_rx_s: f32
+}
+
 pub struct NexusApp {
     pub width: u32,
     pub height: u32,
@@ -1649,7 +1659,13 @@ pub struct NexusApp {
     pub ws_wires_mesh_id: usize,
     pub ws_wires_mat_id: usize,
     pub ws_wires_verts: Vec<RenderVertex>,
-    pub ws_wires_idxs: Vec<u32>
+    pub ws_wires_idxs: Vec<u32>,
+    // Local & Remote Multiplayer 3D Hand->Panel Laser Pointer Beams
+    pub local_laser_active: Bool,
+    pub local_laser_hit: Vec3,
+    pub local_laser_color: Color,
+    pub remote_lasers: Vec<RemoteLaserBeam>,
+    pub laser_tx_accum: f32
 }
 
 fn load_or_synth_avatar(
@@ -2630,7 +2646,12 @@ impl NexusApp {
             ws_wires_mesh_id: ws_wires_mesh_id,
             ws_wires_mat_id: ws_wires_mat_id,
             ws_wires_verts: Vec::with_capacity(512),
-            ws_wires_idxs: Vec::with_capacity(1536)
+            ws_wires_idxs: Vec::with_capacity(1536),
+            local_laser_active: false,
+            local_laser_hit: Vec3::ZERO,
+            local_laser_color: Color::rgb(0.22f32, 0.78f32, 1.0f32),
+            remote_lasers: Vec::with_capacity(8),
+            laser_tx_accum: 0.0f32
         };
         app.hud.vrm_name = vrm_name;
         app.hud.vrm_tris = vrm_tris;
@@ -4118,11 +4139,22 @@ impl NexusApp {
         } else if(msg_type == NX_MSG_DB_DELTA) {
             if(not(self.social.is_peer_banned(src_id))) {
                 let src_pk = vec_to_bytes32(src_id);
-                let _ = self.nexus_db.decode_and_apply_delta_packet(&src_pk, payload);
+                let role_rank = nexus_social::role_rank(
+                    self.social.permissions.effective_role(src_pk, SlotId::new(1u64))
+                );
+                if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
+                    let _ = self.nexus_db.decode_and_apply_delta_packet(&src_pk, payload);
+                };
             };
         } else if(msg_type == NX_MSG_DB_MOVE) {
             if(not(self.social.is_peer_banned(src_id))) {
-                let _ = self.nexus_db.decode_and_apply_move_packet(payload);
+                let src_pk = vec_to_bytes32(src_id);
+                let role_rank = nexus_social::role_rank(
+                    self.social.permissions.effective_role(src_pk, SlotId::new(1u64))
+                );
+                if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
+                    let _ = self.nexus_db.decode_and_apply_move_packet(payload);
+                };
             };
         } else if(msg_type == NX_MSG_DB_MERKLE) {
             if(not(self.social.is_peer_banned(src_id))) {
@@ -4132,6 +4164,51 @@ impl NexusApp {
                     ri => let _ = self.public_relay.send_packet(src_id, &reply_pkts[ri]);
                 };
                 if(reply_pkts.len() > 0usize) { self.drain_public_relay_tx() };
+            };
+        } else if(msg_type == NX_MSG_LASER_BEAM) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                if(NexusDbBridge::decode_laser_packet(payload)) {
+                    l => {
+                        let pid = peer_id_from_node(src_id);
+                        let mut found = false;
+                        for(0usize..self.remote_lasers.len()) {
+                            i => if(self.remote_lasers[i].peer_id == pid) {
+                                self.remote_lasers[i].active = l.0;
+                                self.remote_lasers[i].origin = l.1;
+                                self.remote_lasers[i].hit = l.2;
+                                self.remote_lasers[i].color = l.3;
+                                self.remote_lasers[i].last_rx_s = self.sim_time;
+                                found = true;
+                            };
+                        };
+                        if(not(found) and { self.remote_lasers.len() < 16usize }) {
+                            Vec::push(&mut self.remote_lasers, RemoteLaserBeam {
+                                peer_id: pid,
+                                active: l.0,
+                                origin: l.1,
+                                hit: l.2,
+                                color: l.3,
+                                last_rx_s: self.sim_time
+                            });
+                        };
+                    }
+                };
+            };
+        } else if(msg_type == NX_MSG_SCRIPT_SYNC) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                let src_pk = vec_to_bytes32(src_id);
+                let role_rank = nexus_social::role_rank(
+                    self.social.permissions.effective_role(src_pk, SlotId::new(1u64))
+                );
+                if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
+                    if(NexusDbBridge::decode_script_sync_packet(payload)) {
+                        sc => {
+                            let _ = self.reload_script_for_slot_internal(
+                                sc.0, sc.1.as_str(), false
+                            );
+                        }
+                    };
+                };
             };
         } else {};
     }
@@ -5172,6 +5249,52 @@ impl NexusApp {
         );
     }
 
+    pub fn set_local_laser(self: &mut Self, active: Bool, hit: Vec3, col: Color) {
+        self.local_laser_active = active;
+        self.local_laser_hit = hit;
+        self.local_laser_color = col;
+    }
+
+    pub fn db_export_snapshot(self: &mut Self) -> Vec<u8> {
+        self.sync_new_props_to_db();
+        self.nexus_db.export_snapshot_blob()
+    }
+
+    pub fn db_import_snapshot(self: &mut Self, blob: &Vec<u8>) -> usize {
+        let pk = vec_to_bytes32(&self.public_relay.node_id);
+        self.nexus_db.import_snapshot_blob(&pk, blob)
+    }
+
+    pub fn mounted_worlds_json(self: &mut Self) -> String {
+        self.archipelago.mounted_worlds_json()
+    }
+
+    fn sync_script_tiles_to_db_and_peers(self: &mut Self, sid: u64, source: &str, broadcast: Bool) {
+        let g = parse_script_graph(source);
+        let mut all_deltas: Vec<nexus_db::CellDelta> = Vec::new();
+        for(0usize..g.tiles.len()) {
+            ti => {
+                let t = &g.tiles[ti];
+                let tref = sid * 1000u64 + (ti as u64) + 1u64;
+                let ds = self.nexus_db.upsert_script_tile(
+                    tref, sid, t.name.as_str(), t.kind.as_str(), t.source.as_str(), t.column, false
+                );
+                for(0usize..ds.len()) {
+                    di => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[di]));
+                };
+            }
+        };
+        if(broadcast and { self.public_relay.is_connected() }
+            and { self.gossip.peer_count() > 0usize }) {
+            let spkt = NexusDbBridge::encode_script_sync_packet(sid, source);
+            self.broadcast_to_gossip_peers(&spkt);
+            if(all_deltas.len() > 0usize) {
+                let dpkts = NexusDbBridge::encode_delta_packets(&all_deltas);
+                for(0usize..dpkts.len()) { di => self.broadcast_to_gossip_peers(&dpkts[di]); };
+            };
+        };
+    }
+
     pub fn select_slot(self: &mut Self, slot_id: u64) -> Bool {
         let sid = SlotId::new(slot_id);
         match(self.datamodel.slot_index(sid)) {
@@ -5250,6 +5373,7 @@ impl NexusApp {
                         refresh_devtip_tablet(&mut self.homeworld);
                         self.sync_screen_texture_to_scene(1usize);
                         if(broadcast) { self.broadcast_world_op_script_reload(sid, source) };
+                        self.sync_script_tiles_to_db_and_peers(sid, source, broadcast);
                         self.status_msg = String::from("Hot-reloaded script (")
                             + preserved.to_string().as_str() + " vars kept)";
                         Ok(preserved)
@@ -7372,6 +7496,52 @@ impl NexusApp {
                 Mat4::IDENTITY,
                 None
             );
+        };
+
+        // Live 3D Hand->Panel Laser Pointer Beams (Local + Remote Multiplayer Co-Presence!)
+        if(self.local_laser_active) {
+            let lo = if(self.camera_pose.is_first_person) {
+                let fwd = self.camera_pose.forward.normalize_or(Vec3::FORWARD);
+                let rgt = fwd.cross(Vec3::UP).normalize_or(Vec3::X);
+                self.camera_pose.eye + rgt.scale(0.18f32) - Vec3::new(0.0f32, 0.16f32, 0.0f32)
+            } else {
+                self.local_avatar.right_hand_world.translation
+            };
+            SceneDrawList::draw_debug_line(
+                &mut self.scene,
+                lo,
+                self.local_laser_hit,
+                self.local_laser_color
+            );
+            SceneDrawList::draw_debug_line(
+                &mut self.scene,
+                lo + Vec3::new(0.0f32, 0.004f32, 0.0f32),
+                self.local_laser_hit,
+                Color::WHITE
+            );
+            self.laser_tx_accum = self.laser_tx_accum + dt;
+            if(self.laser_tx_accum >= 0.05f32 and { self.public_relay.is_connected() }
+                and { self.gossip.peer_count() > 0usize }) {
+                self.laser_tx_accum = 0.0f32;
+                let lpkt = NexusDbBridge::encode_laser_packet(
+                    true, lo, self.local_laser_hit, self.local_laser_color
+                );
+                self.broadcast_to_gossip_peers(&lpkt);
+            };
+        };
+        for(0usize..self.remote_lasers.len()) {
+            li => {
+                let rl = &self.remote_lasers[li];
+                if(rl.active and { self.sim_time - rl.last_rx_s < 2.5f32 }) {
+                    SceneDrawList::draw_debug_line(&mut self.scene, rl.origin, rl.hit, rl.color);
+                    SceneDrawList::draw_debug_line(
+                        &mut self.scene,
+                        rl.origin + Vec3::new(0.0f32, 0.005f32, 0.0f32),
+                        rl.hit,
+                        Color::WHITE
+                    );
+                };
+            }
         };
 
         // Stage 3C: Interactive 3D Move/Rotate/Scale Gizmo on Selected Slot

@@ -245,6 +245,7 @@ export class WorldspaceUiEngine {
     this.radialMenuId = "root";
     this.radialHoverIdx = -1;
     this.radialHubHover = false;
+    this.radialContextLabel = "";
 
     this.dashOpen = false;
     this.dashTab = "worlds"; // worlds | inventory | inspector | avatar | people | settings
@@ -437,6 +438,20 @@ export class WorldspaceUiEngine {
           { label: "Social ▸", sub: "Chat/Mic", color: "#2dd4bf", submenu: "social" },
         ],
       },
+      context: {
+        title: "OBJECT",
+        sub: "Quick Actions",
+        items: [
+          { label: "Script Graph", sub: "Edit 3D", color: "#a78bfa", action: () => { this.setRadialOpen(false); this.setGraphOpen(true); } },
+          { label: "Inspect", sub: "3D Dash", color: "#38bdf8", action: () => { this.setRadialOpen(false); this.setDashOpen(true, "inspector"); } },
+          { label: "Move", sub: "Gizmo G", color: "#34d399", action: () => { cb.setGizmo?.(0); this.setRadialOpen(false); } },
+          { label: "Rotate", sub: "Gizmo R", color: "#fbbf24", action: () => { cb.setGizmo?.(1); this.setRadialOpen(false); } },
+          { label: "Duplicate", sub: "Clone", color: "#60a5fa", action: () => { cb.duplicateSlot?.(); this.setRadialOpen(false); } },
+          { label: "Delete", sub: "Remove", color: "#fb7185", action: () => { cb.deleteSlot?.(); this.setRadialOpen(false); } },
+          { label: "Save DB", sub: "Persist", color: "#2dd4bf", action: () => { cb.saveWorldSnapshot?.(); this.setRadialOpen(false); } },
+          { label: "All Menus ▸", sub: "Root", color: "#cbd5e1", submenu: "root" },
+        ],
+      },
       tools: {
         title: "TOOLS",
         sub: "Active Tool",
@@ -513,16 +528,29 @@ export class WorldspaceUiEngine {
     };
   }
 
-  setRadialOpen(open, menuId = "root") {
+  setRadialOpen(open, menuId) {
     this.radialOpen = !!open;
     const p = this.panels[1];
     if (!this.radialOpen) {
       this.hidePanel(p);
       this.radialHoverIdx = -1;
       this.radialHubHover = false;
+      this.wasm.setLocalLaser?.(0, 0, 0, 0, 0, 0, 0);
       return;
     }
-    this.radialMenuId = this.radialMenus[menuId] ? menuId : "root";
+    let chosen = menuId;
+    if (!chosen) {
+      const hv = this.wasm.hoverJson?.();
+      if (hv && hv.label) {
+        this.radialContextLabel = String(hv.label);
+        this.radialMenus.context.title = this.radialContextLabel.slice(0, 12).toUpperCase();
+        chosen = "context";
+      } else {
+        this.radialContextLabel = "";
+        chosen = "root";
+      }
+    }
+    this.radialMenuId = this.radialMenus[chosen] ? chosen : "root";
     this.radialHoverIdx = -1;
     this.radialHubHover = false;
     const pose = this.spawnFacingPose(1.22, -0.02, 0.04);
@@ -885,22 +913,26 @@ export class WorldspaceUiEngine {
       ctx.fill();
       ctx.strokeStyle = "rgba(148, 163, 184, 0.2)";
       ctx.stroke();
-      drawClipText(ctx, "LIVE ARCHIPELAGO WORLDS", bx + 18, cy + 26, 300, "700 13px ui-monospace,monospace", "#7dd3fc");
-      const pubWorlds = (this.wasm.worldsDirectoryJson?.("") || []).slice(0, 5);
-      if (pubWorlds.length === 0) {
+      drawClipText(ctx, "MOUNTED MULTI-WORLD ARCHIPELAGO (NEXUSDB)", bx + 18, cy + 26, colW - 36, "700 13px ui-monospace,monospace", "#7dd3fc");
+      const mWorlds = this.wasm.mountedWorldsJson?.() || { activeWorld: hud.room || "lobby", islands: [] };
+      const islands = (mWorlds.islands || []).slice(0, 5);
+      if (islands.length === 0) {
         drawClipText(ctx, "Walk or fly across the archipelago — create a world above!", bx + 18, cy + 74, colW - 36, "500 14px system-ui,sans-serif", "#94a3b8");
       } else {
-        pubWorlds.forEach((wl, idx) => {
+        islands.forEach((wl, idx) => {
           const ry = cy + 48 + idx * 54;
           roundRectPath(ctx, bx + 14, ry, colW - 28, 46, 10);
-          ctx.fillStyle = "rgba(30, 41, 59, 0.52)";
+          ctx.fillStyle = mWorlds.activeWorld === wl.id ? "rgba(16, 185, 129, 0.25)" : "rgba(30, 41, 59, 0.52)";
           ctx.fill();
-          drawClipText(ctx, wl.title || wl.slug || `World #${idx + 1}`, bx + 26, ry + 16, colW - 140, "600 15px system-ui,sans-serif", "#f1f5f9");
-          drawClipText(ctx, `${wl.peers || 1} peer(s) • LOD ${wl.lod ?? 0}`, bx + 26, ry + 34, colW - 140, "500 12px ui-monospace,monospace", "#94a3b8");
-          this.addBtn(p, bx + colW - 102, ry + 6, 78, 34, "Join", {
-            id: `join_w_${idx}`,
+          drawClipText(ctx, wl.title || wl.id, bx + 26, ry + 16, colW - 140, "600 15px system-ui,sans-serif", "#f1f5f9");
+          drawClipText(ctx, `LOD ${wl.lod} • ${wl.rows} DB rows • [${wl.merkle}]`, bx + 26, ry + 34, colW - 140, "500 12px ui-monospace,monospace", "#6ee7b7");
+          this.addBtn(p, bx + colW - 102, ry + 6, 78, 34, "Fly To", {
+            id: `fly_w_${idx}`,
             accent: true,
-            onClick: () => cb.joinWorld?.(wl.slug || wl.id),
+            onClick: () => {
+              this.wasm.teleport(Number(wl.x || 0), 2.5, Number(wl.z || 0) + 10, 0, 0, 0);
+              this.setDashOpen(false);
+            },
           });
         });
       }
@@ -917,7 +949,7 @@ export class WorldspaceUiEngine {
         ["Tables / Rows", `${db.tables || 0} tables • ${db.rows || 0} rows`],
         ["MoveTree Nodes", `${db.move_nodes || 0} hierarchy slots`],
         ["BLAKE3 Merkle", String(db.merkle || "00000000").slice(0, 16)],
-        ["Merkle Matches", `${db.merkle_matches || 0} synced peers`],
+        ["WorldAuthDag", `${db.auth_events || 0} signed • ${db.auth_rejected || 0} blocked`],
         ["Relay Status", hud.relayConnected ? "Connected (n0 Public Iroh)" : "Connecting…"],
       ];
       stats.forEach(([k, val], idx) => {
@@ -1681,6 +1713,7 @@ export class WorldspaceUiEngine {
       this.graphStatus = `Hot-reloaded! (${res.preserved || 0} state vars preserved)`;
       this.graphStatusErr = false;
       this.redrawGraphTopBar();
+      this.callbacks.saveWorldSnapshot?.();
       return true;
     } else {
       this.wasm.playUiTone(220, 0.12);
@@ -2096,7 +2129,10 @@ export class WorldspaceUiEngine {
       return true;
     }
 
-    if (!this.hasAnyOpen()) return false;
+    if (!this.hasAnyOpen()) {
+      this.wasm.setLocalLaser?.(0, 0, 0, 0, 0, 0, 0);
+      return false;
+    }
     const hit = this.raycastAllPanels(clientX, clientY);
     const prev = this.hoveredPanel;
     if (prev && (!hit || hit.panel !== prev)) {
@@ -2105,9 +2141,14 @@ export class WorldspaceUiEngine {
       this.redrawPanelByIdx(prev.idx);
     }
     this.hoveredPanel = hit ? hit.panel : null;
-    if (!hit) return false;
-
+    if (!hit) {
+      this.wasm.setLocalLaser?.(0, 0, 0, 0, 0, 0, 0);
+      return false;
+    }
     const p = hit.panel;
+    // Shoot live 3D Hand->Panel Laser Pointer Beam in worldspace (and replicate to peers!)
+    const lc = p.idx >= 3 ? [0.22, 0.92, 0.70] : [0.22, 0.78, 1.0];
+    this.wasm.setLocalLaser?.(1, hit.hit[0], hit.hit[1], hit.hit[2], lc[0], lc[1], lc[2]);
     p.cursorUV = [hit.u, hit.v];
     if (p.idx === 1) {
       return this.handleRadialPointer(hit, false);
