@@ -1,0 +1,990 @@
+// `nexus_tools::inventory` — Resonite-style Personal Inventory (`.nxslot` binary subtree
+// capture, BLAKE3 content addressing, fresh-ID subtree instantiation with remapped internal
+// joint/parent references, bounded local library, and P2P hand-off packets).
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::intrinsics::{int_and, int_or, int_shl, int_shr, f32_bits, f32_of};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Color};
+use nexus_datamodel::{SlotId, ComponentId, ComponentKind, DataModelWorld, clone_string};
+use nexus_net::{blake3};
+
+// =========================================================================
+// Constants & Limits
+// =========================================================================
+
+pub const NXSLOT_MAGIC_0: u8 = 78u8; // 'N'
+pub const NXSLOT_MAGIC_1: u8 = 88u8; // 'X'
+pub const NXSLOT_MAGIC_2: u8 = 83u8; // 'S'
+pub const NXSLOT_MAGIC_3: u8 = 76u8; // 'L'
+pub const NXSLOT_VERSION: u8 = 1u8;
+
+pub const NXHO_MAGIC_0: u8 = 78u8; // 'N'
+pub const NXHO_MAGIC_1: u8 = 88u8; // 'X'
+pub const NXHO_MAGIC_2: u8 = 72u8; // 'H'
+pub const NXHO_MAGIC_3: u8 = 79u8; // 'O'
+pub const NXHO_VERSION: u8 = 1u8;
+
+pub const DEFAULT_MAX_INVENTORY_ITEMS: usize = 256usize;
+pub const DEFAULT_MAX_INVENTORY_BYTES: usize = 16777216usize;
+pub const MAX_NXSLOT_SLOTS: usize = 4096usize;
+pub const MAX_NXSLOT_COMPONENTS: usize = 16384usize;
+pub const MAX_NXSLOT_STRING_LEN: usize = 65536usize;
+
+// =========================================================================
+// InventoryItem
+// =========================================================================
+
+pub struct InventoryItem {
+    pub hash: [u8; 32],
+    pub name: String,
+    pub category: String,
+    pub created_ms: u64,
+    pub slot_count: u32,
+    pub bytes: Vec<u8>
+}
+
+pub fn clone_bytes(src: &Vec<u8>) -> Vec<u8> {
+    let n = src.len();
+    let mut out: Vec<u8> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut out, src[i]) };
+    out
+}
+
+pub fn hash_eq(a: [u8; 32], b: [u8; 32]) -> Bool {
+    for(0..32usize) {
+        i => { if(a[i] != b[i]) { return(false, @hash_eq) }; }
+    };
+    true
+}
+
+pub fn blake3_array(data: &Vec<u8>) -> [u8; 32] {
+    let digest = blake3(data);
+    let mut out: [u8; 32] = [0u8; 32];
+    let n = if(digest.len() < 32usize) { digest.len() } else { 32usize };
+    for(0..n) { i => { out[i] = digest[i] } };
+    out
+}
+
+fn hex_char(nibble: u8) -> u8 {
+    if(nibble < 10u8) { 48u8 + nibble } else { 87u8 + nibble }
+}
+
+pub fn hash_to_hex(hash: [u8; 32]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(64);
+    for(0..32usize) {
+        i => {
+            let b = hash[i];
+            Vec::push(&mut out, hex_char((b >> 4u8) & 15u8));
+            Vec::push(&mut out, hex_char(b & 15u8));
+        }
+    };
+    String::from_utf8(out) else { String::from("") }
+}
+
+impl InventoryItem {
+    pub fn clone_item(self: &Self) -> InventoryItem {
+        InventoryItem {
+            hash: self.hash,
+            name: clone_string(&self.name),
+            category: clone_string(&self.category),
+            created_ms: self.created_ms,
+            slot_count: self.slot_count,
+            bytes: clone_bytes(&self.bytes)
+        }
+    }
+
+    pub fn hash_hex(self: &Self) -> String { hash_to_hex(self.hash) }
+
+    pub fn verify_hash(self: &Self) -> Bool {
+        let computed = blake3_array(&self.bytes);
+        hash_eq(self.hash, computed)
+    }
+
+    pub fn byte_len(self: &Self) -> usize { self.bytes.len() }
+}
+
+// =========================================================================
+// Deterministic Big-Endian Binary Codec Helpers
+// =========================================================================
+
+fn shr32(x: u32, n: u32) -> u32 { int_shr(x, n) }
+fn shl32(x: u32, n: u32) -> u32 { int_shl(x, n) }
+fn shr64(x: u64, n: u32) -> u64 { int_shr(x, n as u64) }
+fn shl64(x: u64, n: u32) -> u64 { int_shl(x, n as u64) }
+
+fn push_bool(out: &mut Vec<u8>, b: Bool) {
+    Vec::push(out, if(b) { 1u8 } else { 0u8 });
+}
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, int_and(shr32(v, 24u32), 255u32) as u8);
+    Vec::push(out, int_and(shr32(v, 16u32), 255u32) as u8);
+    Vec::push(out, int_and(shr32(v, 8u32), 255u32) as u8);
+    Vec::push(out, int_and(v, 255u32) as u8);
+}
+
+fn push_i32(out: &mut Vec<u8>, v: i32) {
+    let u = if(v < 0i32) { ((v as i64) + 4294967296i64) as u32 } else { v as u32 };
+    push_u32(out, u);
+}
+
+fn push_u64(out: &mut Vec<u8>, v: u64) {
+    push_u32(out, int_and(shr64(v, 32u32), 4294967295u64) as u32);
+    push_u32(out, int_and(v, 4294967295u64) as u32);
+}
+
+fn push_f32(out: &mut Vec<u8>, v: f32) {
+    let bits = f32_bits(v) as u32;
+    push_u32(out, bits);
+}
+
+fn push_vec3(out: &mut Vec<u8>, v: Vec3) {
+    push_f32(out, v.x);
+    push_f32(out, v.y);
+    push_f32(out, v.z);
+}
+
+fn push_quat(out: &mut Vec<u8>, q: Quat) {
+    push_f32(out, q.x);
+    push_f32(out, q.y);
+    push_f32(out, q.z);
+    push_f32(out, q.w);
+}
+
+fn push_color(out: &mut Vec<u8>, c: Color) {
+    push_f32(out, c.r);
+    push_f32(out, c.g);
+    push_f32(out, c.b);
+    push_f32(out, c.a);
+}
+
+fn push_string(out: &mut Vec<u8>, s: &String) {
+    let b = String::as_bytes(s);
+    let n = b.len();
+    push_u32(out, n as u32);
+    for(0..n) { i => Vec::push(out, b[i]) };
+}
+
+struct Reader {
+    pos: usize
+}
+impl Use<[0, *]> for Reader {}
+
+fn read_u8(b: &Vec<u8>, r: &mut Reader) -> Option<u8> {
+    if(r.pos >= b.len()) { return(None, @read_u8) };
+    let v = b[r.pos];
+    r.pos = r.pos + 1usize;
+    Some(v)
+}
+
+fn read_bool(b: &Vec<u8>, r: &mut Reader) -> Option<Bool> {
+    match(read_u8(b, r)) {
+        Some(v) => Some(v != 0u8),
+        None => None
+    }
+}
+
+fn read_u32(b: &Vec<u8>, r: &mut Reader) -> Option<u32> {
+    if(r.pos + 4usize > b.len()) { return(None, @read_u32) };
+    let o = r.pos;
+    r.pos = o + 4usize;
+    Some(int_or(
+        int_or(shl32(b[o] as u32, 24u32), shl32(b[o + 1usize] as u32, 16u32)),
+        int_or(shl32(b[o + 2usize] as u32, 8u32), b[o + 3usize] as u32)
+    ))
+}
+
+fn read_i32(b: &Vec<u8>, r: &mut Reader) -> Option<i32> {
+    let u = read_u32(b, r) else { return(None, @read_i32) };
+    let x = u as i64;
+    Some(if(x >= 2147483648i64) { (x - 4294967296i64) as i32 } else { x as i32 })
+}
+
+fn read_u64(b: &Vec<u8>, r: &mut Reader) -> Option<u64> {
+    let hi = read_u32(b, r) else { return(None, @read_u64) };
+    let lo = read_u32(b, r) else { return(None, @read_u64) };
+    Some(int_or(shl64(hi as u64, 32u32), lo as u64))
+}
+
+fn read_f32(b: &Vec<u8>, r: &mut Reader) -> Option<f32> {
+    match(read_u32(b, r)) {
+        Some(bits) => Some(f32_of(bits as i64)),
+        None => None
+    }
+}
+
+fn read_vec3(b: &Vec<u8>, r: &mut Reader) -> Option<Vec3> {
+    let x = read_f32(b, r) else { return(None, @read_vec3) };
+    let y = read_f32(b, r) else { return(None, @read_vec3) };
+    let z = read_f32(b, r) else { return(None, @read_vec3) };
+    Some(Vec3::new(x, y, z))
+}
+
+fn read_quat(b: &Vec<u8>, r: &mut Reader) -> Option<Quat> {
+    let x = read_f32(b, r) else { return(None, @read_quat) };
+    let y = read_f32(b, r) else { return(None, @read_quat) };
+    let z = read_f32(b, r) else { return(None, @read_quat) };
+    let w = read_f32(b, r) else { return(None, @read_quat) };
+    Some(Quat { x: x, y: y, z: z, w: w })
+}
+
+fn read_color(b: &Vec<u8>, r: &mut Reader) -> Option<Color> {
+    let cr = read_f32(b, r) else { return(None, @read_color) };
+    let cg = read_f32(b, r) else { return(None, @read_color) };
+    let cb = read_f32(b, r) else { return(None, @read_color) };
+    let ca = read_f32(b, r) else { return(None, @read_color) };
+    Some(Color { r: cr, g: cg, b: cb, a: ca })
+}
+
+fn read_string(b: &Vec<u8>, r: &mut Reader) -> Option<String> {
+    let n = match(read_u32(b, r)) {
+        Some(v) => v as usize,
+        None => return(None, @read_string)
+    };
+    if(n > MAX_NXSLOT_STRING_LEN or { r.pos + n > b.len() }) {
+        return(None, @read_string)
+    };
+    let mut raw: Vec<u8> = Vec::with_capacity(n);
+    for(0..n) { i => Vec::push(&mut raw, b[r.pos + i]) };
+    r.pos = r.pos + n;
+    match(String::from_utf8(raw)) {
+        Ok(s) => Some(s),
+        Err(_) => None
+    }
+}
+
+// =========================================================================
+// Subtree Component Encoding (with Internal SlotId Remapping)
+// =========================================================================
+
+fn find_captured_slot_idx(captured_ids: &Vec<SlotId>, target: SlotId) -> Option<u32> {
+    for(0..captured_ids.len()) {
+        i => {
+            if(captured_ids[i].raw == target.raw) {
+                return(Some(i as u32), @find_captured_slot_idx)
+            };
+        }
+    };
+    None
+}
+
+fn encode_component_kind_rel(out: &mut Vec<u8>, k: &ComponentKind, captured_ids: &Vec<SlotId>) {
+    match(k) {
+        ComponentKind::MeshRenderer(mesh, col, met, rough, cast) => {
+            Vec::push(out, 1u8);
+            push_string(out, mesh);
+            push_color(out, *col);
+            push_f32(out, *met);
+            push_f32(out, *rough);
+            push_bool(out, *cast);
+        },
+        ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid) => {
+            Vec::push(out, 2u8);
+            push_f32(out, *mass);
+            push_bool(out, *kin);
+            push_bool(out, *grav);
+            push_f32(out, *ld);
+            push_f32(out, *ad);
+            push_u64(out, *bid);
+        },
+        ComponentKind::Collider(sh, ext, trig, fr, rest) => {
+            Vec::push(out, 3u8);
+            Vec::push(out, *sh);
+            push_vec3(out, *ext);
+            push_bool(out, *trig);
+            push_f32(out, *fr);
+            push_f32(out, *rest);
+        },
+        ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest) => {
+            Vec::push(out, 4u8);
+            Vec::push(out, *jk);
+            match(*tgt) {
+                Some(tsid) => {
+                    match(find_captured_slot_idx(captured_ids, tsid)) {
+                        Some(rel_idx) => {
+                            Vec::push(out, 1u8);
+                            push_u32(out, rel_idx);
+                        },
+                        None => { Vec::push(out, 0u8) }
+                    }
+                },
+                None => { Vec::push(out, 0u8) }
+            };
+            push_vec3(out, *aa);
+            push_vec3(out, *ab);
+            push_vec3(out, *ax);
+            push_f32(out, *stiff);
+            push_f32(out, *damp);
+            push_f32(out, *rest);
+        },
+        ComponentKind::PointLight(col, inten, rng) => {
+            Vec::push(out, 5u8);
+            push_color(out, *col);
+            push_f32(out, *inten);
+            push_f32(out, *rng);
+        },
+        ComponentKind::MirrorSurface(w, h, res, refl) => {
+            Vec::push(out, 6u8);
+            push_f32(out, *w);
+            push_f32(out, *h);
+            push_u32(out, *res);
+            push_f32(out, *refl);
+        },
+        ComponentKind::AudioSource(hash, vol, sp, lp, maxd) => {
+            Vec::push(out, 7u8);
+            push_string(out, hash);
+            push_f32(out, *vol);
+            push_bool(out, *sp);
+            push_bool(out, *lp);
+            push_f32(out, *maxd);
+        },
+        ComponentKind::UiScreen(w, h, title, inter) => {
+            Vec::push(out, 8u8);
+            push_f32(out, *w);
+            push_f32(out, *h);
+            push_string(out, title);
+            push_bool(out, *inter);
+        },
+        ComponentKind::ScriptRunner(shash, entry, en) => {
+            Vec::push(out, 9u8);
+            push_string(out, shash);
+            push_string(out, entry);
+            push_bool(out, *en);
+        },
+        ComponentKind::AvatarPedestal(vrm, lbl, sc) => {
+            Vec::push(out, 10u8);
+            push_string(out, vrm);
+            push_string(out, lbl);
+            push_f32(out, *sc);
+        },
+        ComponentKind::ParticleEmitter(col, rate, life, spd, maxp) => {
+            Vec::push(out, 11u8);
+            push_color(out, *col);
+            push_f32(out, *rate);
+            push_f32(out, *life);
+            push_f32(out, *spd);
+            push_u32(out, *maxp);
+        },
+        ComponentKind::Grabbable(prio, two_h, holder) => {
+            Vec::push(out, 12u8);
+            push_i32(out, *prio);
+            push_bool(out, *two_h);
+            push_u64(out, *holder);
+        },
+        ComponentKind::SpawnPoint(rad, prio) => {
+            Vec::push(out, 13u8);
+            push_f32(out, *rad);
+            push_i32(out, *prio);
+        }
+    };
+}
+
+fn decode_component_kind_rel(
+    b: &Vec<u8>,
+    r: &mut Reader,
+    new_slot_ids: &Vec<SlotId>
+) -> Option<ComponentKind> {
+    let tag = read_u8(b, r) else { return(None, @decode_component_kind_rel) };
+    if(tag == 1u8) {
+        let mesh = read_string(b, r) else { return(None, @decode_component_kind_rel) };
+        let col = read_color(b, r) else { return(None, @decode_component_kind_rel) };
+        let met = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let rough = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let cast = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::MeshRenderer(mesh, col, met, rough, cast))
+    } else if(tag == 2u8) {
+        let mass = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let kin = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
+        let grav = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
+        let ld = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let ad = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let bid = read_u64(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid))
+    } else if(tag == 3u8) {
+        let sh = read_u8(b, r) else { return(None, @decode_component_kind_rel) };
+        let ext = read_vec3(b, r) else { return(None, @decode_component_kind_rel) };
+        let trig = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
+        let fr = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let rest = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::Collider(sh, ext, trig, fr, rest))
+    } else if(tag == 4u8) {
+        let jk = read_u8(b, r) else { return(None, @decode_component_kind_rel) };
+        let ref_tag = read_u8(b, r) else { return(None, @decode_component_kind_rel) };
+        let tgt = if(ref_tag == 0u8) {
+            None
+        } else if(ref_tag == 1u8) {
+            let rel_idx = read_u32(b, r) else { return(None, @decode_component_kind_rel) };
+            let idx = rel_idx as usize;
+            if(idx >= new_slot_ids.len()) { return(None, @decode_component_kind_rel) };
+            Some(new_slot_ids[idx])
+        } else {
+            return(None, @decode_component_kind_rel)
+        };
+        let aa = read_vec3(b, r) else { return(None, @decode_component_kind_rel) };
+        let ab = read_vec3(b, r) else { return(None, @decode_component_kind_rel) };
+        let ax = read_vec3(b, r) else { return(None, @decode_component_kind_rel) };
+        let stiff = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let damp = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let rest = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest))
+    } else if(tag == 5u8) {
+        let col = read_color(b, r) else { return(None, @decode_component_kind_rel) };
+        let inten = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let rng = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::PointLight(col, inten, rng))
+    } else if(tag == 6u8) {
+        let w = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let h = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let res = read_u32(b, r) else { return(None, @decode_component_kind_rel) };
+        let refl = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::MirrorSurface(w, h, res, refl))
+    } else if(tag == 7u8) {
+        let hash = read_string(b, r) else { return(None, @decode_component_kind_rel) };
+        let vol = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let sp = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
+        let lp = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
+        let maxd = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::AudioSource(hash, vol, sp, lp, maxd))
+    } else if(tag == 8u8) {
+        let w = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let h = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let title = read_string(b, r) else { return(None, @decode_component_kind_rel) };
+        let inter = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::UiScreen(w, h, title, inter))
+    } else if(tag == 9u8) {
+        let shash = read_string(b, r) else { return(None, @decode_component_kind_rel) };
+        let entry = read_string(b, r) else { return(None, @decode_component_kind_rel) };
+        let en = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::ScriptRunner(shash, entry, en))
+    } else if(tag == 10u8) {
+        let vrm = read_string(b, r) else { return(None, @decode_component_kind_rel) };
+        let lbl = read_string(b, r) else { return(None, @decode_component_kind_rel) };
+        let sc = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::AvatarPedestal(vrm, lbl, sc))
+    } else if(tag == 11u8) {
+        let col = read_color(b, r) else { return(None, @decode_component_kind_rel) };
+        let rate = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let life = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let spd = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let maxp = read_u32(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::ParticleEmitter(col, rate, life, spd, maxp))
+    } else if(tag == 12u8) {
+        let prio = read_i32(b, r) else { return(None, @decode_component_kind_rel) };
+        let two_h = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
+        let holder = read_u64(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::Grabbable(prio, two_h, holder))
+    } else if(tag == 13u8) {
+        let rad = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
+        let prio = read_i32(b, r) else { return(None, @decode_component_kind_rel) };
+        Some(ComponentKind::SpawnPoint(rad, prio))
+    } else {
+        None
+    }
+}
+
+// =========================================================================
+// Capture & Spawn (`.nxslot`)
+// =========================================================================
+
+pub fn capture_slot_subtree_with_meta(
+    world: &DataModelWorld,
+    root_slot: SlotId,
+    name: String,
+    category: String,
+    created_ms: u64
+) -> Option<InventoryItem> {
+    if(world.slot_index(root_slot).is_none()) {
+        return(None, @capture_slot_subtree_with_meta)
+    };
+
+    // Deterministic BFS preorder collection of slots in the subtree.
+    let mut captured_ids: Vec<SlotId> = Vec::new();
+    let mut parent_indices: Vec<i32> = Vec::new();
+    Vec::push(&mut captured_ids, root_slot);
+    Vec::push(&mut parent_indices, -1i32);
+
+    let mut cursor: usize = 0usize;
+    while({ cursor < captured_ids.len() }) {
+        let cur_id = captured_ids[cursor];
+        if(world.slot_index(cur_id)) {
+            si => {
+                let child_count = world.slots[si].children.len();
+                for(0..child_count) {
+                    c => {
+                        let cid = world.slots[si].children[c];
+                        if(world.slot_index(cid).is_some()
+                            and { find_captured_slot_idx(&captured_ids, cid).is_none() }) {
+                            if(captured_ids.len() >= MAX_NXSLOT_SLOTS) {
+                                return(None, @capture_slot_subtree_with_meta)
+                            };
+                            Vec::push(&mut captured_ids, cid);
+                            Vec::push(&mut parent_indices, cursor as i32);
+                        };
+                    }
+                };
+            }
+        };
+        cursor = cursor + 1usize;
+    };
+
+    // Collect all valid components attached to captured slots in deterministic order.
+    let mut comp_slot_indices: Vec<u32> = Vec::new();
+    let mut comp_world_indices: Vec<usize> = Vec::new();
+    for(0..captured_ids.len()) {
+        s_ord => {
+            if(world.slot_index(captured_ids[s_ord])) {
+                si => {
+                    let cn = world.slots[si].components.len();
+                    for(0..cn) {
+                        c => {
+                            let cid = world.slots[si].components[c];
+                            if(world.component_index(cid)) {
+                                ci => {
+                                    if(comp_world_indices.len() >= MAX_NXSLOT_COMPONENTS) {
+                                        return(None, @capture_slot_subtree_with_meta)
+                                    };
+                                    Vec::push(&mut comp_slot_indices, s_ord as u32);
+                                    Vec::push(&mut comp_world_indices, ci);
+                                }
+                            };
+                        }
+                    };
+                }
+            };
+        }
+    };
+
+    // Encode `.nxslot` binary payload.
+    let mut bytes: Vec<u8> = Vec::new();
+    Vec::push(&mut bytes, NXSLOT_MAGIC_0);
+    Vec::push(&mut bytes, NXSLOT_MAGIC_1);
+    Vec::push(&mut bytes, NXSLOT_MAGIC_2);
+    Vec::push(&mut bytes, NXSLOT_MAGIC_3);
+    Vec::push(&mut bytes, NXSLOT_VERSION);
+    push_u32(&mut bytes, captured_ids.len() as u32);
+    push_u32(&mut bytes, comp_world_indices.len() as u32);
+
+    for(0..captured_ids.len()) {
+        s_ord => {
+            let si = world.slot_index(captured_ids[s_ord]) else {
+                return(None, @capture_slot_subtree_with_meta)
+            };
+            push_i32(&mut bytes, parent_indices[s_ord]);
+            let sname = &world.slots[si].name;
+            push_string(&mut bytes, sname);
+            push_vec3(&mut bytes, world.slots[si].local_pos);
+            push_quat(&mut bytes, world.slots[si].local_rot);
+            push_vec3(&mut bytes, world.slots[si].local_scale);
+            push_bool(&mut bytes, world.slots[si].active);
+            push_bool(&mut bytes, world.slots[si].persistent);
+        }
+    };
+
+    for(0..comp_world_indices.len()) {
+        k => {
+            let ci = comp_world_indices[k];
+            push_u32(&mut bytes, comp_slot_indices[k]);
+            push_bool(&mut bytes, world.components[ci].enabled);
+            let ckind = &world.components[ci].kind;
+            encode_component_kind_rel(&mut bytes, ckind, &captured_ids);
+        }
+    };
+
+    let hash = blake3_array(&bytes);
+    Some(InventoryItem {
+        hash: hash,
+        name: name,
+        category: category,
+        created_ms: created_ms,
+        slot_count: captured_ids.len() as u32,
+        bytes: bytes
+    })
+}
+
+pub fn capture_slot_subtree(
+    world: &DataModelWorld,
+    root_slot: SlotId,
+    name: String
+) -> Option<InventoryItem> {
+    capture_slot_subtree_with_meta(world, root_slot, name, String::from("Objects"), 0u64)
+}
+
+struct DecodedSlotRecord {
+    parent_idx: i32,
+    name: String,
+    local_pos: Vec3,
+    local_rot: Quat,
+    local_scale: Vec3,
+    active: Bool,
+    persistent: Bool
+}
+
+struct DecodedCompRecord {
+    owner_idx: usize,
+    enabled: Bool,
+    kind: ComponentKind
+}
+
+pub fn spawn_from_inventory(
+    world: &mut DataModelWorld,
+    item: &InventoryItem,
+    spawn_pos: Vec3,
+    spawn_rot: Quat,
+    owner_peer: u64
+) -> Option<SlotId> {
+    if(not(item.verify_hash())) { return(None, @spawn_from_inventory) };
+    let b = &item.bytes;
+    let mut r = Reader { pos: 0usize };
+
+    let m0 = read_u8(b, &mut r) else { return(None, @spawn_from_inventory) };
+    let m1 = read_u8(b, &mut r) else { return(None, @spawn_from_inventory) };
+    let m2 = read_u8(b, &mut r) else { return(None, @spawn_from_inventory) };
+    let m3 = read_u8(b, &mut r) else { return(None, @spawn_from_inventory) };
+    if(m0 != NXSLOT_MAGIC_0 or { m1 != NXSLOT_MAGIC_1 } or { m2 != NXSLOT_MAGIC_2 }
+        or { m3 != NXSLOT_MAGIC_3 }) {
+        return(None, @spawn_from_inventory)
+    };
+    let ver = read_u8(b, &mut r) else { return(None, @spawn_from_inventory) };
+    if(ver != NXSLOT_VERSION) { return(None, @spawn_from_inventory) };
+
+    let slot_count = match(read_u32(b, &mut r)) {
+        Some(v) => v as usize,
+        None => return(None, @spawn_from_inventory)
+    };
+    let comp_count = match(read_u32(b, &mut r)) {
+        Some(v) => v as usize,
+        None => return(None, @spawn_from_inventory)
+    };
+    if(slot_count == 0usize or { slot_count > MAX_NXSLOT_SLOTS }
+        or { comp_count > MAX_NXSLOT_COMPONENTS }) {
+        return(None, @spawn_from_inventory)
+    };
+
+    // Decode all slot records first so partial/corrupt streams never mutate `world`.
+    let mut slot_recs: Vec<DecodedSlotRecord> = Vec::with_capacity(slot_count);
+    for(0..slot_count) {
+        i => {
+            let parent_idx = read_i32(b, &mut r) else { return(None, @spawn_from_inventory) };
+            if(i == 0usize) {
+                if(parent_idx != -1i32) { return(None, @spawn_from_inventory) };
+            } else {
+                if(parent_idx < 0i32 or { (parent_idx as usize) >= i }) {
+                    return(None, @spawn_from_inventory)
+                };
+            };
+            let sname = read_string(b, &mut r) else { return(None, @spawn_from_inventory) };
+            let lpos = read_vec3(b, &mut r) else { return(None, @spawn_from_inventory) };
+            let lrot = read_quat(b, &mut r) else { return(None, @spawn_from_inventory) };
+            let lscale = read_vec3(b, &mut r) else { return(None, @spawn_from_inventory) };
+            let active = read_bool(b, &mut r) else { return(None, @spawn_from_inventory) };
+            let persistent = read_bool(b, &mut r) else { return(None, @spawn_from_inventory) };
+            Vec::push(&mut slot_recs, DecodedSlotRecord {
+                parent_idx: parent_idx,
+                name: sname,
+                local_pos: lpos,
+                local_rot: lrot,
+                local_scale: lscale,
+                active: active,
+                persistent: persistent
+            });
+        }
+    };
+
+    // Pre-allocate fresh SlotIds (starting at `world.next_slot_raw`) for joint remapping.
+    let base_slot_raw = world.next_slot_raw;
+    let mut new_slot_ids: Vec<SlotId> = Vec::with_capacity(slot_count);
+    for(0..slot_count) {
+        i => Vec::push(&mut new_slot_ids, SlotId::new(base_slot_raw + (i as u64)))
+    };
+
+    // Decode all component records with remapped internal Joint SlotIds.
+    let mut comp_recs: Vec<DecodedCompRecord> = Vec::with_capacity(comp_count);
+    for(0..comp_count) {
+        _ => {
+            let owner_u32 = read_u32(b, &mut r) else { return(None, @spawn_from_inventory) };
+            let owner_idx = owner_u32 as usize;
+            if(owner_idx >= slot_count) { return(None, @spawn_from_inventory) };
+            let enabled = read_bool(b, &mut r) else { return(None, @spawn_from_inventory) };
+            let kind = decode_component_kind_rel(b, &mut r, &new_slot_ids) else {
+                return(None, @spawn_from_inventory)
+            };
+            Vec::push(&mut comp_recs, DecodedCompRecord {
+                owner_idx: owner_idx,
+                enabled: enabled,
+                kind: kind
+            });
+        }
+    };
+
+    // Commit decoded slots to `world`.
+    for(0..slot_count) {
+        i => {
+            let sid = new_slot_ids[i];
+            let parent_opt = if(i == 0usize) { None }
+            else { Some(new_slot_ids[slot_recs[i].parent_idx as usize]) };
+            let pos = if(i == 0usize) { spawn_pos } else { slot_recs[i].local_pos };
+            let rot = if(i == 0usize) { spawn_rot.normalize() } else { slot_recs[i].local_rot };
+            let sname = clone_string(&slot_recs[i].name);
+            world.create_slot_with_id(
+                sid,
+                sname,
+                parent_opt,
+                pos,
+                rot,
+                slot_recs[i].local_scale,
+                slot_recs[i].active,
+                slot_recs[i].persistent,
+                owner_peer
+            );
+        }
+    };
+
+    // Commit decoded components with fresh ComponentIds in original order without cloning.
+    let mut rev_comps: Vec<DecodedCompRecord> = Vec::with_capacity(comp_count);
+    while({ comp_recs.len() > 0usize }) {
+        if(Vec::pop(&mut comp_recs)) { rec => Vec::push(&mut rev_comps, rec) };
+    };
+    while({ rev_comps.len() > 0usize }) {
+        if(Vec::pop(&mut rev_comps)) {
+            rec => {
+                let cid = world.alloc_component_id();
+                let target_slot = new_slot_ids[rec.owner_idx];
+                world.attach_component_with_id(cid, target_slot, rec.enabled, rec.kind);
+            }
+        };
+    };
+
+    Some(new_slot_ids[0usize])
+}
+
+// =========================================================================
+// Case-Insensitive ASCII Substring Search Helper
+// =========================================================================
+
+fn ascii_lower(b: u8) -> u8 {
+    if(b >= 65u8 and { b <= 90u8 }) { b + 32u8 } else { b }
+}
+
+fn contains_ignore_ascii_case(haystack: &String, needle: &str) -> Bool {
+    let hb = String::as_bytes(haystack);
+    let ns = String::from(needle);
+    let nb = String::as_bytes(&ns);
+    let hn = hb.len();
+    let nn = nb.len();
+    if(nn == 0usize) { return(true, @contains_ignore_ascii_case) };
+    if(nn > hn) { return(false, @contains_ignore_ascii_case) };
+    let limit = hn - nn + 1usize;
+    for(0..limit) {
+        start => {
+            let mut matched = true;
+            for(0..nn) {
+                j => {
+                    if(ascii_lower(hb[start + j]) != ascii_lower(nb[j])) {
+                        matched = false;
+                    };
+                }
+            };
+            if(matched) { return(true, @contains_ignore_ascii_case) };
+        }
+    };
+    false
+}
+
+// =========================================================================
+// PersonalInventory (Bounded Local Library + P2P Handoff)
+// =========================================================================
+
+pub struct PersonalInventory {
+    pub max_items: usize,
+    pub max_bytes: usize,
+    pub total_bytes: usize,
+    pub items: Vec<InventoryItem>
+}
+
+fn remove_item_at_ordered(v: &mut Vec<InventoryItem>, idx: usize) {
+    let n = v.len();
+    if(idx >= n) { return((), @remove_item_at_ordered) };
+    let mut rest: Vec<InventoryItem> = Vec::with_capacity(n - idx);
+    let mut k = n;
+    while({ k > idx }) {
+        k = k - 1usize;
+        if(Vec::pop(v)) { elem => Vec::push(&mut rest, elem) };
+    };
+    // Discard the item at `idx` (which is now at the top of `rest`).
+    Vec::pop(&mut rest);
+    while({ rest.len() > 0usize }) {
+        if(Vec::pop(&mut rest)) { elem => Vec::push(v, elem) };
+    };
+}
+
+impl PersonalInventory {
+    pub fn new() -> PersonalInventory {
+        PersonalInventory {
+            max_items: DEFAULT_MAX_INVENTORY_ITEMS,
+            max_bytes: DEFAULT_MAX_INVENTORY_BYTES,
+            total_bytes: 0usize,
+            items: Vec::new()
+        }
+    }
+
+    pub fn with_limits(max_items: usize, max_bytes: usize) -> PersonalInventory {
+        PersonalInventory {
+            max_items: if(max_items == 0usize) { 1usize } else { max_items },
+            max_bytes: max_bytes,
+            total_bytes: 0usize,
+            items: Vec::new()
+        }
+    }
+
+    pub fn len(self: &Self) -> usize { self.items.len() }
+
+    pub fn total_bytes(self: &Self) -> usize { self.total_bytes }
+
+    pub fn find_index(self: &Self, hash: [u8; 32]) -> Option<usize> {
+        for(0..self.items.len()) {
+            i => {
+                if(hash_eq(self.items[i].hash, hash)) {
+                    return(Some(i), @find_index)
+                };
+            }
+        };
+        None
+    }
+
+    pub fn get(self: &Self, hash: [u8; 32]) -> Option<InventoryItem> {
+        match(self.find_index(hash)) {
+            Some(i) => Some(self.items[i].clone_item()),
+            None => None
+        }
+    }
+
+    pub fn save(self: &mut Self, item: InventoryItem) -> Bool {
+        if(not(item.verify_hash())) { return(false, @save) };
+        let item_size = item.bytes.len();
+        if(item_size > self.max_bytes) { return(false, @save) };
+
+        // Deduplicate by content hash: replace metadata if already stored.
+        if(self.find_index(item.hash)) {
+            existing => {
+                let old_size = self.items[existing].bytes.len();
+                self.total_bytes = self.total_bytes - old_size + item_size;
+                self.items[existing] = item;
+                return(true, @save)
+            }
+        };
+
+        // Evict oldest items while over count or byte budget.
+        while({
+            self.items.len() > 0usize
+                and {
+                    self.items.len() >= self.max_items
+                        or { self.total_bytes + item_size > self.max_bytes }
+                }
+        }) {
+            let evicted_size = self.items[0usize].bytes.len();
+            self.total_bytes = self.total_bytes - evicted_size;
+            remove_item_at_ordered(&mut self.items, 0usize);
+        };
+
+        self.total_bytes = self.total_bytes + item_size;
+        Vec::push(&mut self.items, item);
+        true
+    }
+
+    pub fn list(self: &Self) -> Vec<InventoryItem> {
+        let mut out: Vec<InventoryItem> = Vec::with_capacity(self.items.len());
+        for(0..self.items.len()) { i => Vec::push(&mut out, self.items[i].clone_item()) };
+        out
+    }
+
+    pub fn search(self: &Self, query: &str) -> Vec<InventoryItem> {
+        let mut out: Vec<InventoryItem> = Vec::new();
+        for(0..self.items.len()) {
+            i => {
+                if(contains_ignore_ascii_case(&self.items[i].name, query)
+                    or { contains_ignore_ascii_case(&self.items[i].category, query) }) {
+                    Vec::push(&mut out, self.items[i].clone_item());
+                };
+            }
+        };
+        out
+    }
+
+    pub fn remove(self: &mut Self, hash: [u8; 32]) -> Bool {
+        let idx = self.find_index(hash) else { return(false, @remove) };
+        let sz = self.items[idx].bytes.len();
+        self.total_bytes = self.total_bytes - sz;
+        remove_item_at_ordered(&mut self.items, idx);
+        true
+    }
+
+    pub fn export_handoff_packet(self: &Self, hash: [u8; 32]) -> Option<Vec<u8>> {
+        let idx = self.find_index(hash) else { return(None, @export_handoff_packet) };
+        let item = &self.items[idx];
+        let mut out: Vec<u8> = Vec::new();
+        Vec::push(&mut out, NXHO_MAGIC_0);
+        Vec::push(&mut out, NXHO_MAGIC_1);
+        Vec::push(&mut out, NXHO_MAGIC_2);
+        Vec::push(&mut out, NXHO_MAGIC_3);
+        Vec::push(&mut out, NXHO_VERSION);
+        for(0..32usize) { i => Vec::push(&mut out, item.hash[i]) };
+        push_string(&mut out, &item.name);
+        push_string(&mut out, &item.category);
+        push_u64(&mut out, item.created_ms);
+        push_u32(&mut out, item.slot_count);
+        push_u32(&mut out, item.bytes.len() as u32);
+        for(0..item.bytes.len()) { i => Vec::push(&mut out, item.bytes[i]) };
+        Some(out)
+    }
+
+    pub fn import_handoff_packet(self: &mut Self, packet: &Vec<u8>) -> Option<[u8; 32]> {
+        let mut r = Reader { pos: 0usize };
+        let m0 = read_u8(packet, &mut r) else { return(None, @import_handoff_packet) };
+        let m1 = read_u8(packet, &mut r) else { return(None, @import_handoff_packet) };
+        let m2 = read_u8(packet, &mut r) else { return(None, @import_handoff_packet) };
+        let m3 = read_u8(packet, &mut r) else { return(None, @import_handoff_packet) };
+        if(m0 != NXHO_MAGIC_0 or { m1 != NXHO_MAGIC_1 } or { m2 != NXHO_MAGIC_2 }
+            or { m3 != NXHO_MAGIC_3 }) {
+            return(None, @import_handoff_packet)
+        };
+        let ver = read_u8(packet, &mut r) else { return(None, @import_handoff_packet) };
+        if(ver != NXHO_VERSION) { return(None, @import_handoff_packet) };
+
+        let mut hash: [u8; 32] = [0u8; 32];
+        for(0..32usize) {
+            i => {
+                let byte = read_u8(packet, &mut r) else {
+                    return(None, @import_handoff_packet)
+                };
+                hash[i] = byte;
+            }
+        };
+        let name = read_string(packet, &mut r) else { return(None, @import_handoff_packet) };
+        let category = read_string(packet, &mut r) else { return(None, @import_handoff_packet) };
+        let created_ms = read_u64(packet, &mut r) else { return(None, @import_handoff_packet) };
+        let slot_count = read_u32(packet, &mut r) else { return(None, @import_handoff_packet) };
+        let payload_len = match(read_u32(packet, &mut r)) {
+            Some(v) => v as usize,
+            None => return(None, @import_handoff_packet)
+        };
+        if(payload_len > self.max_bytes or { r.pos + payload_len > packet.len() }) {
+            return(None, @import_handoff_packet)
+        };
+        let mut bytes: Vec<u8> = Vec::with_capacity(payload_len);
+        for(0..payload_len) { i => Vec::push(&mut bytes, packet[r.pos + i]) };
+
+        let computed = blake3_array(&bytes);
+        if(not(hash_eq(hash, computed))) { return(None, @import_handoff_packet) };
+
+        let item = InventoryItem {
+            hash: hash,
+            name: name,
+            category: category,
+            created_ms: created_ms,
+            slot_count: slot_count,
+            bytes: bytes
+        };
+        if(self.save(item)) { Some(hash) } else { None }
+    }
+}

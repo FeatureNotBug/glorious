@@ -1,0 +1,882 @@
+// `nexus_tools::gizmo` — Interactive 3D Move / Rotate / Scale Transform Gizmos.
+// Procedural 3D mesh & debug-line geometry (`build_gizmo_visuals`), distance-invariant
+// ray-vs-handle picker (`pick_gizmo_axis`), and smooth drag solver (`begin_drag`,
+// `update_drag`, `end_drag`) with optional grid and angular snapping.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Quat, Color, Transform, Ray, Plane, AABB, abs_f32, sqrt_f32, min_f32,
+    max_f32, clamp_f32, sin_cos, atan2, to_radians, TAU};
+use nexus_render::{RenderVertex, MeshData, DebugLine};
+
+// =========================================================================
+// Constants & Enums
+// =========================================================================
+
+pub const GIZMO_MIN_SCALE: f32 = 0.25f32;
+pub const GIZMO_MAX_SCALE: f32 = 25.0f32;
+pub const GIZMO_DIST_FACTOR: f32 = 0.16f32;
+pub const GIZMO_MIN_OBJECT_SCALE: f32 = 0.05f32;
+pub const GIZMO_DEFAULT_SNAP_GRID: f32 = 0.25f32;
+pub const GIZMO_DEFAULT_SNAP_DEG: f32 = 15.0f32;
+
+const BIG_T: f32 = 1000000000.0f32;
+
+pub enum GizmoMode {
+    Translate,
+    Rotate,
+    Scale
+}
+impl Use<[0, *]> for GizmoMode {}
+
+impl Eq for GizmoMode {
+    fn ==(a: GizmoMode, b: GizmoMode) -> Bool {
+        match((a, b)) {
+            (GizmoMode::Translate, GizmoMode::Translate) => true,
+            (GizmoMode::Rotate, GizmoMode::Rotate) => true,
+            (GizmoMode::Scale, GizmoMode::Scale) => true,
+            _ => false
+        }
+    }
+}
+
+pub enum GizmoAxis {
+    None,
+    X,
+    Y,
+    Z,
+    XY,
+    XZ,
+    YZ,
+    Uniform
+}
+impl Use<[0, *]> for GizmoAxis {}
+
+impl Eq for GizmoAxis {
+    fn ==(a: GizmoAxis, b: GizmoAxis) -> Bool {
+        match((a, b)) {
+            (GizmoAxis::None, GizmoAxis::None) => true,
+            (GizmoAxis::X, GizmoAxis::X) => true,
+            (GizmoAxis::Y, GizmoAxis::Y) => true,
+            (GizmoAxis::Z, GizmoAxis::Z) => true,
+            (GizmoAxis::XY, GizmoAxis::XY) => true,
+            (GizmoAxis::XZ, GizmoAxis::XZ) => true,
+            (GizmoAxis::YZ, GizmoAxis::YZ) => true,
+            (GizmoAxis::Uniform, GizmoAxis::Uniform) => true,
+            _ => false
+        }
+    }
+}
+
+pub struct GizmoVisuals {
+    pub lines: Vec<DebugLine>,
+    pub mesh: MeshData
+}
+
+// Distance-invariant world scale for gizmo handles so screen size stays consistent.
+pub fn gizmo_scale_for_distance(cam_dist: f32) -> f32 {
+    clamp_f32(abs_f32(cam_dist) * GIZMO_DIST_FACTOR, GIZMO_MIN_SCALE, GIZMO_MAX_SCALE)
+}
+
+fn axis_color(axis: GizmoAxis, active_axis: GizmoAxis) -> Color {
+    if(axis == active_axis and { axis != GizmoAxis::None }) {
+        return(Color::rgba(1.0f32, 0.92f32, 0.2f32, 1.0f32), @axis_color)
+    };
+    match(axis) {
+        GizmoAxis::X => Color::rgba(0.95f32, 0.22f32, 0.22f32, 1.0f32),
+        GizmoAxis::Y => Color::rgba(0.22f32, 0.9f32, 0.3f32, 1.0f32),
+        GizmoAxis::Z => Color::rgba(0.24f32, 0.48f32, 0.98f32, 1.0f32),
+        GizmoAxis::XY => Color::rgba(0.95f32, 0.9f32, 0.25f32, 0.75f32),
+        GizmoAxis::XZ => Color::rgba(0.92f32, 0.35f32, 0.92f32, 0.75f32),
+        GizmoAxis::YZ => Color::rgba(0.25f32, 0.92f32, 0.92f32, 0.75f32),
+        GizmoAxis::Uniform => Color::rgba(0.95f32, 0.95f32, 0.98f32, 1.0f32),
+        GizmoAxis::None => Color::rgba(0.6f32, 0.6f32, 0.6f32, 1.0f32)
+    }
+}
+
+// =========================================================================
+// Procedural Geometry Helpers (Cones, Cubes, Quads, Rings)
+// =========================================================================
+
+fn push_tri(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    col: Color
+) {
+    let n = (b - a).cross(c - a).normalize_or(Vec3::UP);
+    let base = verts.len() as u32;
+    Vec::push(verts, RenderVertex::new(a, n, Vec2::new(0.0f32, 0.0f32), col));
+    Vec::push(verts, RenderVertex::new(b, n, Vec2::new(1.0f32, 0.0f32), col));
+    Vec::push(verts, RenderVertex::new(c, n, Vec2::new(0.5f32, 1.0f32), col));
+    Vec::push(indices, base);
+    Vec::push(indices, base + 1u32);
+    Vec::push(indices, base + 2u32);
+}
+
+fn push_quad(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    a: Vec3,
+    b: Vec3,
+    c: Vec3,
+    d: Vec3,
+    col: Color
+) {
+    let n = (b - a).cross(c - a).normalize_or(Vec3::UP);
+    let base = verts.len() as u32;
+    Vec::push(verts, RenderVertex::new(a, n, Vec2::new(0.0f32, 0.0f32), col));
+    Vec::push(verts, RenderVertex::new(b, n, Vec2::new(1.0f32, 0.0f32), col));
+    Vec::push(verts, RenderVertex::new(c, n, Vec2::new(1.0f32, 1.0f32), col));
+    Vec::push(verts, RenderVertex::new(d, n, Vec2::new(0.0f32, 1.0f32), col));
+    Vec::push(indices, base);
+    Vec::push(indices, base + 1u32);
+    Vec::push(indices, base + 2u32);
+    Vec::push(indices, base);
+    Vec::push(indices, base + 2u32);
+    Vec::push(indices, base + 3u32);
+}
+
+fn push_cone(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    base_center: Vec3,
+    dir: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    radius: f32,
+    length: f32,
+    col: Color
+) {
+    let tip = base_center + dir.scale(length);
+    let segs: usize = 8usize;
+    for(0..segs) {
+        i => {
+            let a0 = (i as f32) * TAU / (segs as f32);
+            let a1 = ((i + 1usize) as f32) * TAU / (segs as f32);
+            let (s0, c0) = sin_cos(a0);
+            let (s1, c1) = sin_cos(a1);
+            let p0 = base_center + u_axis.scale(c0 * radius) + v_axis.scale(s0 * radius);
+            let p1 = base_center + u_axis.scale(c1 * radius) + v_axis.scale(s1 * radius);
+            push_tri(verts, indices, p0, p1, tip, col);
+            push_tri(verts, indices, base_center, p1, p0, col);
+        }
+    };
+}
+
+fn push_cube(
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    center: Vec3,
+    ax: Vec3,
+    ay: Vec3,
+    az: Vec3,
+    half: f32,
+    col: Color
+) {
+    let hx = ax.scale(half);
+    let hy = ay.scale(half);
+    let hz = az.scale(half);
+    let p000 = center - hx - hy - hz;
+    let p100 = center + hx - hy - hz;
+    let p110 = center + hx + hy - hz;
+    let p010 = center - hx + hy - hz;
+    let p001 = center - hx - hy + hz;
+    let p101 = center + hx - hy + hz;
+    let p111 = center + hx + hy + hz;
+    let p011 = center - hx + hy + hz;
+    push_quad(verts, indices, p001, p101, p111, p011, col);
+    push_quad(verts, indices, p100, p000, p010, p110, col);
+    push_quad(verts, indices, p101, p100, p110, p111, col);
+    push_quad(verts, indices, p000, p001, p011, p010, col);
+    push_quad(verts, indices, p011, p111, p110, p010, col);
+    push_quad(verts, indices, p000, p100, p101, p001, col);
+}
+
+fn push_ring_visual(
+    lines: &mut Vec<DebugLine>,
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    origin: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    radius: f32,
+    ribbon_half: f32,
+    col: Color
+) {
+    let segs: usize = 32usize;
+    let r_in = max_f32(radius - ribbon_half, 0.01f32);
+    let r_out = radius + ribbon_half;
+    for(0..segs) {
+        i => {
+            let a0 = (i as f32) * TAU / (segs as f32);
+            let a1 = ((i + 1usize) as f32) * TAU / (segs as f32);
+            let (s0, c0) = sin_cos(a0);
+            let (s1, c1) = sin_cos(a1);
+            let d0 = u_axis.scale(c0) + v_axis.scale(s0);
+            let d1 = u_axis.scale(c1) + v_axis.scale(s1);
+            let l0 = origin + d0.scale(radius);
+            let l1 = origin + d1.scale(radius);
+            Vec::push(lines, DebugLine { start: l0, end: l1, color: col });
+            let i0 = origin + d0.scale(r_in);
+            let o0 = origin + d0.scale(r_out);
+            let o1 = origin + d1.scale(r_out);
+            let i1 = origin + d1.scale(r_in);
+            push_quad(verts, indices, i0, o0, o1, i1, col);
+        }
+    };
+}
+
+// =========================================================================
+// Procedural 3D Gizmo Visuals Generator
+// =========================================================================
+
+pub fn build_gizmo_visuals(
+    origin: Vec3,
+    rot: Quat,
+    cam_dist: f32,
+    mode: GizmoMode,
+    active_axis: GizmoAxis
+) -> GizmoVisuals {
+    let s = gizmo_scale_for_distance(cam_dist);
+    let q = rot.normalize();
+    let ax = q.mul_vec3(Vec3::X);
+    let ay = q.mul_vec3(Vec3::Y);
+    let az = q.mul_vec3(Vec3::Z);
+
+    let cx = axis_color(GizmoAxis::X, active_axis);
+    let cy = axis_color(GizmoAxis::Y, active_axis);
+    let cz = axis_color(GizmoAxis::Z, active_axis);
+
+    let mut lines: Vec<DebugLine> = Vec::new();
+    let mut verts: Vec<RenderVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+
+    match(mode) {
+        GizmoMode::Translate => {
+            let shaft_len = s * 0.85f32;
+            let cone_len = s * 0.25f32;
+            let cone_rad = s * 0.08f32;
+            Vec::push(
+                &mut lines,
+                DebugLine { start: origin, end: origin + ax.scale(shaft_len), color: cx }
+            );
+            Vec::push(
+                &mut lines,
+                DebugLine { start: origin, end: origin + ay.scale(shaft_len), color: cy }
+            );
+            Vec::push(
+                &mut lines,
+                DebugLine { start: origin, end: origin + az.scale(shaft_len), color: cz }
+            );
+            push_cone(
+                &mut verts,
+                &mut indices,
+                origin + ax.scale(shaft_len),
+                ax,
+                ay,
+                az,
+                cone_rad,
+                cone_len,
+                cx
+            );
+            push_cone(
+                &mut verts,
+                &mut indices,
+                origin + ay.scale(shaft_len),
+                ay,
+                az,
+                ax,
+                cone_rad,
+                cone_len,
+                cy
+            );
+            push_cone(
+                &mut verts,
+                &mut indices,
+                origin + az.scale(shaft_len),
+                az,
+                ax,
+                ay,
+                cone_rad,
+                cone_len,
+                cz
+            );
+
+            // Planar handle squares (XY, XZ, YZ)
+            let p0 = s * 0.18f32;
+            let p1 = s * 0.38f32;
+            let cxy = axis_color(GizmoAxis::XY, active_axis);
+            let cxz = axis_color(GizmoAxis::XZ, active_axis);
+            let cyz = axis_color(GizmoAxis::YZ, active_axis);
+            push_quad(
+                &mut verts,
+                &mut indices,
+                origin + ax.scale(p0) + ay.scale(p0),
+                origin + ax.scale(p1) + ay.scale(p0),
+                origin + ax.scale(p1) + ay.scale(p1),
+                origin + ax.scale(p0) + ay.scale(p1),
+                cxy
+            );
+            push_quad(
+                &mut verts,
+                &mut indices,
+                origin + ax.scale(p0) + az.scale(p0),
+                origin + ax.scale(p1) + az.scale(p0),
+                origin + ax.scale(p1) + az.scale(p1),
+                origin + ax.scale(p0) + az.scale(p1),
+                cxz
+            );
+            push_quad(
+                &mut verts,
+                &mut indices,
+                origin + ay.scale(p0) + az.scale(p0),
+                origin + ay.scale(p1) + az.scale(p0),
+                origin + ay.scale(p1) + az.scale(p1),
+                origin + ay.scale(p0) + az.scale(p1),
+                cyz
+            );
+        },
+        GizmoMode::Rotate => {
+            let r = s * 1.0f32;
+            let half_w = s * 0.035f32;
+            push_ring_visual(&mut lines, &mut verts, &mut indices, origin, ay, az, r, half_w, cx);
+            push_ring_visual(&mut lines, &mut verts, &mut indices, origin, az, ax, r, half_w, cy);
+            push_ring_visual(&mut lines, &mut verts, &mut indices, origin, ax, ay, r, half_w, cz);
+        },
+        GizmoMode::Scale => {
+            let shaft_len = s * 0.92f32;
+            let tip_half = s * 0.085f32;
+            let center_half = s * 0.11f32;
+            let cu = axis_color(GizmoAxis::Uniform, active_axis);
+            Vec::push(
+                &mut lines,
+                DebugLine { start: origin, end: origin + ax.scale(shaft_len), color: cx }
+            );
+            Vec::push(
+                &mut lines,
+                DebugLine { start: origin, end: origin + ay.scale(shaft_len), color: cy }
+            );
+            Vec::push(
+                &mut lines,
+                DebugLine { start: origin, end: origin + az.scale(shaft_len), color: cz }
+            );
+            push_cube(
+                &mut verts,
+                &mut indices,
+                origin + ax.scale(shaft_len),
+                ax,
+                ay,
+                az,
+                tip_half,
+                cx
+            );
+            push_cube(
+                &mut verts,
+                &mut indices,
+                origin + ay.scale(shaft_len),
+                ax,
+                ay,
+                az,
+                tip_half,
+                cy
+            );
+            push_cube(
+                &mut verts,
+                &mut indices,
+                origin + az.scale(shaft_len),
+                ax,
+                ay,
+                az,
+                tip_half,
+                cz
+            );
+            push_cube(&mut verts, &mut indices, origin, ax, ay, az, center_half, cu);
+        }
+    };
+
+    GizmoVisuals { lines: lines, mesh: MeshData::new(verts, indices) }
+}
+
+// =========================================================================
+// Ray-vs-Handle Picker (Distance-Invariant)
+// =========================================================================
+
+// Closest approach between a ray `R(t) = ro + rd * t` (t >= 0) and a line segment `[a, b]`.
+// Returns `(ray_t, dist_sq)`.
+fn ray_segment_closest(ro: Vec3, rd: Vec3, a: Vec3, b: Vec3) -> (f32, f32) {
+    let u = rd;
+    let v = b - a;
+    let w = ro - a;
+    let a_dot = u.dot(u);
+    let b_dot = u.dot(v);
+    let c_dot = v.dot(v);
+    let d_dot = u.dot(w);
+    let e_dot = v.dot(w);
+    let denom = a_dot * c_dot - b_dot * b_dot;
+
+    let mut sc: f32 = 0.0f32;
+    let mut tc: f32 = 0.0f32;
+    if(denom < 0.000001f32) {
+        sc = 0.0f32;
+        tc = if(c_dot > 0.000001f32) { clamp_f32(e_dot / c_dot, 0.0f32, 1.0f32) } else { 0.0f32 };
+    } else {
+        sc = (b_dot * e_dot - c_dot * d_dot) / denom;
+        tc = (a_dot * e_dot - b_dot * d_dot) / denom;
+        if(sc < 0.0f32) {
+            sc = 0.0f32;
+            tc = if(c_dot > 0.000001f32) { clamp_f32(e_dot / c_dot, 0.0f32, 1.0f32) }
+            else { 0.0f32 };
+        };
+        if(tc < 0.0f32) {
+            tc = 0.0f32;
+            sc = max_f32(0.0f32, (0.0f32 - d_dot) / max_f32(a_dot, 0.000001f32));
+        } else if(tc > 1.0f32) {
+            tc = 1.0f32;
+            sc = max_f32(0.0f32, (b_dot - d_dot) / max_f32(a_dot, 0.000001f32));
+        } else {};
+    };
+
+    let p_ray = ro + u.scale(sc);
+    let p_seg = a + v.scale(tc);
+    (sc, p_ray.distance_sq(p_seg))
+}
+
+fn pick_plane_square(
+    ro: Vec3,
+    rd: Vec3,
+    normal: Vec3,
+    u_axis: Vec3,
+    v_axis: Vec3,
+    p_min: f32,
+    p_max: f32
+) -> Option<f32> {
+    let denom = normal.dot(rd);
+    if(abs_f32(denom) < 0.0001f32) { return(Option::None, @pick_plane_square) };
+    let t = (0.0f32 - normal.dot(ro)) / denom;
+    if(t < 0.0f32) { return(Option::None, @pick_plane_square) };
+    let hit = ro + rd.scale(t);
+    let u = hit.dot(u_axis);
+    let v = hit.dot(v_axis);
+    if(u >= p_min and { u <= p_max } and { v >= p_min } and { v <= p_max }) {
+        Option::Some(t)
+    } else {
+        Option::None
+    }
+}
+
+fn pick_ring_plane(ro: Vec3, rd: Vec3, normal: Vec3, radius: f32, tol: f32) -> Option<f32> {
+    let denom = normal.dot(rd);
+    if(abs_f32(denom) < 0.0001f32) { return(Option::None, @pick_ring_plane) };
+    let t = (0.0f32 - normal.dot(ro)) / denom;
+    if(t < 0.0f32) { return(Option::None, @pick_ring_plane) };
+    let hit = ro + rd.scale(t);
+    let dist = hit.length();
+    if(abs_f32(dist - radius) <= tol) { Option::Some(t) } else { Option::None }
+}
+
+pub fn pick_gizmo_axis(
+    ray: Ray,
+    gizmo_origin: Vec3,
+    gizmo_rot: Quat,
+    cam_dist: f32,
+    mode: GizmoMode
+) -> GizmoAxis {
+    let s = gizmo_scale_for_distance(cam_dist);
+    let inv_s = 1.0f32 / max_f32(s, 0.0001f32);
+    let inv_q = gizmo_rot.normalize().conjugate();
+    let ro = inv_q.mul_vec3(ray.origin - gizmo_origin).scale(inv_s);
+    let rd = inv_q.mul_vec3(ray.dir).normalize();
+    let local_ray = Ray::new(ro, rd);
+
+    let mut best_axis = GizmoAxis::None;
+    let mut best_t: f32 = BIG_T;
+
+    match(mode) {
+        GizmoMode::Translate => {
+            // Check planar squares first (prefer closer hit).
+            if(pick_plane_square(ro, rd, Vec3::Z, Vec3::X, Vec3::Y, 0.16f32, 0.40f32)) {
+                t => { if(t < best_t) { best_t = t; best_axis = GizmoAxis::XY; }; }
+            };
+            if(pick_plane_square(ro, rd, Vec3::Y, Vec3::X, Vec3::Z, 0.16f32, 0.40f32)) {
+                t => { if(t < best_t) { best_t = t; best_axis = GizmoAxis::XZ; }; }
+            };
+            if(pick_plane_square(ro, rd, Vec3::X, Vec3::Y, Vec3::Z, 0.16f32, 0.40f32)) {
+                t => { if(t < best_t) { best_t = t; best_axis = GizmoAxis::YZ; }; }
+            };
+            // Check X, Y, Z arrow shafts + heads `[0.12, 1.15]` with hit radius 0.13.
+            let hit_r2 = 0.13f32 * 0.13f32;
+            let (tx, dx2) = ray_segment_closest(
+                ro,
+                rd,
+                Vec3::new(0.12f32, 0.0f32, 0.0f32),
+                Vec3::new(1.15f32, 0.0f32, 0.0f32)
+            );
+            if(dx2 <= hit_r2 and { tx < best_t }) { best_t = tx; best_axis = GizmoAxis::X; };
+            let (ty, dy2) = ray_segment_closest(
+                ro,
+                rd,
+                Vec3::new(0.0f32, 0.12f32, 0.0f32),
+                Vec3::new(0.0f32, 1.15f32, 0.0f32)
+            );
+            if(dy2 <= hit_r2 and { ty < best_t }) { best_t = ty; best_axis = GizmoAxis::Y; };
+            let (tz, dz2) = ray_segment_closest(
+                ro,
+                rd,
+                Vec3::new(0.0f32, 0.0f32, 0.12f32),
+                Vec3::new(0.0f32, 0.0f32, 1.15f32)
+            );
+            if(dz2 <= hit_r2 and { tz < best_t }) { best_t = tz; best_axis = GizmoAxis::Z; };
+        },
+        GizmoMode::Rotate => {
+            let ring_tol = 0.15f32;
+            if(pick_ring_plane(ro, rd, Vec3::X, 1.0f32, ring_tol)) {
+                t => { if(t < best_t) { best_t = t; best_axis = GizmoAxis::X; }; }
+            };
+            if(pick_ring_plane(ro, rd, Vec3::Y, 1.0f32, ring_tol)) {
+                t => { if(t < best_t) { best_t = t; best_axis = GizmoAxis::Y; }; }
+            };
+            if(pick_ring_plane(ro, rd, Vec3::Z, 1.0f32, ring_tol)) {
+                t => { if(t < best_t) { best_t = t; best_axis = GizmoAxis::Z; }; }
+            };
+        },
+        GizmoMode::Scale => {
+            // Uniform center cube `[-0.16, 0.16]^3`.
+            let center_box = AABB::from_center_half_extents(Vec3::ZERO, Vec3::splat(0.16f32));
+            if(local_ray.intersect_aabb(center_box, BIG_T)) {
+                t => { if(t < best_t) { best_t = t; best_axis = GizmoAxis::Uniform; }; }
+            };
+            let hit_r2 = 0.13f32 * 0.13f32;
+            let (tx, dx2) = ray_segment_closest(
+                ro,
+                rd,
+                Vec3::new(0.16f32, 0.0f32, 0.0f32),
+                Vec3::new(1.08f32, 0.0f32, 0.0f32)
+            );
+            if(dx2 <= hit_r2 and { tx < best_t }) { best_t = tx; best_axis = GizmoAxis::X; };
+            let (ty, dy2) = ray_segment_closest(
+                ro,
+                rd,
+                Vec3::new(0.0f32, 0.16f32, 0.0f32),
+                Vec3::new(0.0f32, 1.08f32, 0.0f32)
+            );
+            if(dy2 <= hit_r2 and { ty < best_t }) { best_t = ty; best_axis = GizmoAxis::Y; };
+            let (tz, dz2) = ray_segment_closest(
+                ro,
+                rd,
+                Vec3::new(0.0f32, 0.0f32, 0.16f32),
+                Vec3::new(0.0f32, 0.0f32, 1.08f32)
+            );
+            if(dz2 <= hit_r2 and { tz < best_t }) { best_t = tz; best_axis = GizmoAxis::Z; };
+        }
+    };
+
+    best_axis
+}
+
+// =========================================================================
+// Smooth Drag Solver (with Grid & Angle Snapping)
+// =========================================================================
+
+pub fn snap_value(v: f32, step: f32) -> f32 {
+    if(step <= 0.000001f32) { return(v, @snap_value) };
+    let q = v / step;
+    let rounded = if(q >= 0.0f32) { f32::floor(q + 0.5f32) } else {
+        0.0f32 - f32::floor(0.5f32 - q)
+    };
+    rounded * step
+}
+
+// Project ray onto an infinite line `origin + dir * t`, returning parameter `t` along the line.
+fn closest_param_on_axis(ray: Ray, axis_origin: Vec3, axis_dir: Vec3) -> f32 {
+    let a = axis_dir.normalize();
+    let d = ray.dir.normalize();
+    let w0 = axis_origin - ray.origin;
+    let b = a.dot(d);
+    let denom = 1.0f32 - b * b;
+    if(abs_f32(denom) < 0.00001f32) { return(0.0f32, @closest_param_on_axis) };
+    let e = a.dot(w0);
+    let f = d.dot(w0);
+    (b * f - e) / denom
+}
+
+fn axis_world_dir(rot: Quat, local_space: Bool, axis: GizmoAxis) -> Vec3 {
+    let q = if(local_space) { rot.normalize() } else { Quat::IDENTITY };
+    match(axis) {
+        GizmoAxis::X => q.mul_vec3(Vec3::X),
+        GizmoAxis::Y => q.mul_vec3(Vec3::Y),
+        GizmoAxis::Z => q.mul_vec3(Vec3::Z),
+        GizmoAxis::XY => q.mul_vec3(Vec3::Z),
+        GizmoAxis::XZ => q.mul_vec3(Vec3::Y),
+        GizmoAxis::YZ => q.mul_vec3(Vec3::X),
+        GizmoAxis::Uniform => Vec3::UP,
+        GizmoAxis::None => Vec3::UP
+    }
+}
+
+pub struct GizmoState {
+    pub mode: GizmoMode,
+    pub active_axis: GizmoAxis,
+    pub dragging: Bool,
+    pub local_space: Bool,
+    pub start_transform: Transform,
+    pub current_transform: Transform,
+    pub drag_plane_normal: Vec3,
+    pub drag_start_hit: Vec3,
+    pub drag_start_axis_t: f32,
+    pub gizmo_scale: f32
+}
+impl Use<[0, *]> for GizmoState {}
+
+impl GizmoState {
+    pub fn new(mode: GizmoMode) -> GizmoState {
+        GizmoState {
+            mode: mode,
+            active_axis: GizmoAxis::None,
+            dragging: false,
+            local_space: true,
+            start_transform: Transform::IDENTITY,
+            current_transform: Transform::IDENTITY,
+            drag_plane_normal: Vec3::UP,
+            drag_start_hit: Vec3::ZERO,
+            drag_start_axis_t: 0.0f32,
+            gizmo_scale: 1.0f32
+        }
+    }
+
+    pub fn set_mode(self: &mut Self, mode: GizmoMode) {
+        self.mode = mode;
+        if(not(self.dragging)) { self.active_axis = GizmoAxis::None };
+    }
+
+    pub fn begin_drag(
+        self: &mut Self,
+        ray: Ray,
+        target: Transform,
+        axis: GizmoAxis,
+        cam_dist: f32
+    ) -> Bool {
+        if(axis == GizmoAxis::None) { return(false, @begin_drag) };
+        self.active_axis = axis;
+        self.dragging = true;
+        self.start_transform = target;
+        self.current_transform = target;
+        self.gizmo_scale = gizmo_scale_for_distance(cam_dist);
+
+        let origin = target.translation;
+        let primary = axis_world_dir(target.rotation, self.local_space, axis);
+        self.drag_plane_normal = match(self.mode) {
+            GizmoMode::Rotate => primary,
+            GizmoMode::Translate => match(axis) {
+                GizmoAxis::XY => primary,
+                GizmoAxis::XZ => primary,
+                GizmoAxis::YZ => primary,
+                _ => {
+                    let side = primary.cross(ray.dir);
+                    let pn = side.cross(primary);
+                    if(pn.length_sq() > 0.0001f32) { pn.normalize() } else { -ray.dir }
+                }
+            },
+            GizmoMode::Scale => {
+                if(axis == GizmoAxis::Uniform) {
+                    (-ray.dir).normalize_or(Vec3::UP)
+                } else {
+                    let side = primary.cross(ray.dir);
+                    let pn = side.cross(primary);
+                    if(pn.length_sq() > 0.0001f32) { pn.normalize() } else { -ray.dir }
+                }
+            }
+        };
+
+        self.drag_start_axis_t = closest_param_on_axis(ray, origin, primary);
+        let plane = Plane::from_normal_point(self.drag_plane_normal, origin);
+        self.drag_start_hit = match(ray.intersect_plane(plane, BIG_T)) {
+            Option::Some(hit) => hit.point,
+            Option::None => origin + primary
+        };
+        true
+    }
+
+    pub fn update_drag(self: &mut Self, ray: Ray, snap_grid: f32, snap_deg: f32) -> Transform {
+        if(not(self.dragging) or { self.active_axis == GizmoAxis::None }) {
+            return(self.current_transform, @update_drag)
+        };
+        let origin = self.start_transform.translation;
+        let q = if(self.local_space) { self.start_transform.rotation.normalize() }
+        else { Quat::IDENTITY };
+        let primary = axis_world_dir(
+            self.start_transform.rotation,
+            self.local_space,
+            self.active_axis
+        );
+        let mut out = self.start_transform;
+
+        match(self.mode) {
+            GizmoMode::Translate => {
+                match(self.active_axis) {
+                    GizmoAxis::X => {
+                        let t = closest_param_on_axis(ray, origin, primary);
+                        let delta = snap_value(t - self.drag_start_axis_t, snap_grid);
+                        out.translation = origin + primary.scale(delta);
+                    },
+                    GizmoAxis::Y => {
+                        let t = closest_param_on_axis(ray, origin, primary);
+                        let delta = snap_value(t - self.drag_start_axis_t, snap_grid);
+                        out.translation = origin + primary.scale(delta);
+                    },
+                    GizmoAxis::Z => {
+                        let t = closest_param_on_axis(ray, origin, primary);
+                        let delta = snap_value(t - self.drag_start_axis_t, snap_grid);
+                        out.translation = origin + primary.scale(delta);
+                    },
+                    GizmoAxis::XY => {
+                        let plane = Plane::from_normal_point(self.drag_plane_normal, origin);
+                        if(ray.intersect_plane(plane, BIG_T)) {
+                            hit => {
+                                let d = hit.point - self.drag_start_hit;
+                                let ux = q.mul_vec3(Vec3::X);
+                                let uy = q.mul_vec3(Vec3::Y);
+                                let dx = snap_value(d.dot(ux), snap_grid);
+                                let dy = snap_value(d.dot(uy), snap_grid);
+                                out.translation = origin + ux.scale(dx) + uy.scale(dy);
+                            }
+                        };
+                    },
+                    GizmoAxis::XZ => {
+                        let plane = Plane::from_normal_point(self.drag_plane_normal, origin);
+                        if(ray.intersect_plane(plane, BIG_T)) {
+                            hit => {
+                                let d = hit.point - self.drag_start_hit;
+                                let ux = q.mul_vec3(Vec3::X);
+                                let uz = q.mul_vec3(Vec3::Z);
+                                let dx = snap_value(d.dot(ux), snap_grid);
+                                let dz = snap_value(d.dot(uz), snap_grid);
+                                out.translation = origin + ux.scale(dx) + uz.scale(dz);
+                            }
+                        };
+                    },
+                    GizmoAxis::YZ => {
+                        let plane = Plane::from_normal_point(self.drag_plane_normal, origin);
+                        if(ray.intersect_plane(plane, BIG_T)) {
+                            hit => {
+                                let d = hit.point - self.drag_start_hit;
+                                let uy = q.mul_vec3(Vec3::Y);
+                                let uz = q.mul_vec3(Vec3::Z);
+                                let dy = snap_value(d.dot(uy), snap_grid);
+                                let dz = snap_value(d.dot(uz), snap_grid);
+                                out.translation = origin + uy.scale(dy) + uz.scale(dz);
+                            }
+                        };
+                    },
+                    _ => {}
+                };
+            },
+            GizmoMode::Rotate => {
+                let plane = Plane::from_normal_point(primary, origin);
+                if(ray.intersect_plane(plane, BIG_T)) {
+                    hit => {
+                        let v0 = (self.drag_start_hit - origin).normalize_or(Vec3::X);
+                        let v1 = (hit.point - origin).normalize_or(v0);
+                        let sin_a = primary.dot(v0.cross(v1));
+                        let cos_a = v0.dot(v1);
+                        let raw_rad = atan2(sin_a, cos_a);
+                        let step_rad = if(snap_deg > 0.00001f32) { to_radians(snap_deg) }
+                        else { 0.0f32 };
+                        let angle_rad = snap_value(raw_rad, step_rad);
+                        let dq = Quat::from_axis_angle(primary, angle_rad);
+                        out.rotation = (dq * self.start_transform.rotation).normalize();
+                    }
+                };
+            },
+            GizmoMode::Scale => {
+                let s_div = max_f32(self.gizmo_scale, 0.1f32);
+                match(self.active_axis) {
+                    GizmoAxis::X => {
+                        let t = closest_param_on_axis(ray, origin, primary);
+                        let raw_factor = 1.0f32 + (t - self.drag_start_axis_t) / s_div;
+                        let factor = max_f32(
+                            snap_value(raw_factor, snap_grid),
+                            GIZMO_MIN_OBJECT_SCALE
+                        );
+                        out.scale = Vec3::new(
+                            max_f32(self.start_transform.scale.x * factor, GIZMO_MIN_OBJECT_SCALE),
+                            self.start_transform.scale.y,
+                            self.start_transform.scale.z
+                        );
+                    },
+                    GizmoAxis::Y => {
+                        let t = closest_param_on_axis(ray, origin, primary);
+                        let raw_factor = 1.0f32 + (t - self.drag_start_axis_t) / s_div;
+                        let factor = max_f32(
+                            snap_value(raw_factor, snap_grid),
+                            GIZMO_MIN_OBJECT_SCALE
+                        );
+                        out.scale = Vec3::new(
+                            self.start_transform.scale.x,
+                            max_f32(self.start_transform.scale.y * factor, GIZMO_MIN_OBJECT_SCALE),
+                            self.start_transform.scale.z
+                        );
+                    },
+                    GizmoAxis::Z => {
+                        let t = closest_param_on_axis(ray, origin, primary);
+                        let raw_factor = 1.0f32 + (t - self.drag_start_axis_t) / s_div;
+                        let factor = max_f32(
+                            snap_value(raw_factor, snap_grid),
+                            GIZMO_MIN_OBJECT_SCALE
+                        );
+                        out.scale = Vec3::new(
+                            self.start_transform.scale.x,
+                            self.start_transform.scale.y,
+                            max_f32(self.start_transform.scale.z * factor, GIZMO_MIN_OBJECT_SCALE)
+                        );
+                    },
+                    GizmoAxis::Uniform => {
+                        let plane = Plane::from_normal_point(self.drag_plane_normal, origin);
+                        if(ray.intersect_plane(plane, BIG_T)) {
+                            hit => {
+                                let d = hit.point - self.drag_start_hit;
+                                let right = self
+                                    .drag_plane_normal
+                                    .cross(Vec3::UP)
+                                    .normalize_or(Vec3::RIGHT);
+                                let up = right.cross(self.drag_plane_normal).normalize_or(Vec3::UP);
+                                let proj = (d.dot(right) + d.dot(up)) * 0.70710677f32;
+                                let raw_factor = 1.0f32 + proj / s_div;
+                                let factor = max_f32(
+                                    snap_value(raw_factor, snap_grid),
+                                    GIZMO_MIN_OBJECT_SCALE
+                                );
+                                out.scale = Vec3::new(
+                                    max_f32(
+                                        self.start_transform.scale.x * factor,
+                                        GIZMO_MIN_OBJECT_SCALE
+                                    ),
+                                    max_f32(
+                                        self.start_transform.scale.y * factor,
+                                        GIZMO_MIN_OBJECT_SCALE
+                                    ),
+                                    max_f32(
+                                        self.start_transform.scale.z * factor,
+                                        GIZMO_MIN_OBJECT_SCALE
+                                    )
+                                );
+                            }
+                        };
+                    },
+                    _ => {}
+                };
+            }
+        };
+
+        self.current_transform = out;
+        out
+    }
+
+    pub fn end_drag(self: &mut Self) -> Transform {
+        self.dragging = false;
+        self.active_axis = GizmoAxis::None;
+        self.current_transform
+    }
+}

@@ -1,0 +1,350 @@
+// `nexus_tools::seat` — Click-to-Sit Lounge Cushions & Drivable Physics Vehicles / Hovercrafts.
+// Computes seated avatar world transforms + `EmoteKind::Sit` trigger, and for vehicle driver
+// seats (`is_vehicle_driver == true`) computes smooth PID hover stabilization over
+// `nexus_physics::TerrainFloor` plus WASD throttle, steering, strafe, and boost impulses.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use covey_math::{Vec3, Quat, Transform, max_f32, clamp_f32};
+use nexus_datamodel::{SlotId};
+use nexus_physics::{RigidBody, TerrainFloor};
+use nexus_vrm::{EmoteKind};
+
+// =========================================================================
+// Constants
+// =========================================================================
+
+pub const GRAVITY_ACCEL: f32 = 9.81f32;
+pub const DEFAULT_HOVER_KP: f32 = 18.0f32;
+pub const DEFAULT_HOVER_KI: f32 = 2.5f32;
+pub const DEFAULT_HOVER_KD: f32 = 7.5f32;
+pub const DEFAULT_UPRIGHT_KP: f32 = 14.0f32;
+pub const DEFAULT_UPRIGHT_KD: f32 = 5.0f32;
+pub const DEFAULT_DRAG_LINEAR: f32 = 1.6f32;
+pub const DEFAULT_DRAG_ANGULAR: f32 = 4.2f32;
+pub const DEFAULT_BOOST_MULT: f32 = 1.75f32;
+pub const DISMOUNT_SIDE_OFFSET: f32 = 1.0f32;
+pub const DISMOUNT_UP_OFFSET: f32 = 0.25f32;
+
+// =========================================================================
+// Data Structures
+// =========================================================================
+
+pub struct SeatAnchor {
+    pub slot_id: SlotId,
+    pub local_offset: Vec3,
+    pub sit_yaw: f32,
+    pub is_vehicle_driver: Bool,
+    pub thrust_force: f32,
+    pub lift_force: f32,
+    pub turn_torque: f32,
+    pub hover_height: f32
+}
+impl Use<[0, *]> for SeatAnchor {}
+
+impl SeatAnchor {
+    pub fn lounge_cushion(slot_id: SlotId, local_offset: Vec3, sit_yaw: f32) -> SeatAnchor {
+        SeatAnchor {
+            slot_id: slot_id,
+            local_offset: local_offset,
+            sit_yaw: sit_yaw,
+            is_vehicle_driver: false,
+            thrust_force: 0.0f32,
+            lift_force: 0.0f32,
+            turn_torque: 0.0f32,
+            hover_height: 0.0f32
+        }
+    }
+
+    pub fn hovercraft_driver(
+        slot_id: SlotId,
+        local_offset: Vec3,
+        sit_yaw: f32,
+        thrust_force: f32,
+        lift_force: f32,
+        turn_torque: f32,
+        hover_height: f32
+    ) -> SeatAnchor {
+        SeatAnchor {
+            slot_id: slot_id,
+            local_offset: local_offset,
+            sit_yaw: sit_yaw,
+            is_vehicle_driver: true,
+            thrust_force: max_f32(thrust_force, 0.0f32),
+            lift_force: max_f32(lift_force, 0.0f32),
+            turn_torque: max_f32(turn_torque, 0.0f32),
+            hover_height: max_f32(hover_height, 0.25f32)
+        }
+    }
+}
+
+pub struct VehicleInput {
+    pub throttle: f32,
+    pub steer: f32,
+    pub strafe: f32,
+    pub vertical: f32,
+    pub boost: Bool
+}
+impl Use<[0, *]> for VehicleInput {}
+
+impl VehicleInput {
+    pub fn idle() -> VehicleInput {
+        VehicleInput {
+            throttle: 0.0f32,
+            steer: 0.0f32,
+            strafe: 0.0f32,
+            vertical: 0.0f32,
+            boost: false
+        }
+    }
+
+    pub fn new(throttle: f32, steer: f32, strafe: f32, vertical: f32, boost: Bool) -> VehicleInput {
+        VehicleInput {
+            throttle: clamp_f32(throttle, -1.0f32, 1.0f32),
+            steer: clamp_f32(steer, -1.0f32, 1.0f32),
+            strafe: clamp_f32(strafe, -1.0f32, 1.0f32),
+            vertical: clamp_f32(vertical, -1.0f32, 1.0f32),
+            boost: boost
+        }
+    }
+}
+
+pub struct SeatPoseResult {
+    pub seated: Bool,
+    pub world_transform: Transform,
+    pub emote: EmoteKind
+}
+impl Use<[0, *]> for SeatPoseResult {}
+
+pub struct HoverStepResult {
+    pub linear_impulse: Vec3,
+    pub angular_impulse: Vec3,
+    pub ground_height: f32,
+    pub altitude: f32,
+    pub hover_error: f32
+}
+impl Use<[0, *]> for HoverStepResult {}
+
+impl HoverStepResult {
+    pub fn zero() -> HoverStepResult {
+        HoverStepResult {
+            linear_impulse: Vec3::ZERO,
+            angular_impulse: Vec3::ZERO,
+            ground_height: 0.0f32,
+            altitude: 0.0f32,
+            hover_error: 0.0f32
+        }
+    }
+}
+
+// =========================================================================
+// SeatController (Sit Pose + Hovercraft PID Vehicle Propulsion)
+// =========================================================================
+
+pub struct SeatController {
+    pub active_anchor: Option<SeatAnchor>,
+    pub pid_integral: f32,
+    pub prev_altitude_error: f32,
+    pub hover_kp: f32,
+    pub hover_ki: f32,
+    pub hover_kd: f32,
+    pub upright_kp: f32,
+    pub upright_kd: f32,
+    pub drag_linear: f32,
+    pub drag_angular: f32,
+    pub boost_multiplier: f32
+}
+impl Use<[0, *]> for SeatController {}
+
+fn horizontal_dir(v: Vec3, fallback: Vec3) -> Vec3 {
+    let flat = Vec3::new(v.x, 0.0f32, v.z);
+    if(flat.length_sq() > 0.0001f32) { flat.normalize() } else { fallback }
+}
+
+impl SeatController {
+    pub fn new() -> SeatController {
+        SeatController {
+            active_anchor: None,
+            pid_integral: 0.0f32,
+            prev_altitude_error: 0.0f32,
+            hover_kp: DEFAULT_HOVER_KP,
+            hover_ki: DEFAULT_HOVER_KI,
+            hover_kd: DEFAULT_HOVER_KD,
+            upright_kp: DEFAULT_UPRIGHT_KP,
+            upright_kd: DEFAULT_UPRIGHT_KD,
+            drag_linear: DEFAULT_DRAG_LINEAR,
+            drag_angular: DEFAULT_DRAG_ANGULAR,
+            boost_multiplier: DEFAULT_BOOST_MULT
+        }
+    }
+
+    pub fn is_seated(self: &Self) -> Bool { self.active_anchor.is_some() }
+
+    pub fn is_driving(self: &Self) -> Bool {
+        match(self.active_anchor) {
+            Some(anchor) => anchor.is_vehicle_driver,
+            None => false
+        }
+    }
+
+    pub fn seated_slot(self: &Self) -> Option<SlotId> {
+        match(self.active_anchor) {
+            Some(anchor) => Some(anchor.slot_id),
+            None => None
+        }
+    }
+
+    pub fn enter_seat(self: &mut Self, anchor: SeatAnchor) -> Bool {
+        self.active_anchor = Some(anchor);
+        self.pid_integral = 0.0f32;
+        self.prev_altitude_error = 0.0f32;
+        true
+    }
+
+    pub fn exit_seat(self: &mut Self, seat_world: Transform) -> Transform {
+        let mut exit_rot = seat_world.rotation.normalize();
+        if(self.active_anchor) {
+            anchor => {
+                exit_rot = (seat_world.rotation
+                    * Quat::from_rotation_y(anchor.sit_yaw)).normalize();
+            }
+        };
+        self.active_anchor = None;
+        self.pid_integral = 0.0f32;
+        self.prev_altitude_error = 0.0f32;
+
+        let side = horizontal_dir(seat_world.right(), Vec3::RIGHT);
+        let exit_pos = seat_world.translation + side.scale(DISMOUNT_SIDE_OFFSET)
+            + Vec3::UP.scale(DISMOUNT_UP_OFFSET);
+        Transform::from_trs(exit_pos, exit_rot, Vec3::ONE)
+    }
+
+    pub fn compute_avatar_pose(self: &Self, seat_world: Transform) -> SeatPoseResult {
+        match(self.active_anchor) {
+            Some(anchor) => {
+                let local_xf = Transform::from_trs(
+                    anchor.local_offset,
+                    Quat::from_rotation_y(anchor.sit_yaw),
+                    Vec3::ONE
+                );
+                let world_xf = seat_world * local_xf;
+                SeatPoseResult {
+                    seated: true,
+                    world_transform: Transform::from_trs(
+                        world_xf.translation,
+                        world_xf.rotation.normalize(),
+                        Vec3::ONE
+                    ),
+                    emote: EmoteKind::Sit
+                }
+            },
+            None => SeatPoseResult {
+                seated: false,
+                world_transform: seat_world,
+                emote: EmoteKind::None
+            }
+        }
+    }
+
+    pub fn compute_hover_impulses(
+        self: &mut Self,
+        body: &RigidBody,
+        terrain: &TerrainFloor,
+        input: VehicleInput,
+        dt: f32
+    ) -> HoverStepResult {
+        let anchor = self.active_anchor else {
+            return(HoverStepResult::zero(), @compute_hover_impulses)
+        };
+        if(not(anchor.is_vehicle_driver) or { not(body.is_dynamic()) }) {
+            return(HoverStepResult::zero(), @compute_hover_impulses)
+        };
+        let step_dt = clamp_f32(dt, 0.0001f32, 0.1f32);
+        let pos = body.transform.translation;
+
+        // Sample ground/water surface under the hovercraft.
+        let ground_y = if(terrain.enabled) {
+            max_f32(terrain.sample_height(pos.x, pos.z), terrain.water_level)
+        } else {
+            0.0f32
+        };
+        let altitude = pos.y - ground_y;
+        let target_alt = max_f32(anchor.hover_height + input.vertical * 0.6f32, 0.25f32);
+        let error = target_alt - altitude;
+
+        // Anti-windup PID integral.
+        self.pid_integral = clamp_f32(self.pid_integral + error * step_dt, -2.0f32, 2.0f32);
+        self.prev_altitude_error = error;
+
+        // Vertical hover cushion force with gravity feedforward + PID stabilization.
+        let mass = max_f32(body.mass, 0.1f32);
+        let gravity_comp = mass * GRAVITY_ACCEL * body.gravity_scale;
+        let pid_accel = self.hover_kp * error + self.hover_ki * self.pid_integral
+            - self.hover_kd * body.linear_velocity.y;
+        let max_lift = max_f32(anchor.lift_force, gravity_comp * 2.0f32);
+        let vertical_force = clamp_f32(
+            gravity_comp + mass * pid_accel,
+            0.0f32 - max_lift * 0.5f32,
+            max_lift
+        );
+
+        // Horizontal WASD propulsion + boost + smooth aerodynamic drag.
+        let fwd = horizontal_dir(body.transform.forward(), Vec3::FORWARD);
+        let right = horizontal_dir(body.transform.right(), Vec3::RIGHT);
+        let boost_mult = if(input.boost) { self.boost_multiplier } else { 1.0f32 };
+        let thrust = anchor.thrust_force * boost_mult;
+        let drive_force = fwd.scale(thrust * input.throttle)
+            + right.scale(thrust * 0.7f32 * input.strafe);
+
+        let horiz_vel = Vec3::new(body.linear_velocity.x, 0.0f32, body.linear_velocity.z);
+        let drag_force = horiz_vel.scale(0.0f32 - mass * self.drag_linear);
+
+        let total_force = drive_force + drag_force + Vec3::UP.scale(vertical_force);
+        let linear_impulse = total_force.scale(step_dt);
+
+        // Upright pitch/roll stabilization + yaw steering torque + angular damping.
+        let cur_up = body.transform.up();
+        let terrain_n = if(terrain.enabled) {
+            terrain.sample_normal(pos.x, pos.z)
+        } else {
+            Vec3::UP
+        };
+        // Blend slightly with terrain slope (25%) for smooth hill-hugging feel.
+        let desired_up = (Vec3::UP.scale(0.75f32) + terrain_n.scale(0.25f32)).normalize_or(
+            Vec3::UP
+        );
+        let tilt_axis = cur_up.cross(desired_up);
+        let horiz_ang_vel = Vec3::new(body.angular_velocity.x, 0.0f32, body.angular_velocity.z);
+        let upright_torque = tilt_axis.scale(self.upright_kp * mass)
+            - horiz_ang_vel.scale(self.upright_kd * mass);
+
+        let yaw_torque_mag = anchor.turn_torque * input.steer
+            - max_f32(body.inertia_local.y, 0.1f32) * self.drag_angular * body.angular_velocity.y;
+        let total_torque = upright_torque + Vec3::UP.scale(yaw_torque_mag);
+        let angular_impulse = total_torque.scale(step_dt);
+
+        HoverStepResult {
+            linear_impulse: linear_impulse,
+            angular_impulse: angular_impulse,
+            ground_height: ground_y,
+            altitude: altitude,
+            hover_error: error
+        }
+    }
+
+    pub fn step_vehicle_body(
+        self: &mut Self,
+        body: &mut RigidBody,
+        terrain: &TerrainFloor,
+        input: VehicleInput,
+        dt: f32
+    ) -> HoverStepResult {
+        let res = self.compute_hover_impulses(body, terrain, input, dt);
+        if(body.is_dynamic() and { self.is_driving() }) {
+            body.apply_impulse(res.linear_impulse);
+            body.update_world_inertia();
+            body.angular_velocity = body.angular_velocity
+                + body.inv_inertia_world.mul_vec3(res.angular_impulse);
+        };
+        res
+    }
+}

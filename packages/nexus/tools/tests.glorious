@@ -1,0 +1,729 @@
+// `nexus_tools` verification suite (CPU-only, zero `unsafe`, Native + WASM):
+//   1. `.nxslot` subtree capture -> BLAKE3 hash -> fresh-ID spawn roundtrip
+//      (preserving multi-level hierarchy, scripts, components, and remapped internal joints).
+//   2. `PersonalInventory` save, dedup, search, remove, bounded eviction, and P2P handoff.
+//   3. Interactive 3D Transform Gizmos: procedural visuals, distance-invariant picking,
+//      and snapped Translate / Rotate / Scale drag solver (0.25m grid & 15 deg rotation).
+//   4. 3D Spatial Ribbon Drawing Pen: min-distance smoothing, quad-ribbon & triangular-tube
+//      mesh generation, smooth normals & UVs, undo/clear, and strict O(1) vertex/stroke caps.
+//   5. Click-to-Sit lounge cushion (`EmoteKind::Sit` + world transform) and drivable
+//      hovercraft PID stabilization + WASD throttle/steering/boost flight over `TerrainFloor`.
+
+use std::host::{run_host, println, exit, Console, Process};
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Color, Transform, Ray, HALF_PI, PI, abs_f32, to_radians};
+use nexus_datamodel::{SlotId, DataModelWorld, ComponentKind, COLLIDER_BOX, JOINT_FIXED,
+    JOINT_HINGE};
+use nexus_physics::{PhysicsWorld, RigidBody, Shape, TerrainFloor};
+use nexus_vrm::{EmoteKind};
+use nexus_tools::{InventoryItem, hash_eq, capture_slot_subtree, capture_slot_subtree_with_meta,
+    spawn_from_inventory, PersonalInventory, GizmoMode, GizmoAxis, gizmo_scale_for_distance,
+    build_gizmo_visuals, pick_gizmo_axis, GizmoState, GIZMO_DEFAULT_SNAP_GRID,
+    GIZMO_DEFAULT_SNAP_DEG, RibbonBrush, build_stroke_mesh, build_brush_mesh, build_brush_material,
+    SeatAnchor, VehicleInput, SeatController};
+
+struct TestStats {
+    passed: i64,
+    failed: i64
+}
+
+fn check(st: &mut TestStats, name: &str, cond: Bool) / {Console} {
+    if(cond) {
+        st.passed = st.passed + 1i64;
+    } else {
+        st.failed = st.failed + 1i64;
+        println("  FAIL: " + name);
+    }
+}
+
+fn vec3_near(a: Vec3, b: Vec3, eps: f32) -> Bool {
+    abs_f32(a.x - b.x) < eps and { abs_f32(a.y - b.y) < eps } and { abs_f32(a.z - b.z) < eps }
+}
+
+// =========================================================================
+// [1] Personal Inventory `.nxslot` Capture -> BLAKE3 -> Fresh-ID Spawn
+// =========================================================================
+
+fn test_inventory_nxslot_roundtrip(st: &mut TestStats) / {Console} {
+    println("[1] .nxslot subtree capture, BLAKE3 hash, and fresh-ID spawn roundtrip");
+    let mut world = DataModelWorld::new();
+
+    // Build a 3-slot hover-crate contraption with meshes, physics, light, live script, and internal joint.
+    let chassis = world.create_slot("HoverChassis", None, true, 10u64);
+    world.set_transform(
+        chassis,
+        Vec3::new(1.0f32, 2.0f32, 3.0f32),
+        Quat::IDENTITY,
+        Vec3::new(1.5f32, 1.0f32, 2.0f32)
+    );
+    world.attach_component(
+        chassis,
+        ComponentKind::MeshRenderer(
+            String::from("crate_mesh"),
+            Color::rgba(0.8f32, 0.4f32, 0.1f32, 1.0f32),
+            0.2f32,
+            0.6f32,
+            true
+        )
+    );
+    world.attach_component(
+        chassis,
+        ComponentKind::RigidBody(25.0f32, false, true, 0.05f32, 0.1f32, 77u64)
+    );
+    world.attach_component(
+        chassis,
+        ComponentKind::Collider(
+            COLLIDER_BOX,
+            Vec3::new(0.75f32, 0.5f32, 1.0f32),
+            false,
+            0.6f32,
+            0.1f32
+        )
+    );
+    world.attach_component(
+        chassis,
+        ComponentKind::ScriptRunner(
+            String::from("blake3:hover_script_v1"),
+            String::from("on_tick"),
+            true
+        )
+    );
+
+    let thruster = world.create_slot("RearThruster", Some(chassis), true, 10u64);
+    world.set_transform(thruster, Vec3::new(0.0f32, 0.1f32, 1.2f32), Quat::IDENTITY, Vec3::ONE);
+    world.attach_component(
+        thruster,
+        ComponentKind::PointLight(Color::rgba(0.2f32, 0.7f32, 1.0f32, 1.0f32), 4.0f32, 12.0f32)
+    );
+    // Internal joint linking RearThruster back to HoverChassis!
+    world.attach_component(
+        thruster,
+        ComponentKind::Joint(
+            JOINT_FIXED,
+            Some(chassis),
+            Vec3::ZERO,
+            Vec3::new(0.0f32, 0.1f32, 1.2f32),
+            Vec3::UP,
+            1000.0f32,
+            20.0f32,
+            0.0f32
+        )
+    );
+
+    let beacon = world.create_slot("NavBeacon", Some(thruster), true, 10u64);
+    world.set_transform(
+        beacon,
+        Vec3::new(0.0f32, 0.4f32, 0.0f32),
+        Quat::IDENTITY,
+        Vec3::splat(0.5f32)
+    );
+    world.attach_component(
+        beacon,
+        ComponentKind::Joint(
+            JOINT_HINGE,
+            Some(thruster),
+            Vec3::ZERO,
+            Vec3::new(0.0f32, 0.4f32, 0.0f32),
+            Vec3::Y,
+            50.0f32,
+            5.0f32,
+            0.0f32
+        )
+    );
+
+    let item_opt = capture_slot_subtree_with_meta(
+        &world,
+        chassis,
+        String::from("Hover Crate Mk1"),
+        String::from("Vehicles"),
+        1700000000000u64
+    );
+    check(st, "nxslot_capture_some", item_opt.is_some());
+    let item = item_opt else { return((), @test_inventory_nxslot_roundtrip) };
+
+    check(st, "nxslot_slot_count_3", item.slot_count == 3u32);
+    check(st, "nxslot_hash_valid", item.verify_hash());
+    check(st, "nxslot_hash_hex_64", String::as_bytes(&item.hash_hex()).len() == 64usize);
+
+    // Deterministic capture: capturing again produces identical BLAKE3 hash.
+    let item2_opt = capture_slot_subtree(&world, chassis, String::from("Copy"));
+    let same_hash = match(item2_opt) {
+        Some(it2) => hash_eq(item.hash, it2.hash),
+        None => false
+    };
+    check(st, "nxslot_deterministic_blake3", same_hash);
+
+    // Spawn into the same world at a new position/rotation with a different owner peer.
+    let spawn_pos = Vec3::new(20.0f32, 5.0f32, -10.0f32);
+    let spawn_rot = Quat::from_rotation_y(HALF_PI);
+    let spawned_opt = spawn_from_inventory(&mut world, &item, spawn_pos, spawn_rot, 42u64);
+    check(st, "nxslot_spawn_some", spawned_opt.is_some());
+    let new_root = spawned_opt else { return((), @test_inventory_nxslot_roundtrip) };
+
+    // Fresh SlotId distinct from original, total slots doubled (3 -> 6).
+    check(st, "nxslot_fresh_root_id", new_root.raw != chassis.raw);
+    check(st, "nxslot_world_slot_count_6", world.slot_count() == 6usize);
+    check(st, "nxslot_world_comp_count_14", world.component_count() == 14usize);
+
+    // Verify root transform, scale preservation, owner_peer, and child hierarchy.
+    let new_root_idx = world.slot_index(new_root) else {
+        return((), @test_inventory_nxslot_roundtrip)
+    };
+    check(
+        st,
+        "nxslot_spawn_pos_applied",
+        vec3_near(world.slots[new_root_idx].local_pos, spawn_pos, 0.001f32)
+    );
+    check(
+        st,
+        "nxslot_spawn_scale_kept",
+        vec3_near(
+            world.slots[new_root_idx].local_scale,
+            Vec3::new(1.5f32, 1.0f32, 2.0f32),
+            0.001f32
+        )
+    );
+    check(st, "nxslot_spawn_owner_peer", world.slots[new_root_idx].owner_peer == 42u64);
+    check(st, "nxslot_spawn_has_1_child", world.slots[new_root_idx].children.len() == 1usize);
+
+    // Verify ScriptRunner survived on new root.
+    let mut found_script = false;
+    for(0..world.slots[new_root_idx].components.len()) {
+        k => {
+            let cid = world.slots[new_root_idx].components[k];
+            if(world.component_index(cid)) {
+                ci => {
+                    match(&world.components[ci].kind) {
+                        ComponentKind::ScriptRunner(sh, en, active) => {
+                            if(String::as_str(sh) == "blake3:hover_script_v1"
+                                and { String::as_str(en) == "on_tick" } and { *active }) {
+                                found_script = true;
+                            };
+                        },
+                        _ => {}
+                    };
+                }
+            };
+        }
+    };
+    check(st, "nxslot_script_runner_preserved", found_script);
+
+    // Verify child thruster's internal Joint target was cleanly remapped to `new_root` (NOT old `chassis`)!
+    let new_thruster = world.slots[new_root_idx].children[0usize];
+    let nt_idx = world.slot_index(new_thruster) else {
+        return((), @test_inventory_nxslot_roundtrip)
+    };
+    check(st, "nxslot_thruster_fresh_id", new_thruster.raw != thruster.raw);
+    let mut joint_remapped_ok = false;
+    for(0..world.slots[nt_idx].components.len()) {
+        k => {
+            let cid = world.slots[nt_idx].components[k];
+            if(world.component_index(cid)) {
+                ci => {
+                    match(&world.components[ci].kind) {
+                        ComponentKind::Joint(_jk, tgt, _, _, _, _, _, _) => {
+                            if(*tgt) {
+                                tsid => {
+                                    if(tsid.raw == new_root.raw and { tsid.raw != chassis.raw }) {
+                                        joint_remapped_ok = true;
+                                    };
+                                }
+                            };
+                        },
+                        _ => {}
+                    };
+                }
+            };
+        }
+    };
+    check(st, "nxslot_internal_joint_remapped", joint_remapped_ok);
+
+    // Verify grandchild beacon's joint remapped to `new_thruster`.
+    check(st, "nxslot_thruster_has_beacon_child", world.slots[nt_idx].children.len() == 1usize);
+    let new_beacon = world.slots[nt_idx].children[0usize];
+    let nb_idx = world.slot_index(new_beacon) else { return((), @test_inventory_nxslot_roundtrip) };
+    let mut beacon_joint_ok = false;
+    for(0..world.slots[nb_idx].components.len()) {
+        k => {
+            let cid = world.slots[nb_idx].components[k];
+            if(world.component_index(cid)) {
+                ci => {
+                    match(&world.components[ci].kind) {
+                        ComponentKind::Joint(_jk, tgt, _, _, _, _, _, _) => {
+                            if(*tgt) {
+                                tsid =>
+                                    { if(tsid.raw == new_thruster.raw) { beacon_joint_ok = true } }
+                            };
+                        },
+                        _ => {}
+                    };
+                }
+            };
+        }
+    };
+    check(st, "nxslot_grandchild_joint_remapped", beacon_joint_ok);
+
+    // Tampered item must fail verification & refuse spawn.
+    let mut bad_item = item.clone_item();
+    bad_item.bytes[0usize] = 0u8;
+    check(
+        st,
+        "nxslot_tamper_rejected",
+        spawn_from_inventory(&mut world, &bad_item, Vec3::ZERO, Quat::IDENTITY, 1u64).is_none()
+    );
+}
+
+// =========================================================================
+// [2] PersonalInventory Library & P2P Handoff
+// =========================================================================
+
+fn test_personal_inventory_library(st: &mut TestStats) / {Console} {
+    println("[2] PersonalInventory bounded library, search, eviction, and P2P handoff");
+    let mut world = DataModelWorld::new();
+    let s1 = world.create_slot("NeonLamp", None, true, 1u64);
+    let s2 = world.create_slot("HoverCraft", None, true, 1u64);
+    let s3 = world.create_slot("LoungePillow", None, true, 1u64);
+
+    let it1 = capture_slot_subtree_with_meta(
+        &world,
+        s1,
+        String::from("Neon Lamp"),
+        String::from("Lighting"),
+        100u64
+    )
+    else { return((), @test_personal_inventory_library) };
+    let it2 = capture_slot_subtree_with_meta(
+        &world,
+        s2,
+        String::from("Hover Craft"),
+        String::from("Vehicles"),
+        200u64
+    )
+    else { return((), @test_personal_inventory_library) };
+    let it3 = capture_slot_subtree_with_meta(
+        &world,
+        s3,
+        String::from("Lounge Pillow"),
+        String::from("Furniture"),
+        300u64
+    )
+    else { return((), @test_personal_inventory_library) };
+
+    let h1 = it1.hash;
+    let h2 = it2.hash;
+    let h3 = it3.hash;
+
+    let mut inv = PersonalInventory::with_limits(2usize, 1048576usize);
+    check(st, "inv_save_1", inv.save(it1.clone_item()));
+    check(st, "inv_save_dedup", inv.save(it1));
+    check(st, "inv_len_after_dedup_1", inv.len() == 1usize);
+    check(st, "inv_save_2", inv.save(it2));
+    check(st, "inv_len_2", inv.len() == 2usize);
+
+    // Search by name & category (case-insensitive).
+    let q_veh = inv.search("vehicle");
+    check(st, "inv_search_category", q_veh.len() == 1usize and { hash_eq(q_veh[0usize].hash, h2) });
+    let q_neon = inv.search("NEON");
+    check(
+        st,
+        "inv_search_name_ci",
+        q_neon.len() == 1usize and { hash_eq(q_neon[0usize].hash, h1) }
+    );
+
+    // Handoff packet export -> import into peer's inventory!
+    let pkt_opt = inv.export_handoff_packet(h2);
+    check(st, "inv_handoff_export_some", pkt_opt.is_some());
+    let mut pkt = pkt_opt else { return((), @test_personal_inventory_library) };
+
+    let mut peer_inv = PersonalInventory::new();
+    let imported = peer_inv.import_handoff_packet(&pkt);
+    let import_ok = match(imported) {
+        Some(ih) => hash_eq(ih, h2),
+        None => false
+    };
+    check(st, "inv_handoff_import_ok", import_ok and { peer_inv.len() == 1usize });
+
+    // Tampered handoff packet must be rejected.
+    let last_idx = pkt.len() - 1usize;
+    pkt[last_idx] = pkt[last_idx] ^ 255u8;
+    check(st, "inv_handoff_tamper_rejected", peer_inv.import_handoff_packet(&pkt).is_none());
+
+    // Bounded max_items=2 eviction when saving 3rd item (evicts oldest `h1`).
+    check(st, "inv_save_3_evicts_oldest", inv.save(it3));
+    check(st, "inv_len_capped_2", inv.len() == 2usize);
+    check(st, "inv_oldest_evicted", inv.get(h1).is_none());
+    check(st, "inv_newest_present", inv.get(h3).is_some());
+
+    check(st, "inv_remove_h2", inv.remove(h2));
+    check(st, "inv_len_after_remove_1", inv.len() == 1usize);
+}
+
+// =========================================================================
+// [3] 3D Transform Gizmos (Visuals, Picking, Snapped Drag)
+// =========================================================================
+
+fn test_transform_gizmos(st: &mut TestStats) / {Console} {
+    println("[3] 3D Transform Gizmos: visuals, distance-invariant pick, snapped drag");
+    let origin = Vec3::new(2.0f32, 1.0f32, 0.0f32);
+    let rot = Quat::IDENTITY;
+
+    // Procedural visuals for all 3 modes.
+    let vis_t = build_gizmo_visuals(origin, rot, 10.0f32, GizmoMode::Translate, GizmoAxis::X);
+    let vis_r = build_gizmo_visuals(origin, rot, 10.0f32, GizmoMode::Rotate, GizmoAxis::Y);
+    let vis_s = build_gizmo_visuals(origin, rot, 10.0f32, GizmoMode::Scale, GizmoAxis::Uniform);
+    check(
+        st,
+        "gizmo_translate_visuals",
+        vis_t.lines.len() == 3usize and { vis_t.mesh.indices.len() > 0usize }
+    );
+    check(
+        st,
+        "gizmo_rotate_visuals",
+        vis_r.lines.len() == 96usize and { vis_r.mesh.indices.len() > 0usize }
+    );
+    check(
+        st,
+        "gizmo_scale_visuals",
+        vis_s.lines.len() == 3usize and { vis_s.mesh.indices.len() > 0usize }
+    );
+
+    // Distance-invariant picking: ray aimed at +X handle at cam_dist=5 vs cam_dist=20.
+    let s5 = gizmo_scale_for_distance(5.0f32);
+    let s20 = gizmo_scale_for_distance(20.0f32);
+    check(st, "gizmo_scale_grows_with_dist", s20 > s5 * 3.0f32);
+
+    let ray_x_5 = Ray::new(
+        origin + Vec3::new(s5 * 0.6f32, 0.0f32, 5.0f32),
+        Vec3::new(0.0f32, 0.0f32, -1.0f32)
+    );
+    let ray_x_20 = Ray::new(
+        origin + Vec3::new(s20 * 0.6f32, 0.0f32, 20.0f32),
+        Vec3::new(0.0f32, 0.0f32, -1.0f32)
+    );
+    check(
+        st,
+        "gizmo_pick_translate_x_5m",
+        pick_gizmo_axis(ray_x_5, origin, rot, 5.0f32, GizmoMode::Translate) == GizmoAxis::X
+    );
+    check(
+        st,
+        "gizmo_pick_translate_x_20m",
+        pick_gizmo_axis(ray_x_20, origin, rot, 20.0f32, GizmoMode::Translate) == GizmoAxis::X
+    );
+
+    // Pick planar XY handle.
+    let ray_xy = Ray::new(
+        origin + Vec3::new(s5 * 0.28f32, s5 * 0.28f32, 5.0f32),
+        Vec3::new(0.0f32, 0.0f32, -1.0f32)
+    );
+    check(
+        st,
+        "gizmo_pick_translate_xy",
+        pick_gizmo_axis(ray_xy, origin, rot, 5.0f32, GizmoMode::Translate) == GizmoAxis::XY
+    );
+
+    // Pick Rotate Y ring (in XZ plane at radius = s5).
+    let ray_rot_y = Ray::new(
+        origin + Vec3::new(s5, 5.0f32, 0.0f32),
+        Vec3::new(0.0f32, -1.0f32, 0.0f32)
+    );
+    check(
+        st,
+        "gizmo_pick_rotate_y",
+        pick_gizmo_axis(ray_rot_y, origin, rot, 5.0f32, GizmoMode::Rotate) == GizmoAxis::Y
+    );
+
+    // Pick Scale Uniform center cube.
+    let ray_uni = Ray::new(
+        origin + Vec3::new(0.0f32, 0.0f32, 5.0f32),
+        Vec3::new(0.0f32, 0.0f32, -1.0f32)
+    );
+    check(
+        st,
+        "gizmo_pick_scale_uniform",
+        pick_gizmo_axis(ray_uni, origin, rot, 5.0f32, GizmoMode::Scale) == GizmoAxis::Uniform
+    );
+
+    // Translate drag with 0.25m grid snap: drag +0.62m along X -> snaps to +0.50m!
+    let mut gs = GizmoState::new(GizmoMode::Translate);
+    let target = Transform::from_translation(origin);
+    let start_ray = Ray::new(
+        origin + Vec3::new(0.5f32, 0.0f32, 5.0f32),
+        Vec3::new(0.0f32, 0.0f32, -1.0f32)
+    );
+    check(st, "gizmo_begin_translate", gs.begin_drag(start_ray, target, GizmoAxis::X, 5.0f32));
+    let drag_ray = Ray::new(
+        origin + Vec3::new(1.12f32, 0.0f32, 5.0f32),
+        Vec3::new(0.0f32, 0.0f32, -1.0f32)
+    );
+    let xf_t = gs.update_drag(drag_ray, GIZMO_DEFAULT_SNAP_GRID, GIZMO_DEFAULT_SNAP_DEG);
+    check(
+        st,
+        "gizmo_translate_snapped_025m",
+        vec3_near(xf_t.translation, origin + Vec3::new(0.5f32, 0.0f32, 0.0f32), 0.01f32)
+    );
+    let _ = gs.end_drag();
+
+    // Rotate drag around Y with 15 deg snap: drag 28 deg -> snaps to 30 deg!
+    gs.set_mode(GizmoMode::Rotate);
+    let rot_start_ray = Ray::new(
+        origin + Vec3::new(1.0f32, 5.0f32, 0.0f32),
+        Vec3::new(0.0f32, -1.0f32, 0.0f32)
+    );
+    check(st, "gizmo_begin_rotate", gs.begin_drag(rot_start_ray, target, GizmoAxis::Y, 5.0f32));
+    let a28 = to_radians(28.0f32);
+    let rot_hit_pt = origin
+        + Vec3::new(covey_math::cos(a28), 0.0f32, 0.0f32 - covey_math::sin(a28));
+    let rot_drag_ray = Ray::new(
+        rot_hit_pt + Vec3::new(0.0f32, 5.0f32, 0.0f32),
+        Vec3::new(0.0f32, -1.0f32, 0.0f32)
+    );
+    let xf_r = gs.update_drag(rot_drag_ray, 0.0f32, GIZMO_DEFAULT_SNAP_DEG);
+    let (yaw, _pitch, _roll) = xf_r.rotation.to_euler_yxz();
+    let expected_30 = to_radians(30.0f32);
+    check(st, "gizmo_rotate_snapped_15deg", abs_f32(yaw - expected_30) < 0.02f32);
+    let _ = gs.end_drag();
+
+    // Scale drag along X with 0.25 snap.
+    gs.set_mode(GizmoMode::Scale);
+    let scale_start = Ray::new(
+        origin + Vec3::new(0.5f32, 0.0f32, 5.0f32),
+        Vec3::new(0.0f32, 0.0f32, -1.0f32)
+    );
+    check(st, "gizmo_begin_scale", gs.begin_drag(scale_start, target, GizmoAxis::X, 5.0f32));
+    let scale_drag = Ray::new(
+        origin + Vec3::new(0.5f32 + s5 * 0.52f32, 0.0f32, 5.0f32),
+        Vec3::new(0.0f32, 0.0f32, -1.0f32)
+    );
+    let xf_s = gs.update_drag(scale_drag, GIZMO_DEFAULT_SNAP_GRID, 0.0f32);
+    check(
+        st,
+        "gizmo_scale_snapped_x",
+        abs_f32(xf_s.scale.x - 1.5f32) < 0.02f32 and { abs_f32(xf_s.scale.y - 1.0f32) < 0.001f32 }
+    );
+    let _ = gs.end_drag();
+}
+
+// =========================================================================
+// [4] 3D Spatial Ribbon Drawing Pen
+// =========================================================================
+
+fn test_ribbon_brush(st: &mut TestStats) / {Console} {
+    println("[4] 3D Spatial Ribbon Drawing Pen: mesh, tube, undo, and vertex cap");
+    let col = Color::rgba(0.2f32, 0.9f32, 1.0f32, 1.0f32);
+    let mut brush = RibbonBrush::new(col, 0.08f32, 1.5f32)
+        .with_limits(3usize, 16usize)
+        .with_min_point_dist(0.05f32);
+
+    brush.begin_stroke(Vec3::new(0.0f32, 1.0f32, 0.0f32), Vec3::UP);
+    // Too close (< 0.05m): rejected by min-distance smoothing.
+    check(
+        st,
+        "brush_min_dist_reject",
+        not(brush.add_point(Vec3::new(0.01f32, 1.0f32, 0.0f32), Vec3::UP))
+    );
+    // Add 10 well-spaced curved points.
+    for(1usize..11usize) {
+        i => {
+            let x = (i as f32) * 0.15f32;
+            let y = 1.0f32 + covey_math::sin((i as f32) * 0.4f32) * 0.2f32;
+            let _ = brush.add_point(Vec3::new(x, y, 0.0f32), Vec3::UP);
+        }
+    };
+    check(st, "brush_end_stroke_ok", brush.end_stroke());
+    check(st, "brush_stroke_count_1", brush.stroke_count() == 1usize);
+
+    // Build quad-ribbon mesh & triangular-tube mesh and validate normals, UVs, indices.
+    let ribbon_mesh = build_stroke_mesh(&brush.strokes[0usize], false);
+    check(st, "brush_ribbon_verts_22", ribbon_mesh.vertices.len() == 22usize);
+    check(st, "brush_ribbon_tris_20", ribbon_mesh.indices.len() == 60usize);
+    let mut indices_ok = true;
+    for(0..ribbon_mesh.indices.len()) {
+        k => {
+            if((ribbon_mesh.indices[k] as usize) >= ribbon_mesh.vertices.len()) {
+                indices_ok = false;
+            };
+        }
+    };
+    check(st, "brush_ribbon_indices_valid", indices_ok);
+    check(st, "brush_ribbon_uv_advances", ribbon_mesh.vertices[21usize].uv.y > 1.0f32);
+
+    let tube_mesh = build_stroke_mesh(&brush.strokes[0usize], true);
+    check(st, "brush_tube_verts_33", tube_mesh.vertices.len() == 33usize);
+    check(st, "brush_tube_tris_60", tube_mesh.indices.len() == 180usize);
+
+    let mat = build_brush_material(col, 1.5f32);
+    check(
+        st,
+        "brush_material_double_sided_emissive",
+        mat.double_sided and { mat.emissive_strength > 1.0f32 }
+    );
+
+    // Stress test O(1) caps: push 5 strokes each attempting 40 points (limit is 3 strokes x 16 pts).
+    for(0..5usize) {
+        s => {
+            brush.begin_stroke(Vec3::new(0.0f32, (s as f32), 0.0f32), Vec3::UP);
+            for(1usize..40usize) {
+                p => {
+                    let _ = brush.add_point(
+                        Vec3::new((p as f32) * 0.1f32, (s as f32), 0.0f32),
+                        Vec3::UP
+                    );
+                }
+            };
+            let _ = brush.end_stroke();
+        }
+    };
+    check(st, "brush_max_strokes_capped_3", brush.stroke_count() == 3usize);
+    check(st, "brush_max_points_capped_16", brush.strokes[0usize].point_count() == 16usize);
+    let all_mesh = build_brush_mesh(&brush);
+    check(st, "brush_total_verts_bounded", all_mesh.vertices.len() <= brush.max_vertex_budget());
+
+    // Undo & clear.
+    check(st, "brush_undo_pops_1", brush.undo() and { brush.stroke_count() == 2usize });
+    brush.clear();
+    check(
+        st,
+        "brush_clear_empty",
+        brush.stroke_count() == 0usize and { brush.total_point_count() == 0usize }
+    );
+}
+
+// =========================================================================
+// [5] Click-to-Sit Lounge Cushion & Drivable Hovercraft Over Terrain
+// =========================================================================
+
+fn test_seat_and_hovercraft(st: &mut TestStats) / {Console} {
+    println("[5] Click-to-sit lounge cushion and hovercraft PID flight over TerrainFloor");
+    let mut ctrl = SeatController::new();
+    let cushion_slot = SlotId::new(101u64);
+    let cushion = SeatAnchor::lounge_cushion(
+        cushion_slot,
+        Vec3::new(0.0f32, 0.45f32, 0.0f32),
+        HALF_PI
+    );
+
+    // Enter lounge cushion -> EmoteKind::Sit + accurate seated world transform.
+    check(st, "seat_enter_cushion", ctrl.enter_seat(cushion));
+    check(st, "seat_is_seated_not_driving", ctrl.is_seated() and { not(ctrl.is_driving()) });
+    let cushion_xf = Transform::from_translation(Vec3::new(5.0f32, 0.0f32, -3.0f32));
+    let pose = ctrl.compute_avatar_pose(cushion_xf);
+    check(st, "seat_pose_sit_emote", pose.seated and { pose.emote == EmoteKind::Sit });
+    check(
+        st,
+        "seat_pose_world_pos",
+        vec3_near(pose.world_transform.translation, Vec3::new(5.0f32, 0.45f32, -3.0f32), 0.001f32)
+    );
+
+    // Exit cushion -> dismount transform beside seat + EmoteKind::None.
+    let dismount = ctrl.exit_seat(cushion_xf);
+    check(st, "seat_exit_clears_state", not(ctrl.is_seated()));
+    check(
+        st,
+        "seat_exit_offset_applied",
+        dismount.translation.distance(cushion_xf.translation) > 0.5f32
+    );
+    check(
+        st,
+        "seat_post_exit_no_emote",
+        ctrl.compute_avatar_pose(cushion_xf).emote == EmoteKind::None
+    );
+
+    // Drivable hovercraft over infinite hills (`TerrainFloor::default_world()`).
+    let terrain = TerrainFloor::default_world();
+    let mut phys = PhysicsWorld::new();
+    phys.enable_terrain(terrain);
+
+    let start_x = 60.0f32;
+    let start_z = 40.0f32;
+    let start_ground = terrain.sample_height(start_x, start_z);
+    let hover_h = 1.6f32;
+
+    let crate_body = RigidBody::dynamic(
+        Shape::Box(Vec3::new(0.9f32, 0.35f32, 1.3f32)),
+        Vec3::new(start_x, start_ground + 0.8f32, start_z),
+        40.0f32
+    ).with_damping(0.05f32, 0.1f32);
+    let body_idx = phys.add_body(crate_body);
+
+    let driver_seat = SeatAnchor::hovercraft_driver(
+        SlotId::new(202u64),
+        Vec3::new(0.0f32, 0.55f32, 0.0f32),
+        0.0f32,
+        420.0f32,
+        2400.0f32,
+        140.0f32,
+        hover_h
+    );
+    check(st, "hover_enter_driver_seat", ctrl.enter_seat(driver_seat));
+    check(st, "hover_is_driving", ctrl.is_driving());
+
+    // Phase A: 120 ticks (2.0s) idle hover stabilization — should rise and settle near `hover_h`.
+    let dt = 1.0f32 / 60.0f32;
+    let mut last_alt: f32 = 0.0f32;
+    for(0..120usize) {
+        _ => {
+            let res = ctrl.step_vehicle_body(
+                &mut phys.bodies[body_idx],
+                &terrain,
+                VehicleInput::idle(),
+                dt
+            );
+            last_alt = res.altitude;
+            phys.step(dt);
+        }
+    };
+    check(st, "hover_pid_stabilized_height", abs_f32(last_alt - hover_h) < 0.25f32);
+
+    // Phase B: 120 ticks (2.0s) WASD forward + boost + slight steering over the hills!
+    let pos_before_drive = phys.bodies[body_idx].transform.translation;
+    let drive_input = VehicleInput::new(1.0f32, 0.35f32, 0.0f32, 0.0f32, true);
+    let mut min_alt_flight: f32 = 100.0f32;
+    let mut max_alt_flight: f32 = -100.0f32;
+    for(0..120usize) {
+        _ => {
+            let res = ctrl.step_vehicle_body(&mut phys.bodies[body_idx], &terrain, drive_input, dt);
+            if(res.altitude < min_alt_flight) { min_alt_flight = res.altitude };
+            if(res.altitude > max_alt_flight) { max_alt_flight = res.altitude };
+            phys.step(dt);
+        }
+    };
+    let pos_after_drive = phys.bodies[body_idx].transform.translation;
+    let horiz_travel = Vec3::new(
+        pos_after_drive.x - pos_before_drive.x,
+        0.0f32,
+        pos_after_drive.z - pos_before_drive.z
+    ).length();
+    let (yaw_after, _p, _r) = phys.bodies[body_idx].transform.rotation.to_euler_yxz();
+
+    check(st, "hover_drove_forward_over_hills", horiz_travel > 5.0f32);
+    check(st, "hover_steered_yaw", abs_f32(yaw_after) > 0.2f32);
+    check(
+        st,
+        "hover_stayed_airborne_bounded",
+        min_alt_flight > 0.4f32 and { max_alt_flight < 4.5f32 }
+    );
+
+    // Avatar pose tracks moving hovercraft with EmoteKind::Sit.
+    let driver_pose = ctrl.compute_avatar_pose(phys.bodies[body_idx].transform);
+    check(
+        st,
+        "hover_driver_pose_tracks_body",
+        driver_pose.seated and { driver_pose.emote == EmoteKind::Sit }
+            and { driver_pose.world_transform.translation.distance(pos_after_drive) < 1.0f32 }
+    );
+}
+
+fn main() {
+    run_host(fn() {
+        let mut st = TestStats { passed: 0i64, failed: 0i64 };
+        test_inventory_nxslot_roundtrip(&mut st);
+        test_personal_inventory_library(&mut st);
+        test_transform_gizmos(&mut st);
+        test_ribbon_brush(&mut st);
+        test_seat_and_hovercraft(&mut st);
+        println("nexus_tools tests: passed=" + st.passed.to_string() + " failed="
+            + st.failed.to_string());
+        if(st.failed > 0i64) { exit(1i32) };
+    })
+}

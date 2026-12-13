@@ -1,0 +1,399 @@
+// `nexus_tools::brush` — 3D Spatial Ribbon Drawing Pen (`RibbonBrush`).
+// Smooth min-distance point sampling, undo/clear, O(1)-bounded stroke and point caps,
+// and procedural 3D quad-ribbon / triangular-tube `nexus_render::MeshData` generation
+// with smooth normals and arc-length UVs.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Color, abs_f32, max_f32, clamp_f32, sin_cos, TAU};
+use nexus_render::{RenderVertex, MeshData, Material, MAT_DOUBLE_SIDED};
+
+// =========================================================================
+// Constants & Limits
+// =========================================================================
+
+pub const DEFAULT_MAX_STROKES: usize = 64usize;
+pub const DEFAULT_MAX_POINTS_PER_STROKE: usize = 256usize;
+pub const DEFAULT_MIN_POINT_DIST: f32 = 0.025f32;
+pub const MAX_RIBBON_VERTICES: usize = 65536usize;
+pub const MIN_RIBBON_WIDTH: f32 = 0.002f32;
+pub const MAX_RIBBON_WIDTH: f32 = 2.0f32;
+
+// =========================================================================
+// Data Structures
+// =========================================================================
+
+pub struct StrokePoint {
+    pub pos: Vec3,
+    pub normal: Vec3
+}
+impl Use<[0, *]> for StrokePoint {}
+
+impl StrokePoint {
+    pub fn new(pos: Vec3, normal: Vec3) -> StrokePoint {
+        StrokePoint { pos: pos, normal: normal.normalize_or(Vec3::UP) }
+    }
+}
+
+pub struct RibbonStroke {
+    pub color: Color,
+    pub width: f32,
+    pub emissive: f32,
+    pub points: Vec<StrokePoint>
+}
+
+impl RibbonStroke {
+    pub fn new(color: Color, width: f32, emissive: f32) -> RibbonStroke {
+        RibbonStroke {
+            color: color,
+            width: clamp_f32(width, MIN_RIBBON_WIDTH, MAX_RIBBON_WIDTH),
+            emissive: max_f32(emissive, 0.0f32),
+            points: Vec::new()
+        }
+    }
+
+    pub fn point_count(self: &Self) -> usize { self.points.len() }
+}
+
+pub struct RibbonBrush {
+    pub color: Color,
+    pub width: f32,
+    pub emissive: f32,
+    pub min_point_dist: f32,
+    pub max_strokes: usize,
+    pub max_points_per_stroke: usize,
+    pub tube_mode: Bool,
+    pub strokes: Vec<RibbonStroke>,
+    pub drawing: Bool,
+    pub active_stroke: RibbonStroke
+}
+
+fn remove_oldest_stroke(v: &mut Vec<RibbonStroke>) {
+    let n = v.len();
+    if(n == 0usize) { return((), @remove_oldest_stroke) };
+    let mut tmp: Vec<RibbonStroke> = Vec::with_capacity(n);
+    while({ v.len() > 0usize }) {
+        if(Vec::pop(v)) { s => Vec::push(&mut tmp, s) };
+    };
+    // Discard index 0 (now at top of `tmp`).
+    Vec::pop(&mut tmp);
+    while({ tmp.len() > 0usize }) {
+        if(Vec::pop(&mut tmp)) { s => Vec::push(v, s) };
+    };
+}
+
+impl RibbonBrush {
+    pub fn new(color: Color, width: f32, emissive: f32) -> RibbonBrush {
+        let clamped_w = clamp_f32(width, MIN_RIBBON_WIDTH, MAX_RIBBON_WIDTH);
+        let clamped_e = max_f32(emissive, 0.0f32);
+        RibbonBrush {
+            color: color,
+            width: clamped_w,
+            emissive: clamped_e,
+            min_point_dist: DEFAULT_MIN_POINT_DIST,
+            max_strokes: DEFAULT_MAX_STROKES,
+            max_points_per_stroke: DEFAULT_MAX_POINTS_PER_STROKE,
+            tube_mode: false,
+            strokes: Vec::new(),
+            drawing: false,
+            active_stroke: RibbonStroke::new(color, clamped_w, clamped_e)
+        }
+    }
+
+    pub fn with_limits(
+        self: Self,
+        max_strokes: usize,
+        max_points_per_stroke: usize
+    ) -> RibbonBrush {
+        let mut b = self;
+        b.max_strokes = if(max_strokes == 0usize) { 1usize } else { max_strokes };
+        b.max_points_per_stroke = if(max_points_per_stroke < 2usize) {
+            2usize
+        } else {
+            max_points_per_stroke
+        };
+        b
+    }
+
+    pub fn with_min_point_dist(self: Self, dist: f32) -> RibbonBrush {
+        let mut b = self;
+        b.min_point_dist = max_f32(dist, 0.001f32);
+        b
+    }
+
+    pub fn with_tube_mode(self: Self, tube: Bool) -> RibbonBrush {
+        let mut b = self;
+        b.tube_mode = tube;
+        b
+    }
+
+    pub fn set_style(self: &mut Self, color: Color, width: f32, emissive: f32) {
+        self.color = color;
+        self.width = clamp_f32(width, MIN_RIBBON_WIDTH, MAX_RIBBON_WIDTH);
+        self.emissive = max_f32(emissive, 0.0f32);
+    }
+
+    pub fn begin_stroke(self: &mut Self, pos: Vec3, normal: Vec3) {
+        self.active_stroke = RibbonStroke::new(self.color, self.width, self.emissive);
+        Vec::push(&mut self.active_stroke.points, StrokePoint::new(pos, normal));
+        self.drawing = true;
+    }
+
+    pub fn add_point(self: &mut Self, pos: Vec3, normal: Vec3) -> Bool {
+        if(not(self.drawing)) { return(false, @add_point) };
+        let n = self.active_stroke.points.len();
+        if(n >= self.max_points_per_stroke) { return(false, @add_point) };
+        if(n > 0usize) {
+            let prev = self.active_stroke.points[n - 1usize];
+            let min_d2 = self.min_point_dist * self.min_point_dist;
+            if(prev.pos.distance_sq(pos) < min_d2) { return(false, @add_point) };
+            // Smooth normal slightly with previous sample to avoid abrupt ribbon flips.
+            let blended_n = (prev.normal.scale(0.35f32)
+                + normal.normalize_or(prev.normal).scale(0.65f32)).normalize_or(prev.normal);
+            Vec::push(&mut self.active_stroke.points, StrokePoint::new(pos, blended_n));
+        } else {
+            Vec::push(&mut self.active_stroke.points, StrokePoint::new(pos, normal));
+        };
+        true
+    }
+
+    pub fn end_stroke(self: &mut Self) -> Bool {
+        if(not(self.drawing)) { return(false, @end_stroke) };
+        self.drawing = false;
+        let n = self.active_stroke.points.len();
+        if(n < 2usize) {
+            self.active_stroke = RibbonStroke::new(self.color, self.width, self.emissive);
+            return(false, @end_stroke)
+        };
+        let mut committed = RibbonStroke::new(
+            self.active_stroke.color,
+            self.active_stroke.width,
+            self.active_stroke.emissive
+        );
+        for(0..n) { i => Vec::push(&mut committed.points, self.active_stroke.points[i]) };
+        self.active_stroke = RibbonStroke::new(self.color, self.width, self.emissive);
+        while({ self.strokes.len() >= self.max_strokes }) {
+            remove_oldest_stroke(&mut self.strokes);
+        };
+        Vec::push(&mut self.strokes, committed);
+        true
+    }
+
+    pub fn undo(self: &mut Self) -> Bool {
+        if(self.drawing) {
+            self.drawing = false;
+            self.active_stroke = RibbonStroke::new(self.color, self.width, self.emissive);
+            return(true, @undo)
+        };
+        if(self.strokes.len() > 0usize) {
+            Vec::pop(&mut self.strokes);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(self: &mut Self) {
+        self.drawing = false;
+        self.active_stroke = RibbonStroke::new(self.color, self.width, self.emissive);
+        while({ self.strokes.len() > 0usize }) {
+            Vec::pop(&mut self.strokes);
+        };
+    }
+
+    pub fn stroke_count(self: &Self) -> usize { self.strokes.len() }
+
+    pub fn total_point_count(self: &Self) -> usize {
+        let mut total: usize = 0usize;
+        for(0..self.strokes.len()) { i => { total = total + self.strokes[i].points.len() } };
+        if(self.drawing) { total = total + self.active_stroke.points.len() };
+        total
+    }
+
+    pub fn is_drawing(self: &Self) -> Bool { self.drawing }
+
+    pub fn max_vertex_budget(self: &Self) -> usize {
+        let verts_per_pt = if(self.tube_mode) { 3usize } else { 2usize };
+        let raw = self.max_strokes * self.max_points_per_stroke * verts_per_pt;
+        if(raw > MAX_RIBBON_VERTICES) { MAX_RIBBON_VERTICES } else { raw }
+    }
+}
+
+// =========================================================================
+// Procedural 3D Ribbon & Triangular-Tube Mesh Generator
+// =========================================================================
+
+fn stroke_tangent(pts: &Vec<StrokePoint>, idx: usize) -> Vec3 {
+    let n = pts.len();
+    if(n < 2usize) { return(Vec3::FORWARD, @stroke_tangent) };
+    let d = if(idx == 0usize) {
+        pts[1usize].pos - pts[0usize].pos
+    } else if(idx + 1usize >= n) {
+        pts[n - 1usize].pos - pts[n - 2usize].pos
+    } else {
+        pts[idx + 1usize].pos - pts[idx - 1usize].pos
+    };
+    d.normalize_or(Vec3::FORWARD)
+}
+
+fn ortho_frame(tangent: Vec3, hint_normal: Vec3) -> (Vec3, Vec3) {
+    let mut side = tangent.cross(hint_normal);
+    if(side.length_sq() < 0.0001f32) {
+        let fallback = if(abs_f32(tangent.y) < 0.9f32) { Vec3::UP } else { Vec3::RIGHT };
+        side = tangent.cross(fallback);
+    };
+    let s = side.normalize_or(Vec3::RIGHT);
+    let n = s.cross(tangent).normalize_or(Vec3::UP);
+    (s, n)
+}
+
+fn append_stroke_geometry(
+    stroke: &RibbonStroke,
+    tube_mode: Bool,
+    verts: &mut Vec<RenderVertex>,
+    indices: &mut Vec<u32>,
+    vertex_cap: usize
+) {
+    let n = stroke.points.len();
+    if(n < 2usize) { return((), @append_stroke_geometry) };
+    let half_w = stroke.width * 0.5f32;
+    let col = stroke.color;
+
+    if(not(tube_mode)) {
+        // Quad-ribbon: 2 vertices per point, smooth normals, arc-length UVs.
+        let max_pts_fit = if(vertex_cap > verts.len()) {
+            (vertex_cap - verts.len()) / 2usize
+        } else {
+            0usize
+        };
+        let count = if(n < max_pts_fit) { n } else { max_pts_fit };
+        if(count < 2usize) { return((), @append_stroke_geometry) };
+
+        let base_v = verts.len() as u32;
+        let mut arc_len: f32 = 0.0f32;
+        for(0..count) {
+            i => {
+                if(i > 0usize) {
+                    arc_len = arc_len
+                        + stroke.points[i].pos.distance(stroke.points[i - 1usize].pos);
+                };
+                let t = stroke_tangent(&stroke.points, i);
+                let (side, up) = ortho_frame(t, stroke.points[i].normal);
+                let p = stroke.points[i].pos;
+                let left = p - side.scale(half_w);
+                let right = p + side.scale(half_w);
+                let v_coord = arc_len / max_f32(stroke.width, 0.01f32);
+                Vec::push(verts, RenderVertex::new(left, up, Vec2::new(0.0f32, v_coord), col));
+                Vec::push(verts, RenderVertex::new(right, up, Vec2::new(1.0f32, v_coord), col));
+            }
+        };
+        for(0..(count - 1usize)) {
+            i => {
+                let row0 = base_v + ((i * 2usize) as u32);
+                let row1 = row0 + 2u32;
+                Vec::push(indices, row0);
+                Vec::push(indices, row0 + 1u32);
+                Vec::push(indices, row1 + 1u32);
+                Vec::push(indices, row0);
+                Vec::push(indices, row1 + 1u32);
+                Vec::push(indices, row1);
+            }
+        };
+    } else {
+        // Triangular tube: 3 vertices per cross-section ring with smooth outward normals.
+        let max_pts_fit = if(vertex_cap > verts.len()) {
+            (vertex_cap - verts.len()) / 3usize
+        } else {
+            0usize
+        };
+        let count = if(n < max_pts_fit) { n } else { max_pts_fit };
+        if(count < 2usize) { return((), @append_stroke_geometry) };
+
+        let base_v = verts.len() as u32;
+        let radius = half_w;
+        let mut arc_len: f32 = 0.0f32;
+        for(0..count) {
+            i => {
+                if(i > 0usize) {
+                    arc_len = arc_len
+                        + stroke.points[i].pos.distance(stroke.points[i - 1usize].pos);
+                };
+                let t = stroke_tangent(&stroke.points, i);
+                let (side, up) = ortho_frame(t, stroke.points[i].normal);
+                let p = stroke.points[i].pos;
+                let v_coord = arc_len / max_f32(stroke.width, 0.01f32);
+                for(0..3usize) {
+                    k => {
+                        let ang = (k as f32) * TAU / 3.0f32;
+                        let (sa, ca) = sin_cos(ang);
+                        let radial = (side.scale(ca) + up.scale(sa)).normalize_or(up);
+                        let pos = p + radial.scale(radius);
+                        let u_coord = (k as f32) / 3.0f32;
+                        Vec::push(
+                            verts,
+                            RenderVertex::new(pos, radial, Vec2::new(u_coord, v_coord), col)
+                        );
+                    }
+                };
+            }
+        };
+        for(0..(count - 1usize)) {
+            i => {
+                let r0 = base_v + ((i * 3usize) as u32);
+                let r1 = r0 + 3u32;
+                for(0..3usize) {
+                    k => {
+                        let kn = ((k + 1usize) % 3usize) as u32;
+                        let ku = k as u32;
+                        Vec::push(indices, r0 + ku);
+                        Vec::push(indices, r0 + kn);
+                        Vec::push(indices, r1 + kn);
+                        Vec::push(indices, r0 + ku);
+                        Vec::push(indices, r1 + kn);
+                        Vec::push(indices, r1 + ku);
+                    }
+                };
+            }
+        };
+    };
+}
+
+pub fn build_stroke_mesh(stroke: &RibbonStroke, tube_mode: Bool) -> MeshData {
+    let mut verts: Vec<RenderVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    append_stroke_geometry(stroke, tube_mode, &mut verts, &mut indices, MAX_RIBBON_VERTICES);
+    MeshData::new(verts, indices)
+}
+
+pub fn build_brush_mesh(brush: &RibbonBrush) -> MeshData {
+    let cap = brush.max_vertex_budget();
+    let mut verts: Vec<RenderVertex> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    for(0..brush.strokes.len()) {
+        i =>
+            append_stroke_geometry(
+                &brush.strokes[i],
+                brush.tube_mode,
+                &mut verts,
+                &mut indices,
+                cap
+            )
+    };
+    if(brush.drawing) {
+        append_stroke_geometry(
+            &brush.active_stroke,
+            brush.tube_mode,
+            &mut verts,
+            &mut indices,
+            cap
+        );
+    };
+    MeshData::new(verts, indices)
+}
+
+pub fn build_brush_material(color: Color, emissive: f32) -> Material {
+    Material::default_pbr(color)
+        .with_double_sided(true)
+        .with_emissive(Vec3::new(color.r, color.g, color.b), emissive)
+        .with_flags(MAT_DOUBLE_SIDED)
+}
