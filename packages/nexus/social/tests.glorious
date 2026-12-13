@@ -1,0 +1,1094 @@
+// `nexus_social` verification suite (CPU-only, zero `unsafe`, Native + WASM):
+//   1. Persistent root identity + distinct per-tab relay session keys + signed attestation.
+//   2. Profile JSON + binary roundtrips and rejection of tampered / truncated input.
+//   3. Friends list: add/update/remove/cap, presence, join targets, expiry, JSON persistence.
+//   4. Roles / slot-subtree overrides / ban / moderation permission matrix + JSON.
+//   5. Chat feed bounds and 3D nametag RGBA8 rendering (pixels, speaking halo, chat bubble).
+//   6. Dash tab/state model and JSON.
+
+use std::host::{run_host, println, exit, Console};
+use std::vec::{Vec};
+use std::json::{Json};
+use nexus_datamodel::{SlotId};
+use nexus_social::{UserProfile, root_seed_from_entropy, root_pubkey_of, tab_nonce_from_entropy,
+    derive_tab_session_seed, derive_tab_node_id, sign_session_attestation,
+    verify_session_attestation, encode_profile_json, decode_profile_json, encode_profile_binary,
+    decode_profile_binary, MAX_FRIENDS, FriendEntry, PresenceUpdate, AddFriendResult, FriendsList,
+    encode_friends_json, decode_friends_json, WorldRole, PermissionAction, ModResult,
+    WorldPermissions, role_rank, role_name, role_from_name, role_allows, encode_permissions_json,
+    decode_permissions_json, MAX_CHAT_HISTORY, ChatFeed, nametag_cache_key, render_nametag_rgba,
+    DashTab, DashState, GraphicsQuality, dash_tab_index, dash_tab_id, dash_tab_from_id,
+    encode_dash_settings_json, decode_dash_settings_json, format_dash_state_json};
+
+struct TestStats {
+    passed: i64,
+    failed: i64
+}
+
+fn check(st: &mut TestStats, name: &str, cond: Bool) / {Console} {
+    if(cond) {
+        st.passed = st.passed + 1i64;
+    } else {
+        st.failed = st.failed + 1i64;
+        println("  FAIL: " + name);
+    }
+}
+
+fn pk(n: u8) -> [u8; 32] { [n; 32] }
+
+fn eq32(a: [u8; 32], b: [u8; 32]) -> Bool {
+    for(0..32usize) { i => { if(a[i] != b[i]) { return(false, @eq32) }; } };
+    true
+}
+
+fn entropy(tag: u8) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::new();
+    for(0..32usize) { i => Vec::push(&mut v, tag + (i as u8)) };
+    v
+}
+
+fn name(s: &str) -> String { String::from(s) }
+
+fn nonce16(n: u8) -> [u8; 16] { [n; 16] }
+
+// ================================================================ 1. identity
+
+fn test_identity_and_tab_keys(st: &mut TestStats) / {Console} {
+    println("[1] Persistent root identity + per-tab relay session keys");
+    let seed_a = root_seed_from_entropy(&entropy(1u8));
+    let seed_a2 = root_seed_from_entropy(&entropy(1u8));
+    let seed_b = root_seed_from_entropy(&entropy(2u8));
+    check(st, "root_seed_deterministic", eq32(seed_a, seed_a2));
+    check(st, "root_seed_differs_per_entropy", not(eq32(seed_a, seed_b)));
+
+    let pub_a = root_pubkey_of(&seed_a);
+    check(st, "root_pubkey_stable_across_refresh", eq32(pub_a, root_pubkey_of(&seed_a2)));
+    check(st, "root_pubkey_differs_per_user", not(eq32(pub_a, root_pubkey_of(&seed_b))));
+
+    // Two tabs on one PC: same root, different nonces.
+    let n1 = tab_nonce_from_entropy(&entropy(10u8));
+    let n2 = tab_nonce_from_entropy(&entropy(11u8));
+    check(st, "tab_nonces_differ", n1 != n2);
+    check(st, "tab_nonce_deterministic", n1 == tab_nonce_from_entropy(&entropy(10u8)));
+
+    let s1 = derive_tab_session_seed(&seed_a, &n1);
+    let s2 = derive_tab_session_seed(&seed_a, &n2);
+    check(st, "tab_seed_deterministic", eq32(s1, derive_tab_session_seed(&seed_a, &n1)));
+    check(st, "two_tabs_distinct_session_seeds", not(eq32(s1, s2)));
+    check(st, "tab_seed_not_root_seed", not(eq32(s1, seed_a)));
+    check(
+        st, "same_nonce_other_user_distinct",
+        not(eq32(s1, derive_tab_session_seed(&seed_b, &n1)))
+    );
+
+    let id1 = derive_tab_node_id(&seed_a, &n1);
+    let id2 = derive_tab_node_id(&seed_a, &n2);
+    check(st, "two_tabs_distinct_relay_node_ids", not(eq32(id1, id2)));
+    check(st, "node_id_stable_per_tab", eq32(id1, derive_tab_node_id(&seed_a, &n1)));
+    check(st, "node_id_not_root_pubkey", not(eq32(id1, pub_a)) and { not(eq32(id2, pub_a)) });
+
+    // 16 tabs, all distinct relay identities.
+    let mut ids: Vec<[u8; 32]> = Vec::new();
+    for(0..16usize) {
+        i => {
+            let n = tab_nonce_from_entropy(&entropy(50u8 + (i as u8)));
+            Vec::push(&mut ids, derive_tab_node_id(&seed_a, &n));
+        }
+    };
+    let mut collisions: usize = 0usize;
+    for(0..ids.len()) {
+        i => {
+            for((i + 1usize)..ids.len()) {
+                j => { if(eq32(ids[i], ids[j])) { collisions = collisions + 1usize }; }
+            };
+        }
+    };
+    check(st, "sixteen_tabs_zero_collisions", collisions == 0usize);
+
+    // Profile keeps the same identity across tabs.
+    let prof = UserProfile::new(seed_a, &name("Aria"), 1000u64);
+    check(
+        st,
+        "profile_pubkey_matches_seed",
+        eq32(prof.root_pubkey, pub_a) and { prof.is_consistent() }
+    );
+    check(st, "profile_tab_node_id_matches", eq32(prof.tab_node_id(&n1), id1));
+    check(st, "profile_tab_seed_matches", eq32(prof.tab_session_seed(&n2), s2));
+
+    // Signed binding of a tab NodeId to the persistent identity.
+    let att = sign_session_attestation(&seed_a, &n1, 5000u64);
+    check(
+        st,
+        "attestation_binds_node_id",
+        eq32(att.session_node_id, id1) and { eq32(att.root_pubkey, pub_a) }
+    );
+    check(st, "attestation_verifies", verify_session_attestation(&att));
+    let mut forged = prof.attest_tab(&n1, 5000u64);
+    forged.session_node_id = id2;
+    check(st, "attestation_forged_node_rejected", not(verify_session_attestation(&forged)));
+    let mut stale = prof.attest_tab(&n1, 5000u64);
+    stale.issued_ms = 5001u64;
+    check(st, "attestation_tampered_time_rejected", not(verify_session_attestation(&stale)));
+    let mut short = prof.attest_tab(&n1, 5000u64);
+    Vec::truncate(&mut short.signature, 63usize);
+    check(st, "attestation_short_sig_rejected", not(verify_session_attestation(&short)));
+}
+
+fn test_profile_codecs(st: &mut TestStats) / {Console} {
+    println("[2] Profile JSON + binary persistence");
+    let seed = root_seed_from_entropy(&entropy(3u8));
+    let mut p = UserProfile::new(seed, &name("Séraphine \"Sera\" 🌸"), 1700000123456u64);
+    p.set_bio(&name("Builds floating islands.\nLoves tea."));
+    p.set_avatar(&name("vita"), pk(0xABu8));
+    check(st, "custom_avatar_flag", p.has_custom_avatar());
+
+    let json = encode_profile_json(&p);
+    check(st, "json_is_valid_json", Json::parse(String::as_str(&json)).is_ok());
+    match(decode_profile_json(String::as_str(&json))) {
+        Some(q) => {
+            check(st, "json_rt_seed", eq32(q.root_seed, p.root_seed));
+            check(st, "json_rt_pubkey", eq32(q.root_pubkey, p.root_pubkey));
+            check(
+                st,
+                "json_rt_name",
+                String::as_str(&q.display_name) == String::as_str(&p.display_name)
+            );
+            check(
+                st, "json_rt_preset",
+                String::as_str(&q.preferred_avatar_preset) == "vita"
+            );
+            check(st, "json_rt_avatar_hash", eq32(q.preferred_avatar_hash, pk(0xABu8)));
+            check(st, "json_rt_bio", String::as_str(&q.bio) == String::as_str(&p.bio));
+            check(st, "json_rt_created", q.created_ms == 1700000123456u64);
+        },
+        None => check(st, "json_roundtrip_decodes", false)
+    };
+
+    // A tampered public key must not decode (identity-substitution guard).
+    let evil = UserProfile::new(root_seed_from_entropy(&entropy(4u8)), &name("Evil"), 1u64);
+    let mut forged = p.clone_profile();
+    forged.root_pubkey = evil.root_pubkey;
+    check(
+        st, "json_mismatched_pubkey_rejected",
+        decode_profile_json(String::as_str(&encode_profile_json(&forged))).is_none()
+    );
+    check(st, "json_garbage_rejected", decode_profile_json("not json at all").is_none());
+    check(st, "json_wrong_version_rejected", decode_profile_json("{\"v\":99}").is_none());
+    check(st, "json_missing_fields_rejected", decode_profile_json("{\"v\":1}").is_none());
+
+    let bin = encode_profile_binary(&p);
+    match(decode_profile_binary(&bin)) {
+        Some(q) => {
+            check(st, "bin_rt_seed", eq32(q.root_seed, p.root_seed));
+            check(
+                st,
+                "bin_rt_name",
+                String::as_str(&q.display_name) == String::as_str(&p.display_name)
+            );
+            check(st, "bin_rt_bio", String::as_str(&q.bio) == String::as_str(&p.bio));
+            check(st, "bin_rt_avatar", eq32(q.preferred_avatar_hash, pk(0xABu8)));
+            check(st, "bin_rt_created", q.created_ms == p.created_ms);
+        },
+        None => check(st, "binary_roundtrip_decodes", false)
+    };
+    // Every truncation is rejected without panicking.
+    let mut all_rejected = true;
+    for(0..bin.len()) {
+        n => {
+            let mut cut: Vec<u8> = Vec::new();
+            for(0..n) { i => Vec::push(&mut cut, bin[i]) };
+            if(decode_profile_binary(&cut).is_some()) { all_rejected = false };
+        }
+    };
+    check(st, "bin_all_truncations_rejected", all_rejected);
+    let mut bad_magic = encode_profile_binary(&p);
+    bad_magic[0usize] = 0u8;
+    check(st, "bin_bad_magic_rejected", decode_profile_binary(&bad_magic).is_none());
+    let mut bad_key = encode_profile_binary(&p);
+    bad_key[40usize] = bad_key[40usize] ^ 1u8;
+    check(st, "bin_bad_pubkey_rejected", decode_profile_binary(&bad_key).is_none());
+
+    // Oversized names are clamped on a UTF-8 boundary.
+    let mut long = String::new();
+    for(0..60usize) { _ => String::push_str(&mut long, "é") };
+    let lp = UserProfile::new(seed, &long, 1u64);
+    check(
+        st, "name_clamped_on_utf8_boundary",
+        lp.display_name.len() <= 48usize and { lp.display_name.len() % 2usize == 0usize }
+    );
+}
+
+// ================================================================ 3. friends
+
+fn presence(slug: &str, node: u8, now: u64, online: Bool) -> PresenceUpdate {
+    PresenceUpdate {
+        world_slug: name(slug),
+        world_title: name("Sakura Pavilion"),
+        relay_url: name("https://use1-1.relay.iroh.network./"),
+        session_node_id: pk(node),
+        now_ms: now,
+        online: online
+    }
+}
+
+fn test_friends(st: &mut TestStats) / {Console} {
+    println("[3] Friends list: presence, join targets, persistence");
+    let mut fl = FriendsList::new();
+    check(st, "friends_empty", fl.is_empty() and { MAX_FRIENDS == 128usize });
+    let r1 = fl.add_friend(FriendEntry::new(pk(1u8), &name("Mika")));
+    let r2 = fl.add_friend(FriendEntry::new(pk(2u8), &name("Jun")));
+    check(
+        st, "add_friend_added",
+        match(r1) { AddFriendResult::Added => true, _ => false } and {
+            match(r2) { AddFriendResult::Added => true, _ => false }
+        } and { fl.len() == 2usize }
+    );
+    let mut upd = FriendEntry::new(pk(1u8), &name("Mika Renamed"));
+    upd.note = name("met at the workbench");
+    let r3 = fl.add_friend(upd);
+    check(
+        st, "add_friend_dedup_updates",
+        match(r3) { AddFriendResult::Updated => true, _ => false } and { fl.len() == 2usize }
+    );
+    match(fl.get(pk(1u8))) {
+        Some(e) => check(
+            st, "add_friend_update_fields",
+            String::as_str(&e.display_name) == "Mika Renamed"
+                and { String::as_str(&e.note) == "met at the workbench" }
+        ),
+        None => check(st, "get_friend", false)
+    };
+
+    // Nobody online yet: no join target.
+    check(st, "no_join_target_offline", fl.get_join_target(pk(1u8)).is_none());
+    check(st, "online_friends_empty", fl.online_friends().len() == 0usize);
+
+    // Presence from a stranger is ignored.
+    check(
+        st, "stranger_presence_ignored",
+        not(fl.update_presence(pk(99u8), &presence("lobby", 7u8, 1000u64, true)))
+    );
+    check(
+        st,
+        "presence_for_friend",
+        fl.update_presence(pk(1u8), &presence("sakura-pavilion", 7u8, 1000u64, true))
+    );
+    check(
+        st,
+        "online_count_one",
+        fl.online_count() == 1usize and { fl.online_friends().len() == 1usize }
+    );
+    match(fl.get_join_target(pk(1u8))) {
+        Some(t) => {
+            check(
+                st, "join_target_fields",
+                String::as_str(&t.world_slug) == "sakura-pavilion"
+                    and { eq32(t.session_node_id, pk(7u8)) }
+                    and { String::as_str(&t.world_title) == "Sakura Pavilion" }
+            );
+            let url = t.join_url("https://nexus.example/play");
+            let s = String::as_str(&url);
+            check(
+                st, "join_url_has_node_relay_room",
+                s.contains("join=0707070707070707070707070707070707070707070707070707070707070707")
+                    and { s.contains("&relay=") } and { s.contains("&room=sakura-pavilion") }
+                    and { s.contains("https://nexus.example/play?") }
+            );
+        },
+        None => check(st, "join_target_online", false)
+    };
+    // Stale (older) presence is ignored; a newer move to another tab/session updates the target.
+    check(
+        st,
+        "stale_presence_ignored",
+        not(fl.update_presence(pk(1u8), &presence("old", 8u8, 500u64, true)))
+    );
+    check(
+        st,
+        "presence_new_session",
+        fl.update_presence(pk(1u8), &presence("studio", 9u8, 2000u64, true))
+    );
+    match(fl.get_join_target(pk(1u8))) {
+        Some(t) => check(
+            st, "join_target_follows_latest_session",
+            String::as_str(&t.world_slug) == "studio" and { eq32(t.session_node_id, pk(9u8)) }
+        ),
+        None => check(st, "join_target_after_move", false)
+    };
+
+    // TTL expiry flips stale friends offline; an explicit offline update does too.
+    check(st, "expire_not_yet", fl.expire_presence(2000u64 + 45000u64, 45000u64) == 0usize);
+    check(st, "expire_flips", fl.expire_presence(2000u64 + 45001u64, 45000u64) == 1usize);
+    check(
+        st,
+        "offline_after_expiry",
+        fl.online_count() == 0usize and { fl.get_join_target(pk(1u8)).is_none() }
+    );
+    check(
+        st,
+        "presence_back_online",
+        fl.update_presence(pk(2u8), &presence("lobby", 4u8, 90000u64, true))
+    );
+    check(
+        st,
+        "presence_explicit_offline",
+        fl.update_presence(pk(2u8), &presence("", 0u8, 91000u64, false))
+    );
+    check(st, "offline_not_joinable", fl.get_join_target(pk(2u8)).is_none());
+
+    // Persistence.
+    let _ = fl.update_presence(pk(1u8), &presence("studio", 9u8, 100000u64, true));
+    let json = encode_friends_json(&fl);
+    check(st, "friends_json_valid", Json::parse(String::as_str(&json)).is_ok());
+    match(decode_friends_json(String::as_str(&json))) {
+        Some(mut back) => {
+            check(st, "friends_rt_len", back.len() == 2usize);
+            check(st, "friends_rt_online", back.online_count() == 1usize);
+            match(back.get_join_target(pk(1u8))) {
+                Some(t) => check(
+                    st, "friends_rt_join_target",
+                    String::as_str(&t.world_slug) == "studio"
+                        and { eq32(t.session_node_id, pk(9u8)) }
+                ),
+                None => check(st, "friends_rt_join_target", false)
+            };
+            back.reset_presence();
+            check(st, "friends_reset_presence", back.online_count() == 0usize);
+        },
+        None => check(st, "friends_json_decodes", false)
+    };
+    check(st, "friends_json_garbage_rejected", decode_friends_json("[]").is_none());
+
+    // Remove.
+    check(st, "remove_friend", fl.remove_friend(pk(1u8)) and { fl.len() == 1usize });
+    check(st, "remove_missing_friend", not(fl.remove_friend(pk(1u8))));
+    check(
+        st,
+        "removed_has_no_presence",
+        not(fl.update_presence(pk(1u8), &presence("x", 1u8, 999999u64, true)))
+    );
+
+    // Cap at MAX_FRIENDS.
+    let mut big = FriendsList::new();
+    let mut added: usize = 0usize;
+    let mut refused: usize = 0usize;
+    for(0..140usize) {
+        i => {
+            let mut key = [0u8; 32];
+            key[0usize] = (i % 250usize) as u8;
+            key[1usize] = (i / 250usize) as u8 + 1u8;
+            match(big.add_friend(FriendEntry::new(key, &name("f")))) {
+                AddFriendResult::Added => { added = added + 1usize; },
+                AddFriendResult::ListFull => { refused = refused + 1usize; },
+                AddFriendResult::Updated => {}
+            };
+        }
+    };
+    check(
+        st,
+        "friends_capped_at_128",
+        added == 128usize and { refused == 12usize } and { big.len() == 128usize }
+    );
+    match(decode_friends_json(String::as_str(&encode_friends_json(&big)))) {
+        Some(b2) => check(st, "friends_cap_json_rt", b2.len() == 128usize),
+        None => check(st, "friends_cap_json_rt", false)
+    };
+}
+
+// ================================================================ 4. permissions
+
+fn all_actions() -> Vec<PermissionAction> {
+    Vec::from_array([
+        PermissionAction::Visit, PermissionAction::Chat, PermissionAction::Voice,
+        PermissionAction::GrabProp, PermissionAction::SpawnProp, PermissionAction::EditSlot,
+        PermissionAction::RunScript, PermissionAction::ApplyShader, PermissionAction::ManageWorld,
+        PermissionAction::KickPeer
+    ])
+}
+
+// Expected row: [Visit, Chat, Voice, GrabProp, SpawnProp, EditSlot, RunScript, ApplyShader, Manage, Kick]
+fn role_row_ok(role: WorldRole, expect: [Bool; 10]) -> Bool {
+    let acts = all_actions();
+    for(0..10usize) {
+        i => { if(role_allows(role, acts[i]) != expect[i]) { return(false, @role_row_ok) }; }
+    };
+    true
+}
+
+fn test_permissions(st: &mut TestStats) / {Console} {
+    println("[4] Roles, slot overrides, bans, moderation");
+    check(
+        st, "matrix_visitor",
+        role_row_ok(
+            WorldRole::Visitor,
+            [true, true, true, true, false, false, false, false, false, false]
+        )
+    );
+    check(
+        st, "matrix_builder",
+        role_row_ok(
+            WorldRole::Builder,
+            [true, true, true, true, true, true, true, true, false, false]
+        )
+    );
+    check(
+        st, "matrix_admin",
+        role_row_ok(WorldRole::Admin, [true, true, true, true, true, true, true, true, false, true])
+    );
+    check(
+        st, "matrix_owner",
+        role_row_ok(WorldRole::Owner, [true, true, true, true, true, true, true, true, true, true])
+    );
+    check(
+        st, "role_ranks_and_names",
+        role_rank(WorldRole::Owner) > role_rank(WorldRole::Admin)
+            and { role_rank(WorldRole::Admin) > role_rank(WorldRole::Builder) }
+            and { role_rank(WorldRole::Builder) > role_rank(WorldRole::Visitor) }
+            and { String::as_str(&role_name(WorldRole::Builder)) == "builder" }
+            and { role_from_name("admin").is_some() } and { role_from_name("root").is_none() }
+    );
+
+    let owner = pk(1u8);
+    let admin = pk(2u8);
+    let builder = pk(3u8);
+    let visitor = pk(4u8);
+    let troll = pk(5u8);
+    let space = SlotId::new(10u64);
+    let workbench = SlotId::new(11u64);
+    let bench_tool = SlotId::new(12u64);
+    let bench_leaf = SlotId::new(13u64);
+    let other = SlotId::new(20u64);
+
+    let mut wp = WorldPermissions::visitor_world(owner);
+    // Owner appoints admin; admin appoints builder.
+    check(
+        st,
+        "owner_grants_admin",
+        wp.grant_role(owner, admin, WorldRole::Admin) == ModResult::Done
+    );
+    check(
+        st,
+        "admin_grants_builder",
+        wp.grant_role(admin, builder, WorldRole::Builder) == ModResult::Done
+    );
+    check(
+        st, "admin_cannot_mint_admin",
+        wp.grant_role(admin, visitor, WorldRole::Admin) == ModResult::Denied
+    );
+    check(
+        st, "nobody_mints_owner",
+        wp.grant_role(owner, visitor, WorldRole::Owner) == ModResult::InvalidTarget
+    );
+    check(
+        st, "visitor_cannot_grant",
+        wp.grant_role(visitor, troll, WorldRole::Builder) == ModResult::Denied
+    );
+    check(
+        st, "builder_cannot_grant",
+        wp.grant_role(builder, troll, WorldRole::Builder) == ModResult::Denied
+    );
+    check(
+        st, "cannot_demote_owner",
+        wp.grant_role(admin, owner, WorldRole::Visitor) == ModResult::InvalidTarget
+    );
+
+    // Base matrix in the Space (Visitor-only world).
+    check(st, "owner_can_everything", wp.can_perform(owner, space, PermissionAction::ManageWorld));
+    check(
+        st, "admin_can_kick_not_manage",
+        wp.can_perform(admin, space, PermissionAction::KickPeer)
+            and { not(wp.can_perform(admin, space, PermissionAction::ManageWorld)) }
+    );
+    check(
+        st,
+        "builder_can_build",
+        wp.can_perform(builder, space, PermissionAction::EditSlot)
+            and { wp.can_perform(builder, space, PermissionAction::SpawnProp) }
+    );
+    check(
+        st,
+        "stranger_is_visitor_chat",
+        wp.can_perform(visitor, space, PermissionAction::Chat)
+            and { wp.can_perform(visitor, space, PermissionAction::GrabProp) }
+    );
+    check(
+        st,
+        "stranger_cannot_build",
+        not(wp.can_perform(visitor, space, PermissionAction::SpawnProp))
+            and { not(wp.can_perform(visitor, space, PermissionAction::EditSlot)) }
+            and { not(wp.can_perform(visitor, space, PermissionAction::RunScript)) }
+            and { not(wp.can_perform(visitor, space, PermissionAction::ApplyShader)) }
+    );
+
+    // Public Guest Workbench subtree inside the Visitor-only Space.
+    check(st, "link_workbench_tool", wp.set_slot_parent(bench_tool, Some(workbench)));
+    check(st, "link_workbench_leaf", wp.set_slot_parent(bench_leaf, Some(bench_tool)));
+    check(st, "link_workbench_root", wp.set_slot_parent(workbench, Some(space)));
+    check(st, "link_other", wp.set_slot_parent(other, Some(space)));
+    check(
+        st, "open_build_set",
+        wp.set_open_build_subtree(workbench, WorldRole::Builder) == ModResult::Done
+    );
+    check(st, "subtree_root_open", wp.can_perform(visitor, workbench, PermissionAction::SpawnProp));
+    check(
+        st,
+        "subtree_child_open",
+        wp.can_perform(visitor, bench_tool, PermissionAction::EditSlot)
+    );
+    check(
+        st,
+        "subtree_grandchild_open",
+        wp.can_perform(visitor, bench_leaf, PermissionAction::SpawnProp)
+            and { wp.can_perform(visitor, bench_leaf, PermissionAction::RunScript) }
+    );
+    check(
+        st,
+        "sibling_stays_locked",
+        not(wp.can_perform(visitor, other, PermissionAction::SpawnProp))
+    );
+    check(
+        st,
+        "space_stays_locked",
+        not(wp.can_perform(visitor, space, PermissionAction::EditSlot))
+    );
+    check(
+        st, "subtree_never_grants_moderation",
+        not(wp.can_perform(visitor, workbench, PermissionAction::KickPeer))
+            and { not(wp.can_perform(visitor, workbench, PermissionAction::ManageWorld)) }
+    );
+    check(
+        st,
+        "subtree_never_demotes",
+        wp.can_perform(admin, bench_leaf, PermissionAction::KickPeer)
+    );
+    // Open-build can't be set above Builder.
+    check(
+        st, "open_build_capped_at_builder",
+        wp.set_open_build_subtree(other, WorldRole::Owner) == ModResult::Done
+            and { not(wp.can_perform(visitor, other, PermissionAction::ManageWorld)) }
+            and { wp.can_perform(visitor, other, PermissionAction::SpawnProp) }
+    );
+    check(
+        st, "open_build_removed",
+        wp.set_open_build_subtree(other, WorldRole::Visitor) == ModResult::Done
+            and { not(wp.can_perform(visitor, other, PermissionAction::SpawnProp)) }
+    );
+    // A cyclic parent link can never hang the resolver.
+    check(st, "cyclic_link_a", wp.set_slot_parent(SlotId::new(30u64), Some(SlotId::new(31u64))));
+    check(st, "cyclic_link_b", wp.set_slot_parent(SlotId::new(31u64), Some(SlotId::new(30u64))));
+    check(
+        st,
+        "cycle_resolves",
+        not(wp.can_perform(visitor, SlotId::new(30u64), PermissionAction::EditSlot))
+    );
+
+    // Bans / kicks.
+    check(st, "visitor_cannot_ban", wp.ban_peer(visitor, troll, 0u64) == ModResult::Denied);
+    check(st, "builder_cannot_ban", wp.ban_peer(builder, troll, 0u64) == ModResult::Denied);
+    check(
+        st,
+        "admin_cannot_ban_owner",
+        wp.ban_peer(admin, owner, 0u64) == ModResult::InvalidTarget
+    );
+    check(st, "admin_cannot_ban_self", wp.ban_peer(admin, admin, 0u64) == ModResult::InvalidTarget);
+    check(st, "admin_bans_visitor_kick", wp.ban_peer(admin, troll, 9000u64) == ModResult::Done);
+    check(st, "banned_cannot_visit", not(wp.can_perform(troll, space, PermissionAction::Visit)));
+    check(st, "banned_cannot_chat", not(wp.can_perform(troll, workbench, PermissionAction::Chat)));
+    check(
+        st, "banned_blocked_even_in_open_subtree",
+        not(wp.can_perform(troll, bench_leaf, PermissionAction::SpawnProp))
+    );
+    check(
+        st,
+        "kick_expiry_not_yet",
+        wp.prune_expired_bans(8999u64) == 0usize and { wp.is_banned(troll) }
+    );
+    check(
+        st,
+        "kick_expiry_lapses",
+        wp.prune_expired_bans(9001u64) == 1usize and { not(wp.is_banned(troll)) }
+    );
+    check(st, "kicked_peer_returns", wp.can_perform(troll, space, PermissionAction::Visit));
+    check(st, "permanent_ban", wp.ban_peer(owner, troll, 0u64) == ModResult::Done);
+    check(
+        st,
+        "permanent_ban_survives_prune",
+        wp.prune_expired_bans(999999999u64) == 0usize and { wp.is_banned(troll) }
+    );
+    check(
+        st,
+        "admin_cannot_unban_nothing",
+        wp.unban_peer(admin, pk(77u8)) == ModResult::InvalidTarget
+    );
+    check(st, "visitor_cannot_unban", wp.unban_peer(visitor, troll) == ModResult::Denied);
+    // Peer rank guards: an admin cannot ban a peer of equal rank.
+    let admin2 = pk(6u8);
+    check(
+        st,
+        "owner_grants_second_admin",
+        wp.grant_role(owner, admin2, WorldRole::Admin) == ModResult::Done
+    );
+    check(st, "admin_cannot_ban_admin", wp.ban_peer(admin, admin2, 0u64) == ModResult::Denied);
+    check(st, "owner_can_ban_admin", wp.ban_peer(owner, admin2, 0u64) == ModResult::Done);
+    check(
+        st,
+        "banned_admin_loses_powers",
+        not(wp.can_perform(admin2, space, PermissionAction::KickPeer))
+    );
+    check(
+        st,
+        "owner_unbans",
+        wp.unban_peer(owner, admin2) == ModResult::Done
+            and { wp.can_perform(admin2, space, PermissionAction::KickPeer) }
+    );
+    check(st, "owner_never_banned_even_if_listed", not(wp.is_banned(owner)));
+
+    // Default role can never be Owner/Admin.
+    let weird = WorldPermissions::new(owner, WorldRole::Owner);
+    check(
+        st,
+        "default_role_capped",
+        not(weird.can_perform_world(pk(88u8), PermissionAction::ManageWorld))
+            and { not(weird.can_perform_world(pk(88u8), PermissionAction::KickPeer)) }
+    );
+    let open_world = WorldPermissions::new(owner, WorldRole::Builder);
+    check(
+        st,
+        "builder_default_world",
+        open_world.can_perform(pk(88u8), space, PermissionAction::SpawnProp)
+    );
+    // Ownerless world: zero pubkey is not an owner.
+    let ownerless = WorldPermissions::new([0u8; 32], WorldRole::Visitor);
+    check(
+        st,
+        "zero_owner_is_nobody",
+        not(ownerless.is_owner([0u8; 32]))
+            and { not(ownerless.can_perform_world([0u8; 32], PermissionAction::ManageWorld)) }
+    );
+
+    // JSON roundtrip of the saved-world permission state.
+    let json = encode_permissions_json(&wp);
+    check(st, "permissions_json_valid", Json::parse(String::as_str(&json)).is_ok());
+    match(decode_permissions_json(String::as_str(&json))) {
+        Some(mut back) => {
+            check(st, "perm_rt_owner", eq32(back.owner, owner));
+            check(
+                st,
+                "perm_rt_roles",
+                back.can_perform_world(admin, PermissionAction::KickPeer)
+                    and { back.can_perform(builder, space, PermissionAction::SpawnProp) }
+                    and { not(back.can_perform(visitor, space, PermissionAction::SpawnProp)) }
+            );
+            check(st, "perm_rt_bans", back.is_banned(troll) and { not(back.is_banned(admin2)) });
+            // Parent links are runtime state: re-register, then the open subtree works again.
+            check(st, "perm_rt_relink", back.set_slot_parent(bench_leaf, Some(workbench)));
+            check(
+                st,
+                "perm_rt_open_subtree",
+                back.can_perform(visitor, bench_leaf, PermissionAction::EditSlot)
+                    and { not(back.can_perform(visitor, other, PermissionAction::EditSlot)) }
+            );
+        },
+        None => check(st, "permissions_json_decodes", false)
+    };
+    check(st, "permissions_garbage_rejected", decode_permissions_json("{").is_none());
+
+    // Tables stay bounded.
+    let mut flood = WorldPermissions::visitor_world(owner);
+    let mut full_seen = false;
+    for(0..300usize) {
+        i => {
+            let mut key = [0u8; 32];
+            key[0usize] = (i % 250usize) as u8;
+            key[1usize] = (i / 250usize) as u8 + 1u8;
+            match(flood.set_peer_role(key, WorldRole::Builder)) {
+                ModResult::TableFull => { full_seen = true; },
+                _ => {}
+            };
+        }
+    };
+    check(st, "peer_table_bounded", full_seen and { flood.peer_override_count() == 256usize });
+}
+
+// ================================================================ 5. nametags
+
+fn alpha_at(px: &Vec<u8>, w: usize, x: usize, y: usize) -> u8 { px[(y * w + x) * 4usize + 3usize] }
+
+fn count_pixels(px: &Vec<u8>, pred: fn(u8, u8, u8, u8) -> Bool) -> usize {
+    let mut n: usize = 0usize;
+    for(0..(px.len() / 4usize)) {
+        i =>
+            {
+                if(pred(
+                    px[i * 4usize],
+                    px[i * 4usize + 1usize],
+                    px[i * 4usize + 2usize],
+                    px[i * 4usize + 3usize]
+                )) { n = n + 1usize };
+            }
+    };
+    n
+}
+
+fn is_visible(_r: u8, _g: u8, _b: u8, a: u8) -> Bool { a > 16u8 }
+fn is_glow(r: u8, g: u8, b: u8, a: u8) -> Bool {
+    a > 60u8 and { g > 190u8 } and { r < 140u8 } and { b > 120u8 }
+}
+fn is_bubble_paper(r: u8, g: u8, b: u8, a: u8) -> Bool {
+    a > 200u8 and { r > 225u8 } and { g > 230u8 } and { b > 240u8 }
+}
+fn is_text_white(r: u8, g: u8, b: u8, a: u8) -> Bool {
+    a > 250u8 and { r > 230u8 } and { g > 235u8 } and { b > 245u8 }
+}
+
+fn rows_visible(px: &Vec<u8>, w: usize, y0: usize, y1: usize) -> usize {
+    let mut n: usize = 0usize;
+    for(y0..y1) {
+        y => { for(0..w) { x => { if(alpha_at(px, w, x, y) > 16u8) { n = n + 1usize }; } }; }
+    };
+    n
+}
+
+fn test_chat_feed(st: &mut TestStats) / {Console} {
+    println("[5a] ChatFeed bounds + bubble timers");
+    check(st, "chat_history_const", MAX_CHAT_HISTORY == 64usize);
+    let mut feed = ChatFeed::new();
+    check(st, "empty_text_ignored", not(feed.push_message(&name("Mika"), &name("   "), 5.0f32)));
+    check(st, "empty_string_ignored", not(feed.push_message(&name("Mika"), &name(""), 5.0f32)));
+    for(0..100usize) {
+        i => {
+            let mut t = String::from("msg ");
+            String::push_str(&mut t, String::as_str(&to_string(&i)));
+            let _ = feed.push_message(&name("Mika"), &t, 5.0f32);
+        }
+    };
+    check(st, "feed_capped_at_64", feed.len() == 64usize);
+    let last = feed.recent(1usize);
+    check(
+        st, "feed_keeps_newest",
+        last.len() == 1usize and { String::as_str(&last[0usize].text) == "msg 99" }
+    );
+    let rec = feed.recent(5usize);
+    check(
+        st, "recent_oldest_first",
+        rec.len() == 5usize and { String::as_str(&rec[0usize].text) == "msg 95" }
+            and { String::as_str(&rec[4usize].text) == "msg 99" }
+    );
+    check(st, "all_visible_before_tick", feed.visible_count() == 64usize);
+    feed.tick(3.0f32);
+    check(st, "still_visible_mid_ttl", feed.active_bubble_for(&name("Mika")).is_some());
+    feed.tick(3.0f32);
+    check(
+        st, "bubbles_expire_history_kept",
+        feed.visible_count() == 0usize and { feed.len() == 64usize }
+            and { feed.active_bubble_for(&name("Mika")).is_none() }
+    );
+    let _ = feed.push_message(&name("Jun"), &name("hello"), 2.0f32);
+    let _ = feed.push_message(&name("Mika"), &name("hi jun"), 2.0f32);
+    match(feed.active_bubble_for(&name("Jun"))) {
+        Some(b) => check(
+            st, "active_bubble_for_sender",
+            String::as_str(&b.text) == "hello" and { b.remaining_s > 1.9f32 }
+        ),
+        None => check(st, "active_bubble_for_sender", false)
+    };
+    let mut huge = String::new();
+    for(0..500usize) { _ => String::push_str(&mut huge, "x") };
+    let _ = feed.push_message(&name("Jun"), &huge, 1.0f32);
+    check(st, "chat_text_clamped", feed.recent(1usize)[0usize].text.len() <= 200usize);
+    feed.clear();
+    check(st, "feed_clear", feed.len() == 0usize);
+}
+
+fn test_nametag_render(st: &mut TestStats) / {Console} {
+    println("[5b] Nametag RGBA8 rendering");
+    let w: usize = 256usize;
+    let h: usize = 128usize;
+    let mut a = String::from("Aria");
+    let badge = name("Admin");
+    let none = String::new();
+    let px = render_nametag_rgba(&a, &badge, false, &none, 256u32, 128u32);
+    check(st, "rgba_len", px.len() == w * h * 4usize);
+    let vis = count_pixels(&px, is_visible);
+    check(st, "nametag_not_blank", vis > 2500usize);
+    check(st, "nametag_not_fully_opaque_card", vis < w * h / 2usize);
+    check(
+        st,
+        "corner_transparent",
+        alpha_at(&px, w, 0usize, 0usize) == 0u8
+            and { alpha_at(&px, w, w - 1usize, h - 1usize) == 0u8 }
+    );
+    check(
+        st, "plate_center_translucent_glass",
+        alpha_at(&px, w, 20usize, 128usize - 6usize - 22usize) > 100u8
+    );
+    check(st, "name_text_drawn", count_pixels(&px, is_text_white) > 20usize);
+    check(st, "no_bubble_top_empty", rows_visible(&px, w, 0usize, 60usize) == 0usize);
+    check(st, "no_glow_when_silent", count_pixels(&px, is_glow) == 0usize);
+
+    // Speaking halo.
+    let px_s = render_nametag_rgba(&a, &badge, true, &none, 256u32, 128u32);
+    let glow = count_pixels(&px_s, is_glow);
+    check(st, "speaking_has_green_cyan_ring", glow > 300usize);
+    check(st, "speaking_adds_visible_pixels", count_pixels(&px_s, is_visible) > vis);
+    check(st, "speaking_differs_from_silent", px_s != px);
+
+    // Chat bubble floats above the plate.
+    let chat = name("Welcome to my sakura pavilion, grab a seat!");
+    let px_c = render_nametag_rgba(&a, &badge, false, &chat, 256u32, 128u32);
+    check(st, "bubble_len", px_c.len() == w * h * 4usize);
+    check(st, "bubble_fills_area_above_plate", rows_visible(&px_c, w, 4usize, 60usize) > 1500usize);
+    check(st, "bubble_paper_pixels", count_pixels(&px_c, is_bubble_paper) > 800usize);
+    check(
+        st,
+        "bubble_text_dark_pixels",
+        count_pixels(&px_c, fn(r, g, b, al) {
+            al > 250u8 and { r < 60u8 } and { g < 70u8 } and { b < 100u8 }
+        }) > 30usize
+    );
+    check(
+        st,
+        "plate_unchanged_below_bubble",
+        rows_visible(&px_c, w, 90usize, 128usize) == rows_visible(&px, w, 90usize, 128usize)
+    );
+    check(st, "bubble_differs_from_plain", px_c != px);
+
+    // Different names/badges render differently; same input is deterministic.
+    let px_b = render_nametag_rgba(&String::from("Bob"), &badge, false, &none, 256u32, 128u32);
+    check(st, "different_name_different_pixels", px_b != px);
+    check(
+        st,
+        "render_deterministic",
+        render_nametag_rgba(&a, &badge, true, &chat, 256u32, 128u32)
+            == render_nametag_rgba(&a, &badge, true, &chat, 256u32, 128u32)
+    );
+    let px_nb = render_nametag_rgba(&a, &none, false, &none, 256u32, 128u32);
+    check(st, "badge_changes_plate", px_nb != px);
+
+    // Long input stays bounded and in-canvas; absurd sizes are refused.
+    let mut long_name = String::new();
+    for(0..80usize) { _ => String::push_str(&mut long_name, "W") };
+    let mut long_chat = String::new();
+    for(0..60usize) { _ => String::push_str(&mut long_chat, "wordy words ") };
+    let px_l = render_nametag_rgba(&long_name, &badge, true, &long_chat, 256u32, 128u32);
+    check(
+        st,
+        "long_inputs_ok",
+        px_l.len() == w * h * 4usize and { count_pixels(&px_l, is_visible) > 2500usize }
+    );
+    check(
+        st,
+        "long_inputs_edges_clear",
+        alpha_at(&px_l, w, 0usize, 60usize) == 0u8
+            and { alpha_at(&px_l, w, w - 1usize, 60usize) == 0u8 }
+    );
+    check(
+        st,
+        "zero_size_refused",
+        render_nametag_rgba(&a, &badge, false, &none, 0u32, 0u32).len() == 0usize
+    );
+    check(
+        st,
+        "oversize_refused",
+        render_nametag_rgba(&a, &badge, false, &none, 4096u32, 4096u32).len() == 0usize
+    );
+    check(
+        st,
+        "tiny_refused",
+        render_nametag_rgba(&a, &badge, false, &none, 8u32, 8u32).len() == 0usize
+    );
+    // Other aspect ratios.
+    let px_w = render_nametag_rgba(&a, &badge, true, &chat, 512u32, 160u32);
+    check(
+        st,
+        "wide_texture_ok",
+        px_w.len() == 512usize * 160usize * 4usize
+            and { count_pixels(&px_w, is_visible) > 3000usize }
+    );
+    // UTF-8 names never split mid-codepoint (and never panic).
+    a = name("日本語のなまえ🌸");
+    let px_u = render_nametag_rgba(&a, &badge, false, &name("こんにちは"), 256u32, 128u32);
+    check(st, "utf8_ok", px_u.len() == w * h * 4usize);
+
+    // Cache key reacts to every input.
+    let k0 = nametag_cache_key(&a, &badge, false, &none);
+    check(st, "cache_key_stable", k0 == nametag_cache_key(&a, &badge, false, &none));
+    check(st, "cache_key_speaking", k0 != nametag_cache_key(&a, &badge, true, &none));
+    check(st, "cache_key_chat", k0 != nametag_cache_key(&a, &badge, false, &chat));
+    check(st, "cache_key_name", k0 != nametag_cache_key(&name("x"), &badge, false, &none));
+    check(st, "cache_key_badge", k0 != nametag_cache_key(&a, &none, false, &none));
+}
+
+// ================================================================ 6. dash
+
+fn test_dash(st: &mut TestStats) / {Console} {
+    println("[6] Dash state + JSON");
+    let mut d = DashState::new();
+    check(st, "dash_starts_closed_on_worlds", not(d.open) and { d.active_tab == DashTab::Worlds });
+    check(
+        st,
+        "tab_index_roundtrip",
+        dash_tab_index(DashTab::Settings) == 5usize
+            and { dash_tab_index(DashTab::Worlds) == 0usize }
+    );
+    check(st, "tab_ids", String::as_str(&dash_tab_id(DashTab::Inspector)) == "inspector");
+    check(
+        st,
+        "tab_from_id",
+        dash_tab_from_id("people").is_some() and { dash_tab_from_id("nope").is_none() }
+    );
+    d.toggle();
+    check(st, "toggle_opens", d.open);
+    d.open_tab(DashTab::People);
+    check(st, "open_tab_people", d.active_tab == DashTab::People and { d.open });
+    d.next_tab();
+    check(st, "next_tab_settings", d.active_tab == DashTab::Settings);
+    d.next_tab();
+    check(st, "next_tab_wraps", d.active_tab == DashTab::Worlds);
+    d.prev_tab();
+    check(st, "prev_tab_wraps", d.active_tab == DashTab::Settings);
+    d.inspect_slot(42u64);
+    check(
+        st,
+        "inspect_slot_switches_tab",
+        d.active_tab == DashTab::Inspector and { d.inspected_slot == Some(42u64) }
+    );
+
+    // Slide animation eases 0 -> 1 -> 0.
+    let mut a = DashState::new();
+    a.toggle();
+    a.tick(0.09f32);
+    check(st, "anim_half_open", a.open_t > 0.4f32 and { a.open_t < 0.6f32 });
+    a.tick(1.0f32);
+    check(st, "anim_fully_open", a.open_t == 1.0f32);
+    a.toggle();
+    a.tick(1.0f32);
+    check(st, "anim_fully_closed", a.open_t == 0.0f32);
+    a.show_toast(&name("Joined Sakura Pavilion"));
+    check(st, "toast_shown", a.toast_remaining_s > 3.0f32 and { a.toast.len() > 0usize });
+    a.tick(4.0f32);
+    check(st, "toast_expires", a.toast_remaining_s == 0.0f32 and { a.toast.len() == 0usize });
+
+    d.set_identity(&name("Aria"), &name("builder"));
+    d.set_current_world(&name("sakura-pavilion"), &name("Sakura \"Pavilion\""));
+    d.set_friend_counts(10u32, 25u32);
+    d.inventory_count = 7u32;
+    d.clear_inspection();
+    d.open_tab(DashTab::Worlds);
+    d.open_t = 1.0f32;
+    check(st, "friend_online_clamped", d.friends_online == 10u32);
+    let json = format_dash_state_json(&d);
+    let s = String::as_str(&json);
+    match(Json::parse(s)) {
+        Ok(v) => {
+            check(st, "dash_json_valid", true);
+            check(
+                st,
+                "dash_json_tab",
+                match(Json::get(&v, "tab")) {
+                    Some(j) => Json::as_str(j) == Some("worlds"),
+                    None => false
+                }
+            );
+            check(
+                st,
+                "dash_json_open",
+                match(Json::get(&v, "open")) {
+                    Some(j) => Json::as_bool(j) == Some(true),
+                    None => false
+                }
+            );
+            check(
+                st,
+                "dash_json_open_pct",
+                match(Json::get(&v, "open_t_pct")) {
+                    Some(j) => Json::as_i64(j) == Some(100i64),
+                    None => false
+                }
+            );
+            check(
+                st,
+                "dash_json_six_tabs",
+                match(Json::get(&v, "tabs")) {
+                    Some(j) =>
+                        match(Json::as_array(j)) { Some(t) => t.len() == 6usize, None => false },
+                    None => false
+                }
+            );
+            check(st, "dash_json_world_title_escaped", match(Json::get(&v, "world")) {
+                Some(wj) =>
+                    match(Json::get(wj, "title")) {
+                        Some(t) => Json::as_str(t) == Some("Sakura \"Pavilion\""),
+                        None => false
+                    },
+                None => false
+            });
+        },
+        Err(_) => check(st, "dash_json_valid", false)
+    };
+    check(
+        st, "dash_json_has_sections",
+        s.contains("\"people\":{") and { s.contains("\"settings\":{") }
+            and { s.contains("\"inspector\":{\"slot\":null}") }
+            and { s.contains("\"id\":\"inventory\",\"label\":\"Inventory\",\"badge\":7") }
+            and { s.contains("\"id\":\"people\",\"label\":\"People\",\"badge\":10") }
+    );
+    d.inspect_slot(42u64);
+    check(
+        st,
+        "dash_json_inspected_slot",
+        String::as_str(&format_dash_state_json(&d)).contains("\"inspector\":{\"slot\":42}")
+    );
+
+    // Settings persistence + clamping.
+    let mut set = d.settings;
+    set.master_volume_pct = 35u32;
+    set.push_to_talk = true;
+    set.quality = GraphicsQuality::Low;
+    set.fov_deg = 90u32;
+    let sj = encode_dash_settings_json(&set);
+    match(decode_dash_settings_json(String::as_str(&sj))) {
+        Some(b) => check(
+            st, "settings_rt",
+            b.master_volume_pct == 35u32 and { b.push_to_talk }
+                and { b.quality == GraphicsQuality::Low } and { b.fov_deg == 90u32 }
+                and { b.show_nametags } and { b.mic_enabled }
+        ),
+        None => check(st, "settings_rt", false)
+    };
+    match(decode_dash_settings_json(
+        "{\"master_volume\":900,\"fov\":5,\"mouse_sensitivity\":0,\"voice_volume\":9999}"
+    )) {
+        Some(b) => check(
+            st, "settings_clamped",
+            b.master_volume_pct == 100u32 and { b.fov_deg == 50u32 }
+                and { b.mouse_sensitivity_pct == 10u32 } and { b.voice_volume_pct == 200u32 }
+        ),
+        None => check(st, "settings_clamped", false)
+    };
+    check(
+        st,
+        "settings_empty_object_defaults",
+        match(decode_dash_settings_json("{}")) {
+            Some(b) => b.master_volume_pct == 80u32,
+            None => false
+        }
+    );
+    check(st, "settings_garbage_rejected", decode_dash_settings_json("}{").is_none());
+}
+
+fn main() {
+    run_host(fn() {
+        let mut st = TestStats { passed: 0i64, failed: 0i64 };
+        test_identity_and_tab_keys(&mut st);
+        test_profile_codecs(&mut st);
+        test_friends(&mut st);
+        test_permissions(&mut st);
+        test_chat_feed(&mut st);
+        test_nametag_render(&mut st);
+        test_dash(&mut st);
+        println("nexus_social tests: passed=" + st.passed.to_string() + " failed="
+            + st.failed.to_string());
+        if(st.failed > 0i64) { exit(1i32) };
+    })
+}

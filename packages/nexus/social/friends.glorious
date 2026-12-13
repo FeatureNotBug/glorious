@@ -1,0 +1,325 @@
+// `nexus_social::friends` — Zero-server friends list and online presence.
+//
+// Friends are keyed by their persistent `root_pubkey` (never by a per-tab relay NodeId, which
+// changes every tab). Presence updates (from root-signed gossip/heartbeats) record which world,
+// relay, and per-tab session NodeId a friend is currently on so "Join" is one click:
+// `get_join_target(pubkey)` yields the `?join=<node>&relay=<url>&room=<slug>` ingredients.
+// The whole list round-trips through compact JSON for `localStorage`.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::vec::{Vec};
+use std::json::{Json};
+use nexus_net::{encode_join_url};
+use super::util::{clone_str, clamp_str, bytes32_eq, bytes32_to_vec, is_zero32, jstr, ju64, jhex32,
+    jfield, jget_string, jget_u64, jget_bool, jget_hex32};
+
+pub const MAX_FRIENDS: usize = 128usize;
+pub const FRIEND_MAX_NAME_BYTES: usize = 48usize;
+pub const FRIEND_MAX_NOTE_BYTES: usize = 140usize;
+pub const FRIEND_MAX_SLUG_BYTES: usize = 64usize;
+pub const FRIEND_MAX_TITLE_BYTES: usize = 96usize;
+pub const FRIEND_MAX_URL_BYTES: usize = 256usize;
+pub const FRIENDS_JSON_VERSION: u64 = 1u64;
+// A friend with no heartbeat for this long is shown offline.
+pub const DEFAULT_PRESENCE_TTL_MS: u64 = 45000u64;
+
+pub struct FriendEntry {
+    pub root_pubkey: [u8; 32],
+    pub display_name: String,
+    pub note: String,
+    pub last_world_slug: String,
+    pub last_world_title: String,
+    pub last_relay_url: String,
+    pub last_session_node_id: [u8; 32],
+    pub last_seen_ms: u64,
+    pub online: Bool
+}
+
+impl FriendEntry {
+    pub fn new(root_pubkey: [u8; 32], display_name: &String) -> FriendEntry {
+        FriendEntry {
+            root_pubkey: root_pubkey,
+            display_name: clamp_str(display_name, FRIEND_MAX_NAME_BYTES),
+            note: String::new(),
+            last_world_slug: String::new(),
+            last_world_title: String::new(),
+            last_relay_url: String::new(),
+            last_session_node_id: [0u8; 32],
+            last_seen_ms: 0u64,
+            online: false
+        }
+    }
+
+    pub fn clone_entry(self: &Self) -> FriendEntry {
+        FriendEntry {
+            root_pubkey: self.root_pubkey,
+            display_name: clone_str(&self.display_name),
+            note: clone_str(&self.note),
+            last_world_slug: clone_str(&self.last_world_slug),
+            last_world_title: clone_str(&self.last_world_title),
+            last_relay_url: clone_str(&self.last_relay_url),
+            last_session_node_id: self.last_session_node_id,
+            last_seen_ms: self.last_seen_ms,
+            online: self.online
+        }
+    }
+}
+
+// What a friend's heartbeat says about where they are right now.
+pub struct PresenceUpdate {
+    pub world_slug: String,
+    pub world_title: String,
+    pub relay_url: String,
+    pub session_node_id: [u8; 32],
+    pub now_ms: u64,
+    pub online: Bool
+}
+
+// Everything needed to follow a friend into their world.
+pub struct JoinTarget {
+    pub world_slug: String,
+    pub world_title: String,
+    pub relay_url: String,
+    pub session_node_id: [u8; 32]
+}
+
+impl JoinTarget {
+    // `<base>?join=<node_hex>&relay=<url>&room=<slug>`, interoperable with `parse_join_params`.
+    pub fn join_url(self: &Self, base_url: &str) -> String {
+        encode_join_url(
+            base_url,
+            &bytes32_to_vec(self.session_node_id),
+            String::as_str(&self.relay_url),
+            String::as_str(&self.world_slug)
+        )
+    }
+}
+
+pub enum AddFriendResult {
+    Added,
+    Updated,
+    ListFull
+}
+
+pub struct FriendsList {
+    entries: Vec<FriendEntry>
+}
+
+impl FriendsList {
+    pub fn new() -> FriendsList { FriendsList { entries: Vec::new() } }
+
+    pub fn len(self: &Self) -> usize { self.entries.len() }
+
+    pub fn is_empty(self: &Self) -> Bool { self.entries.len() == 0usize }
+
+    pub fn find_index(self: &Self, pubkey: [u8; 32]) -> Option<usize> {
+        for(0..self.entries.len()) {
+            i => {
+                if(bytes32_eq(self.entries[i].root_pubkey, pubkey)) {
+                    return(Some(i), @find_index)
+                };
+            }
+        };
+        None
+    }
+
+    pub fn contains(self: &Self, pubkey: [u8; 32]) -> Bool { self.find_index(pubkey).is_some() }
+
+    pub fn get(self: &Self, pubkey: [u8; 32]) -> Option<FriendEntry> {
+        let i = self.find_index(pubkey) else { return(None, @get) };
+        Some(self.entries[i].clone_entry())
+    }
+
+    // New friend appended; an existing friend only has its name/note refreshed (presence kept).
+    pub fn add_friend(self: &mut Self, entry: FriendEntry) -> AddFriendResult {
+        match(self.find_index(entry.root_pubkey)) {
+            Some(i) => {
+                if(entry.display_name.len() > 0usize) {
+                    self.entries[i].display_name = clamp_str(
+                        &entry.display_name,
+                        FRIEND_MAX_NAME_BYTES
+                    );
+                };
+                if(entry.note.len() > 0usize) {
+                    self.entries[i].note = clamp_str(&entry.note, FRIEND_MAX_NOTE_BYTES);
+                };
+                AddFriendResult::Updated
+            },
+            None => {
+                if(self.entries.len() >= MAX_FRIENDS) {
+                    return(AddFriendResult::ListFull, @add_friend)
+                };
+                let mut e = entry;
+                e.display_name = clamp_str(&e.display_name, FRIEND_MAX_NAME_BYTES);
+                e.note = clamp_str(&e.note, FRIEND_MAX_NOTE_BYTES);
+                e.last_world_slug = clamp_str(&e.last_world_slug, FRIEND_MAX_SLUG_BYTES);
+                e.last_world_title = clamp_str(&e.last_world_title, FRIEND_MAX_TITLE_BYTES);
+                e.last_relay_url = clamp_str(&e.last_relay_url, FRIEND_MAX_URL_BYTES);
+                Vec::push(&mut self.entries, e);
+                AddFriendResult::Added
+            }
+        }
+    }
+
+    pub fn remove_friend(self: &mut Self, pubkey: [u8; 32]) -> Bool {
+        match(self.find_index(pubkey)) {
+            Some(i) => {
+                let _ = Vec::remove(&mut self.entries, i);
+                true
+            },
+            None => false
+        }
+    }
+
+    pub fn set_note(self: &mut Self, pubkey: [u8; 32], note: &String) -> Bool {
+        match(self.find_index(pubkey)) {
+            Some(i) => {
+                self.entries[i].note = clamp_str(note, FRIEND_MAX_NOTE_BYTES);
+                true
+            },
+            None => false
+        }
+    }
+
+    // Only known friends are updated (a stranger's presence is ignored and returns false).
+    // Stale updates (older than what is stored) are ignored too.
+    pub fn update_presence(self: &mut Self, pubkey: [u8; 32], up: &PresenceUpdate) -> Bool {
+        let i = self.find_index(pubkey) else { return(false, @update_presence) };
+        if(up.now_ms < self.entries[i].last_seen_ms) { return(false, @update_presence) };
+        self.entries[i].online = up.online;
+        self.entries[i].last_seen_ms = up.now_ms;
+        if(up.online) {
+            self.entries[i].last_world_slug = clamp_str(&up.world_slug, FRIEND_MAX_SLUG_BYTES);
+            self.entries[i].last_world_title = clamp_str(&up.world_title, FRIEND_MAX_TITLE_BYTES);
+            self.entries[i].last_relay_url = clamp_str(&up.relay_url, FRIEND_MAX_URL_BYTES);
+            self.entries[i].last_session_node_id = up.session_node_id;
+        };
+        true
+    }
+
+    // Mark friends offline whose last heartbeat is older than `ttl_ms`; returns how many flipped.
+    pub fn expire_presence(self: &mut Self, now_ms: u64, ttl_ms: u64) -> usize {
+        let mut flipped: usize = 0usize;
+        for(0..self.entries.len()) {
+            i => {
+                if(self.entries[i].online and { now_ms > self.entries[i].last_seen_ms + ttl_ms }) {
+                    self.entries[i].online = false;
+                    flipped = flipped + 1usize;
+                };
+            }
+        };
+        flipped
+    }
+
+    // Everyone offline (call after loading from storage: saved presence is stale).
+    pub fn reset_presence(self: &mut Self) {
+        for(0..self.entries.len()) { i => { self.entries[i].online = false } };
+    }
+
+    pub fn online_count(self: &Self) -> usize {
+        let mut n: usize = 0usize;
+        for(0..self.entries.len()) { i => { if(self.entries[i].online) { n = n + 1usize }; } };
+        n
+    }
+
+    pub fn online_friends(self: &Self) -> Vec<FriendEntry> {
+        let mut out: Vec<FriendEntry> = Vec::new();
+        for(0..self.entries.len()) {
+            i =>
+                {
+                    if(self.entries[i].online) {
+                        Vec::push(&mut out, self.entries[i].clone_entry())
+                    };
+                }
+        };
+        out
+    }
+
+    pub fn all_friends(self: &Self) -> Vec<FriendEntry> {
+        let mut out: Vec<FriendEntry> = Vec::with_capacity(self.entries.len());
+        for(0..self.entries.len()) { i => Vec::push(&mut out, self.entries[i].clone_entry()) };
+        out
+    }
+
+    // `Some` only while the friend is online, has a world, and a real session NodeId.
+    pub fn get_join_target(self: &Self, pubkey: [u8; 32]) -> Option<JoinTarget> {
+        let i = self.find_index(pubkey) else { return(None, @get_join_target) };
+        let e = &self.entries[i];
+        if(not(e.online) or { e.last_world_slug.len() == 0usize } or {
+            is_zero32(e.last_session_node_id)
+        }) {
+            return(None, @get_join_target)
+        };
+        Some(JoinTarget {
+            world_slug: clone_str(&e.last_world_slug),
+            world_title: clone_str(&e.last_world_title),
+            relay_url: clone_str(&e.last_relay_url),
+            session_node_id: e.last_session_node_id
+        })
+    }
+}
+
+// ---------------------------------------------------------------- JSON codec (localStorage)
+
+fn entry_to_json(e: &FriendEntry) -> Json {
+    Json::Object(Vec::from_array([
+        jfield("pk", jhex32(e.root_pubkey)),
+        jfield("name", jstr(&e.display_name)),
+        jfield("note", jstr(&e.note)),
+        jfield("world", jstr(&e.last_world_slug)),
+        jfield("title", jstr(&e.last_world_title)),
+        jfield("relay", jstr(&e.last_relay_url)),
+        jfield("node", jhex32(e.last_session_node_id)),
+        jfield("seen", ju64(e.last_seen_ms)),
+        jfield("online", Json::Bool(e.online))
+    ]))
+}
+
+fn entry_from_json(v: &Json) -> Option<FriendEntry> {
+    let pk = jget_hex32(v, "pk") else { return(None, @entry_from_json) };
+    let name = jget_string(v, "name") else { return(None, @entry_from_json) };
+    let note = jget_string(v, "note") else { return(None, @entry_from_json) };
+    let world = jget_string(v, "world") else { return(None, @entry_from_json) };
+    let title = jget_string(v, "title") else { return(None, @entry_from_json) };
+    let relay = jget_string(v, "relay") else { return(None, @entry_from_json) };
+    let node = jget_hex32(v, "node") else { return(None, @entry_from_json) };
+    let seen = jget_u64(v, "seen") else { return(None, @entry_from_json) };
+    let online = jget_bool(v, "online") else { return(None, @entry_from_json) };
+    Some(FriendEntry {
+        root_pubkey: pk,
+        display_name: clamp_str(&name, FRIEND_MAX_NAME_BYTES),
+        note: clamp_str(&note, FRIEND_MAX_NOTE_BYTES),
+        last_world_slug: clamp_str(&world, FRIEND_MAX_SLUG_BYTES),
+        last_world_title: clamp_str(&title, FRIEND_MAX_TITLE_BYTES),
+        last_relay_url: clamp_str(&relay, FRIEND_MAX_URL_BYTES),
+        last_session_node_id: node,
+        last_seen_ms: seen,
+        online: online
+    })
+}
+
+pub fn encode_friends_json(list: &FriendsList) -> String {
+    let mut items: Vec<Json> = Vec::with_capacity(list.entries.len());
+    for(0..list.entries.len()) { i => Vec::push(&mut items, entry_to_json(&list.entries[i])) };
+    let root = Json::Object(Vec::from_array([
+        jfield("v", ju64(FRIENDS_JSON_VERSION)),
+        jfield("friends", Json::Array(items))
+    ]));
+    Json::write(&root)
+}
+
+// Malformed documents give `None`; malformed/duplicate/overflow entries are skipped.
+pub fn decode_friends_json(text: &str) -> Option<FriendsList> {
+    let v = Json::parse(text) else { return(None, @decode_friends_json) };
+    let ver = jget_u64(&v, "v") else { return(None, @decode_friends_json) };
+    if(ver != FRIENDS_JSON_VERSION) { return(None, @decode_friends_json) };
+    let node = Json::get(&v, "friends") else { return(None, @decode_friends_json) };
+    let arr = Json::as_array(node) else { return(None, @decode_friends_json) };
+    let mut list = FriendsList::new();
+    for(0..arr.len()) {
+        i => {
+            if(entry_from_json(&arr[i])) { e => { let _ = list.add_friend(e); } };
+        }
+    };
+    Some(list)
+}

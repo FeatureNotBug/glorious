@@ -1,0 +1,289 @@
+// `nexus_social::identity` — Persistent cryptographic identity + per-tab unique relay session keys.
+//
+// A user keeps ONE persistent 32-byte `root_seed` (Ed25519 identity, display name, avatar,
+// inventory, saved worlds, friends list) across refreshes. Every browser tab / process derives
+// its own relay session seed with BLAKE3(domain || root_seed || tab_nonce), so two tabs on the
+// same PC get two distinct Iroh relay `NodeId`s that never collide, while a root-signed
+// `SessionAttestation` lets peers bind each session NodeId back to the persistent identity.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::vec::{Vec};
+use std::json::{Json};
+use iroh::crypto::{ed25519_sign, ed25519_verify};
+use nexus_net::{NodeKeypair};
+use super::util::{clone_str, clamp_str, vec_to_bytes32, bytes32_to_vec, blake3_array, push_bytes,
+    push_bytes32, push_str_bytes, push_u64, push_string16, Reader, read_u8, read_u64, read_bytes32,
+    read_string16, jstr, ju64, jhex32, jfield, jget_string, jget_u64, jget_hex32, bytes32_eq,
+    is_zero32};
+
+pub const PROFILE_MAX_NAME_BYTES: usize = 48usize;
+pub const PROFILE_MAX_PRESET_BYTES: usize = 64usize;
+pub const PROFILE_MAX_BIO_BYTES: usize = 280usize;
+pub const PROFILE_JSON_VERSION: u64 = 1u64;
+pub const PROFILE_BIN_VERSION: u8 = 1u8;
+pub const DEFAULT_DISPLAY_NAME: &str = "Guest";
+pub const DEFAULT_AVATAR_PRESET: &str = "default";
+
+const DOMAIN_ROOT_SEED: &str = "nexus-social/root-seed/v1";
+const DOMAIN_TAB_SESSION: &str = "nexus-social/tab-session/v1";
+const DOMAIN_TAB_NONCE: &str = "nexus-social/tab-nonce/v1";
+const DOMAIN_ATTEST: &str = "nexus-social/session-attest/v1";
+
+// ---------------------------------------------------------------- Key derivation
+
+// Root seed from caller-provided entropy (e.g. 32+ bytes of `crypto.getRandomValues`).
+pub fn root_seed_from_entropy(entropy: &Vec<u8>) -> [u8; 32] {
+    let mut buf: Vec<u8> = Vec::with_capacity(entropy.len() + 32usize);
+    push_str_bytes(&mut buf, DOMAIN_ROOT_SEED);
+    push_bytes(&mut buf, entropy);
+    blake3_array(&buf)
+}
+
+pub fn root_pubkey_of(root_seed: &[u8; 32]) -> [u8; 32] {
+    let kp = NodeKeypair::from_seed(&bytes32_to_vec(*root_seed));
+    vec_to_bytes32(&kp.public)
+}
+
+// Fresh per-tab nonce from caller-provided entropy (distinct entropy => distinct nonce).
+pub fn tab_nonce_from_entropy(entropy: &Vec<u8>) -> [u8; 16] {
+    let mut buf: Vec<u8> = Vec::with_capacity(entropy.len() + 32usize);
+    push_str_bytes(&mut buf, DOMAIN_TAB_NONCE);
+    push_bytes(&mut buf, entropy);
+    let h = blake3_array(&buf);
+    let mut out: [u8; 16] = [0u8; 16];
+    for(0..16usize) { i => { out[i] = h[i] } };
+    out
+}
+
+// BLAKE3(domain || root_seed || tab_nonce): the Ed25519 seed of one tab's relay session.
+pub fn derive_tab_session_seed(root_seed: &[u8; 32], tab_nonce: &[u8; 16]) -> [u8; 32] {
+    let mut buf: Vec<u8> = Vec::with_capacity(96);
+    push_str_bytes(&mut buf, DOMAIN_TAB_SESSION);
+    push_bytes32(&mut buf, *root_seed);
+    for(0..16usize) { i => Vec::push(&mut buf, tab_nonce[i]) };
+    blake3_array(&buf)
+}
+
+// The relay `NodeId` (Ed25519 public key) of one tab's session.
+pub fn derive_tab_node_id(root_seed: &[u8; 32], tab_nonce: &[u8; 16]) -> [u8; 32] {
+    let session_seed = derive_tab_session_seed(root_seed, tab_nonce);
+    root_pubkey_of(&session_seed)
+}
+
+// ---------------------------------------------------------------- Session binding
+
+// Root-signed proof "this tab NodeId belongs to root identity R", sent in presence/hello.
+pub struct SessionAttestation {
+    pub root_pubkey: [u8; 32],
+    pub session_node_id: [u8; 32],
+    pub tab_nonce: [u8; 16],
+    pub issued_ms: u64,
+    pub signature: Vec<u8>
+}
+
+fn attestation_message(
+    root_pubkey: [u8; 32],
+    session_node_id: [u8; 32],
+    tab_nonce: &[u8; 16],
+    issued_ms: u64
+) -> Vec<u8> {
+    let mut m: Vec<u8> = Vec::with_capacity(128);
+    push_str_bytes(&mut m, DOMAIN_ATTEST);
+    push_bytes32(&mut m, root_pubkey);
+    push_bytes32(&mut m, session_node_id);
+    for(0..16usize) { i => Vec::push(&mut m, tab_nonce[i]) };
+    push_u64(&mut m, issued_ms);
+    m
+}
+
+pub fn sign_session_attestation(
+    root_seed: &[u8; 32],
+    tab_nonce: &[u8; 16],
+    issued_ms: u64
+) -> SessionAttestation {
+    let root_pub = root_pubkey_of(root_seed);
+    let node_id = derive_tab_node_id(root_seed, tab_nonce);
+    let msg = attestation_message(root_pub, node_id, tab_nonce, issued_ms);
+    let sig = ed25519_sign(&bytes32_to_vec(*root_seed), &msg);
+    SessionAttestation {
+        root_pubkey: root_pub,
+        session_node_id: node_id,
+        tab_nonce: *tab_nonce,
+        issued_ms: issued_ms,
+        signature: sig
+    }
+}
+
+pub fn verify_session_attestation(a: &SessionAttestation) -> Bool {
+    if(a.signature.len() != 64usize) { return(false, @verify_session_attestation) };
+    let msg = attestation_message(a.root_pubkey, a.session_node_id, &a.tab_nonce, a.issued_ms);
+    ed25519_verify(&bytes32_to_vec(a.root_pubkey), &msg, &a.signature)
+}
+
+// ---------------------------------------------------------------- Profile
+
+pub struct UserProfile {
+    pub root_seed: [u8; 32],
+    pub root_pubkey: [u8; 32],
+    pub display_name: String,
+    pub preferred_avatar_preset: String,
+    pub preferred_avatar_hash: [u8; 32],
+    pub bio: String,
+    pub created_ms: u64
+}
+
+impl UserProfile {
+    pub fn new(root_seed: [u8; 32], display_name: &String, created_ms: u64) -> UserProfile {
+        UserProfile {
+            root_seed: root_seed,
+            root_pubkey: root_pubkey_of(&root_seed),
+            display_name: clamp_str(display_name, PROFILE_MAX_NAME_BYTES),
+            preferred_avatar_preset: String::from(DEFAULT_AVATAR_PRESET),
+            preferred_avatar_hash: [0u8; 32],
+            bio: String::new(),
+            created_ms: created_ms
+        }
+    }
+
+    pub fn from_entropy(entropy: &Vec<u8>, display_name: &String, created_ms: u64) -> UserProfile {
+        UserProfile::new(root_seed_from_entropy(entropy), display_name, created_ms)
+    }
+
+    pub fn clone_profile(self: &Self) -> UserProfile {
+        UserProfile {
+            root_seed: self.root_seed,
+            root_pubkey: self.root_pubkey,
+            display_name: clone_str(&self.display_name),
+            preferred_avatar_preset: clone_str(&self.preferred_avatar_preset),
+            preferred_avatar_hash: self.preferred_avatar_hash,
+            bio: clone_str(&self.bio),
+            created_ms: self.created_ms
+        }
+    }
+
+    pub fn set_display_name(self: &mut Self, name: &String) {
+        self.display_name = clamp_str(name, PROFILE_MAX_NAME_BYTES);
+    }
+
+    pub fn set_bio(self: &mut Self, bio: &String) {
+        self.bio = clamp_str(bio, PROFILE_MAX_BIO_BYTES);
+    }
+
+    pub fn set_avatar(self: &mut Self, preset: &String, hash: [u8; 32]) {
+        self.preferred_avatar_preset = clamp_str(preset, PROFILE_MAX_PRESET_BYTES);
+        self.preferred_avatar_hash = hash;
+    }
+
+    pub fn tab_session_seed(self: &Self, tab_nonce: &[u8; 16]) -> [u8; 32] {
+        derive_tab_session_seed(&self.root_seed, tab_nonce)
+    }
+
+    pub fn tab_node_id(self: &Self, tab_nonce: &[u8; 16]) -> [u8; 32] {
+        derive_tab_node_id(&self.root_seed, tab_nonce)
+    }
+
+    pub fn attest_tab(self: &Self, tab_nonce: &[u8; 16], issued_ms: u64) -> SessionAttestation {
+        sign_session_attestation(&self.root_seed, tab_nonce, issued_ms)
+    }
+
+    // A profile is consistent when its public key really is the root seed's public key.
+    pub fn is_consistent(self: &Self) -> Bool {
+        bytes32_eq(self.root_pubkey, root_pubkey_of(&self.root_seed))
+    }
+
+    pub fn has_custom_avatar(self: &Self) -> Bool { not(is_zero32(self.preferred_avatar_hash)) }
+}
+
+// ---------------------------------------------------------------- JSON codec (localStorage)
+
+pub fn profile_to_json(p: &UserProfile) -> Json {
+    Json::Object(Vec::from_array([
+        jfield("v", ju64(PROFILE_JSON_VERSION)),
+        jfield("root_seed", jhex32(p.root_seed)),
+        jfield("root_pubkey", jhex32(p.root_pubkey)),
+        jfield("display_name", jstr(&p.display_name)),
+        jfield("avatar_preset", jstr(&p.preferred_avatar_preset)),
+        jfield("avatar_hash", jhex32(p.preferred_avatar_hash)),
+        jfield("bio", jstr(&p.bio)),
+        jfield("created_ms", ju64(p.created_ms))
+    ]))
+}
+
+pub fn encode_profile_json(p: &UserProfile) -> String { Json::write(&profile_to_json(p)) }
+
+// `None` for malformed JSON, unknown versions, or a `root_pubkey` that does not match the seed.
+pub fn decode_profile_json(text: &str) -> Option<UserProfile> {
+    let v = Json::parse(text) else { return(None, @decode_profile_json) };
+    let ver = jget_u64(&v, "v") else { return(None, @decode_profile_json) };
+    if(ver != PROFILE_JSON_VERSION) { return(None, @decode_profile_json) };
+    let seed = jget_hex32(&v, "root_seed") else { return(None, @decode_profile_json) };
+    let pubkey = jget_hex32(&v, "root_pubkey") else { return(None, @decode_profile_json) };
+    let name = jget_string(&v, "display_name") else { return(None, @decode_profile_json) };
+    let preset = jget_string(&v, "avatar_preset") else { return(None, @decode_profile_json) };
+    let ahash = jget_hex32(&v, "avatar_hash") else { return(None, @decode_profile_json) };
+    let bio = jget_string(&v, "bio") else { return(None, @decode_profile_json) };
+    let created = jget_u64(&v, "created_ms") else { return(None, @decode_profile_json) };
+    let p = UserProfile {
+        root_seed: seed,
+        root_pubkey: pubkey,
+        display_name: clamp_str(&name, PROFILE_MAX_NAME_BYTES),
+        preferred_avatar_preset: clamp_str(&preset, PROFILE_MAX_PRESET_BYTES),
+        preferred_avatar_hash: ahash,
+        bio: clamp_str(&bio, PROFILE_MAX_BIO_BYTES),
+        created_ms: created
+    };
+    if(not(p.is_consistent())) { return(None, @decode_profile_json) };
+    Some(p)
+}
+
+// ---------------------------------------------------------------- Binary codec
+// "NXUP" | ver u8 | seed[32] | pubkey[32] | avatar_hash[32] | created_ms u64 | name | preset | bio
+
+pub fn encode_profile_binary(p: &UserProfile) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(256);
+    push_str_bytes(&mut out, "NXUP");
+    Vec::push(&mut out, PROFILE_BIN_VERSION);
+    push_bytes32(&mut out, p.root_seed);
+    push_bytes32(&mut out, p.root_pubkey);
+    push_bytes32(&mut out, p.preferred_avatar_hash);
+    push_u64(&mut out, p.created_ms);
+    push_string16(&mut out, &p.display_name, PROFILE_MAX_NAME_BYTES);
+    push_string16(&mut out, &p.preferred_avatar_preset, PROFILE_MAX_PRESET_BYTES);
+    push_string16(&mut out, &p.bio, PROFILE_MAX_BIO_BYTES);
+    out
+}
+
+pub fn decode_profile_binary(b: &Vec<u8>) -> Option<UserProfile> {
+    if(b.len() < 5usize) { return(None, @decode_profile_binary) };
+    if(b[0usize] != 78u8 or { b[1usize] != 88u8 } or { b[2usize] != 85u8 }
+        or { b[3usize] != 80u8 }) {
+        return(None, @decode_profile_binary)
+    };
+    let mut r = Reader { pos: 4usize };
+    let ver = read_u8(b, &mut r) else { return(None, @decode_profile_binary) };
+    if(ver != PROFILE_BIN_VERSION) { return(None, @decode_profile_binary) };
+    let seed = read_bytes32(b, &mut r) else { return(None, @decode_profile_binary) };
+    let pubkey = read_bytes32(b, &mut r) else { return(None, @decode_profile_binary) };
+    let ahash = read_bytes32(b, &mut r) else { return(None, @decode_profile_binary) };
+    let created = read_u64(b, &mut r) else { return(None, @decode_profile_binary) };
+    let name = read_string16(b, &mut r, PROFILE_MAX_NAME_BYTES) else {
+        return(None, @decode_profile_binary)
+    };
+    let preset = read_string16(b, &mut r, PROFILE_MAX_PRESET_BYTES) else {
+        return(None, @decode_profile_binary)
+    };
+    let bio = read_string16(b, &mut r, PROFILE_MAX_BIO_BYTES) else {
+        return(None, @decode_profile_binary)
+    };
+    let p = UserProfile {
+        root_seed: seed,
+        root_pubkey: pubkey,
+        display_name: name,
+        preferred_avatar_preset: preset,
+        preferred_avatar_hash: ahash,
+        bio: bio,
+        created_ms: created
+    };
+    if(not(p.is_consistent())) { return(None, @decode_profile_binary) };
+    Some(p)
+}

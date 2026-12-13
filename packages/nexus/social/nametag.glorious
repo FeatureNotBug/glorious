@@ -1,0 +1,492 @@
+// `nexus_social::nametag` — Floating 3D nametags, voice-activity halos, and chat bubbles.
+//
+// `render_nametag_rgba` rasterizes a crisp translucent dark-glass billboard texture (straight-alpha
+// RGBA8, ready for a `rgba8unorm` texture) with `covey_ui::raster::Canvas`: a pill nameplate with
+// an optional role badge, a glowing green/cyan ring while the user is speaking, and a floating
+// chat bubble right above the nameplate. The plate is bottom-anchored so a billboard quad can be
+// pinned above the avatar's head whether or not a bubble is showing.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::vec::{Vec};
+use covey_ui::layout::{Rect, Color, CornerRadius, BorderWidth};
+use covey_ui::raster::{Canvas, draw_builtin_text};
+use super::util::{clone_str, clamp_str, blake3_array};
+
+pub const MAX_CHAT_HISTORY: usize = 64usize;
+pub const MAX_CHAT_TEXT_BYTES: usize = 200usize;
+pub const MAX_CHAT_SENDER_BYTES: usize = 48usize;
+pub const DEFAULT_BUBBLE_SECONDS: f32 = 6.0f32;
+pub const NAMETAG_TEX_WIDTH: u32 = 256u32;
+pub const NAMETAG_TEX_HEIGHT: u32 = 128u32;
+pub const NAMETAG_MAX_DIM: u32 = 1024u32;
+
+// ---------------------------------------------------------------- Chat bubbles
+
+pub struct ChatBubble {
+    pub sender_name: String,
+    pub text: String,
+    pub remaining_s: f32
+}
+
+impl ChatBubble {
+    pub fn clone_bubble(self: &Self) -> ChatBubble {
+        ChatBubble {
+            sender_name: clone_str(&self.sender_name),
+            text: clone_str(&self.text),
+            remaining_s: self.remaining_s
+        }
+    }
+
+    pub fn is_visible(self: &Self) -> Bool { self.remaining_s > 0.0f32 }
+}
+
+// Bounded chat history (oldest evicted); `remaining_s` drives how long a bubble floats.
+pub struct ChatFeed {
+    entries: Vec<ChatBubble>
+}
+
+impl ChatFeed {
+    pub fn new() -> ChatFeed { ChatFeed { entries: Vec::new() } }
+
+    pub fn len(self: &Self) -> usize { self.entries.len() }
+
+    // Empty/whitespace-only text is ignored. Returns whether the message was recorded.
+    pub fn push_message(self: &mut Self, sender: &String, text: &String, ttl_s: f32) -> Bool {
+        let t = clamp_str(text, MAX_CHAT_TEXT_BYTES);
+        let tb = String::as_bytes(&t);
+        let mut has_visible = false;
+        for(0..tb.len()) { i => { if(tb[i] > 32u8) { has_visible = true }; } };
+        if(not(has_visible)) { return(false, @push_message) };
+        while({ self.entries.len() >= MAX_CHAT_HISTORY }) {
+            let _ = Vec::remove(&mut self.entries, 0usize);
+        };
+        let ttl = if(ttl_s > 0.0f32) { ttl_s } else { DEFAULT_BUBBLE_SECONDS };
+        Vec::push(&mut self.entries, ChatBubble {
+            sender_name: clamp_str(sender, MAX_CHAT_SENDER_BYTES),
+            text: t,
+            remaining_s: ttl
+        });
+        true
+    }
+
+    // Advance bubble timers; history is kept (`remaining_s` stops at 0).
+    pub fn tick(self: &mut Self, dt_s: f32) {
+        for(0..self.entries.len()) {
+            i => {
+                if(self.entries[i].remaining_s > 0.0f32) {
+                    let r = self.entries[i].remaining_s - dt_s;
+                    self.entries[i].remaining_s = if(r > 0.0f32) { r } else { 0.0f32 };
+                };
+            }
+        };
+    }
+
+    pub fn visible_count(self: &Self) -> usize {
+        let mut n: usize = 0usize;
+        for(0..self.entries.len()) {
+            i => { if(self.entries[i].is_visible()) { n = n + 1usize }; }
+        };
+        n
+    }
+
+    // The newest still-floating bubble of `sender`.
+    pub fn active_bubble_for(self: &Self, sender: &String) -> Option<ChatBubble> {
+        let mut i = self.entries.len();
+        while({ i > 0usize }) {
+            i = i - 1usize;
+            if(self.entries[i].is_visible()
+                and { String::as_str(&self.entries[i].sender_name) == String::as_str(sender) }) {
+                return(Some(self.entries[i].clone_bubble()), @active_bubble_for)
+            };
+        };
+        None
+    }
+
+    // Up to `n` newest messages, oldest first (for the Dash chat log).
+    pub fn recent(self: &Self, n: usize) -> Vec<ChatBubble> {
+        let total = self.entries.len();
+        let start = if(n >= total) { 0usize } else { total - n };
+        let mut out: Vec<ChatBubble> = Vec::new();
+        for(start..total) { i => Vec::push(&mut out, self.entries[i].clone_bubble()) };
+        out
+    }
+
+    pub fn clear(self: &mut Self) { Vec::clear(&mut self.entries) }
+}
+
+// ---------------------------------------------------------------- Layout helpers
+
+fn fmax(a: f32, b: f32) -> f32 { if(a > b) { a } else { b } }
+fn fmin(a: f32, b: f32) -> f32 { if(a < b) { a } else { b } }
+
+fn str_to_vec(s: &String) -> Vec<u8> {
+    let b = String::as_bytes(s);
+    let mut v: Vec<u8> = Vec::with_capacity(b.len());
+    for(0..b.len()) { i => Vec::push(&mut v, b[i]) };
+    v
+}
+
+// Number of Unicode scalar values (the built-in font advances one cell per code point).
+fn char_count(s: &String) -> usize {
+    let b = String::as_bytes(s);
+    let mut n: usize = 0usize;
+    for(0..b.len()) { i => { if((b[i] & 192u8) != 128u8) { n = n + 1usize }; } };
+    n
+}
+
+// First `max_chars` code points of `s`, with ".." replacing the cut when truncated.
+fn fit_chars(s: &String, max_chars: usize) -> String {
+    let b = String::as_bytes(s);
+    if(char_count(s) <= max_chars) { return(clone_str(s), @fit_chars) };
+    let keep = if(max_chars > 2usize) { max_chars - 2usize } else { 0usize };
+    let mut seen: usize = 0usize;
+    let mut cut: usize = b.len();
+    for(0..b.len()) {
+        i => {
+            if((b[i] & 192u8) != 128u8) {
+                if(seen == keep and { cut == b.len() }) { cut = i };
+                seen = seen + 1usize;
+            };
+        }
+    };
+    let mut raw: Vec<u8> = Vec::with_capacity(cut + 2usize);
+    for(0..cut) { i => Vec::push(&mut raw, b[i]) };
+    if(max_chars > 2usize) {
+        Vec::push(&mut raw, 46u8);
+        Vec::push(&mut raw, 46u8);
+    };
+    String::from_utf8(raw) else { String::new() }
+}
+
+// Greedy word wrap into at most `max_lines` lines of `cols` code points (last line gets "..").
+fn wrap_lines(text: &String, cols: usize, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut cur_len: usize = 0usize;
+    let b = String::as_bytes(text);
+    let mut i: usize = 0usize;
+    while({ i < b.len() and { lines.len() < max_lines } }) {
+        while({ i < b.len() and { b[i] <= 32u8 } }) { i = i + 1usize };
+        let start = i;
+        while({ i < b.len() and { b[i] > 32u8 } }) { i = i + 1usize };
+        if(i > start) {
+            let mut raw: Vec<u8> = Vec::with_capacity(i - start);
+            for(start..i) { k => Vec::push(&mut raw, b[k]) };
+            let mut word = String::from_utf8(raw) else { String::new() };
+            let mut wlen = char_count(&word);
+            if(wlen > cols) {
+                word = fit_chars(&word, cols);
+                wlen = char_count(&word);
+            };
+            let need = if(cur_len == 0usize) { wlen } else { cur_len + 1usize + wlen };
+            if(need > cols) {
+                Vec::push(&mut lines, cur);
+                cur = String::new();
+                cur_len = 0usize;
+            };
+            if(lines.len() < max_lines) {
+                if(cur_len > 0usize) { String::push_str(&mut cur, " ") };
+                String::push_string(&mut cur, &word);
+                cur_len = if(cur_len == 0usize) { wlen } else { cur_len + 1usize + wlen };
+            };
+        };
+    };
+    // Reaching the cap inside the loop means at least one word was dropped.
+    let truncated = lines.len() >= max_lines;
+    if(cur_len > 0usize and { not(truncated) }) { Vec::push(&mut lines, cur) };
+    if(truncated and { lines.len() > 0usize }) {
+        let last = lines.len() - 1usize;
+        let marked = fit_chars(&lines[last], cols);
+        let mut m = marked;
+        // Force a visible ellipsis even when the last line has room.
+        if(char_count(&m) + 2usize <= cols) { String::push_str(&mut m, "..") };
+        lines[last] = m;
+    };
+    lines
+}
+
+fn draw_text(c: &mut Canvas, s: &String, x: f32, y: f32, size: f32, color: Color, clip: Rect) {
+    let v = str_to_vec(s);
+    draw_builtin_text(c, &v, 0usize, v.len(), x, y, size, color, clip);
+}
+
+// Pixel width of `n` built-in-font cells at `font_size`.
+fn text_width(n: usize, font_size: f32) -> f32 { (n as f32) * fmax(4.0f32, font_size * 0.5f32) }
+
+fn badge_color(badge: &String) -> Color {
+    let s = String::as_str(badge);
+    if(s == "Owner" or { s == "owner" } or { s == "OWNER" }) {
+        Color::rgba(255u8, 196u8, 61u8, 255u8)
+    }
+    else if(s == "Admin" or { s == "admin" } or { s == "ADMIN" }) {
+        Color::rgba(255u8, 99u8, 132u8, 255u8)
+    }
+    else if(s == "Builder" or { s == "builder" } or { s == "BUILDER" }) {
+        Color::rgba(64u8, 196u8, 255u8, 255u8)
+    }
+    else { Color::rgba(160u8, 170u8, 190u8, 255u8) }
+}
+
+fn px(v: f32) -> u16 { if(v < 1.0f32) { 1u16 } else { v as u16 } }
+
+// Premultiplied ARGB8888 canvas pixel -> straight-alpha RGBA8 bytes.
+fn push_straight_rgba(out: &mut Vec<u8>, p: u32) {
+    let a = (p >> 24u32) & 255u32;
+    let pr = (p >> 16u32) & 255u32;
+    let pg = (p >> 8u32) & 255u32;
+    let pb = p & 255u32;
+    if(a == 0u32) {
+        Vec::push(out, 0u8);
+        Vec::push(out, 0u8);
+        Vec::push(out, 0u8);
+        Vec::push(out, 0u8);
+    } else {
+        let ur = (pr * 255u32 + a / 2u32) / a;
+        let ug = (pg * 255u32 + a / 2u32) / a;
+        let ub = (pb * 255u32 + a / 2u32) / a;
+        Vec::push(out, (if(ur > 255u32) { 255u32 } else { ur }) as u8);
+        Vec::push(out, (if(ug > 255u32) { 255u32 } else { ug }) as u8);
+        Vec::push(out, (if(ub > 255u32) { 255u32 } else { ub }) as u8);
+        Vec::push(out, a as u8);
+    };
+}
+
+// ---------------------------------------------------------------- Nametag renderer
+
+// A change in this key means the texture must be re-rendered and re-uploaded.
+pub fn nametag_cache_key(
+    display_name: &String,
+    role_badge: &String,
+    speaking: Bool,
+    chat_text: &String
+) -> u64 {
+    let mut buf: Vec<u8> = Vec::new();
+    Vec::push(&mut buf, if(speaking) { 1u8 } else { 0u8 });
+    let n = String::as_bytes(display_name);
+    for(0..n.len()) { i => Vec::push(&mut buf, n[i]) };
+    Vec::push(&mut buf, 0u8);
+    let r = String::as_bytes(role_badge);
+    for(0..r.len()) { i => Vec::push(&mut buf, r[i]) };
+    Vec::push(&mut buf, 0u8);
+    let t = String::as_bytes(chat_text);
+    for(0..t.len()) { i => Vec::push(&mut buf, t[i]) };
+    let h = blake3_array(&buf);
+    let mut key: u64 = 0u64;
+    for(0..8usize) { i => { key = (key << 8u64) | (h[i] as u64) } };
+    key
+}
+
+// `width * height * 4` straight-alpha RGBA8 bytes (empty for a zero/oversized request).
+pub fn render_nametag_rgba(
+    display_name: &String,
+    role_badge: &String,
+    speaking: Bool,
+    chat_text: &String,
+    width: u32,
+    height: u32
+) -> Vec<u8> {
+    if(width < 32u32 or { height < 24u32 } or { width > NAMETAG_MAX_DIM }
+        or { height > NAMETAG_MAX_DIM }) {
+        return(Vec::new(), @render_nametag_rgba)
+    };
+    let w = width as usize;
+    let h = height as usize;
+    let mut canvas = Canvas::new(w, h);
+    // Fully transparent background (Canvas::new starts opaque black).
+    canvas.pixels = Vec::filled(w * h, 0u32);
+    let wf = width as f32;
+    let hf = height as f32;
+    let clip = Rect::new(0.0f32, 0.0f32, wf, hf);
+
+    // ---- nameplate geometry (bottom anchored, leaves a glow margin around it)
+    let pad = fmax(6.0f32, hf * 0.05f32);
+    let plate_h = fmax(18.0f32, hf * 0.34f32);
+    let plate_w = wf - pad * 2.0f32;
+    let plate_x = pad;
+    let plate_y = hf - pad - plate_h;
+    let plate = Rect::new(plate_x, plate_y, plate_w, plate_h);
+    let pill = CornerRadius::all(plate_h * 0.5f32);
+
+    // ---- speaking halo: soft outward glow rings in green/cyan
+    if(speaking) {
+        let mut k: u32 = 4u32;
+        while({ k >= 1u32 }) {
+            let kf = k as f32;
+            let ring = Rect::new(
+                plate_x - kf,
+                plate_y - kf,
+                plate_w + kf * 2.0f32,
+                plate_h + kf * 2.0f32
+            );
+            let a = (150u32 - k * 28u32) as u8;
+            let col = if(k % 2u32 == 0u32) { Color::rgba(46u8, 255u8, 150u8, a) }
+            else { Color::rgba(40u8, 235u8, 255u8, a) };
+            Canvas::stroke_rounded_rect(
+                &mut canvas,
+                ring,
+                BorderWidth { left: 1u16, right: 1u16, top: 1u16, bottom: 1u16, between: 0u16 },
+                col,
+                CornerRadius::all(plate_h * 0.5f32 + kf),
+                clip
+            );
+            k = k - 1u32;
+        };
+    };
+
+    // ---- dark glass plate + rim light
+    Canvas::fill_rounded_rect(&mut canvas, plate, Color::rgba(12u8, 16u8, 28u8, 205u8), pill, clip);
+    // Upper-half sheen for the glass look.
+    let sheen = Rect::new(
+        plate_x + plate_h * 0.45f32,
+        plate_y + 2.0f32,
+        plate_w - plate_h * 0.9f32,
+        plate_h * 0.28f32
+    );
+    Canvas::fill_rounded_rect(
+        &mut canvas,
+        sheen,
+        Color::rgba(255u8, 255u8, 255u8, 22u8),
+        CornerRadius::all(plate_h * 0.14f32),
+        clip
+    );
+    let rim = if(speaking) { Color::rgba(90u8, 255u8, 200u8, 255u8) } else {
+        Color::rgba(255u8, 255u8, 255u8, 70u8)
+    };
+    let rim_w = if(speaking) { 2u16 } else { 1u16 };
+    Canvas::stroke_rounded_rect(
+        &mut canvas,
+        plate,
+        BorderWidth { left: rim_w, right: rim_w, top: rim_w, bottom: rim_w, between: 0u16 },
+        rim,
+        pill,
+        clip
+    );
+
+    // ---- role badge (left) + name (centered in the rest)
+    let font = fmax(8.0f32, plate_h * 0.46f32);
+    let inner_pad = plate_h * 0.42f32;
+    let mut text_x0 = plate_x + inner_pad;
+    let text_x1 = plate_x + plate_w - inner_pad;
+    if(role_badge.len() > 0usize) {
+        let bfont = fmax(8.0f32, plate_h * 0.3f32);
+        let bcell = fmax(4.0f32, bfont * 0.5f32);
+        let max_b = fmax(1.0f32, ((plate_w * 0.3f32) / bcell) as f32);
+        let badge_txt = fit_chars(role_badge, floor(max_b) as usize);
+        let bw = text_width(char_count(&badge_txt), bfont) + 10.0f32;
+        let bh = fmax(12.0f32, plate_h * 0.5f32);
+        let by = plate_y + (plate_h - bh) * 0.5f32;
+        let bx = text_x0 - 2.0f32;
+        let bc = badge_color(role_badge);
+        Canvas::fill_rounded_rect(
+            &mut canvas,
+            Rect::new(bx, by, bw, bh),
+            Color::rgba(bc.r, bc.g, bc.b, 235u8),
+            CornerRadius::all(bh * 0.5f32),
+            clip
+        );
+        draw_text(
+            &mut canvas,
+            &badge_txt,
+            bx + 5.0f32,
+            by + (bh - bfont * 1.25f32) * 0.5f32,
+            bfont,
+            Color::rgba(14u8, 18u8, 30u8, 255u8),
+            clip
+        );
+        text_x0 = bx + bw + 6.0f32;
+    };
+    let avail = fmax(8.0f32, text_x1 - text_x0);
+    let mut nfont = font;
+    let nchars = char_count(display_name);
+    while({ nfont > 8.0f32 and { text_width(nchars, nfont) > avail } }) { nfont = nfont - 1.0f32 };
+    let cell = fmax(4.0f32, nfont * 0.5f32);
+    let max_chars = fmax(1.0f32, floor(avail / cell)) as usize;
+    let shown = fit_chars(display_name, max_chars);
+    let sw = text_width(char_count(&shown), nfont);
+    let nx = text_x0 + fmax(0.0f32, (avail - sw) * 0.5f32);
+    let ny = plate_y + (plate_h - nfont * 1.25f32) * 0.5f32;
+    draw_text(&mut canvas, &shown, nx, ny, nfont, Color::rgba(240u8, 246u8, 255u8, 255u8), clip);
+
+    // ---- floating chat bubble right above the plate
+    if(chat_text.len() > 0usize) {
+        let gap = 5.0f32;
+        let area_bottom = plate_y - gap;
+        let area_h = area_bottom - pad;
+        let bfont = fmax(8.0f32, fmin(18.0f32, hf * 0.11f32));
+        let line_h = bfont * 1.25f32;
+        let bpad = fmax(4.0f32, bfont * 0.5f32);
+        let cell_b = fmax(4.0f32, bfont * 0.5f32);
+        let max_w = plate_w;
+        let cols = fmax(1.0f32, floor((max_w - bpad * 2.0f32) / cell_b)) as usize;
+        let rows_fit = floor((area_h - bpad * 2.0f32) / line_h);
+        if(rows_fit >= 1.0f32) {
+            let lines = wrap_lines(chat_text, cols, rows_fit as usize);
+            if(lines.len() > 0usize) {
+                let mut longest: usize = 1usize;
+                for(0..lines.len()) {
+                    i => {
+                        let l = char_count(&lines[i]);
+                        if(l > longest) { longest = l };
+                    }
+                };
+                let bw = text_width(longest, bfont) + bpad * 2.0f32;
+                let bh = (lines.len() as f32) * line_h + bpad * 2.0f32;
+                let bx = (wf - bw) * 0.5f32;
+                let by = area_bottom - bh;
+                let brect = Rect::new(bx, by, bw, bh);
+                let bradius = CornerRadius::all(fmin(bh * 0.3f32, 12.0f32));
+                Canvas::fill_rounded_rect(
+                    &mut canvas,
+                    brect,
+                    Color::rgba(244u8, 248u8, 255u8, 232u8),
+                    bradius,
+                    clip
+                );
+                Canvas::stroke_rounded_rect(
+                    &mut canvas,
+                    brect,
+                    BorderWidth { left: 1u16, right: 1u16, top: 1u16, bottom: 1u16, between: 0u16 },
+                    Color::rgba(120u8, 150u8, 200u8, 200u8),
+                    bradius,
+                    clip
+                );
+                // Tail pointing down at the nameplate.
+                let cx = wf * 0.5f32;
+                for(0..4u32) {
+                    r => {
+                        let half = 5.0f32 - (r as f32) * 1.25f32;
+                        Canvas::fill_rounded_rect(
+                            &mut canvas,
+                            Rect::new(
+                                cx - half,
+                                area_bottom - 1.0f32 + (r as f32),
+                                half * 2.0f32,
+                                1.0f32
+                            ),
+                            Color::rgba(244u8, 248u8, 255u8, 232u8),
+                            CornerRadius::zero(),
+                            clip
+                        );
+                    }
+                };
+                for(0..lines.len()) {
+                    i => {
+                        draw_text(
+                            &mut canvas,
+                            &lines[i],
+                            bx + bpad,
+                            by + bpad + (i as f32) * line_h,
+                            bfont,
+                            Color::rgba(20u8, 26u8, 44u8, 255u8),
+                            clip
+                        );
+                    }
+                };
+            };
+        };
+    };
+
+    let mut out: Vec<u8> = Vec::with_capacity(w * h * 4usize);
+    for(0..(w * h)) { i => push_straight_rgba(&mut out, canvas.pixels[i]) };
+    out
+}

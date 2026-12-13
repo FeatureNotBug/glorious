@@ -1,0 +1,549 @@
+// `nexus_social::permissions` — Per-world and per-slot capability roles plus moderation.
+//
+// `WorldRole::{Owner, Admin, Builder, Visitor}` map to `PermissionAction`s. A `WorldPermissions`
+// resolves an actor's *persistent* `root_pubkey` to a role: the owner is always Owner, banned
+// identities can do nothing, then per-peer overrides, then the world default. Open-build
+// *subtree overrides* lift everybody to Builder inside one slot subtree (a public "Guest
+// Workbench" inside an otherwise Visitor-only Space), without ever granting moderation rights.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::vec::{Vec};
+use std::json::{Json};
+use nexus_datamodel::{SlotId};
+use super::util::{bytes32_eq, is_zero32, jstr, ju64, jhex32, jfield, jget_string, jget_u64,
+    jget_hex32};
+
+pub const MAX_PEER_OVERRIDES: usize = 256usize;
+pub const MAX_BANS: usize = 256usize;
+pub const MAX_SLOT_OVERRIDES: usize = 64usize;
+pub const MAX_SLOT_PARENT_LINKS: usize = 4096usize;
+pub const MAX_SLOT_DEPTH: usize = 64usize;
+pub const PERMISSIONS_JSON_VERSION: u64 = 1u64;
+
+pub enum WorldRole {
+    Owner,
+    Admin,
+    Builder,
+    Visitor
+}
+impl Use<[0, *]> for WorldRole {}
+impl Eq for WorldRole {}
+
+pub enum PermissionAction {
+    Visit,
+    Chat,
+    Voice,
+    GrabProp,
+    SpawnProp,
+    EditSlot,
+    RunScript,
+    ApplyShader,
+    ManageWorld,
+    KickPeer
+}
+impl Use<[0, *]> for PermissionAction {}
+impl Eq for PermissionAction {}
+
+// Higher is more powerful.
+pub fn role_rank(r: WorldRole) -> u8 {
+    match(r) {
+        WorldRole::Owner => 3u8,
+        WorldRole::Admin => 2u8,
+        WorldRole::Builder => 1u8,
+        WorldRole::Visitor => 0u8
+    }
+}
+
+pub fn role_from_rank(rank: u8) -> WorldRole {
+    if(rank >= 3u8) { WorldRole::Owner }
+    else if(rank == 2u8) { WorldRole::Admin }
+    else if(rank == 1u8) { WorldRole::Builder }
+    else { WorldRole::Visitor }
+}
+
+pub fn role_name(r: WorldRole) -> String {
+    match(r) {
+        WorldRole::Owner => String::from("owner"),
+        WorldRole::Admin => String::from("admin"),
+        WorldRole::Builder => String::from("builder"),
+        WorldRole::Visitor => String::from("visitor")
+    }
+}
+
+pub fn role_from_name(name: &str) -> Option<WorldRole> {
+    if(name == "owner") { Some(WorldRole::Owner) }
+    else if(name == "admin") { Some(WorldRole::Admin) }
+    else if(name == "builder") { Some(WorldRole::Builder) }
+    else if(name == "visitor") { Some(WorldRole::Visitor) }
+    else { None }
+}
+
+pub fn action_name(a: PermissionAction) -> String {
+    match(a) {
+        PermissionAction::Visit => String::from("visit"),
+        PermissionAction::Chat => String::from("chat"),
+        PermissionAction::Voice => String::from("voice"),
+        PermissionAction::GrabProp => String::from("grab_prop"),
+        PermissionAction::SpawnProp => String::from("spawn_prop"),
+        PermissionAction::EditSlot => String::from("edit_slot"),
+        PermissionAction::RunScript => String::from("run_script"),
+        PermissionAction::ApplyShader => String::from("apply_shader"),
+        PermissionAction::ManageWorld => String::from("manage_world"),
+        PermissionAction::KickPeer => String::from("kick_peer")
+    }
+}
+
+// Minimum role rank that may perform an action.
+fn action_min_rank(a: PermissionAction) -> u8 {
+    match(a) {
+        PermissionAction::Visit => 0u8,
+        PermissionAction::Chat => 0u8,
+        PermissionAction::Voice => 0u8,
+        PermissionAction::GrabProp => 0u8,
+        PermissionAction::SpawnProp => 1u8,
+        PermissionAction::EditSlot => 1u8,
+        PermissionAction::RunScript => 1u8,
+        PermissionAction::ApplyShader => 1u8,
+        PermissionAction::KickPeer => 2u8,
+        PermissionAction::ManageWorld => 3u8
+    }
+}
+
+pub fn role_allows(role: WorldRole, action: PermissionAction) -> Bool {
+    role_rank(role) >= action_min_rank(action)
+}
+
+pub enum ModResult {
+    Done,
+    Denied,
+    InvalidTarget,
+    TableFull
+}
+impl Use<[0, *]> for ModResult {}
+impl Eq for ModResult {}
+
+struct PeerRole {
+    pubkey: [u8; 32],
+    role: WorldRole
+}
+
+pub struct BanEntry {
+    pub pubkey: [u8; 32],
+    // 0 = permanent ban; otherwise a kick that lapses at this wall-clock millisecond.
+    pub until_ms: u64
+}
+
+struct SlotOverride {
+    root: u64,
+    role: WorldRole
+}
+
+struct SlotParent {
+    child: u64,
+    parent: u64
+}
+
+pub struct WorldPermissions {
+    pub owner: [u8; 32],
+    pub default_role: WorldRole,
+    peers: Vec<PeerRole>,
+    bans: Vec<BanEntry>,
+    slot_overrides: Vec<SlotOverride>,
+    slot_parents: Vec<SlotParent>
+}
+
+impl WorldPermissions {
+    pub fn new(owner: [u8; 32], default_role: WorldRole) -> WorldPermissions {
+        // Nobody becomes owner/admin merely by walking in.
+        let dr = if(role_rank(default_role) > 1u8) { WorldRole::Builder } else { default_role };
+        WorldPermissions {
+            owner: owner,
+            default_role: dr,
+            peers: Vec::new(),
+            bans: Vec::new(),
+            slot_overrides: Vec::new(),
+            slot_parents: Vec::new()
+        }
+    }
+
+    // Typical public world: owner builds, everyone else visits.
+    pub fn visitor_world(owner: [u8; 32]) -> WorldPermissions {
+        WorldPermissions::new(owner, WorldRole::Visitor)
+    }
+
+    pub fn is_owner(self: &Self, pubkey: [u8; 32]) -> Bool {
+        not(is_zero32(self.owner)) and { bytes32_eq(self.owner, pubkey) }
+    }
+
+    pub fn set_default_role(self: &mut Self, role: WorldRole) {
+        self.default_role = if(role_rank(role) > 1u8) { WorldRole::Builder } else { role };
+    }
+
+    // ------------------------------------------------------------ bans
+
+    pub fn is_banned(self: &Self, pubkey: [u8; 32]) -> Bool {
+        if(self.is_owner(pubkey)) { return(false, @is_banned) };
+        for(0..self.bans.len()) {
+            i => { if(bytes32_eq(self.bans[i].pubkey, pubkey)) { return(true, @is_banned) }; }
+        };
+        false
+    }
+
+    pub fn ban_count(self: &Self) -> usize { self.bans.len() }
+
+    pub fn banned_list(self: &Self) -> Vec<BanEntry> {
+        let mut out: Vec<BanEntry> = Vec::with_capacity(self.bans.len());
+        for(0..self.bans.len()) {
+            i => Vec::push(&mut out, BanEntry {
+                pubkey: self.bans[i].pubkey,
+                until_ms: self.bans[i].until_ms
+            })
+        };
+        out
+    }
+
+    // Drop kicks whose time has passed; returns how many lapsed.
+    pub fn prune_expired_bans(self: &mut Self, now_ms: u64) -> usize {
+        let before = self.bans.len();
+        Vec::retain(&mut self.bans, fn(b) { b.until_ms == 0u64 or { b.until_ms > now_ms } });
+        before - self.bans.len()
+    }
+
+    // ------------------------------------------------------------ roles
+
+    fn peer_index(self: &Self, pubkey: [u8; 32]) -> Option<usize> {
+        for(0..self.peers.len()) {
+            i => { if(bytes32_eq(self.peers[i].pubkey, pubkey)) { return(Some(i), @peer_index) }; }
+        };
+        None
+    }
+
+    // The world-wide role of an identity, ignoring bans and slot overrides.
+    pub fn base_role(self: &Self, pubkey: [u8; 32]) -> WorldRole {
+        if(self.is_owner(pubkey)) { return(WorldRole::Owner, @base_role) };
+        match(self.peer_index(pubkey)) {
+            Some(i) => self.peers[i].role,
+            None => self.default_role
+        }
+    }
+
+    // Raw setter for the world owner's own tooling; `Owner` can only be the `owner` field.
+    pub fn set_peer_role(self: &mut Self, pubkey: [u8; 32], role: WorldRole) -> ModResult {
+        if(self.is_owner(pubkey) or { role_rank(role) >= 3u8 }) {
+            return(ModResult::InvalidTarget, @set_peer_role)
+        };
+        match(self.peer_index(pubkey)) {
+            Some(i) => { self.peers[i].role = role; ModResult::Done },
+            None => {
+                if(self.peers.len() >= MAX_PEER_OVERRIDES) {
+                    return(ModResult::TableFull, @set_peer_role)
+                };
+                Vec::push(&mut self.peers, PeerRole { pubkey: pubkey, role: role });
+                ModResult::Done
+            }
+        }
+    }
+
+    pub fn clear_peer_role(self: &mut Self, pubkey: [u8; 32]) -> Bool {
+        match(self.peer_index(pubkey)) {
+            Some(i) => { let _ = Vec::remove(&mut self.peers, i); true },
+            None => false
+        }
+    }
+
+    pub fn peer_override_count(self: &Self) -> usize { self.peers.len() }
+
+    // ------------------------------------------------------------ slot subtree overrides
+
+    // Record that `child` hangs under `parent` so subtree overrides can be resolved by `slot_id`.
+    pub fn set_slot_parent(self: &mut Self, child: SlotId, parent: Option<SlotId>) -> Bool {
+        for(0..self.slot_parents.len()) {
+            i => {
+                if(self.slot_parents[i].child == child.raw) {
+                    match(parent) {
+                        Some(p) => { self.slot_parents[i].parent = p.raw; },
+                        None => { let _ = Vec::swap_remove(&mut self.slot_parents, i); }
+                    };
+                    return(true, @set_slot_parent)
+                };
+            }
+        };
+        match(parent) {
+            Some(p) => {
+                if(self.slot_parents.len() >= MAX_SLOT_PARENT_LINKS) {
+                    return(false, @set_slot_parent)
+                };
+                Vec::push(&mut self.slot_parents, SlotParent { child: child.raw, parent: p.raw });
+                true
+            },
+            None => true
+        }
+    }
+
+    // Forget a deleted slot (its link and any override rooted there).
+    pub fn forget_slot(self: &mut Self, slot: SlotId) {
+        let raw = slot.raw;
+        Vec::retain(&mut self.slot_parents, fn(l) { l.child != raw });
+        Vec::retain(&mut self.slot_overrides, fn(o) { o.root != raw });
+    }
+
+    // Everyone gets at most Builder rights inside `root`'s subtree. `Visitor` removes the override.
+    pub fn set_open_build_subtree(self: &mut Self, root: SlotId, role: WorldRole) -> ModResult {
+        let granted = if(role_rank(role) > 1u8) { WorldRole::Builder } else { role };
+        for(0..self.slot_overrides.len()) {
+            i => {
+                if(self.slot_overrides[i].root == root.raw) {
+                    if(role_rank(granted) == 0u8) {
+                        let _ = Vec::remove(&mut self.slot_overrides, i);
+                    } else {
+                        self.slot_overrides[i].role = granted;
+                    };
+                    return(ModResult::Done, @set_open_build_subtree)
+                };
+            }
+        };
+        if(role_rank(granted) == 0u8) { return(ModResult::Done, @set_open_build_subtree) };
+        if(self.slot_overrides.len() >= MAX_SLOT_OVERRIDES) {
+            return(ModResult::TableFull, @set_open_build_subtree)
+        };
+        Vec::push(&mut self.slot_overrides, SlotOverride { root: root.raw, role: granted });
+        ModResult::Done
+    }
+
+    pub fn slot_override_count(self: &Self) -> usize { self.slot_overrides.len() }
+
+    fn override_rank_at(self: &Self, raw: u64) -> u8 {
+        for(0..self.slot_overrides.len()) {
+            i =>
+                {
+                    if(self.slot_overrides[i].root == raw) {
+                        return(role_rank(self.slot_overrides[i].role), @override_rank_at)
+                    };
+                }
+        };
+        0u8
+    }
+
+    fn parent_of(self: &Self, raw: u64) -> Option<u64> {
+        for(0..self.slot_parents.len()) {
+            i =>
+                {
+                    if(self.slot_parents[i].child == raw) {
+                        return(Some(self.slot_parents[i].parent), @parent_of)
+                    };
+                }
+        };
+        None
+    }
+
+    // Highest open-build rank granted to `slot` by itself or an ancestor (depth-bounded, cycle-safe).
+    pub fn open_build_rank_for_slot(self: &Self, slot: SlotId) -> u8 {
+        let mut best: u8 = 0u8;
+        let mut cur = slot.raw;
+        let mut depth: usize = 0usize;
+        while({ depth < MAX_SLOT_DEPTH }) {
+            let r = self.override_rank_at(cur);
+            if(r > best) { best = r };
+            match(self.parent_of(cur)) {
+                Some(p) => { cur = p; },
+                None => { depth = MAX_SLOT_DEPTH; }
+            };
+            depth = depth + 1usize;
+        };
+        best
+    }
+
+    // ------------------------------------------------------------ resolution
+
+    // The role an actor effectively has at `slot` (banned => Visitor with no actions; see
+    // `can_perform`). Slot overrides only ever raise a role up to Builder.
+    pub fn effective_role(self: &Self, actor: [u8; 32], slot: SlotId) -> WorldRole {
+        let base = self.base_role(actor);
+        let lifted = self.open_build_rank_for_slot(slot);
+        if(lifted > role_rank(base)) { role_from_rank(lifted) } else { base }
+    }
+
+    pub fn can_perform(
+        self: &Self,
+        actor: [u8; 32],
+        slot: SlotId,
+        action: PermissionAction
+    ) -> Bool {
+        if(self.is_banned(actor)) { return(false, @can_perform) };
+        role_allows(self.effective_role(actor, slot), action)
+    }
+
+    // World-level actions (Visit, Chat, Voice, KickPeer, ManageWorld) with no slot context.
+    pub fn can_perform_world(self: &Self, actor: [u8; 32], action: PermissionAction) -> Bool {
+        if(self.is_banned(actor)) { return(false, @can_perform_world) };
+        role_allows(self.base_role(actor), action)
+    }
+
+    // ------------------------------------------------------------ moderation
+
+    // Kick (temporary, `until_ms > 0`) or ban (`until_ms == 0`). Needs `KickPeer` and strictly
+    // more rank than the target; the owner can never be banned.
+    pub fn ban_peer(
+        self: &mut Self,
+        actor: [u8; 32],
+        target: [u8; 32],
+        until_ms: u64
+    ) -> ModResult {
+        if(not(self.can_perform_world(actor, PermissionAction::KickPeer))) {
+            return(ModResult::Denied, @ban_peer)
+        };
+        if(self.is_owner(target) or { bytes32_eq(actor, target) } or { is_zero32(target) }) {
+            return(ModResult::InvalidTarget, @ban_peer)
+        };
+        if(role_rank(self.base_role(target)) >= role_rank(self.base_role(actor))) {
+            return(ModResult::Denied, @ban_peer)
+        };
+        for(0..self.bans.len()) {
+            i => {
+                if(bytes32_eq(self.bans[i].pubkey, target)) {
+                    self.bans[i].until_ms = until_ms;
+                    return(ModResult::Done, @ban_peer)
+                };
+            }
+        };
+        if(self.bans.len() >= MAX_BANS) { return(ModResult::TableFull, @ban_peer) };
+        Vec::push(&mut self.bans, BanEntry { pubkey: target, until_ms: until_ms });
+        ModResult::Done
+    }
+
+    pub fn unban_peer(self: &mut Self, actor: [u8; 32], target: [u8; 32]) -> ModResult {
+        if(not(self.can_perform_world(actor, PermissionAction::KickPeer))) {
+            return(ModResult::Denied, @unban_peer)
+        };
+        for(0..self.bans.len()) {
+            i => {
+                if(bytes32_eq(self.bans[i].pubkey, target)) {
+                    let _ = Vec::remove(&mut self.bans, i);
+                    return(ModResult::Done, @unban_peer)
+                };
+            }
+        };
+        ModResult::InvalidTarget
+    }
+
+    // Promote/demote: the actor must outrank both the target's current role and the new role,
+    // except the owner who may also appoint Admins. Nobody can mint another Owner.
+    pub fn grant_role(
+        self: &mut Self,
+        actor: [u8; 32],
+        target: [u8; 32],
+        role: WorldRole
+    ) -> ModResult {
+        if(self.is_banned(actor) or { role_rank(self.base_role(actor)) < 2u8 }) {
+            return(ModResult::Denied, @grant_role)
+        };
+        if(self.is_owner(target) or { role_rank(role) >= 3u8 } or { is_zero32(target) }) {
+            return(ModResult::InvalidTarget, @grant_role)
+        };
+        let actor_rank = role_rank(self.base_role(actor));
+        if(role_rank(self.base_role(target)) >= actor_rank or { role_rank(role) >= actor_rank }) {
+            return(ModResult::Denied, @grant_role)
+        };
+        self.set_peer_role(target, role)
+    }
+}
+
+// ---------------------------------------------------------------- JSON codec (saved worlds)
+
+pub fn encode_permissions_json(p: &WorldPermissions) -> String {
+    let mut peers: Vec<Json> = Vec::new();
+    for(0..p.peers.len()) {
+        i => Vec::push(&mut peers, Json::Object(Vec::from_array([
+            jfield("pk", jhex32(p.peers[i].pubkey)),
+            jfield("role", jstr(&role_name(p.peers[i].role)))
+        ])))
+    };
+    let mut bans: Vec<Json> = Vec::new();
+    for(0..p.bans.len()) {
+        i => Vec::push(&mut bans, Json::Object(Vec::from_array([
+            jfield("pk", jhex32(p.bans[i].pubkey)),
+            jfield("until", ju64(p.bans[i].until_ms))
+        ])))
+    };
+    let mut slots: Vec<Json> = Vec::new();
+    for(0..p.slot_overrides.len()) {
+        i => Vec::push(&mut slots, Json::Object(Vec::from_array([
+            jfield("slot", ju64(p.slot_overrides[i].root)),
+            jfield("role", jstr(&role_name(p.slot_overrides[i].role)))
+        ])))
+    };
+    let root = Json::Object(Vec::from_array([
+        jfield("v", ju64(PERMISSIONS_JSON_VERSION)),
+        jfield("owner", jhex32(p.owner)),
+        jfield("default", jstr(&role_name(p.default_role))),
+        jfield("peers", Json::Array(peers)),
+        jfield("bans", Json::Array(bans)),
+        jfield("open_slots", Json::Array(slots))
+    ]));
+    Json::write(&root)
+}
+
+fn jget_array<'a>(v: &'a Json, name: &str) -> Option<&'a Vec<Json>> {
+    match(Json::get(v, name)) {
+        Some(j) => Json::as_array(j),
+        None => None
+    }
+}
+
+fn jget_role(v: &Json, name: &str) -> Option<WorldRole> {
+    let s = jget_string(v, name) else { return(None, @jget_role) };
+    role_from_name(String::as_str(&s))
+}
+
+// Malformed documents give `None`; malformed entries are skipped and tables stay bounded.
+// Slot parent links are runtime state: re-register them with `set_slot_parent` after loading.
+pub fn decode_permissions_json(text: &str) -> Option<WorldPermissions> {
+    let v = Json::parse(text) else { return(None, @decode_permissions_json) };
+    let ver = jget_u64(&v, "v") else { return(None, @decode_permissions_json) };
+    if(ver != PERMISSIONS_JSON_VERSION) { return(None, @decode_permissions_json) };
+    let owner = jget_hex32(&v, "owner") else { return(None, @decode_permissions_json) };
+    let default_role = jget_role(&v, "default") else { return(None, @decode_permissions_json) };
+    let mut p = WorldPermissions::new(owner, default_role);
+    if(jget_array(&v, "peers")) {
+        arr => {
+            for(0..arr.len()) {
+                i => {
+                    match((jget_hex32(&arr[i], "pk"), jget_role(&arr[i], "role"))) {
+                        (Some(pk), Some(r)) => { let _ = p.set_peer_role(pk, r); },
+                        _ => {}
+                    };
+                }
+            };
+        }
+    };
+    if(jget_array(&v, "bans")) {
+        arr => {
+            for(0..arr.len()) {
+                i => {
+                    match((jget_hex32(&arr[i], "pk"), jget_u64(&arr[i], "until"))) {
+                        (Some(pk), Some(until)) => {
+                            if(p.bans.len() < MAX_BANS and { not(p.is_owner(pk)) }) {
+                                Vec::push(&mut p.bans, BanEntry { pubkey: pk, until_ms: until });
+                            };
+                        },
+                        _ => {}
+                    };
+                }
+            };
+        }
+    };
+    if(jget_array(&v, "open_slots")) {
+        arr => {
+            for(0..arr.len()) {
+                i => {
+                    match((jget_u64(&arr[i], "slot"), jget_role(&arr[i], "role"))) {
+                        (Some(raw), Some(r)) =>
+                            { let _ = p.set_open_build_subtree(SlotId::new(raw), r); },
+                        _ => {}
+                    };
+                }
+            };
+        }
+    };
+    Some(p)
+}
