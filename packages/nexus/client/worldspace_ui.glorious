@@ -336,6 +336,7 @@ pub struct WsDashSnapshot {
     pub gizmo_mode: i32,
     pub first_person: Bool,
     pub mirror: Bool,
+    pub bot_enabled: Bool,
     pub relay_connected: Bool,
     pub quality: u32,
     pub db_tables: usize,
@@ -452,6 +453,7 @@ pub struct WorldspaceUi {
     pub focus_kind: String,
     pub focus_tile_id: String,
     pub focus_panel_idx: usize,
+    pub select_all: Bool,
 
     // 3D panel drag
     pub dragging: Bool,
@@ -515,21 +517,85 @@ fn brush_preset_info(idx: usize) -> (&'static str, UiColor, Vec3) {
     }
 }
 
+fn bytes_to_utf8_lossy(b: &[u8], start: usize, end: usize) -> String {
+    let st = if(start < b.len()) { start } else { b.len() };
+    let en = if(end < b.len()) { end } else { b.len() };
+    if(en <= st) { return(String::new(), @bytes_to_utf8_lossy) };
+    let mut raw: Vec<u8> = Vec::with_capacity(en - st);
+    for(st..en) { i => Vec::push(&mut raw, b[i]) };
+    String::from_utf8(raw) else {
+        _ => {
+            let mut out = String::with_capacity(en - st);
+            for(st..en) {
+                i => {
+                    let c = b[i];
+                    if(c < 128u8) { out.push(c as char) };
+                }
+            };
+            out
+        }
+    }
+}
+
+fn prev_utf8_boundary(b: &[u8], idx: usize) -> usize {
+    if(idx == 0usize) { return(0usize, @prev_utf8_boundary) };
+    let mut p = if(idx <= b.len()) { idx - 1usize } else { b.len() - 1usize };
+    while({ p > 0usize and { (b[p] & 192u8) == 128u8 } }) { p = p - 1usize };
+    p
+}
+
+fn next_utf8_boundary(b: &[u8], idx: usize) -> usize {
+    if(idx >= b.len()) { return(b.len(), @next_utf8_boundary) };
+    let mut p = idx + 1usize;
+    while({ p < b.len() and { (b[p] & 192u8) == 128u8 } }) { p = p + 1usize };
+    p
+}
+
+fn strip_newlines_utf8(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut raw: Vec<u8> = Vec::with_capacity(b.len());
+    for(0usize..b.len()) {
+        i => {
+            if(b[i] != 10u8 and { b[i] != 13u8 }) { Vec::push(&mut raw, b[i]) };
+        }
+    };
+    String::from_utf8(raw) else { _ => bytes_to_utf8_lossy(b, 0usize, b.len()) }
+}
+
+fn ws_json_esc(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut raw: Vec<u8> = Vec::with_capacity(b.len() + 8usize);
+    for(0usize..b.len()) {
+        i => {
+            let c = b[i];
+            if(c == 34u8) { Vec::push(&mut raw, 92u8); Vec::push(&mut raw, 34u8) }
+            else if(c == 92u8) { Vec::push(&mut raw, 92u8); Vec::push(&mut raw, 92u8) }
+            else if(c == 10u8) { Vec::push(&mut raw, 92u8); Vec::push(&mut raw, 110u8) }
+            else if(c == 13u8) { Vec::push(&mut raw, 92u8); Vec::push(&mut raw, 114u8) }
+            else if(c == 9u8) { Vec::push(&mut raw, 92u8); Vec::push(&mut raw, 116u8) }
+            else if(c < 32u8) { Vec::push(&mut raw, 32u8) }
+            else { Vec::push(&mut raw, c) };
+        }
+    };
+    String::from_utf8(raw) else { _ => String::new() }
+}
+
 fn split_lines(src: &str) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let b = src.as_bytes();
-    let mut cur = String::new();
+    let mut st = 0usize;
     for(0usize..b.len()) {
         i => {
             if(b[i] == 10u8) {
-                Vec::push(&mut lines, cur);
-                cur = String::new();
-            } else if(b[i] != 13u8) {
-                cur.push(b[i] as char);
-            } else {};
+                let en = if(i > st and { b[i - 1usize] == 13u8 }) { i - 1usize } else { i };
+                Vec::push(&mut lines, bytes_to_utf8_lossy(b, st, en));
+                st = i + 1usize;
+            };
         }
     };
-    Vec::push(&mut lines, cur);
+    let mut tail_en = b.len();
+    if(tail_en > st and { b[tail_en - 1usize] == 13u8 }) { tail_en = tail_en - 1usize };
+    Vec::push(&mut lines, bytes_to_utf8_lossy(b, st, tail_en));
     lines
 }
 
@@ -547,19 +613,11 @@ fn trim_left(s: &str) -> String {
     let b = s.as_bytes();
     let mut i = 0usize;
     while({ i < b.len() and { b[i] == 32u8 or { b[i] == 9u8 } } }) { i = i + 1usize };
-    let mut out = String::with_capacity(b.len() - i);
-    for(i..b.len()) { k => out.push(b[k] as char) };
-    out
+    bytes_to_utf8_lossy(b, i, b.len())
 }
 
 fn slice_bytes_str(s: &str, start: usize, end: usize) -> String {
-    let b = s.as_bytes();
-    let st = if(start < b.len()) { start } else { b.len() };
-    let en = if(end < b.len()) { end } else { b.len() };
-    if(en <= st) { return(String::new(), @slice_bytes_str) };
-    let mut out = String::with_capacity(en - st);
-    for(st..en) { i => out.push(b[i] as char) };
-    out
+    bytes_to_utf8_lossy(s.as_bytes(), start, end)
 }
 
 fn parse_trailing_usize(s: &str, prefix_len: usize) -> usize {
@@ -598,15 +656,18 @@ fn spawn_facing_pose(
     y_off: f32,
     pitch_tilt: f32
 ) -> (Vec3, Vec3, Vec3, Vec3) {
-    let flat_fwd = Vec3::new(cam_fwd.x, 0.0f32, cam_fwd.z).normalize_or(Vec3::FORWARD);
+    let fwd = cam_fwd.normalize_or(Vec3::FORWARD);
+    let flat_fwd = Vec3::new(fwd.x, 0.0f32, fwd.z).normalize_or(Vec3::FORWARD);
     let right = flat_fwd.cross(Vec3::UP).normalize_or(Vec3::X);
-    let normal = (flat_fwd.scale(-1.0f32) + Vec3::new(0.0f32, pitch_tilt, 0.0f32)).normalize_or(
+    let cam_up = right.cross(fwd).normalize_or(Vec3::UP);
+    // Match the viewer's vertical gaze (clamped gently) so panels never clip off top/bottom!
+    let eff_y = clamp_f32(-fwd.y + pitch_tilt, -0.55f32, 0.55f32);
+    let normal = (flat_fwd.scale(-1.0f32) + Vec3::new(0.0f32, eff_y, 0.0f32)).normalize_or(
         Vec3::Z
     );
     let up = normal.cross(right).normalize_or(Vec3::UP);
-    let mut pos = cam_eye + cam_fwd.normalize_or(Vec3::FORWARD).scale(dist)
-        + Vec3::new(0.0f32, y_off, 0.0f32);
-    if(pos.y < char_pos.y + 0.85f32) { pos.y = char_pos.y + 0.85f32 };
+    let mut pos = cam_eye + fwd.scale(dist) + cam_up.scale(y_off);
+    if(pos.y < char_pos.y + 0.45f32) { pos.y = char_pos.y + 0.45f32 };
     (pos, right, up, normal)
 }
 
@@ -1192,6 +1253,7 @@ impl WorldspaceUi {
             focus_kind: String::new(),
             focus_tile_id: String::new(),
             focus_panel_idx: 0usize,
+            select_all: false,
             dragging: false,
             drag_panel_idx: 0usize,
             drag_tile_idx: -1i32,
@@ -1269,6 +1331,7 @@ impl WorldspaceUi {
         let prev_tid = String::from(self.focus_tile_id.as_str());
         self.focus_kind = String::new();
         self.focus_tile_id = String::new();
+        self.select_all = false;
         if(prev_kind.as_str() == "tile") {
             self.redraw_tile_by_id(prev_tid.as_str());
             if(self.graph_open) { self.graph_wires_dirty = true };
@@ -1281,6 +1344,7 @@ impl WorldspaceUi {
         self.focus_kind = String::from(kind);
         self.focus_tile_id = String::from(tile_id);
         self.focus_panel_idx = panel_idx;
+        self.select_all = false;
         if(prev_kind.as_str() == "tile" and { prev_tid.as_str() != tile_id }) {
             self.redraw_tile_by_id(prev_tid.as_str());
         };
@@ -1341,6 +1405,8 @@ impl WorldspaceUi {
     ) {
         self.dash_open = open;
         if(not(open)) {
+            self.dragging = false;
+            self.drag_tile_idx = -1i32;
             self.hide_panel(WS_PANEL_DASH);
             if(self.focus_panel_idx == WS_PANEL_DASH) { self.clear_focus() };
             return((), @set_dash_open)
@@ -1394,6 +1460,8 @@ impl WorldspaceUi {
 
     pub fn close_graph_internal(self: &mut Self) {
         self.graph_open = false;
+        self.dragging = false;
+        self.drag_tile_idx = -1i32;
         self.hide_panel(WS_PANEL_GRAPH_BAR);
         for(WS_PANEL_GRAPH_FIRST..16usize) { i => self.hide_panel(i) };
         self.graph_wires_dirty = true;
@@ -1477,7 +1545,12 @@ impl WorldspaceUi {
         let mut prev_float_pos: Vec<Vec3> = Vec::new();
         let mut prev_float_r: Vec<Vec3> = Vec::new();
         let mut prev_float_u: Vec<Vec3> = Vec::new();
-        if(not(reset_float)) {
+        if(reset_float) {
+            self.dragging = false;
+            self.drag_tile_idx = -1i32;
+            self.graph_rail_offset = 0.0f32;
+            self.graph_rail_target = 0.0f32;
+        } else {
             for(0usize..self.graph_tiles.len()) {
                 i => {
                     if(self.graph_tiles[i].floating) {
@@ -1767,8 +1840,8 @@ impl WorldspaceUi {
         self.graph_status = String::from("Added 3D tile ") + fn_name.as_str()
             + "() - Ctrl+Enter to reload";
         self.graph_status_err = false;
-        self.set_focus("tile", tid.as_str(), free_idx);
         self.layout_graph_3d();
+        self.focus_graph_tile(tid.as_str());
         self.redraw_graph_topbar();
         let last_i = self.graph_tiles.len() - 1usize;
         self.redraw_graph_tile_idx(last_i);
@@ -3053,9 +3126,74 @@ impl WorldspaceUi {
                 11.0f32
             );
 
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "TIME OF DAY, MIRROR & COMPANION",
+                bx,
+                by + 74.0f32,
+                360.0f32,
+                10.0f32,
+                ui_rgba(252u8, 211u8, 77u8, 255u8),
+                0u8
+            );
+            let s_tods = ["Golden Hour", "Daylight", "Twilight"];
+            for(0usize..3usize) {
+                i => {
+                    let act = String::from("tod:") + (i as i64).to_string().as_str();
+                    let st = if(snap.tod_id == (i as u32)) { 2u8 } else { 0u8 };
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        bx + (i as f32) * 112.0f32,
+                        by + 90.0f32,
+                        104.0f32,
+                        30.0f32,
+                        s_tods[i],
+                        act.as_str(),
+                        st,
+                        11.0f32
+                    );
+                }
+            };
+            let smir = if(snap.mirror) { "Mirror: ON" } else { "Mirror: OFF" };
+            let sbot = if(snap.bot_enabled) { "Bot: ON" } else { "Bot: OFF" };
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 344.0f32,
+                by + 90.0f32,
+                118.0f32,
+                30.0f32,
+                smir,
+                "toggle_mirror",
+                if(snap.mirror) { 2u8 } else { 0u8 },
+                11.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 468.0f32,
+                by + 90.0f32,
+                122.0f32,
+                30.0f32,
+                sbot,
+                "toggle_bot",
+                if(snap.bot_enabled) { 2u8 } else { 0u8 },
+                11.0f32
+            );
+            let scam = if(snap.first_person) { "Camera: 1P" } else { "Camera: 3P" };
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 596.0f32,
+                by + 90.0f32,
+                bw - 596.0f32,
+                30.0f32,
+                scam,
+                "toggle_cam",
+                0u8,
+                11.0f32
+            );
+
             Canvas::fill_rounded_rect(
                 &mut self.panels[WS_PANEL_DASH].canvas,
-                Rect::new(bx, by + 74.0f32, bw, 200.0f32),
+                Rect::new(bx, by + 132.0f32, bw, 178.0f32),
                 ui_rgba(15u8, 23u8, 42u8, 155u8),
                 CornerRadius::all(9.0f32),
                 clip
@@ -3064,7 +3202,7 @@ impl WorldspaceUi {
                 &mut self.panels[WS_PANEL_DASH].canvas,
                 "WORLDSPACE CONTROLS (DESKTOP + WEB UNIFIED)",
                 bx + 14.0f32,
-                by + 94.0f32,
+                by + 150.0f32,
                 460.0f32,
                 11.0f32,
                 ui_rgba(252u8, 211u8, 77u8, 255u8),
@@ -3083,7 +3221,7 @@ impl WorldspaceUi {
                         &mut self.panels[WS_PANEL_DASH].canvas,
                         clines[i],
                         bx + 14.0f32,
-                        by + 120.0f32 + (i as f32) * 24.0f32,
+                        by + 174.0f32 + (i as f32) * 22.0f32,
                         bw - 28.0f32,
                         11.0f32,
                         ui_rgba(203u8, 213u8, 225u8, 255u8),
@@ -3100,7 +3238,7 @@ impl WorldspaceUi {
                 &mut self.panels[WS_PANEL_DASH].canvas,
                 live.as_str(),
                 bx + 14.0f32,
-                by + 252.0f32,
+                by + 292.0f32,
                 bw - 28.0f32,
                 11.0f32,
                 ui_rgba(110u8, 231u8, 183u8, 255u8),
@@ -3560,7 +3698,9 @@ impl WorldspaceUi {
             Canvas::fill_rounded_rect(
                 &mut self.panels[p_idx].canvas,
                 code_rect,
-                ui_rgba(4u8, 8u8, 16u8, 235u8),
+                if(is_foc and { self.select_all }) { ui_rgba(18u8, 42u8, 72u8, 240u8) } else {
+                    ui_rgba(4u8, 8u8, 16u8, 235u8)
+                },
                 CornerRadius::all(7.0f32),
                 clip
             );
@@ -3804,25 +3944,42 @@ impl WorldspaceUi {
         snap: &WsDashSnapshot
     ) -> Bool {
         if(self.dragging) {
+            let pi = self.drag_panel_idx;
+            if(pi >= self.panels.len() or { not(self.panels[pi].active) }) {
+                self.dragging = false;
+                self.drag_tile_idx = -1i32;
+                return(false, @on_pointer_move)
+            };
             let (ro, rd) = screen_to_world_ray(vp, cam_eye, cam_fwd, nx, ny);
             let denom = rd.dot(self.drag_plane_n);
-            if(abs_f32(denom) > 0.00001f32) {
-                let t = (self.drag_plane_pt - ro).dot(self.drag_plane_n) / denom;
-                if(t > 0.25f32 and { t < 12.0f32 }) {
-                    let pt = ro + rd.scale(t) + self.drag_offset;
-                    let pi = self.drag_panel_idx;
-                    let r = self.panels[pi].right;
-                    let u = self.panels[pi].up;
-                    let pw = self.panels[pi].width;
-                    let ph = self.panels[pi].height;
-                    self.set_panel_transform(pi, true, pt, r, u, pw, ph);
-                    if(self.drag_tile_idx >= 0i32
-                        and { (self.drag_tile_idx as usize) < self.graph_tiles.len() }) {
-                        let ti = self.drag_tile_idx as usize;
-                        self.graph_tiles[ti].pos = pt;
-                        self.graph_tiles[ti].right = r;
-                        self.graph_tiles[ti].up = u;
-                        self.graph_wires_dirty = true;
+            if(abs_f32(denom) > 0.01f32) {
+                let raw_t = (self.drag_plane_pt - ro).dot(self.drag_plane_n) / denom;
+                if(raw_t == raw_t and { raw_t > 0.35f32 } and { raw_t < 7.5f32 }) {
+                    let t = clamp_f32(raw_t, 0.55f32, 5.5f32);
+                    let mut pt = ro + rd.scale(t) + self.drag_offset;
+                    if(pt.x == pt.x and { pt.y == pt.y } and { pt.z == pt.z }) {
+                        let rel = pt - cam_eye;
+                        let dist = rel.length();
+                        if(dist > 5.2f32) {
+                            pt = cam_eye + rel.scale(5.2f32 / dist);
+                        } else if(dist < 0.65f32 and { dist > 0.001f32 }) {
+                            pt = cam_eye + rel.scale(0.65f32 / dist);
+                        } else {};
+                        let min_y = cam_eye.y - 1.8f32;
+                        if(pt.y < min_y) { pt.y = min_y };
+                        let r = self.panels[pi].right;
+                        let u = self.panels[pi].up;
+                        let pw = self.panels[pi].width;
+                        let ph = self.panels[pi].height;
+                        self.set_panel_transform(pi, true, pt, r, u, pw, ph);
+                        if(self.drag_tile_idx >= 0i32
+                            and { (self.drag_tile_idx as usize) < self.graph_tiles.len() }) {
+                            let ti = self.drag_tile_idx as usize;
+                            self.graph_tiles[ti].pos = pt;
+                            self.graph_tiles[ti].right = r;
+                            self.graph_tiles[ti].up = u;
+                            self.graph_wires_dirty = true;
+                        };
                     };
                 };
             };
@@ -3998,13 +4155,19 @@ impl WorldspaceUi {
                             self.dragging = true;
                             self.drag_panel_idx = pi;
                             self.drag_tile_idx = -1i32;
-                            self.drag_plane_n = self.panels[pi].normal;
-                            self.drag_plane_pt = self.panels[pi].pos;
+                            self.drag_plane_n = cam_fwd.scale(-1.0f32).normalize_or(
+                                self.panels[pi].normal
+                            );
+                            self.drag_plane_pt = hit.world_pt;
                             self.drag_offset = self.panels[pi].pos - hit.world_pt;
                             if(str_starts_with(act.as_str(), "drag_tile:")) {
                                 let ti = parse_trailing_usize(act.as_str(), 10usize);
                                 if(ti < self.graph_tiles.len()) {
                                     self.drag_tile_idx = ti as i32;
+                                    if(not(self.graph_tiles[ti].floating)) {
+                                        self.drag_offset = self.drag_offset
+                                            + self.drag_plane_n.scale(0.14f32);
+                                    };
                                     self.graph_tiles[ti].floating = true;
                                     self.redraw_graph_tile_idx(ti);
                                 };
@@ -4044,6 +4207,8 @@ impl WorldspaceUi {
     ) -> WsActionResult {
         if(act == "close_dash") {
             self.dash_open = false;
+            self.dragging = false;
+            self.drag_tile_idx = -1i32;
             self.hide_panel(WS_PANEL_DASH);
             if(self.focus_panel_idx == WS_PANEL_DASH) { self.clear_focus() };
             return(WsActionResult::ok(), @dispatch_hit_action)
@@ -4142,11 +4307,31 @@ impl WorldspaceUi {
             if(ti < self.graph_tiles.len()) {
                 let p_idx = self.graph_tiles[ti].panel_idx;
                 let tid = String::from(self.graph_tiles[ti].id.as_str());
-                self.set_focus("tile", tid.as_str(), p_idx);
-                // Place caret at clicked line/col
+                let was_same = self.focus_kind.as_str() == "tile"
+                    and { self.focus_tile_id.as_str() == tid.as_str() };
                 let lines = split_lines(self.graph_tiles[ti].source.as_str());
+                let ch = (self.panels[p_idx].canvas.height as f32) - 92.0f32;
+                let max_vis = max_f32(1.0f32, (ch - 10.0f32) / 19.0f32) as usize;
+                let mut start_line = 0usize;
+                if(was_same and { lines.len() > max_vis }) {
+                    let raw = self.graph_tiles[ti].source.as_bytes();
+                    let cur_lim = if(self.graph_tiles[ti].cursor < raw.len()) {
+                        self.graph_tiles[ti].cursor
+                    } else { raw.len() };
+                    let mut cur_ln = 0usize;
+                    for(0usize..cur_lim) {
+                        bi => if(raw[bi] == 10u8) { cur_ln = cur_ln + 1usize };
+                    };
+                    if(cur_ln + 2usize > max_vis) {
+                        let want = cur_ln + 2usize - max_vis;
+                        let cap = lines.len() - max_vis;
+                        start_line = if(want < cap) { want } else { cap };
+                    };
+                };
+                self.set_focus("tile", tid.as_str(), p_idx);
+                // Place caret at clicked line/col (accounting for vertical scroll)
                 let rel_y = max_f32(0.0f32, hit.py - 54.0f32);
-                let mut click_l = (rel_y / 19.0f32) as usize;
+                let mut click_l = start_line + ((rel_y / 19.0f32) as usize);
                 if(click_l >= lines.len()) {
                     click_l = if(lines.len() > 0usize) { lines.len() - 1usize } else { 0usize }
                 };
@@ -4253,54 +4438,80 @@ impl WorldspaceUi {
         if(not(self.is_text_focused()) or { txt.as_bytes().len() == 0usize }) {
             return((), @insert_text)
         };
+        let replace_all = self.select_all;
+        self.select_all = false;
         if(self.focus_kind.as_str() == "chat") {
-            let b = txt.as_bytes();
-            for(0usize..b.len()) {
-                i =>
-                    {
-                        if(b[i] != 10u8 and { b[i] != 13u8 }) {
-                            self.chat_draft.push(b[i] as char)
-                        };
-                    }
+            let clean = strip_newlines_utf8(txt);
+            if(replace_all) { self.chat_draft = clean } else {
+                self.chat_draft.push_str(clean.as_str())
             };
             self.redraw_chat();
         } else if(self.focus_kind.as_str() == "dash_chat") {
-            let b = txt.as_bytes();
-            for(0usize..b.len()) {
-                i => {
-                    if(b[i] != 10u8 and { b[i] != 13u8 }) {
-                        self.dash_chat_draft.push(b[i] as char);
-                    };
-                }
+            let clean = strip_newlines_utf8(txt);
+            if(replace_all) { self.dash_chat_draft = clean } else {
+                self.dash_chat_draft.push_str(clean.as_str())
             };
             self.redraw_dash(snap);
         } else if(self.focus_kind.as_str() == "world_title") {
-            let b = txt.as_bytes();
-            for(0usize..b.len()) {
-                i => {
-                    if(b[i] != 10u8 and { b[i] != 13u8 }) {
-                        self.dash_world_title.push(b[i] as char);
-                    };
-                }
+            let clean = strip_newlines_utf8(txt);
+            if(replace_all) { self.dash_world_title = clean } else {
+                self.dash_world_title.push_str(clean.as_str())
             };
             self.redraw_dash(snap);
         } else if(self.focus_kind.as_str() == "tile") {
             for(0usize..self.graph_tiles.len()) {
                 i => {
                     if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
-                        let slen = self.graph_tiles[i].source.as_bytes().len();
-                        let c = if(self.graph_tiles[i].cursor < slen) { self.graph_tiles[i].cursor }
-                        else { slen };
-                        let pre = slice_bytes_str(self.graph_tiles[i].source.as_str(), 0usize, c);
-                        let post = slice_bytes_str(self.graph_tiles[i].source.as_str(), c, slen);
-                        self.graph_tiles[i].source = pre + txt + post.as_str();
-                        self.graph_tiles[i].cursor = c + txt.as_bytes().len();
+                        if(replace_all) {
+                            self.graph_tiles[i].source = String::from(txt);
+                            self.graph_tiles[i].cursor = txt.as_bytes().len();
+                        } else {
+                            let slen = self.graph_tiles[i].source.as_bytes().len();
+                            let c = if(self.graph_tiles[i].cursor < slen) {
+                                self.graph_tiles[i].cursor
+                            } else { slen };
+                            let pre = slice_bytes_str(
+                                self.graph_tiles[i].source.as_str(),
+                                0usize,
+                                c
+                            );
+                            let post = slice_bytes_str(
+                                self.graph_tiles[i].source.as_str(),
+                                c,
+                                slen
+                            );
+                            self.graph_tiles[i].source = pre + txt + post.as_str();
+                            self.graph_tiles[i].cursor = c + txt.as_bytes().len();
+                        };
                         self.redraw_graph_tile_idx(i);
                         return((), @insert_text)
                     };
                 }
             };
         } else {};
+    }
+
+    fn focused_text_copy(self: &Self) -> String {
+        if(self.focus_kind.as_str() == "chat") { String::from(self.chat_draft.as_str()) }
+        else if(self.focus_kind.as_str() == "dash_chat") {
+            String::from(self.dash_chat_draft.as_str())
+        }
+        else if(self.focus_kind.as_str() == "world_title") {
+            String::from(self.dash_world_title.as_str())
+        }
+        else if(self.focus_kind.as_str() == "tile") {
+            for(0usize..self.graph_tiles.len()) {
+                i => {
+                    if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
+                        return(
+                            String::from(self.graph_tiles[i].source.as_str()),
+                            @focused_text_copy
+                        )
+                    };
+                }
+            };
+            String::new()
+        } else { String::new() }
     }
 
     pub fn on_key_down(
@@ -4333,6 +4544,8 @@ impl WorldspaceUi {
             };
             if(self.dash_open) {
                 self.dash_open = false;
+                self.dragging = false;
+                self.drag_tile_idx = -1i32;
                 self.hide_panel(WS_PANEL_DASH);
                 return(WsActionResult::ok(), @on_key_down)
             };
@@ -4345,7 +4558,23 @@ impl WorldspaceUi {
         };
 
         if(self.is_text_focused()) {
+            if(ctrl and { code == WS_KEY_A }) {
+                self.select_all = true;
+                self.redraw_all_active(snap);
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            if(ctrl and { code == WS_KEY_C }) {
+                let txt = self.focused_text_copy();
+                let act = String::from("copy_text:") + txt.as_str();
+                self.push_host_action(act.as_str());
+                return(WsActionResult::ok(), @on_key_down)
+            };
+            // Let host / browser handle Ctrl+V paste and other OS Ctrl shortcuts cleanly
+            if(ctrl) {
+                return(WsActionResult::none(), @on_key_down)
+            };
             if(code == WS_KEY_ENTER) {
+                self.select_all = false;
                 if(self.focus_kind.as_str() == "chat") {
                     let msg = String::from(self.chat_draft.as_str());
                     self.chat_draft = String::new();
@@ -4367,56 +4596,76 @@ impl WorldspaceUi {
                 } else {};
             };
             if(code == WS_KEY_BACKSPACE) {
+                let clear_all = self.select_all;
+                self.select_all = false;
                 if(self.focus_kind.as_str() == "chat") {
                     let n = self.chat_draft.as_bytes().len();
-                    if(n > 0usize) {
-                        self.chat_draft = slice_bytes_str(
-                            self.chat_draft.as_str(),
-                            0usize,
-                            n - 1usize
-                        );
+                    if(clear_all) {
+                        self.chat_draft = String::new();
                         self.redraw_chat()
-                    };
+                    } else if(n > 0usize) {
+                        let cut = prev_utf8_boundary(self.chat_draft.as_bytes(), n);
+                        self.chat_draft = slice_bytes_str(self.chat_draft.as_str(), 0usize, cut);
+                        self.redraw_chat()
+                    } else {};
                 } else if(self.focus_kind.as_str() == "dash_chat") {
                     let n = self.dash_chat_draft.as_bytes().len();
-                    if(n > 0usize) {
+                    if(clear_all) {
+                        self.dash_chat_draft = String::new();
+                        self.redraw_dash(snap)
+                    } else if(n > 0usize) {
+                        let cut = prev_utf8_boundary(self.dash_chat_draft.as_bytes(), n);
                         self.dash_chat_draft = slice_bytes_str(
                             self.dash_chat_draft.as_str(),
                             0usize,
-                            n - 1usize
+                            cut
                         );
                         self.redraw_dash(snap)
-                    };
+                    } else {};
                 } else if(self.focus_kind.as_str() == "world_title") {
                     let n = self.dash_world_title.as_bytes().len();
-                    if(n > 0usize) {
+                    if(clear_all) {
+                        self.dash_world_title = String::new();
+                        self.redraw_dash(snap)
+                    } else if(n > 0usize) {
+                        let cut = prev_utf8_boundary(self.dash_world_title.as_bytes(), n);
                         self.dash_world_title = slice_bytes_str(
                             self.dash_world_title.as_str(),
                             0usize,
-                            n - 1usize
+                            cut
                         );
                         self.redraw_dash(snap)
-                    };
+                    } else {};
                 } else if(self.focus_kind.as_str() == "tile") {
                     for(0usize..self.graph_tiles.len()) {
                         i => {
                             if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
-                                let c = self.graph_tiles[i].cursor;
-                                let slen = self.graph_tiles[i].source.as_bytes().len();
-                                if(c > 0usize and { c <= slen }) {
-                                    let pre = slice_bytes_str(
-                                        self.graph_tiles[i].source.as_str(),
-                                        0usize,
-                                        c - 1usize
-                                    );
-                                    let post = slice_bytes_str(
-                                        self.graph_tiles[i].source.as_str(),
-                                        c,
-                                        slen
-                                    );
-                                    self.graph_tiles[i].source = pre + post.as_str();
-                                    self.graph_tiles[i].cursor = c - 1usize;
+                                if(clear_all) {
+                                    self.graph_tiles[i].source = String::new();
+                                    self.graph_tiles[i].cursor = 0usize;
                                     self.redraw_graph_tile_idx(i);
+                                } else {
+                                    let c = self.graph_tiles[i].cursor;
+                                    let slen = self.graph_tiles[i].source.as_bytes().len();
+                                    if(c > 0usize and { c <= slen }) {
+                                        let cut = prev_utf8_boundary(
+                                            self.graph_tiles[i].source.as_bytes(),
+                                            c
+                                        );
+                                        let pre = slice_bytes_str(
+                                            self.graph_tiles[i].source.as_str(),
+                                            0usize,
+                                            cut
+                                        );
+                                        let post = slice_bytes_str(
+                                            self.graph_tiles[i].source.as_str(),
+                                            c,
+                                            slen
+                                        );
+                                        self.graph_tiles[i].source = pre + post.as_str();
+                                        self.graph_tiles[i].cursor = cut;
+                                        self.redraw_graph_tile_idx(i);
+                                    };
                                 };
                             };
                         }
@@ -4425,24 +4674,36 @@ impl WorldspaceUi {
                 return(WsActionResult::ok(), @on_key_down)
             };
             if(code == WS_KEY_DELETE and { self.focus_kind.as_str() == "tile" }) {
+                let clear_all = self.select_all;
+                self.select_all = false;
                 for(0usize..self.graph_tiles.len()) {
                     i => {
                         if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
-                            let c = self.graph_tiles[i].cursor;
-                            let slen = self.graph_tiles[i].source.as_bytes().len();
-                            if(c < slen) {
-                                let pre = slice_bytes_str(
-                                    self.graph_tiles[i].source.as_str(),
-                                    0usize,
-                                    c
-                                );
-                                let post = slice_bytes_str(
-                                    self.graph_tiles[i].source.as_str(),
-                                    c + 1usize,
-                                    slen
-                                );
-                                self.graph_tiles[i].source = pre + post.as_str();
+                            if(clear_all) {
+                                self.graph_tiles[i].source = String::new();
+                                self.graph_tiles[i].cursor = 0usize;
                                 self.redraw_graph_tile_idx(i);
+                            } else {
+                                let c = self.graph_tiles[i].cursor;
+                                let slen = self.graph_tiles[i].source.as_bytes().len();
+                                if(c < slen) {
+                                    let nxt = next_utf8_boundary(
+                                        self.graph_tiles[i].source.as_bytes(),
+                                        c
+                                    );
+                                    let pre = slice_bytes_str(
+                                        self.graph_tiles[i].source.as_str(),
+                                        0usize,
+                                        c
+                                    );
+                                    let post = slice_bytes_str(
+                                        self.graph_tiles[i].source.as_str(),
+                                        nxt,
+                                        slen
+                                    );
+                                    self.graph_tiles[i].source = pre + post.as_str();
+                                    self.redraw_graph_tile_idx(i);
+                                };
                             };
                         };
                     }
@@ -4457,16 +4718,21 @@ impl WorldspaceUi {
                 code == WS_KEY_LEFT or { code == WS_KEY_RIGHT } or { code == WS_KEY_UP }
                     or { code == WS_KEY_DOWN } or { code == WS_KEY_HOME } or { code == WS_KEY_END }
             }) {
+                self.select_all = false;
                 self.move_tile_caret(code);
                 return(WsActionResult::ok(), @on_key_down)
             };
-            if(not(ctrl) and { ch >= 32u32 } and { ch < 127u32 }) {
+            if(ch >= 32u32 and { ch < 127u32 }) {
                 let mut s = String::with_capacity(1);
                 s.push((ch as u8) as char);
                 self.insert_text(s.as_str(), snap);
                 return(WsActionResult::ok(), @on_key_down)
             };
             return(WsActionResult::ok(), @on_key_down)
+        };
+
+        if(ctrl) {
+            return(WsActionResult::none(), @on_key_down)
         };
 
         // Global 3D Worldspace UX Hotkeys
@@ -4498,11 +4764,17 @@ impl WorldspaceUi {
                     let slen = self.graph_tiles[i].source.as_bytes().len();
                     if(code == WS_KEY_LEFT) {
                         if(self.graph_tiles[i].cursor > 0usize) {
-                            self.graph_tiles[i].cursor = self.graph_tiles[i].cursor - 1usize
+                            self.graph_tiles[i].cursor = prev_utf8_boundary(
+                                self.graph_tiles[i].source.as_bytes(),
+                                self.graph_tiles[i].cursor
+                            )
                         };
                     } else if(code == WS_KEY_RIGHT) {
                         if(self.graph_tiles[i].cursor < slen) {
-                            self.graph_tiles[i].cursor = self.graph_tiles[i].cursor + 1usize
+                            self.graph_tiles[i].cursor = next_utf8_boundary(
+                                self.graph_tiles[i].source.as_bytes(),
+                                self.graph_tiles[i].cursor
+                            )
                         };
                     } else {
                         let lines = split_lines(self.graph_tiles[i].source.as_str());
@@ -4590,20 +4862,177 @@ impl WorldspaceUi {
             i => { if(self.panels[i].active) { active_cnt = active_cnt + 1usize }; }
         };
         let mut flt_cnt = 0usize;
+        let mut foc_src = String::new();
+        let mut foc_cur = 0usize;
         for(0usize..self.graph_tiles.len()) {
-            i => { if(self.graph_tiles[i].floating) { flt_cnt = flt_cnt + 1usize }; }
+            i => {
+                if(self.graph_tiles[i].floating) { flt_cnt = flt_cnt + 1usize };
+                if(self.focus_kind.as_str() == "tile"
+                    and { self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str() }) {
+                    foc_src = String::from(self.graph_tiles[i].source.as_str());
+                    foc_cur = self.graph_tiles[i].cursor;
+                };
+            }
         };
+        let dp = self.panels[WS_PANEL_DASH].pos;
         String::from("{\"allWorldspace\":true,\"unifiedGlorious\":true,\"radialOpen\":")
             + (if(self.radial_open) { "true" } else { "false" }) + ",\"radialMenuId\":\""
-            + self.radial_menu.as_str() + "\",\"dashOpen\":"
+            + ws_json_esc(self.radial_menu.as_str()).as_str() + "\",\"dashOpen\":"
             + (if(self.dash_open) { "true" } else { "false" }) + ",\"dashTab\":\""
-            + self.dash_tab.as_str() + "\",\"graphOpen\":"
-            + (if(self.graph_open) { "true" } else { "false" }) + ",\"chatOpen\":"
-            + (if(self.chat_open) { "true" } else { "false" }) + ",\"textFocused\":"
-            + (if(self.is_text_focused()) { "true" } else { "false" }) + ",\"activePanels\":"
+            + ws_json_esc(self.dash_tab.as_str()).as_str() + "\",\"dashPos\":["
+            + fmt_f2(dp.x).as_str() + "," + fmt_f2(dp.y).as_str() + "," + fmt_f2(dp.z).as_str()
+            + "],\"graphOpen\":" + (if(self.graph_open) { "true" } else { "false" })
+            + ",\"chatOpen\":" + (if(self.chat_open) { "true" } else { "false" })
+            + ",\"textFocused\":" + (if(self.is_text_focused()) { "true" } else { "false" })
+            + ",\"focusKind\":\"" + ws_json_esc(self.focus_kind.as_str()).as_str()
+            + "\",\"focusTileId\":\"" + ws_json_esc(self.focus_tile_id.as_str()).as_str()
+            + "\",\"focusedCursor\":" + (foc_cur as i64).to_string().as_str()
+            + ",\"focusedSource\":\"" + ws_json_esc(foc_src.as_str()).as_str() + "\",\"selectAll\":"
+            + (if(self.select_all) { "true" } else { "false" }) + ",\"dragging\":"
+            + (if(self.dragging) { "true" } else { "false" }) + ",\"activePanels\":"
             + (active_cnt as i64).to_string().as_str() + ",\"graphTiles\":"
             + (self.graph_tiles.len() as i64).to_string().as_str() + ",\"graphWires\":"
             + (self.graph_wires.len() as i64).to_string().as_str() + ",\"floatingTiles\":"
-            + (flt_cnt as i64).to_string().as_str() + "}"
+            + (flt_cnt as i64).to_string().as_str() + ",\"graphRailOffset\":"
+            + fmt_f2(self.graph_rail_offset).as_str() + ",\"graphRailTarget\":"
+            + fmt_f2(self.graph_rail_target).as_str() + ",\"graphStatus\":\""
+            + ws_json_esc(self.graph_status.as_str()).as_str() + "\",\"graphStatusErr\":"
+            + (if(self.graph_status_err) { "true" } else { "false" }) + ",\"activeAvatarKey\":\""
+            + ws_json_esc(self.active_avatar_key.as_str()).as_str() + "\",\"worldTitle\":\""
+            + ws_json_esc(self.dash_world_title.as_str()).as_str() + "\",\"chatDraft\":\""
+            + ws_json_esc(self.chat_draft.as_str()).as_str() + "\",\"dashChatDraft\":\""
+            + ws_json_esc(self.dash_chat_draft.as_str()).as_str() + "\"}"
+    }
+
+    // Project a 3D panel-local pixel `(px, py)` through `vp` into normalized screen `(nx, ny) in [0,1]`.
+    fn project_panel_pt(p: &WsUiPanelRuntime, vp: Mat4, px: f32, py: f32) -> Option<(f32, f32)> {
+        let cw = max_f32(1.0f32, p.canvas.width as f32);
+        let ch = max_f32(1.0f32, p.canvas.height as f32);
+        let u = px / cw;
+        let v = py / ch;
+        let lx = (u - 0.5f32) * p.width;
+        let ly = (0.5f32 - v) * p.height;
+        let wp = p.pos + p.right.scale(lx) + p.up.scale(ly);
+        let clip = vp.mul_vec4(Vec4::new(wp.x, wp.y, wp.z, 1.0f32));
+        if(clip.w <= 0.05f32) { return(None, @project_panel_pt) };
+        let nx = (clip.x / clip.w) * 0.5f32 + 0.5f32;
+        let ny = 0.5f32 - (clip.y / clip.w) * 0.5f32;
+        Some((nx, ny))
+    }
+
+    pub fn projected_hits_json(self: &Self, vp: Mat4) -> String {
+        let mut out = String::with_capacity(2048);
+        out.push('[');
+        let mut first = true;
+        for(0usize..self.panels.len()) {
+            pi => {
+                let p = &self.panels[pi];
+                if(p.active) {
+                    if(pi == WS_PANEL_RADIAL) {
+                        let cx = (p.canvas.width as f32) * 0.5f32;
+                        let cy = (p.canvas.height as f32) * 0.5f32;
+                        if(Self::project_panel_pt(p, vp, cx, cy)) {
+                            (nx, ny) => {
+                                if(not(first)) { out.push(',') };
+                                first = false;
+                                out.push_str("{\"p\":1,\"a\":\"radial_hub\",\"nx\":");
+                                out.push_str(fmt_f2(nx).as_str());
+                                out.push_str(",\"ny\":");
+                                out.push_str(fmt_f2(ny).as_str());
+                                out.push('}');
+                            }
+                        };
+                        let (_, _, items) = build_radial_petals(
+                            self.radial_menu.as_str(),
+                            self.radial_context_label.as_str()
+                        );
+                        let n = items.len();
+                        if(n > 0usize) {
+                            let step = TAU / (n as f32);
+                            let rm = 129.0f32;
+                            for(0usize..n) {
+                                ii => {
+                                    let a_mid = -PI * 0.5f32 + (ii as f32) * step;
+                                    let lx = cx + cos(a_mid) * rm;
+                                    let ly = cy + sin(a_mid) * rm;
+                                    if(Self::project_panel_pt(p, vp, lx, ly)) {
+                                        (nx, ny) => {
+                                            if(not(first)) { out.push(',') };
+                                            first = false;
+                                            out.push_str("{\"p\":1,\"a\":\"");
+                                            out.push_str(
+                                                ws_json_esc(items[ii].action.as_str()).as_str()
+                                            );
+                                            out.push_str("\",\"nx\":");
+                                            out.push_str(fmt_f2(nx).as_str());
+                                            out.push_str(",\"ny\":");
+                                            out.push_str(fmt_f2(ny).as_str());
+                                            out.push('}');
+                                        }
+                                    };
+                                }
+                            };
+                        };
+                    } else {
+                        for(0usize..p.hits.len()) {
+                            hi => {
+                                let r = &p.hits[hi];
+                                let cx = r.x + r.w * 0.5f32;
+                                let cy = r.y + r.h * 0.5f32;
+                                if(Self::project_panel_pt(p, vp, cx, cy)) {
+                                    (nx, ny) => {
+                                        if(not(first)) { out.push(',') };
+                                        first = false;
+                                        out.push_str("{\"p\":");
+                                        out.push_str((pi as i64).to_string().as_str());
+                                        out.push_str(",\"a\":\"");
+                                        out.push_str(ws_json_esc(r.action.as_str()).as_str());
+                                        out.push_str("\",\"nx\":");
+                                        out.push_str(fmt_f2(nx).as_str());
+                                        out.push_str(",\"ny\":");
+                                        out.push_str(fmt_f2(ny).as_str());
+                                        out.push('}');
+                                    }
+                                };
+                            }
+                        };
+                    };
+                };
+            }
+        };
+        out.push(']');
+        out
+    }
+
+    pub fn graph_tiles_json(self: &Self) -> String {
+        let mut out = String::with_capacity(512);
+        out.push('[');
+        for(0usize..self.graph_tiles.len()) {
+            i => {
+                if(i > 0usize) { out.push(',') };
+                let t = &self.graph_tiles[i];
+                out.push_str("{\"i\":");
+                out.push_str((i as i64).to_string().as_str());
+                out.push_str(",\"p\":");
+                out.push_str((t.panel_idx as i64).to_string().as_str());
+                out.push_str(",\"id\":\"");
+                out.push_str(ws_json_esc(t.id.as_str()).as_str());
+                out.push_str("\",\"kind\":\"");
+                out.push_str(ws_json_esc(t.kind.as_str()).as_str());
+                out.push_str("\",\"floating\":");
+                out.push_str(if(t.floating) { "true" } else { "false" });
+                out.push_str(",\"pos\":[");
+                out.push_str(fmt_f2(t.pos.x).as_str());
+                out.push(',');
+                out.push_str(fmt_f2(t.pos.y).as_str());
+                out.push(',');
+                out.push_str(fmt_f2(t.pos.z).as_str());
+                out.push_str("],\"len\":");
+                out.push_str((t.source.as_bytes().len() as i64).to_string().as_str());
+                out.push('}');
+            }
+        };
+        out.push(']');
+        out
     }
 }

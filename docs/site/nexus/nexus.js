@@ -915,6 +915,14 @@ export class NexusWasmHost {
     const n = this.ex.nexus_ws_ui_summary_json();
     return n > 0 ? this.readOutJson() : null;
   }
+  e2eStateJson() {
+    if (typeof this.ex.nexus_e2e_state_json !== "function") return null;
+    const n = this.ex.nexus_e2e_state_json();
+    return n > 0 ? this.readOutJson() : null;
+  }
+  toggleSit() {
+    if (typeof this.ex.nexus_toggle_sit === "function") this.ex.nexus_toggle_sit();
+  }
   wsUiTakeHostAction() {
     if (typeof this.ex.nexus_ws_ui_take_host_action !== "function") return "";
     const n = this.ex.nexus_ws_ui_take_host_action();
@@ -7157,6 +7165,10 @@ async function bootBrowserApp() {
         u.searchParams.set("room", activeRoomSlug);
         navigator.clipboard?.writeText(u.toString()).catch(() => {});
         showToast(`Copied invite: ?room=${activeRoomSlug}`);
+      } else if (act.startsWith("copy_text:")) {
+        const txt = act.slice(10);
+        navigator.clipboard?.writeText(txt).catch(() => {});
+        showToast("Copied to clipboard");
       } else if (act === "upload_asset") {
         if (fileInput) fileInput.click();
       } else if (act === "toggle_mic") {
@@ -7207,7 +7219,15 @@ async function bootBrowserApp() {
     handleWheel: (dy) => wasm.wsUiWheel(dy),
     handleKeyDown: (e) => {
       const evCode = DOM_CODE_TO_EVDEV[e.code] || 0;
-      const ch = (!e.ctrlKey && !e.metaKey && !e.altKey && e.key && e.key.length === 1) ? e.key.charCodeAt(0) : 0;
+      const isChar = !e.ctrlKey && !e.metaKey && !e.altKey && e.key && e.key.length === 1;
+      const cp = isChar ? e.key.charCodeAt(0) : 0;
+      if (isChar && cp >= 127 && wasm.wsUiIsTextFocused()) {
+        wasm.wsUiInsertText(e.key);
+        e.preventDefault();
+        drainWsUiHostActions();
+        return true;
+      }
+      const ch = (isChar && cp < 127) ? cp : 0;
       if (e.repeat && !wasm.wsUiIsTextFocused()) return false;
       if (evCode === 0 && ch === 0 && !wasm.wsUiIsTextFocused()) return false;
       const handled = wasm.wsUiKeyDown(evCode, ch, !!(e.ctrlKey || e.metaKey));
@@ -7334,17 +7354,20 @@ async function bootBrowserApp() {
       else if (e.code === "KeyX") setGizmoUi(2);
       else if (e.code === "KeyZ") { if (wasm.brushEvent(3)) showToast("Undid ribbon stroke"); }
       else if (e.code === "KeyE") pendingActions |= ACT_INTERACT;
+      else if (e.code === "KeyF") wasm.toggleSit();
+      else if (e.code === "KeyL") wasm.toggleMirror();
       else if (e.code === "KeyI") setDashOpen(true, "inspector");
       else if (e.code === "KeyP") pendingActions |= ACT_SPAWN_PROP;
       else if (e.code === "KeyV") pendingActions |= ACT_CYCLE_DEBUG;
       else if (e.code === "KeyT") pendingActions |= ACT_TOGGLE_BOT;
       else if (e.code === "KeyM") setDashOpen(true, "worlds");
-      else if ((e.code === "BracketLeft" || e.code === "BracketRight") && presetSelect) {
-        const opts = Array.from(presetSelect.options).map((o) => o.value);
-        const cur = opts.indexOf(presetSelect.value);
+      else if (e.code === "BracketLeft" || e.code === "BracketRight") {
+        const opts = ["vita.vrm", "shino.vrm", "kai.vrm", "builtin"];
+        const curIdx = opts.indexOf(profile.avatar || "vita.vrm");
+        const cur = curIdx >= 0 ? curIdx : 0;
         const next = (cur + (e.code === "BracketRight" ? 1 : opts.length - 1)) % opts.length;
-        presetSelect.value = opts[next];
-        applyPreset(presetSelect.value);
+        if (presetSelect) presetSelect.value = opts[next];
+        applyPreset(opts[next]);
       }
     }
   });
@@ -7357,6 +7380,7 @@ async function bootBrowserApp() {
     heldKeys = 0;
     primaryMouseHeld = false;
     dragging = false;
+    wsUi.handleMouseUp();
     if (gizmoDragging) { wasm.gizmoPointer(2, false); gizmoDragging = false; }
     if (brushDrawing) { wasm.brushEvent(2); brushDrawing = false; }
   });
@@ -7715,6 +7739,7 @@ async function bootBrowserApp() {
           restoreSnapshot: () => restoreNexusDbSnapshot(),
           scriptGraph: () => (typeof wasm.scriptGraphJson === "function" ? wasm.scriptGraphJson() : null),
           wsUi: () => wsUi.getDebugSummary(),
+          e2eState: () => wasm.e2eStateJson(),
           setRadialOpen: (v, m) => { wsUi.setRadialOpen(v, m); syncWsUiBodyClass(); },
           setDashOpen: (v, t) => { wsUi.setDashOpen(v, t); syncWsUiBodyClass(); },
           setScriptGraphOpen: (v) => { wsUi.setGraphOpen(v); syncWsUiBodyClass(); },

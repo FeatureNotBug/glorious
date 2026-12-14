@@ -14,6 +14,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/select.h>
+#include <unistd.h>
 
 // =========================================================================
 // 64-bit C-ABI from `packages/nexus/client/native_gl_api.glorious`
@@ -102,6 +104,10 @@ extern void      nexus_native_toggle_sit(uintptr_t ctx);
 extern void      nexus_native_toggle_mirror(uintptr_t ctx);
 extern float     nexus_native_fps(uintptr_t ctx);
 extern uint32_t  nexus_native_mcp_port(uintptr_t ctx);
+extern size_t    nexus_native_e2e_state_json(uintptr_t ctx);
+extern int32_t   nexus_native_undo(uintptr_t ctx);
+extern int32_t   nexus_native_redo(uintptr_t ctx);
+extern void      nexus_native_mcp_poll(uintptr_t ctx);
 
 // =========================================================================
 // Constants (matching `native_gl_api.glorious` and `worldspace_ui.glorious`)
@@ -1680,6 +1686,7 @@ static void handle_sdl_event(const SDL_Event *ev, EventCtx *ec) {
             set_pointer_lock(ec->win, ec->pointer_locked, 0, ec->is_hidden);
             *ec->rmb_down = 0;
             *ec->lmb_world_held = 0;
+            nexus_native_ws_ui_pointer_up(ec->ctx);
         }
     } else if (ev->type == SDL_MOUSEMOTION) {
         if (*ec->pointer_locked) {
@@ -1779,6 +1786,8 @@ static void handle_sdl_event(const SDL_Event *ev, EventCtx *ec) {
         }
 
         if (!handled && !repeat && !nexus_native_ws_ui_has_any_open(ec->ctx)) {
+            if (ctrl && sym == SDLK_z) { nexus_native_undo(ec->ctx); return; }
+            if (ctrl && sym == SDLK_y) { nexus_native_redo(ec->ctx); return; }
             if (sym == SDLK_e) *ec->actions |= ACT_INTERACT;
             else if (sym == SDLK_p) *ec->actions |= ACT_SPAWN_PROP;
             else if (sym == SDLK_v) *ec->actions |= ACT_CYCLE_DEBUG;
@@ -1885,6 +1894,276 @@ static int drive_file_exists(const char *dir, const char *fname) {
     return 0;
 }
 
+static SDL_Keycode parse_drive_key(const char *name) {
+    if (!name || !name[0]) return 0;
+    if (strcmp(name, "escape") == 0 || strcmp(name, "esc") == 0) return SDLK_ESCAPE;
+    if (strcmp(name, "tab") == 0) return SDLK_TAB;
+    if (strcmp(name, "grave") == 0 || strcmp(name, "tilde") == 0) return SDLK_BACKQUOTE;
+    if (strcmp(name, "enter") == 0 || strcmp(name, "return") == 0) return SDLK_RETURN;
+    if (strcmp(name, "backspace") == 0) return SDLK_BACKSPACE;
+    if (strcmp(name, "delete") == 0) return SDLK_DELETE;
+    if (strcmp(name, "home") == 0) return SDLK_HOME;
+    if (strcmp(name, "end") == 0) return SDLK_END;
+    if (strcmp(name, "up") == 0) return SDLK_UP;
+    if (strcmp(name, "down") == 0) return SDLK_DOWN;
+    if (strcmp(name, "left") == 0) return SDLK_LEFT;
+    if (strcmp(name, "right") == 0) return SDLK_RIGHT;
+    if (strcmp(name, "space") == 0) return SDLK_SPACE;
+    if (strcmp(name, "lbracket") == 0 || strcmp(name, "[") == 0) return SDLK_LEFTBRACKET;
+    if (strcmp(name, "rbracket") == 0 || strcmp(name, "]") == 0) return SDLK_RIGHTBRACKET;
+    if (strlen(name) == 1) {
+        char c = name[0];
+        if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
+        if (c >= 'a' && c <= 'z') return (SDL_Keycode)(SDLK_a + (c - 'a'));
+        if (c >= '0' && c <= '9') return (SDL_Keycode)(SDLK_0 + (c - '0'));
+    }
+    return 0;
+}
+
+static void drain_host_actions(uintptr_t ctx, const char *room_slug) {
+    for (int k = 0; k < 8; k++) {
+        size_t act_len = nexus_native_ws_ui_take_host_action(ctx);
+        if (act_len == 0) break;
+        const char *act_ptr = (const char *)nexus_native_out_buf_ptr(ctx);
+        if (!act_ptr) break;
+        if (act_len == 11 && memcmp(act_ptr, "copy_invite", 11) == 0) {
+            char invite[256];
+            snprintf(invite, sizeof(invite), "https://malekire.github.io/glorious/nexus/?room=%s", room_slug);
+            SDL_SetClipboardText(invite);
+        } else if (act_len >= 10 && memcmp(act_ptr, "copy_text:", 10) == 0) {
+            size_t tlen = act_len - 10;
+            char *tmp = (char *)malloc(tlen + 1);
+            if (tmp) {
+                memcpy(tmp, act_ptr + 10, tlen);
+                tmp[tlen] = '\0';
+                SDL_SetClipboardText(tmp);
+                free(tmp);
+            }
+        }
+    }
+}
+
+static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_t ctx,
+                                 const char *drive_dir, const char *room_slug,
+                                 int is_hidden, int win_w, int win_h, int draw_w, int draw_h) {
+    int running = 1;
+    int pointer_locked = 0;
+    int rmb_down = 0, lmb_world_held = 0;
+    float rmb_start_x = 0.0f, rmb_start_y = 0.0f, rmb_moved = 0.0f;
+    float mouse_dx = 0.0f, mouse_dy = 0.0f, wheel_delta = 0.0f;
+    uint32_t actions = 0u;
+    uint32_t epoch = nexus_native_asset_epoch(ctx);
+    while (glGetError() != GL_NO_ERROR) {}
+
+    // Warm up 2 frames so textures & camera matrices are valid immediately
+    for (int i = 0; i < 2; i++) {
+        epoch = nexus_native_step(ctx, 1.0f / 60.0f, 0u, 0.0f, 0.0f, 0.0f, 0u);
+        drain_host_actions(ctx, room_slug);
+        gl_renderer_render(renderer, ctx, epoch, draw_w, draw_h);
+        SDL_GL_SwapWindow(win);
+    }
+    printf("READY mcp_port=%u\n", nexus_native_mcp_port(ctx));
+    fflush(stdout);
+
+    char line[4096];
+    while (running) {
+        // Wait for stdin line while pumping MCP server every 5ms!
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(STDIN_FILENO, &rfds);
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 5000;
+        int sel = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
+        if (sel == 0) {
+            nexus_native_mcp_poll(ctx);
+            continue;
+        }
+        if (sel < 0) break;
+        if (!fgets(line, sizeof(line), stdin)) break;
+        size_t llen = strlen(line);
+        while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r')) line[--llen] = '\0';
+        if (llen == 0) continue;
+
+        EventCtx ec = {
+            win, ctx, is_hidden, &running, &pointer_locked, &rmb_down, &lmb_world_held,
+            &rmb_start_x, &rmb_start_y, &rmb_moved, &win_w, &win_h, &draw_w, &draw_h,
+            &mouse_dx, &mouse_dy, &wheel_delta, &actions
+        };
+
+        if (strcmp(line, "QUIT") == 0) {
+            printf("OK\n");
+            fflush(stdout);
+            break;
+        } else if (strncmp(line, "STEP", 4) == 0) {
+            int n = 1;
+            unsigned kmask = 0u;
+            float sdx = 0.0f, sdy = 0.0f;
+            sscanf(line + 4, "%d %u %f %f", &n, &kmask, &sdx, &sdy);
+            if (n < 1) n = 1;
+            if (n > 300) n = 300;
+            for (int i = 0; i < n; i++) {
+                int ui_open = nexus_native_ws_ui_has_any_open(ctx);
+                if (ui_open && pointer_locked) {
+                    set_pointer_lock(win, &pointer_locked, 0, is_hidden);
+                }
+                uint32_t keys = ui_open ? 0u : (uint32_t)kmask;
+                if (lmb_world_held && !ui_open) keys |= KEY_PRIMARY_HELD;
+                float fx = (i == 0 ? mouse_dx : 0.0f) + sdx;
+                float fy = (i == 0 ? mouse_dy : 0.0f) + sdy;
+                float fw = (i == 0 ? wheel_delta : 0.0f);
+                uint32_t fa = (i == 0 ? actions : 0u);
+                if (i == 0) { mouse_dx = 0.0f; mouse_dy = 0.0f; wheel_delta = 0.0f; actions = 0u; }
+                epoch = nexus_native_step(ctx, 1.0f / 60.0f, keys, fx, fy, fw, fa);
+                drain_host_actions(ctx, room_slug);
+                gl_renderer_render(renderer, ctx, epoch, draw_w, draw_h);
+                SDL_GL_SwapWindow(win);
+            }
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strcmp(line, "STATE") == 0) {
+            GLenum gerr = glGetError();
+            size_t jlen = nexus_native_e2e_state_json(ctx);
+            const char *jptr = (const char *)nexus_native_out_buf_ptr(ctx);
+            printf("STATE {\"pointer_locked\":%d,\"mcp_port\":%u,\"gl_error\":%u,\"app\":",
+                   pointer_locked, nexus_native_mcp_port(ctx), (unsigned)gerr);
+            if (jptr && jlen > 0) fwrite(jptr, 1, jlen, stdout);
+            else fputs("{}", stdout);
+            fputs("}\n", stdout);
+            fflush(stdout);
+        } else if (strncmp(line, "KEY ", 4) == 0) {
+            char kname[64] = {0};
+            int ctrl = 0;
+            sscanf(line + 4, "%63s %d", kname, &ctrl);
+            SDL_Keycode sym = parse_drive_key(kname);
+            if (sym != 0) {
+                drive_emit_key(&ec, sym, ctrl ? KMOD_LCTRL : 0);
+                drain_host_actions(ctx, room_slug);
+            }
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strncmp(line, "TEXT ", 5) == 0) {
+            drive_emit_text(&ec, line + 5);
+            drain_host_actions(ctx, room_slug);
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strncmp(line, "CLIPBOARD_SET ", 14) == 0) {
+            const char *src = line + 14;
+            size_t slen = strlen(src);
+            char *tmp = (char *)malloc(slen + 1);
+            if (tmp) {
+                size_t j = 0;
+                for (size_t i = 0; i < slen; i++) {
+                    if (src[i] == '\\' && i + 1 < slen && src[i + 1] == 'n') {
+                        tmp[j++] = '\n';
+                        i++;
+                    } else if (src[i] == '\\' && i + 1 < slen && src[i + 1] == '\\') {
+                        tmp[j++] = '\\';
+                        i++;
+                    } else {
+                        tmp[j++] = src[i];
+                    }
+                }
+                tmp[j] = '\0';
+                SDL_SetClipboardText(tmp);
+                free(tmp);
+            }
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strcmp(line, "CLIPBOARD_GET") == 0) {
+            char *clip = SDL_GetClipboardText();
+            fputs("CLIP ", stdout);
+            if (clip) {
+                for (const char *p = clip; *p; p++) {
+                    if (*p == '\n') fputs("\\n", stdout);
+                    else if (*p == '\r') {}
+                    else fputc(*p, stdout);
+                }
+                SDL_free(clip);
+            }
+            fputc('\n', stdout);
+            fflush(stdout);
+        } else if (strncmp(line, "MOUSE_MOVE ", 11) == 0) {
+            float nx = 0.5f, ny = 0.5f;
+            int dx = 0, dy = 0;
+            sscanf(line + 11, "%f %f %d %d", &nx, &ny, &dx, &dy);
+            drive_emit_mouse_move(&ec, (int)(nx * win_w), (int)(ny * win_h), dx, dy);
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strncmp(line, "MOUSE_DOWN ", 11) == 0) {
+            int btn = 0;
+            float nx = 0.5f, ny = 0.5f;
+            sscanf(line + 11, "%d %f %f", &btn, &nx, &ny);
+            Uint8 sb = (btn == 2) ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+            drive_emit_mouse_move(&ec, (int)(nx * win_w), (int)(ny * win_h), 0, 0);
+            SDL_Event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = SDL_MOUSEBUTTONDOWN;
+            ev.button.button = sb;
+            ev.button.state = SDL_PRESSED;
+            ev.button.clicks = 1;
+            ev.button.x = (int)(nx * win_w);
+            ev.button.y = (int)(ny * win_h);
+            handle_sdl_event(&ev, &ec);
+            drain_host_actions(ctx, room_slug);
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strncmp(line, "MOUSE_UP ", 9) == 0) {
+            int btn = 0;
+            float nx = 0.5f, ny = 0.5f;
+            sscanf(line + 9, "%d %f %f", &btn, &nx, &ny);
+            Uint8 sb = (btn == 2) ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+            SDL_Event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = SDL_MOUSEBUTTONUP;
+            ev.button.button = sb;
+            ev.button.state = SDL_RELEASED;
+            ev.button.clicks = 1;
+            ev.button.x = (int)(nx * win_w);
+            ev.button.y = (int)(ny * win_h);
+            handle_sdl_event(&ev, &ec);
+            drain_host_actions(ctx, room_slug);
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strncmp(line, "CLICK ", 6) == 0) {
+            int btn = 0;
+            float nx = 0.5f, ny = 0.5f;
+            sscanf(line + 6, "%d %f %f", &btn, &nx, &ny);
+            Uint8 sb = (btn == 2) ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+            drive_emit_mouse_click(&ec, sb, (int)(nx * win_w), (int)(ny * win_h));
+            drain_host_actions(ctx, room_slug);
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strncmp(line, "WHEEL ", 6) == 0) {
+            int wy = 0;
+            sscanf(line + 6, "%d", &wy);
+            drive_emit_wheel(&ec, wy);
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strcmp(line, "FOCUS_LOST") == 0) {
+            SDL_Event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.type = SDL_WINDOWEVENT;
+            ev.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
+            handle_sdl_event(&ev, &ec);
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strncmp(line, "SHOT ", 5) == 0) {
+            char sname[128] = {0};
+            sscanf(line + 5, "%127s", sname);
+            gl_renderer_render(renderer, ctx, epoch, draw_w, draw_h);
+            int saved = drive_save_ppm(drive_dir, sname, draw_w, draw_h);
+            SDL_GL_SwapWindow(win);
+            printf("%s\n", saved ? "OK" : "ERR");
+            fflush(stdout);
+        } else {
+            printf("ERR unknown_cmd\n");
+            fflush(stdout);
+        }
+    }
+    set_pointer_lock(win, &pointer_locked, 0, is_hidden);
+}
+
 int nexus_gl_host_main(void) {
     uint32_t init_w = 1440, init_h = 900;
     const char *vrm_path = getenv("NEXUS_VRM");
@@ -1894,16 +2173,21 @@ int nexus_gl_host_main(void) {
     const char *f_env = getenv("NEXUS_FRAMES");
     const char *hidden_env = getenv("NEXUS_HIDDEN");
     const char *drive_dir = getenv("NEXUS_DRIVE_DIR");
+    const char *drive_stdin_env = getenv("NEXUS_DRIVE_STDIN");
     if (!vrm_path) vrm_path = "";
     if (!room_slug || !room_slug[0]) room_slug = "sanctuary-01";
     if (w_env) init_w = (uint32_t)atoi(w_env);
     if (h_env) init_h = (uint32_t)atoi(h_env);
     int max_frames = f_env ? atoi(f_env) : 0;
     int is_hidden = (hidden_env && atoi(hidden_env) != 0) ? 1 : 0;
-    int drive_mode = (drive_dir && drive_dir[0]) ? 1 : 0;
+    int drive_stdin = (drive_stdin_env && atoi(drive_stdin_env) != 0) ? 1 : 0;
+    int drive_mode = (!drive_stdin && drive_dir && drive_dir[0]) ? 1 : 0;
     if (init_w < 320) init_w = 1440;
     if (init_h < 240) init_h = 900;
 
+    if (is_hidden) {
+        setenv("SDL_AUDIODRIVER", "dummy", 1);
+    }
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_TIMER) != 0) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
@@ -1938,7 +2222,7 @@ int nexus_gl_host_main(void) {
         return 1;
     }
     SDL_GL_MakeCurrent(win, gl_ctx);
-    SDL_GL_SetSwapInterval((is_hidden || drive_mode) ? 0 : 1);
+    SDL_GL_SetSwapInterval((is_hidden || drive_mode || drive_stdin) ? 0 : 1);
 
     printf("Nexus Native Desktop GL | Driver: %s | GPU: %s | OpenGL: %s | Hidden: %d\n",
            SDL_GetCurrentVideoDriver(),
@@ -1978,6 +2262,20 @@ int nexus_gl_host_main(void) {
     }
 
     SDL_StartTextInput();
+
+    if (drive_stdin) {
+        int win_w_cur = (int)init_w, win_h_cur = (int)init_h;
+        SDL_GetWindowSize(win, &win_w_cur, &win_h_cur);
+        if (win_w_cur < 64) win_w_cur = (int)init_w;
+        if (win_h_cur < 48) win_h_cur = (int)init_h;
+        run_stdin_drive_loop(win, &renderer, ctx, drive_dir, room_slug, is_hidden,
+                             win_w_cur, win_h_cur, draw_w, draw_h);
+        nexus_native_destroy(ctx);
+        SDL_GL_DeleteContext(gl_ctx);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 0;
+    }
 
     FILE *drive_log = NULL;
     if (drive_mode) {
@@ -2114,18 +2412,7 @@ int nexus_gl_host_main(void) {
         if (lmb_world_held && !ui_open) keys |= KEY_PRIMARY_HELD;
 
         uint32_t epoch = nexus_native_step(ctx, dt, keys, mouse_dx, mouse_dy, wheel_delta, actions);
-
-        size_t act_len = nexus_native_ws_ui_take_host_action(ctx);
-        if (act_len > 0) {
-            const char *act_ptr = (const char *)nexus_native_out_buf_ptr(ctx);
-            if (act_ptr && act_len == 11 && memcmp(act_ptr, "copy_invite", 11) == 0) {
-                char invite[256];
-                snprintf(invite, sizeof(invite), "https://malekire.github.io/glorious/nexus/?room=%s", room_slug);
-                SDL_SetClipboardText(invite);
-                printf("Copied room invite to clipboard: %s\n", invite);
-                fflush(stdout);
-            }
-        }
+        drain_host_actions(ctx, room_slug);
 
         gl_renderer_render(&renderer, ctx, epoch, draw_w, draw_h);
 
