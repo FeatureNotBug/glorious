@@ -1578,6 +1578,17 @@ static uint32_t poll_movement_keys(int ui_open) {
     return m;
 }
 
+static void set_pointer_lock(SDL_Window *win, int *locked, int want) {
+    if (*locked == want) return;
+    *locked = want;
+    SDL_SetRelativeMouseMode(want ? SDL_TRUE : SDL_FALSE);
+    SDL_SetWindowGrab(win, want ? SDL_TRUE : SDL_FALSE);
+    if (want) {
+        int dummy_x = 0, dummy_y = 0;
+        SDL_GetRelativeMouseState(&dummy_x, &dummy_y);
+    }
+}
+
 int nexus_gl_host_main(void) {
     uint32_t init_w = 1440, init_h = 900;
     const char *vrm_path = getenv("NEXUS_VRM");
@@ -1662,6 +1673,7 @@ int nexus_gl_host_main(void) {
     SDL_StartTextInput();
 
     int running = 1;
+    int pointer_locked = 0;
     int rmb_down = 0, lmb_world_held = 0;
     float rmb_start_x = 0.0f, rmb_start_y = 0.0f, rmb_moved = 0.0f;
     Uint64 perf_freq = SDL_GetPerformanceFrequency();
@@ -1695,22 +1707,32 @@ int nexus_gl_host_main(void) {
                     if (draw_w >= 64 && draw_h >= 48) {
                         nexus_native_resize(ctx, (uint32_t)draw_w, (uint32_t)draw_h);
                     }
+                } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                    set_pointer_lock(win, &pointer_locked, 0);
+                    rmb_down = 0;
+                    lmb_world_held = 0;
                 }
             } else if (ev.type == SDL_MOUSEMOTION) {
-                float nx = (float)ev.motion.x / (float)win_w;
-                float ny = (float)ev.motion.y / (float)win_h;
-                nexus_native_ws_ui_pointer_move(ctx, nx, ny);
-                if (rmb_down) {
+                if (pointer_locked) {
                     mouse_dx += (float)ev.motion.xrel;
                     mouse_dy += (float)ev.motion.yrel;
-                    float ddx = (float)ev.motion.x - rmb_start_x;
-                    float ddy = (float)ev.motion.y - rmb_start_y;
-                    float dist = sqrtf(ddx * ddx + ddy * ddy);
-                    if (dist > rmb_moved) rmb_moved = dist;
+                    nexus_native_ws_ui_pointer_move(ctx, 0.5f, 0.5f);
+                } else {
+                    float nx = (float)ev.motion.x / (float)win_w;
+                    float ny = (float)ev.motion.y / (float)win_h;
+                    nexus_native_ws_ui_pointer_move(ctx, nx, ny);
+                    if (rmb_down) {
+                        mouse_dx += (float)ev.motion.xrel;
+                        mouse_dy += (float)ev.motion.yrel;
+                        float ddx = (float)ev.motion.x - rmb_start_x;
+                        float ddy = (float)ev.motion.y - rmb_start_y;
+                        float dist = sqrtf(ddx * ddx + ddy * ddy);
+                        if (dist > rmb_moved) rmb_moved = dist;
+                    }
                 }
             } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
-                float nx = (float)ev.button.x / (float)win_w;
-                float ny = (float)ev.button.y / (float)win_h;
+                float nx = pointer_locked ? 0.5f : ((float)ev.button.x / (float)win_w);
+                float ny = pointer_locked ? 0.5f : ((float)ev.button.y / (float)win_h);
                 if (ev.button.button == SDL_BUTTON_RIGHT) {
                     rmb_down = 1;
                     rmb_start_x = (float)ev.button.x;
@@ -1719,8 +1741,12 @@ int nexus_gl_host_main(void) {
                 } else if (ev.button.button == SDL_BUTTON_LEFT) {
                     int hit = nexus_native_ws_ui_pointer_down(ctx, nx, ny, 0u);
                     if (!hit && !nexus_native_ws_ui_has_any_open(ctx)) {
-                        actions |= ACT_THROW;
-                        lmb_world_held = 1;
+                        if (!pointer_locked) {
+                            set_pointer_lock(win, &pointer_locked, 1);
+                        } else {
+                            actions |= ACT_THROW;
+                            lmb_world_held = 1;
+                        }
                     }
                 }
             } else if (ev.type == SDL_MOUSEBUTTONUP) {
@@ -1728,6 +1754,9 @@ int nexus_gl_host_main(void) {
                     rmb_down = 0;
                     if (rmb_moved < 7.0f) {
                         nexus_native_ws_ui_key_down(ctx, WS_KEY_GRAVE, 0u, 0);
+                        if (nexus_native_ws_ui_has_any_open(ctx)) {
+                            set_pointer_lock(win, &pointer_locked, 0);
+                        }
                     }
                 } else if (ev.button.button == SDL_BUTTON_LEFT) {
                     lmb_world_held = 0;
@@ -1750,6 +1779,15 @@ int nexus_gl_host_main(void) {
                 int ctrl = (ev.key.keysym.mod & KMOD_CTRL) != 0;
                 int repeat = ev.key.repeat != 0;
 
+                if (sym == SDLK_ESCAPE && !repeat && pointer_locked) {
+                    set_pointer_lock(win, &pointer_locked, 0);
+                    lmb_world_held = 0;
+                    if (nexus_native_ws_ui_has_any_open(ctx)) {
+                        nexus_native_ws_ui_key_down(ctx, WS_KEY_ESCAPE, 0u, 0);
+                    }
+                    continue;
+                }
+
                 if (ctrl && sym == SDLK_v && nexus_native_ws_ui_is_text_focused(ctx)) {
                     char *clip = SDL_GetClipboardText();
                     if (clip) {
@@ -1766,6 +1804,9 @@ int nexus_gl_host_main(void) {
                     // Do not send raw printable ASCII via key_down when text is focused;
                     // `SDL_TEXTINPUT` delivers exact shifted UTF-8 text cleanly!
                     handled = nexus_native_ws_ui_key_down(ctx, wscode, 0u, ctrl ? 1 : 0);
+                }
+                if (nexus_native_ws_ui_has_any_open(ctx) && pointer_locked) {
+                    set_pointer_lock(win, &pointer_locked, 0);
                 }
 
                 if (!handled && !repeat && !nexus_native_ws_ui_has_any_open(ctx)) {
@@ -1795,6 +1836,9 @@ int nexus_gl_host_main(void) {
         }
 
         int ui_open = nexus_native_ws_ui_has_any_open(ctx);
+        if (ui_open && pointer_locked) {
+            set_pointer_lock(win, &pointer_locked, 0);
+        }
         uint32_t keys = poll_movement_keys(ui_open);
         if (lmb_world_held && !ui_open) keys |= KEY_PRIMARY_HELD;
 
@@ -1822,12 +1866,15 @@ int nexus_gl_host_main(void) {
             float fps = nexus_native_fps(ctx);
             char title[256];
             snprintf(title, sizeof(title),
-                     "Nexus 3D — %.0f FPS | MCP :7331 | Tab Dash | ~ / RMB Radial | K Scripts | Enter Chat",
-                     fps > 0.5f ? fps : 60.0f);
+                     "Nexus 3D — %.0f FPS | %s | Tab Dash | ~ Radial | K Scripts | Enter Chat",
+                     fps > 0.5f ? fps : 60.0f,
+                     pointer_locked ? "Cursor Captured (Esc to release)" : "Click to capture cursor");
             SDL_SetWindowTitle(win, title);
         }
         if (max_frames > 0 && frame_count >= max_frames) running = 0;
     }
+
+    set_pointer_lock(win, &pointer_locked, 0);
 
     nexus_native_destroy(ctx);
     SDL_GL_DeleteContext(gl_ctx);
