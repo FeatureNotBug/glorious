@@ -804,7 +804,7 @@ class UnifiedInteractionTestMixin:
         # Verify Import Asset button hit exists (do not click to avoid OS file dialog)
         self.assertIsNotNone(find_hit(self.drv.state(), "host:upload_asset"))
 
-        # Exercise ALL 5 live @gpu shader presets on Inspector tab
+        # Exercise ALL 5 live #[gpu] shader presets on Inspector tab
         h_ins = find_hit(self.drv.state(), "dash_tab:inspector")
         self.assertIsNotNone(h_ins)
         self.drv.click(h_ins["nx"], h_ins["ny"])

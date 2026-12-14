@@ -5013,7 +5013,7 @@ async function bootBrowserApp() {
     }
   }, 10000);
 
-  // ---- Inspector / Builder / Gadgets / Scripts / @gpu Shader / Console ----
+  // ---- Inspector / Builder / Gadgets / Scripts / #[gpu] Shader / Console ----
   const FALLBACK_COMP_KINDS = [
     "Transform", "MeshRenderer", "Light", "Collider", "RigidBody", "Grabbable",
     "Script", "AudioSource", "ParticleEmitter", "Seat", "Portal", "CanvasUI", "Interactable"
@@ -5852,7 +5852,7 @@ async function bootBrowserApp() {
     });
   });
 
-  // Live `@gpu` Material Shader Editor & Presets
+  // Live `#[gpu]` Material Shader Editor & Presets
   if (shaderSourceEl) {
     const defSrc = wasm.shaderPresetSource("PortalVortex");
     if (defSrc) shaderSourceEl.value = defSrc;
@@ -5874,10 +5874,10 @@ async function bootBrowserApp() {
       }
       currentEpoch = wasm.ex.nexus_asset_epoch();
       if (shaderStatusEl) {
-        shaderStatusEl.textContent = `Compiled live @gpu shader -> mat #${res.materialId}`;
+        shaderStatusEl.textContent = `Compiled live #[gpu] shader -> mat #${res.materialId}`;
         shaderStatusEl.className = "script-status";
       }
-      showToast("Compiled live @gpu shader!");
+      showToast("Compiled live #[gpu] shader!");
     } catch (err) {
       if (shaderStatusEl) {
         shaderStatusEl.textContent = `GPU Error: ${err.message}`;
@@ -7157,7 +7157,7 @@ async function bootBrowserApp() {
           const r = wasm.compileLiveShader(src);
           if (r && r.ok && typeof renderer.setLiveMaterialShader === "function") {
             renderer.setLiveMaterialShader(r.materialId, r.wgsl, r.glsl, !!r.hasAlpha).catch(() => {});
-            showToast(`Applied @gpu shader: ${name}`);
+            showToast(`Applied #[gpu] shader: ${name}`);
           }
         }
       } else if (act === "copy_invite") {
