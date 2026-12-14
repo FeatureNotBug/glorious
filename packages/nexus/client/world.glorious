@@ -53,7 +53,8 @@ use nexus_creative::{compile_live_material_shader_str, CompiledMaterialShader, S
     shader_preset_by_name, SignalPort, SignalAction, SignalGraph, wire_curves_to_debug_lines,
     MediaControlKind, MediaControlHit, MediaScreenState, hit_test_media_controls,
     ray_hit_media_screen, build_cinema_frame_meshes, GroundMaterial, AmbientMix, AmbientTracker,
-    XrFrameInput, xr_to_avatar_pose, xr_locomotion_input};
+    DEFAULT_IPD_M, XrStereoFrame, XrFrameInput, xr_build_stereo_frame, xr_controller_ray,
+    xr_to_avatar_pose, xr_locomotion_input};
 use nexus_homeworld::{HomeWorldSpec, SceneUploadMap, TimeOfDay, time_of_day_label, ToolMode,
     UiAction, build_home_world, populate_scene, populate_physics, refresh_welcome_board,
     refresh_devtip_tablet, apply_time_of_day, apply_ui_action, ray_intersect_screen,
@@ -1649,6 +1650,15 @@ pub struct NexusApp {
     pub ambient_tracker: AmbientTracker,
     pub last_ambient: AmbientMix,
     pub xr_input: XrFrameInput,
+    pub xr_stereo: XrStereoFrame,
+    pub xr_has_eye_matrices: Bool,
+    pub xr_prev_trigger_pressed: Bool,
+    pub xr_prev_grip_pressed: Bool,
+    pub xr_laser_from_right: Bool,
+    pub xr_laser_active: Bool,
+    pub xr_laser_origin: Vec3,
+    pub xr_laser_hit: Vec3,
+    pub xr_laser_color: Color,
     // Stage 2: Continuous Multi-World Archipelago, Social/Identity/WebRTC/Assets & Resonite Builder
     pub archipelago: ArchipelagoBridge,
     pub social: SocialBridge,
@@ -2647,6 +2657,15 @@ impl NexusApp {
                 footstep_gain: 0.0f32
             },
             xr_input: XrFrameInput::inactive(),
+            xr_stereo: XrStereoFrame::identity(),
+            xr_has_eye_matrices: false,
+            xr_prev_trigger_pressed: false,
+            xr_prev_grip_pressed: false,
+            xr_laser_from_right: true,
+            xr_laser_active: false,
+            xr_laser_origin: Vec3::ZERO,
+            xr_laser_hit: Vec3::ZERO,
+            xr_laser_color: Color::rgb(0.22f32, 0.78f32, 1.0f32),
             archipelago: archipelago,
             social: social,
             builder: builder,
@@ -4948,8 +4967,207 @@ impl NexusApp {
     }
 
     pub fn set_xr_input(self: &mut Self, xr: XrFrameInput) {
-        self.xr_input = xr;
-        if(not(self.xr_input.active)) { self.local_avatar.vr_target = AvatarPoseTarget::none() };
+        let mut next = xr;
+        if(next.active and { self.xr_has_eye_matrices }) {
+            if(next.left_eye_view == Mat4::IDENTITY and { next.left_eye_proj == Mat4::IDENTITY }) {
+                next.left_eye_view = self.xr_stereo.left.view;
+                next.left_eye_proj = self.xr_stereo.left.proj;
+            };
+            if(next.right_eye_view == Mat4::IDENTITY
+                and { next.right_eye_proj == Mat4::IDENTITY }) {
+                next.right_eye_view = self.xr_stereo.right.view;
+                next.right_eye_proj = self.xr_stereo.right.proj;
+            };
+        };
+        self.xr_input = next;
+        if(not(self.xr_input.active)) {
+            self.local_avatar.vr_target = AvatarPoseTarget::none();
+            self.xr_has_eye_matrices = false;
+            self.xr_prev_trigger_pressed = false;
+            self.xr_prev_grip_pressed = false;
+            self.xr_laser_active = false;
+        };
+    }
+
+    pub fn set_xr_eye_matrices(
+        self: &mut Self,
+        eye_idx: u32,
+        view: Mat4,
+        proj: Mat4,
+        eye_pos: Vec3
+    ) {
+        self.xr_has_eye_matrices = true;
+        if(eye_idx == 0u32) {
+            self.xr_stereo.left.view = view;
+            self.xr_stereo.left.proj = proj;
+            self.xr_stereo.left.eye_pos = eye_pos;
+            self.xr_input.left_eye_view = view;
+            self.xr_input.left_eye_proj = proj;
+        } else {
+            self.xr_stereo.right.view = view;
+            self.xr_stereo.right.proj = proj;
+            self.xr_stereo.right.eye_pos = eye_pos;
+            self.xr_input.right_eye_view = view;
+            self.xr_input.right_eye_proj = proj;
+        };
+        let sep = (self.xr_stereo.right.eye_pos - self.xr_stereo.left.eye_pos).length();
+        if(sep > 0.005f32 and { sep < 0.25f32 }) { self.xr_stereo.ipd_m = sep };
+    }
+
+    pub fn camera_uniforms_for_xr_eye(self: &Self, eye_idx: u32) -> CameraUniforms {
+        if(self.xr_has_eye_matrices) {
+            let ep = self.xr_stereo.eye(eye_idx);
+            CameraUniforms::from_matrices(ep.eye_pos, ep.view, ep.proj)
+        } else if(self.xr_input.active) {
+            let aspect = if(self.height > 0u32) {
+                (self.width as f32) / (self.height as f32)
+            } else { 1.0f32 };
+            let stereo = xr_build_stereo_frame(
+                self.xr_input.head_pos,
+                self.xr_input.head_rot,
+                DEFAULT_IPD_M,
+                to_radians(90.0f32),
+                aspect,
+                0.05f32,
+                320.0f32
+            );
+            let ep = stereo.eye(eye_idx);
+            CameraUniforms::from_matrices(ep.eye_pos, ep.view, ep.proj)
+        } else {
+            self.scene.camera
+        }
+    }
+
+    pub fn ws_ui_ray_interact(
+        self: &mut Self,
+        ray: Ray,
+        trigger_down: Bool,
+        prev_trigger: Bool,
+        grip_down: Bool,
+        prev_grip: Bool
+    ) -> Bool {
+        let snap = self.build_ws_dash_snapshot();
+        // Passing Mat4::ZERO routes (ray.origin, ray.dir) directly into WorldspaceUi's 3D raycast.
+        let hit = self.ws_ui.on_pointer_move(
+            Mat4::ZERO,
+            ray.origin,
+            ray.dir,
+            0.5f32,
+            0.5f32,
+            &snap
+        );
+        let mut trigger_handled = false;
+        if(trigger_down and { not(prev_trigger) }) {
+            let res = self.ws_ui.on_pointer_down(
+                Mat4::ZERO,
+                ray.origin,
+                ray.dir,
+                0.5f32,
+                0.5f32,
+                0u32,
+                &snap
+            );
+            if(res.handled) {
+                trigger_handled = true;
+                self.play_ui_tone(620.0f32, 0.03f32);
+                self.apply_ws_ui_action(res);
+            };
+        } else if(not(trigger_down) and { prev_trigger } and { not(grip_down) }) {
+            let _ = self.ws_ui.on_pointer_up();
+        } else {};
+
+        let mut grip_handled = false;
+        if(grip_down and { not(prev_grip) }) {
+            if(not(self.ws_ui.dragging) and { self.ws_ui.hovered_panel >= 0i32 }) {
+                let pi = self.ws_ui.hovered_panel as usize;
+                if(pi < self.ws_ui.panels.len() and { self.ws_ui.panels[pi].active }) {
+                    self.ws_ui.dragging = true;
+                    self.ws_ui.drag_panel_idx = pi;
+                    self.ws_ui.drag_tile_idx = -1i32;
+                    self.ws_ui.drag_plane_n = ray
+                        .dir
+                        .scale(-1.0f32)
+                        .normalize_or(self.ws_ui.panels[pi].normal);
+                    self.ws_ui.drag_plane_pt = self.ws_ui.laser_hit;
+                    self.ws_ui.drag_offset = self.ws_ui.panels[pi].pos - self.ws_ui.laser_hit;
+                    for(0usize..self.ws_ui.graph_tiles.len()) {
+                        ti =>
+                            if(self.ws_ui.graph_tiles[ti].panel_idx == pi) {
+                                self.ws_ui.drag_tile_idx = ti as i32;
+                                self.ws_ui.graph_tiles[ti].floating = true;
+                                self.ws_ui.graph_wires_dirty = true;
+                            };
+                    };
+                    self.play_ui_tone(480.0f32, 0.025f32);
+                    grip_handled = true;
+                };
+            };
+        } else if(not(grip_down) and { prev_grip } and { not(trigger_down) }) {
+            let _ = self.ws_ui.on_pointer_up();
+        } else {};
+
+        self.sync_ws_ui_to_scene();
+        hit or { trigger_handled } or { grip_handled } or { self.ws_ui.dragging }
+    }
+
+    pub fn step_xr_hand_lasers(self: &mut Self) -> Bool {
+        if(not(self.xr_input.active)) {
+            self.xr_laser_active = false;
+            self.xr_prev_trigger_pressed = false;
+            self.xr_prev_grip_pressed = false;
+            return(false, @step_xr_hand_lasers)
+        };
+        let rh = self.xr_input.right_hand;
+        let lh = self.xr_input.left_hand;
+        let use_right = if(rh.active and { lh.active }) {
+            let l_act = max_f32(lh.trigger, lh.grip);
+            let r_act = max_f32(rh.trigger, rh.grip);
+            not(l_act > r_act + 0.15f32)
+        } else {
+            rh.active
+        };
+        let has_dom = if(use_right) { rh.active } else { lh.active };
+        if(not(has_dom)) {
+            self.xr_laser_active = false;
+            self.xr_prev_trigger_pressed = false;
+            self.xr_prev_grip_pressed = false;
+            return(false, @step_xr_hand_lasers)
+        };
+
+        let dom = if(use_right) { rh } else { lh };
+        let ray = xr_controller_ray(&dom);
+        let trig_down = dom.trigger >= 0.55f32;
+        let grip_down = dom.grip >= 0.55f32;
+        let prev_trig = self.xr_prev_trigger_pressed;
+        let prev_grip = self.xr_prev_grip_pressed;
+        let ui_hit = self.ws_ui_ray_interact(ray, trig_down, prev_trig, grip_down, prev_grip);
+        self.xr_prev_trigger_pressed = trig_down;
+        self.xr_prev_grip_pressed = grip_down;
+        self.xr_laser_from_right = use_right;
+        self.xr_laser_active = true;
+        self.xr_laser_origin = ray.origin;
+        if(self.ws_ui.laser_active) {
+            let lc = self.ws_ui.laser_color;
+            self.xr_laser_hit = self.ws_ui.laser_hit;
+            self.xr_laser_color = if(trig_down or { grip_down }) {
+                Color::rgb(0.45f32, 0.98f32, 0.85f32)
+            } else {
+                Color::rgb(lc.x, lc.y, lc.z)
+            };
+        } else {
+            self.xr_laser_hit = ray.origin + ray.dir.scale(4.5f32);
+            self.xr_laser_color = if(trig_down or { grip_down }) {
+                Color::rgb(0.38f32, 0.95f32, 1.0f32)
+            } else if(use_right) {
+                Color::rgb(0.22f32, 0.78f32, 1.0f32)
+            } else {
+                Color::rgb(0.65f32, 0.52f32, 1.0f32)
+            };
+        };
+        self.local_laser_active = true;
+        self.local_laser_hit = self.xr_laser_hit;
+        self.local_laser_color = self.xr_laser_color;
+        ui_hit
     }
 
     pub fn set_time_of_day(self: &mut Self, tod: TimeOfDay) {
@@ -7547,6 +7765,7 @@ impl NexusApp {
                 f_axis = f_axis + xloc.move_world.dot(fwd);
                 s_axis = s_axis + xloc.move_world.dot(rgt)
             };
+            let _ = self.step_xr_hand_lasers();
         };
 
         let mut drove_seat = false;
@@ -8776,7 +8995,9 @@ impl NexusApp {
 
         // Live 3D Hand->Panel Laser Pointer Beams (Local + Remote Multiplayer Co-Presence!)
         if(self.local_laser_active) {
-            let lo = if(self.camera_pose.is_first_person) {
+            let lo = if(self.xr_input.active and { self.xr_laser_active }) {
+                self.xr_laser_origin
+            } else if(self.camera_pose.is_first_person) {
                 let fwd = self.camera_pose.forward.normalize_or(Vec3::FORWARD);
                 let rgt = fwd.cross(Vec3::UP).normalize_or(Vec3::X);
                 self.camera_pose.eye + rgt.scale(0.18f32) - Vec3::new(0.0f32, 0.16f32, 0.0f32)
@@ -8804,6 +9025,23 @@ impl NexusApp {
                 );
                 self.broadcast_to_gossip_peers(&lpkt);
             };
+        };
+        // Secondary 6DoF VR hand laser beam (when both controllers are tracked)
+        if(self.xr_input.active and { self.xr_input.left_hand.active }
+            and { self.xr_input.right_hand.active }) {
+            let off_hand = if(self.xr_laser_from_right) {
+                self.xr_input.left_hand
+            } else {
+                self.xr_input.right_hand
+            };
+            let off_ray = xr_controller_ray(&off_hand);
+            let off_end = off_ray.origin + off_ray.dir.scale(2.8f32);
+            SceneDrawList::draw_debug_line(
+                &mut self.scene,
+                off_ray.origin,
+                off_end,
+                Color::rgb(0.45f32, 0.62f32, 0.92f32)
+            );
         };
         for(0usize..self.remote_lasers.len()) {
             li => {

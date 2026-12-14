@@ -14,7 +14,8 @@ use nexus_creative::{MAX_WIRES, MAX_PROPAGATION_DEPTH, builtin_shader_presets,
     SignalPort, SignalAction, SignalGraph, wire_curves_to_debug_lines, MediaControlKind,
     MediaScreenState, hit_test_media_controls, ray_hit_media_screen, build_cinema_frame_meshes,
     GroundMaterial, compute_ambient_mix, AmbientTracker, synth_footstep_pcm, synth_chime_pcm,
-    XrHandState, XrFrameInput, xr_to_avatar_pose, xr_locomotion_input};
+    DEFAULT_IPD_M, XrEyePose, XrStereoFrame, XrHandState, XrFrameInput, xr_build_stereo_frame,
+    xr_controller_ray, xr_eye_pos_from_view, xr_to_avatar_pose, xr_locomotion_input};
 
 fn check(cond: Bool, label: &str) / Console + Process {
     if(not(cond)) {
@@ -502,6 +503,103 @@ fn test_xr_adapter() / Console + Process {
     }
 }
 
+fn test_xr_stereo_and_controller_rays() / Console + Process {
+    // 1. Identity head pose stereo frame
+    let head_pos = Vec3::new(1.0f32, 1.65f32, 2.0f32);
+    let ipd = DEFAULT_IPD_M;
+    let stereo = xr_build_stereo_frame(
+        head_pos,
+        Quat::IDENTITY,
+        ipd,
+        to_radians(90.0f32),
+        1.0f32,
+        0.05f32,
+        200.0f32
+    ).with_side_by_side_viewports(2560u32, 1440u32);
+
+    check_near(stereo.ipd_m, ipd, 0.0001f32, "stereo IPD matches 64mm");
+    check_near(stereo.left.eye_pos.x, 1.0f32 - ipd * 0.5f32, 0.0001f32, "left eye X offset");
+    check_near(stereo.right.eye_pos.x, 1.0f32 + ipd * 0.5f32, 0.0001f32, "right eye X offset");
+    check_near(stereo.left.eye_pos.y, 1.65f32, 0.0001f32, "left eye Y matches head");
+    check_near(stereo.right.eye_pos.y, 1.65f32, 0.0001f32, "right eye Y matches head");
+    check_near(
+        (stereo.right.eye_pos - stereo.left.eye_pos).length(),
+        ipd,
+        0.0001f32,
+        "inter-eye distance equals IPD"
+    );
+
+    // Side-by-side viewport partitioning and eye() accessor
+    let le: XrEyePose = stereo.eye(0u32);
+    let re: XrEyePose = stereo.eye(1u32);
+    check(le.viewport_x == 0u32 and { le.viewport_w == 1280u32 }, "left eye viewport");
+    check(re.viewport_x == 1280u32 and { re.viewport_w == 1280u32 }, "right eye viewport");
+    check(le.viewport_h == 1440u32 and { re.viewport_h == 1440u32 }, "stereo viewport height");
+
+    // Eye world positions recovered exactly from view matrices
+    let rec_l = xr_eye_pos_from_view(le.view);
+    let rec_r = xr_eye_pos_from_view(re.view);
+    check_near(rec_l.x, le.eye_pos.x, 0.001f32, "recover left eye X from view");
+    check_near(rec_l.y, le.eye_pos.y, 0.001f32, "recover left eye Y from view");
+    check_near(rec_l.z, le.eye_pos.z, 0.001f32, "recover left eye Z from view");
+    check_near(rec_r.x, re.eye_pos.x, 0.001f32, "recover right eye X from view");
+
+    // Binocular parallax: target dead-ahead at Z = head.z - 4 projects right of center in left eye
+    // and symmetrically left of center in right eye.
+    let target = Vec3::new(1.0f32, 1.65f32, -2.0f32);
+    let lp_clip = (le.proj * le.view).transform_point(target);
+    let rp_clip = (re.proj * re.view).transform_point(target);
+    check(lp_clip.x > 0.005f32, "left eye positive horizontal parallax");
+    check(rp_clip.x < -0.005f32, "right eye negative horizontal parallax");
+    check_near(lp_clip.x + rp_clip.x, 0.0f32, 0.001f32, "symmetric binocular parallax");
+    check(lp_clip.z > 0.0f32 and { lp_clip.z < 1.0f32 }, "clip Z inside [0, 1]");
+
+    // 2. Rotated head pose (+90 deg yaw around Y -> facing -X, right axis along -Z)
+    let yaw90 = Quat::from_axis_angle(Vec3::UP, to_radians(90.0f32));
+    let rot_stereo: XrStereoFrame = xr_build_stereo_frame(
+        head_pos,
+        yaw90,
+        0.070f32,
+        to_radians(90.0f32),
+        1.0f32,
+        0.05f32,
+        200.0f32
+    );
+    check_near(
+        (rot_stereo.right.eye_pos - rot_stereo.left.eye_pos).length(),
+        0.070f32,
+        0.0002f32,
+        "rotated head preserves IPD"
+    );
+    check_near(rot_stereo.left.eye_pos.x, head_pos.x, 0.001f32, "rotated left eye X unchanged");
+    check(
+        rot_stereo.left.eye_pos.z > rot_stereo.right.eye_pos.z,
+        "rotated +90Y places left eye at +Z and right eye at -Z"
+    );
+
+    // 3. 6DoF controller rays (forward -Z axis)
+    let h_id = XrHandState::at(Vec3::new(0.25f32, 1.10f32, -0.30f32), Quat::IDENTITY);
+    let r_id = xr_controller_ray(&h_id);
+    check_near(r_id.origin.x, 0.25f32, 0.0001f32, "ray origin X");
+    check_near(r_id.dir.x, 0.0f32, 0.001f32, "identity controller ray dir X");
+    check_near(r_id.dir.y, 0.0f32, 0.001f32, "identity controller ray dir Y");
+    check_near(r_id.dir.z, -1.0f32, 0.001f32, "identity controller ray points -Z");
+
+    let h_yaw = XrHandState::at(Vec3::new(0.0f32, 1.20f32, 0.0f32), yaw90);
+    let r_yaw = xr_controller_ray(&h_yaw);
+    check_near(r_yaw.dir.x, -1.0f32, 0.01f32, "+90Y controller ray points -X");
+    check_near(r_yaw.dir.length(), 1.0f32, 0.001f32, "controller ray dir normalized");
+
+    let pitch_dn = Quat::from_axis_angle(Vec3::X, to_radians(-45.0f32));
+    let h_pitch = XrHandState::at(Vec3::new(0.0f32, 1.40f32, 0.0f32), pitch_dn);
+    let r_pitch = xr_controller_ray(&h_pitch);
+    check(
+        r_pitch.dir.y < -0.65f32 and { r_pitch.dir.z < -0.65f32 },
+        "pitched ray aims down-forward"
+    );
+    check_near(r_pitch.dir.length(), 1.0f32, 0.001f32, "pitched controller ray normalized")
+}
+
 fn main() {
     run_host({
         test_gpu_shader_presets_and_sandbox();
@@ -509,6 +607,7 @@ fn main() {
         test_media_screen();
         test_ambient_and_pcm();
         test_xr_adapter();
+        test_xr_stereo_and_controller_rays();
         println("nexus_creative: all Stage 3D tests passed!");
         ()
     })
