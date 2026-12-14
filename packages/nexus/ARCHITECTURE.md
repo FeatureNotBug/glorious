@@ -2,9 +2,9 @@
 
 ## 1. Unified Desktop + Web Codebase (Single Source of Truth)
 - **All Nexus features, systems, and 3D Worldspace UX MUST live in the unified pure-Glorious codebase under `packages/nexus/`.**
-- Every feature must work identically across **Desktop** (`nexus-desktop`, native Wayland/Vulkan) and **Web** (`nexus-web`, WASM + WebGPU/WebGL2) from the same Glorious implementation.
-- Platform hosts (`docs/site/nexus/nexus.js` for Web; `packages/nexus/client/desktop.glorious` for Desktop) are strictly thin I/O shims for:
-  - GPU submission (WebGPU/WebGL2 on Web, Vulkan 1.2 on Desktop),
+- Every feature must work identically across **Desktop** (`packages/nexus/client/desktop_gl/`, native SDL2 + OpenGL 3.3 Core driving `native_gl_api.glorious`, plus headless `nexus-desktop`) and **Web** (`nexus-web`, WASM + WebGPU/WebGL2) from the same Glorious implementation.
+- Platform hosts (`docs/site/nexus/nexus.js` for Web; `packages/nexus/client/desktop_gl/main.c` for GPU Desktop; `packages/nexus/client/desktop.glorious` for headless/SW Desktop) are strictly thin I/O shims for:
+  - GPU submission (WebGPU/WebGL2 on Web, OpenGL 3.3 Core on Desktop),
   - OS window/pointer/keyboard/clipboard/file-drop events,
   - Transport sockets (WebSocket/WebRTC on Web, native UDP/Iroh/MCP on Desktop), and
   - Audio output & mic capture.

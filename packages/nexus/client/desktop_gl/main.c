@@ -1,0 +1,1837 @@
+// Nexus Native GPU Desktop Host (`desktop_gl/main.c`):
+// Thin SDL2 + OpenGL 3.3 Core native window/GPU/input shim driving the 100% unified
+// pure-Glorious `NexusApp` + `WorldspaceUi` + `NexusDb` + `GbcVm` + `DesktopMcpServer`
+// via `libnexus_core.so` (`native_gl_api.glorious`).
+//
+// Zero gameplay or UI logic lives here: every 3D panel, radial menu, script graph,
+// wire, physics prop, VRM avatar, and MCP tool runs in the shared Glorious codebase.
+
+#include <SDL2/SDL.h>
+#include <GL/gl.h>
+#include <GL/glext.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// =========================================================================
+// 64-bit C-ABI from `packages/nexus/client/native_gl_api.glorious`
+// =========================================================================
+
+extern uintptr_t nexus_native_init(uint32_t w, uint32_t h, uintptr_t vrm_ptr, size_t vrm_len,
+                                   uintptr_t room_ptr, size_t room_len);
+extern void      nexus_native_destroy(uintptr_t ctx);
+extern void      nexus_native_resize(uintptr_t ctx, uint32_t w, uint32_t h);
+extern uint32_t  nexus_native_step(uintptr_t ctx, float dt, uint32_t keys, float dx, float dy,
+                                   float wheel, uint32_t actions);
+extern uint32_t  nexus_native_asset_epoch(uintptr_t ctx);
+extern uint32_t  nexus_native_reset_epoch(uintptr_t ctx);
+
+extern uint32_t  nexus_native_mesh_count(uintptr_t ctx);
+extern uintptr_t nexus_native_mesh_vb_ptr(uintptr_t ctx, uint32_t idx);
+extern size_t    nexus_native_mesh_vb_len(uintptr_t ctx, uint32_t idx);
+extern uintptr_t nexus_native_mesh_ib_ptr(uintptr_t ctx, uint32_t idx);
+extern size_t    nexus_native_mesh_ib_len(uintptr_t ctx, uint32_t idx);
+extern uint32_t  nexus_native_mesh_index_count(uintptr_t ctx, uint32_t idx);
+extern uint32_t  nexus_native_dirty_mesh_count(uintptr_t ctx);
+extern int32_t   nexus_native_dirty_mesh_id(uintptr_t ctx, uint32_t idx);
+extern void      nexus_native_clear_dirty_meshes(uintptr_t ctx);
+
+extern uint32_t  nexus_native_texture_count(uintptr_t ctx);
+extern uint32_t  nexus_native_texture_width(uintptr_t ctx, uint32_t idx);
+extern uint32_t  nexus_native_texture_height(uintptr_t ctx, uint32_t idx);
+extern uintptr_t nexus_native_texture_ptr(uintptr_t ctx, uint32_t idx);
+extern size_t    nexus_native_texture_len(uintptr_t ctx, uint32_t idx);
+extern uint32_t  nexus_native_dirty_tex_count(uintptr_t ctx);
+extern int32_t   nexus_native_dirty_tex_id(uintptr_t ctx, uint32_t idx);
+extern void      nexus_native_clear_dirty_textures(uintptr_t ctx);
+
+extern uintptr_t nexus_native_materials_ptr(uintptr_t ctx);
+extern size_t    nexus_native_materials_len(uintptr_t ctx);
+extern int32_t   nexus_native_materials_dirty(uintptr_t ctx);
+
+extern uintptr_t nexus_native_camera_ptr(uintptr_t ctx);
+extern size_t    nexus_native_camera_len(uintptr_t ctx);
+extern uintptr_t nexus_native_sky_ptr(uintptr_t ctx);
+extern size_t    nexus_native_sky_len(uintptr_t ctx);
+extern uintptr_t nexus_native_shadow_ptr(uintptr_t ctx);
+extern size_t    nexus_native_shadow_len(uintptr_t ctx);
+extern int32_t   nexus_native_mirror_active(uintptr_t ctx);
+extern uintptr_t nexus_native_mirror_camera_ptr(uintptr_t ctx);
+extern size_t    nexus_native_mirror_camera_len(uintptr_t ctx);
+extern uintptr_t nexus_native_mirror_sky_ptr(uintptr_t ctx);
+extern size_t    nexus_native_mirror_sky_len(uintptr_t ctx);
+extern uintptr_t nexus_native_lights_ptr(uintptr_t ctx);
+extern size_t    nexus_native_lights_len(uintptr_t ctx);
+extern uintptr_t nexus_native_bones_ptr(uintptr_t ctx);
+extern size_t    nexus_native_bones_len(uintptr_t ctx);
+extern uintptr_t nexus_native_draws_ptr(uintptr_t ctx);
+extern size_t    nexus_native_draws_len(uintptr_t ctx);
+extern uintptr_t nexus_native_packets_ptr(uintptr_t ctx);
+extern uint32_t  nexus_native_packet_count(uintptr_t ctx);
+extern uintptr_t nexus_native_lines_ptr(uintptr_t ctx);
+extern size_t    nexus_native_lines_len(uintptr_t ctx);
+extern uint32_t  nexus_native_line_vertex_count(uintptr_t ctx);
+extern uintptr_t nexus_native_particle_verts_ptr(uintptr_t ctx);
+extern size_t    nexus_native_particle_verts_len(uintptr_t ctx);
+extern uintptr_t nexus_native_particle_indices_ptr(uintptr_t ctx);
+extern size_t    nexus_native_particle_indices_len(uintptr_t ctx);
+extern uint32_t  nexus_native_particle_index_count(uintptr_t ctx);
+extern int32_t   nexus_native_particle_tex_id(uintptr_t ctx);
+
+extern int32_t   nexus_native_ws_ui_pointer_move(uintptr_t ctx, float nx, float ny);
+extern int32_t   nexus_native_ws_ui_pointer_down(uintptr_t ctx, float nx, float ny, uint32_t button);
+extern int32_t   nexus_native_ws_ui_pointer_up(uintptr_t ctx);
+extern int32_t   nexus_native_ws_ui_wheel(uintptr_t ctx, float delta_y);
+extern int32_t   nexus_native_ws_ui_key_down(uintptr_t ctx, uint32_t code, uint32_t ch, int32_t ctrl);
+extern void      nexus_native_ws_ui_insert_text(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern void      nexus_native_ws_ui_set_open(uintptr_t ctx, uint32_t kind, int32_t open,
+                                             uintptr_t ptr, size_t len);
+extern int32_t   nexus_native_ws_ui_has_any_open(uintptr_t ctx);
+extern int32_t   nexus_native_ws_ui_is_text_focused(uintptr_t ctx);
+extern size_t    nexus_native_ws_ui_take_host_action(uintptr_t ctx);
+extern uintptr_t nexus_native_out_buf_ptr(uintptr_t ctx);
+extern size_t    nexus_native_out_buf_len(uintptr_t ctx);
+
+extern void      nexus_native_set_tool(uintptr_t ctx, uint32_t tool_id);
+extern void      nexus_native_set_emote(uintptr_t ctx, uint32_t emote_id);
+extern void      nexus_native_set_gizmo(uintptr_t ctx, int32_t mode);
+extern void      nexus_native_cycle_avatar(uintptr_t ctx, int32_t dir);
+extern void      nexus_native_toggle_sit(uintptr_t ctx);
+extern void      nexus_native_toggle_mirror(uintptr_t ctx);
+extern float     nexus_native_fps(uintptr_t ctx);
+
+// =========================================================================
+// Constants (matching `native_gl_api.glorious` and `worldspace_ui.glorious`)
+// =========================================================================
+
+#define KEY_W            1u
+#define KEY_S            2u
+#define KEY_A            4u
+#define KEY_D            8u
+#define KEY_JUMP         16u
+#define KEY_SPRINT       32u
+#define KEY_CROUCH       64u
+#define ACT_THROW        128u
+#define ACT_SPAWN_PROP   256u
+#define ACT_CYCLE_DEBUG  512u
+#define ACT_TOGGLE_BOT   1024u
+#define ACT_RESET        2048u
+#define ACT_INTERACT     4096u
+#define KEY_ROT_LEFT     8192u
+#define KEY_ROT_RIGHT    16384u
+#define KEY_PRIMARY_HELD 32768u
+
+#define PACKET_WORDS          11u
+#define UNIFORM_STRIDE        256u
+#define MAT_MIRROR_FLAG       2u
+#define MAT_WATER_FLAG        4u
+#define MAT_DOUBLE_SIDED_FLAG 128u
+#define MAT_ALPHA_BLEND_FLAG  512u
+#define MAT_HIDE_IN_MAIN_FLAG 1024u
+#define SHADOW_SIZE           1024
+#define MIRROR_SIZE           1024
+
+// Canonical evdev keycodes expected by `worldspace_ui.glorious`
+#define WS_KEY_ESCAPE    1u
+#define WS_KEY_BACKSPACE 14u
+#define WS_KEY_TAB       15u
+#define WS_KEY_I         23u
+#define WS_KEY_ENTER     28u
+#define WS_KEY_A         30u
+#define WS_KEY_K         37u
+#define WS_KEY_GRAVE     41u
+#define WS_KEY_C         46u
+#define WS_KEY_M         50u
+#define WS_KEY_HOME      102u
+#define WS_KEY_UP        103u
+#define WS_KEY_LEFT      105u
+#define WS_KEY_RIGHT     106u
+#define WS_KEY_END       107u
+#define WS_KEY_DOWN      108u
+#define WS_KEY_DELETE    111u
+
+// =========================================================================
+// OpenGL 3.3 Core Procedure Loader via `SDL_GL_GetProcAddress`
+// =========================================================================
+
+#define GL_PROC_LIST(X) \
+    X(PFNGLCREATESHADERPROC, glCreateShader) \
+    X(PFNGLSHADERSOURCEPROC, glShaderSource) \
+    X(PFNGLCOMPILESHADERPROC, glCompileShader) \
+    X(PFNGLGETSHADERIVPROC, glGetShaderiv) \
+    X(PFNGLGETSHADERINFOLOGPROC, glGetShaderInfoLog) \
+    X(PFNGLDELETESHADERPROC, glDeleteShader) \
+    X(PFNGLCREATEPROGRAMPROC, glCreateProgram) \
+    X(PFNGLATTACHSHADERPROC, glAttachShader) \
+    X(PFNGLLINKPROGRAMPROC, glLinkProgram) \
+    X(PFNGLGETPROGRAMIVPROC, glGetProgramiv) \
+    X(PFNGLGETPROGRAMINFOLOGPROC, glGetProgramInfoLog) \
+    X(PFNGLUSEPROGRAMPROC, glUseProgram) \
+    X(PFNGLDELETEPROGRAMPROC, glDeleteProgram) \
+    X(PFNGLGETUNIFORMLOCATIONPROC, glGetUniformLocation) \
+    X(PFNGLUNIFORM1IPROC, glUniform1i) \
+    X(PFNGLUNIFORM1FPROC, glUniform1f) \
+    X(PFNGLUNIFORM4FPROC, glUniform4f) \
+    X(PFNGLGETUNIFORMBLOCKINDEXPROC, glGetUniformBlockIndex) \
+    X(PFNGLUNIFORMBLOCKBINDINGPROC, glUniformBlockBinding) \
+    X(PFNGLGENVERTEXARRAYSPROC, glGenVertexArrays) \
+    X(PFNGLBINDVERTEXARRAYPROC, glBindVertexArray) \
+    X(PFNGLDELETEVERTEXARRAYSPROC, glDeleteVertexArrays) \
+    X(PFNGLGENBUFFERSPROC, glGenBuffers) \
+    X(PFNGLBINDBUFFERPROC, glBindBuffer) \
+    X(PFNGLDELETEBUFFERSPROC, glDeleteBuffers) \
+    X(PFNGLBUFFERDATAPROC, glBufferData) \
+    X(PFNGLBUFFERSUBDATAPROC, glBufferSubData) \
+    X(PFNGLBINDBUFFERBASEPROC, glBindBufferBase) \
+    X(PFNGLBINDBUFFERRANGEPROC, glBindBufferRange) \
+    X(PFNGLENABLEVERTEXATTRIBARRAYPROC, glEnableVertexAttribArray) \
+    X(PFNGLVERTEXATTRIBPOINTERPROC, glVertexAttribPointer) \
+    X(PFNGLVERTEXATTRIBIPOINTERPROC, glVertexAttribIPointer) \
+    X(PFNGLGENFRAMEBUFFERSPROC, glGenFramebuffers) \
+    X(PFNGLBINDFRAMEBUFFERPROC, glBindFramebuffer) \
+    X(PFNGLDELETEFRAMEBUFFERSPROC, glDeleteFramebuffers) \
+    X(PFNGLFRAMEBUFFERTEXTURE2DPROC, glFramebufferTexture2D) \
+    X(PFNGLGENRENDERBUFFERSPROC, glGenRenderbuffers) \
+    X(PFNGLBINDRENDERBUFFERPROC, glBindRenderbuffer) \
+    X(PFNGLRENDERBUFFERSTORAGEPROC, glRenderbufferStorage) \
+    X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, glFramebufferRenderbuffer) \
+    X(PFNGLDRAWBUFFERSPROC, glDrawBuffers) \
+    X(PFNGLACTIVETEXTUREPROC, glActiveTexture) \
+    X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap)
+
+#define DECLARE_GL_PROC(type, name) static type p_##name = NULL;
+GL_PROC_LIST(DECLARE_GL_PROC)
+#undef DECLARE_GL_PROC
+
+static int load_gl_procs(void) {
+#define LOAD_GL_PROC(type, name) \
+    p_##name = (type)SDL_GL_GetProcAddress(#name); \
+    if (!p_##name) { fprintf(stderr, "Missing GL 3.3 proc: %s\n", #name); return 0; }
+    GL_PROC_LIST(LOAD_GL_PROC)
+#undef LOAD_GL_PROC
+    return 1;
+}
+
+// =========================================================================
+// OpenGL 3.3 Core GLSL Shaders (1:1 Parity with `docs/site/nexus/nexus.js`)
+// =========================================================================
+
+static const char *GL3_SHADOW_VS =
+"#version 330 core\n"
+"layout(std140) uniform ShadowUniforms {\n"
+"  mat4 light_view_proj;\n"
+"  vec4 params;\n"
+"} u_shadow;\n"
+"layout(std140) uniform DrawUniforms {\n"
+"  mat4 model;\n"
+"  mat4 normal_mat;\n"
+"  uvec4 skin;\n"
+"} u_draw;\n"
+"uniform sampler2D u_bones;\n"
+"layout(location = 0) in vec3 a_pos;\n"
+"layout(location = 4) in uvec4 a_joints;\n"
+"layout(location = 5) in vec4 a_weights;\n"
+"mat4 fetchBone(uint joint) {\n"
+"  uint j = min(joint, u_draw.skin.y - 1u);\n"
+"  int row = int(u_draw.skin.x + j);\n"
+"  return mat4(\n"
+"    texelFetch(u_bones, ivec2(0, row), 0),\n"
+"    texelFetch(u_bones, ivec2(1, row), 0),\n"
+"    texelFetch(u_bones, ivec2(2, row), 0),\n"
+"    texelFetch(u_bones, ivec2(3, row), 0));\n"
+"}\n"
+"mat4 skinMatrix(uvec4 joints, vec4 weights) {\n"
+"  uint count = u_draw.skin.y;\n"
+"  if (count == 0u) return mat4(1.0);\n"
+"  vec4 valid = vec4(joints.x < count ? 1.0 : 0.0, joints.y < count ? 1.0 : 0.0,\n"
+"                    joints.z < count ? 1.0 : 0.0, joints.w < count ? 1.0 : 0.0);\n"
+"  vec4 w = max(weights, vec4(0.0)) * valid;\n"
+"  float total = w.x + w.y + w.z + w.w;\n"
+"  if (total < 0.000001) return mat4(1.0);\n"
+"  vec4 nw = w / total;\n"
+"  return fetchBone(joints.x) * nw.x + fetchBone(joints.y) * nw.y\n"
+"       + fetchBone(joints.z) * nw.z + fetchBone(joints.w) * nw.w;\n"
+"}\n"
+"void main() {\n"
+"  mat4 sm = skinMatrix(a_joints, a_weights);\n"
+"  vec4 local_pos = sm * vec4(a_pos, 1.0);\n"
+"  vec4 world = u_draw.model * vec4(local_pos.xyz, 1.0);\n"
+"  vec4 clip = u_shadow.light_view_proj * world;\n"
+"  clip.z = clip.z * 2.0 - clip.w;\n"
+"  gl_Position = clip;\n"
+"}\n";
+
+static const char *GL3_SHADOW_FS =
+"#version 330 core\n"
+"void main() {}\n";
+
+static const char *GL3_MESH_VS =
+"#version 330 core\n"
+"layout(std140) uniform CameraUniforms {\n"
+"  mat4 view_proj;\n"
+"  mat4 view;\n"
+"  vec4 eye;\n"
+"  vec4 sun_dir;\n"
+"  vec4 sun_color;\n"
+"  vec4 ambient;\n"
+"  vec4 ground;\n"
+"  uvec4 counts;\n"
+"  vec4 clip_plane;\n"
+"  vec4 fog_color;\n"
+"  vec4 fog_params;\n"
+"} u_cam;\n"
+"layout(std140) uniform MaterialUniforms {\n"
+"  vec4 base_color;\n"
+"  vec4 shade_color;\n"
+"  vec4 rim_color;\n"
+"  vec4 params;\n"
+"  uvec4 flags;\n"
+"  vec4 emissive;\n"
+"  uvec4 extra_flags;\n"
+"} u_mat;\n"
+"layout(std140) uniform DrawUniforms {\n"
+"  mat4 model;\n"
+"  mat4 normal_mat;\n"
+"  uvec4 skin;\n"
+"} u_draw;\n"
+"layout(std140) uniform SkyUniforms {\n"
+"  mat4 inv_view_proj;\n"
+"  vec4 zenith;\n"
+"  vec4 horizon;\n"
+"  vec4 ground;\n"
+"  vec4 sun_dir;\n"
+"  vec4 sun_color;\n"
+"  vec4 cloud_params;\n"
+"} u_sky;\n"
+"uniform sampler2D u_bones;\n"
+"layout(location = 0) in vec3 a_pos;\n"
+"layout(location = 1) in vec3 a_normal;\n"
+"layout(location = 2) in vec2 a_uv;\n"
+"layout(location = 3) in vec4 a_color;\n"
+"layout(location = 4) in uvec4 a_joints;\n"
+"layout(location = 5) in vec4 a_weights;\n"
+"out vec3 v_world_pos;\n"
+"out vec3 v_world_normal;\n"
+"out vec2 v_uv;\n"
+"out vec4 v_color;\n"
+"mat4 fetchBone(uint joint) {\n"
+"  uint j = min(joint, u_draw.skin.y - 1u);\n"
+"  int row = int(u_draw.skin.x + j);\n"
+"  return mat4(\n"
+"    texelFetch(u_bones, ivec2(0, row), 0),\n"
+"    texelFetch(u_bones, ivec2(1, row), 0),\n"
+"    texelFetch(u_bones, ivec2(2, row), 0),\n"
+"    texelFetch(u_bones, ivec2(3, row), 0));\n"
+"}\n"
+"mat4 skinMatrix(uvec4 joints, vec4 weights) {\n"
+"  uint count = u_draw.skin.y;\n"
+"  if (count == 0u) return mat4(1.0);\n"
+"  vec4 valid = vec4(joints.x < count ? 1.0 : 0.0, joints.y < count ? 1.0 : 0.0,\n"
+"                    joints.z < count ? 1.0 : 0.0, joints.w < count ? 1.0 : 0.0);\n"
+"  vec4 w = max(weights, vec4(0.0)) * valid;\n"
+"  float total = w.x + w.y + w.z + w.w;\n"
+"  if (total < 0.000001) return mat4(1.0);\n"
+"  vec4 nw = w / total;\n"
+"  return fetchBone(joints.x) * nw.x + fetchBone(joints.y) * nw.y\n"
+"       + fetchBone(joints.z) * nw.z + fetchBone(joints.w) * nw.w;\n"
+"}\n"
+"void main() {\n"
+"  mat4 sm = skinMatrix(a_joints, a_weights);\n"
+"  vec4 local_pos = sm * vec4(a_pos, 1.0);\n"
+"  vec3 local_nrm = (sm * vec4(a_normal, 0.0)).xyz;\n"
+"  vec4 world = u_draw.model * vec4(local_pos.xyz, 1.0);\n"
+"  if ((u_mat.extra_flags.x & 32u) != 0u) {\n"
+"    float t = u_sky.cloud_params.y;\n"
+"    float phase = world.x * 0.75 + world.z * 0.65 + t * 1.8;\n"
+"    float gust = sin(phase) * 0.055 + cos(phase * 1.9 + world.y) * 0.025;\n"
+"    float swayW = clamp((world.y - 0.5) * 0.25, 0.0, 1.0);\n"
+"    world.x += gust * swayW;\n"
+"    world.z += cos(phase * 0.85) * 0.035 * swayW;\n"
+"  }\n"
+"  vec4 clip = u_cam.view_proj * world;\n"
+"  clip.z = clip.z * 2.0 - clip.w;\n"
+"  gl_Position = clip;\n"
+"  v_world_pos = world.xyz;\n"
+"  vec3 wn = (u_draw.normal_mat * vec4(local_nrm, 0.0)).xyz;\n"
+"  v_world_normal = length(wn) > 0.00001 ? normalize(wn) : vec3(0.0, 1.0, 0.0);\n"
+"  v_uv = a_uv;\n"
+"  v_color = a_color;\n"
+"}\n";
+
+static const char *GL3_MESH_FS =
+"#version 330 core\n"
+"layout(std140) uniform CameraUniforms {\n"
+"  mat4 view_proj;\n"
+"  mat4 view;\n"
+"  vec4 eye;\n"
+"  vec4 sun_dir;\n"
+"  vec4 sun_color;\n"
+"  vec4 ambient;\n"
+"  vec4 ground;\n"
+"  uvec4 counts;\n"
+"  vec4 clip_plane;\n"
+"  vec4 fog_color;\n"
+"  vec4 fog_params;\n"
+"} u_cam;\n"
+"layout(std140) uniform MaterialUniforms {\n"
+"  vec4 base_color;\n"
+"  vec4 shade_color;\n"
+"  vec4 rim_color;\n"
+"  vec4 params;\n"
+"  uvec4 flags;\n"
+"  vec4 emissive;\n"
+"  uvec4 extra_flags;\n"
+"} u_mat;\n"
+"layout(std140) uniform SkyUniforms {\n"
+"  mat4 inv_view_proj;\n"
+"  vec4 zenith;\n"
+"  vec4 horizon;\n"
+"  vec4 ground;\n"
+"  vec4 sun_dir;\n"
+"  vec4 sun_color;\n"
+"  vec4 cloud_params;\n"
+"} u_sky;\n"
+"layout(std140) uniform ShadowUniforms {\n"
+"  mat4 light_view_proj;\n"
+"  vec4 params;\n"
+"} u_shadow;\n"
+"struct PointLightGpu { vec4 position_range; vec4 color_intensity; };\n"
+"layout(std140) uniform PointLights { PointLightGpu lights[16]; } u_lights;\n"
+"uniform sampler2D u_base_tex;\n"
+"uniform sampler2DShadow u_shadow_map;\n"
+"uniform float u_apply_tonemap;\n"
+"in vec3 v_world_pos;\n"
+"in vec3 v_world_normal;\n"
+"in vec2 v_uv;\n"
+"in vec4 v_color;\n"
+"out vec4 frag_color;\n"
+"float toonStep(float x) { float f = max(u_mat.params.z, 0.02); return smoothstep(-f, f, x); }\n"
+"vec3 acesFilmic(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }\n"
+"float fragHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }\n"
+"float fragNoise(vec2 p) {\n"
+"  vec2 i = floor(p); vec2 f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);\n"
+"  return mix(mix(fragHash(i), fragHash(i + vec2(1.0, 0.0)), u.x),\n"
+"             mix(fragHash(i + vec2(0.0, 1.0)), fragHash(i + vec2(1.0, 1.0)), u.x), u.y);\n"
+"}\n"
+"float fragFbm(vec2 p) {\n"
+"  float v = 0.0; float amp = 0.5; vec2 q = p;\n"
+"  for (int i = 0; i < 4; i++) { v += amp * fragNoise(q); q = q * 2.03 + vec2(11.7, -5.3); amp *= 0.5; }\n"
+"  return v;\n"
+"}\n"
+"float ggxSpecular(vec3 n, vec3 l, vec3 v, float rough, float f0) {\n"
+"  float ndl = dot(n, l); if (ndl <= 0.0) return 0.0;\n"
+"  float ndv = max(dot(n, v), 0.001); vec3 h = normalize(l + v);\n"
+"  float ndh = clamp(dot(n, h), 0.0, 1.0); float vdh = clamp(dot(v, h), 0.0, 1.0);\n"
+"  float a = rough * rough; float a2 = a * a;\n"
+"  float denom = ndh * ndh * (a2 - 1.0) + 1.0;\n"
+"  float dGgx = a2 / (3.14159265 * denom * denom + 0.0001);\n"
+"  float fres = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);\n"
+"  float vis = 1.0 / (4.0 * ndl * ndv + 0.12);\n"
+"  return clamp(dGgx * fres * vis * ndl, 0.0, 3.5);\n"
+"}\n"
+"vec3 evalTerrainAlbedo(vec3 worldPos, vec3 n, vec3 vertCol) {\n"
+"  float slope = clamp(1.0 - n.y, 0.0, 1.0);\n"
+"  float macroN = fragFbm(worldPos.xz * 0.042);\n"
+"  float detailN = fragFbm(worldPos.xz * 0.26 + vec2(5.1, -3.7));\n"
+"  float microN = fragNoise(worldPos.xz * 1.35 + vec2(-2.4, 8.3));\n"
+"  float blade = 0.5 + 0.5 * sin(worldPos.x * 3.8 + detailN * 5.2) * cos(worldPos.z * 3.5 - microN * 2.1);\n"
+"  vec3 albedo = mix(vec3(0.20, 0.42, 0.16), vec3(0.46, 0.62, 0.24), smoothstep(0.28, 0.72, macroN));\n"
+"  albedo = mix(albedo, vec3(0.28, 0.52, 0.25), detailN * 0.45 + blade * 0.18);\n"
+"  albedo *= (0.88 + 0.24 * microN);\n"
+"  float shoreT = 1.0 - smoothstep(-1.75, -0.45, worldPos.y + (detailN - 0.5) * 0.30);\n"
+"  albedo = mix(albedo, vec3(0.84, 0.76, 0.57) + vec3(0.10, 0.08, 0.06) * (detailN - 0.5), shoreT);\n"
+"  float strata = 0.5 + 0.5 * sin(worldPos.y * 2.8 + macroN * 3.5);\n"
+"  vec3 cliff = mix(vec3(0.42, 0.39, 0.35), vec3(0.68, 0.61, 0.52), strata * 0.65 + detailN * 0.35);\n"
+"  albedo = mix(albedo, cliff, smoothstep(0.15, 0.40, slope));\n"
+"  float peakT = smoothstep(9.5, 18.5, worldPos.y + (macroN - 0.5) * 2.5);\n"
+"  albedo = mix(albedo, vec3(0.76, 0.76, 0.78), peakT * 0.72);\n"
+"  float snowT = smoothstep(18.5, 24.5, worldPos.y) * smoothstep(0.55, 0.82, n.y);\n"
+"  albedo = mix(albedo, vec3(0.93, 0.95, 0.98), snowT);\n"
+"  return mix(albedo, vertCol, 0.26);\n"
+"}\n"
+"vec3 evalSkyReflection(vec3 dir) {\n"
+"  float e = clamp(dir.y, 0.0, 1.0);\n"
+"  vec3 midSky = mix(u_sky.horizon.rgb, u_sky.zenith.rgb, 0.50);\n"
+"  vec3 c = mix(mix(u_sky.horizon.rgb, midSky, smoothstep(0.0, 0.28, e)), u_sky.zenith.rgb, smoothstep(0.18, 0.88, e));\n"
+"  vec3 sdir = normalize(u_sky.sun_dir.xyz);\n"
+"  float cs = clamp(dot(dir, sdir), 0.0, 1.0);\n"
+"  c += u_sky.sun_color.rgb * (pow(cs, 6.0) * 0.45 + pow(cs, 64.0) * 1.4);\n"
+"  return c;\n"
+"}\n"
+"const vec2 POISSON_DISK[16] = vec2[16](\n"
+"  vec2(-0.94201624, -0.39906216), vec2(0.94558609, -0.76890725),\n"
+"  vec2(-0.09418410, -0.92938870), vec2(0.34495938, 0.29387760),\n"
+"  vec2(-0.91588581, 0.45771432), vec2(-0.81544232, -0.87912464),\n"
+"  vec2(-0.38277543, 0.27676845), vec2(0.97484398, 0.75648379),\n"
+"  vec2(0.44323325, -0.97511554), vec2(0.53742981, -0.47373420),\n"
+"  vec2(-0.26496911, -0.41893023), vec2(0.79197514, 0.19090188),\n"
+"  vec2(-0.24188840, 0.99706507), vec2(-0.81409955, 0.91437590),\n"
+"  vec2(0.19984126, 0.78641367), vec2(0.14383161, -0.14100790));\n"
+"float sampleShadowPcf(vec3 worldPos, vec3 worldNormal) {\n"
+"  if (u_shadow.params.w < 0.5) return 1.0;\n"
+"  vec3 l = normalize(u_cam.sun_dir.xyz);\n"
+"  float slopeBias = clamp(1.0 - clamp(dot(worldNormal, l), 0.0, 1.0), 0.0, 1.0);\n"
+"  vec3 offsetPos = worldPos + worldNormal * (0.025 + slopeBias * 0.055);\n"
+"  vec4 lp = u_shadow.light_view_proj * vec4(offsetPos, 1.0);\n"
+"  vec3 ndc = lp.xyz / max(lp.w, 0.00001);\n"
+"  vec2 uv = ndc.xy * 0.5 + 0.5;\n"
+"  if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) return 1.0;\n"
+"  float refZ = ndc.z - u_shadow.params.x * (1.0 + slopeBias * 1.5);\n"
+"  float radius = u_shadow.params.y * 2.2;\n"
+"  float ang = fragHash(floor(worldPos.xz * 12.0)) * 6.2831853;\n"
+"  float sa = sin(ang); float ca = cos(ang); float vis = 0.0;\n"
+"  for (int k = 0; k < 16; k++) {\n"
+"    vec2 p = POISSON_DISK[k];\n"
+"    vec2 rot = vec2(p.x * ca - p.y * sa, p.x * sa + p.y * ca) * radius;\n"
+"    vis += texture(u_shadow_map, vec3(uv + rot, refZ));\n"
+"  }\n"
+"  return mix(1.0 - u_shadow.params.z, 1.0, vis / 16.0);\n"
+"}\n"
+"void main() {\n"
+"  if (dot(u_cam.clip_plane.xyz, u_cam.clip_plane.xyz) > 0.0001) {\n"
+"    if (dot(v_world_pos, u_cam.clip_plane.xyz) + u_cam.clip_plane.w < 0.0) discard;\n"
+"  }\n"
+"  uint mflags = u_mat.extra_flags.x;\n"
+"  vec2 sampleUv = v_uv;\n"
+"  if ((mflags & 2u) != 0u) {\n"
+"    vec4 mp = u_cam.view_proj * vec4(v_world_pos, 1.0);\n"
+"    vec2 mndc = mp.xy / max(mp.w, 0.00001);\n"
+"    sampleUv = clamp(mndc * 0.5 + 0.5, vec2(0.0), vec2(1.0));\n"
+"  }\n"
+"  vec4 texel = texture(u_base_tex, sampleUv);\n"
+"  vec4 tex = (u_mat.flags.x != 0u || (mflags & 2u) != 0u) ? texel : vec4(1.0);\n"
+"  vec4 surface = tex * v_color;\n"
+"  vec4 base = u_mat.base_color * surface;\n"
+"  if ((mflags & 256u) != 0u && base.a < u_mat.params.w) discard;\n"
+"  vec3 emissiveAdd = u_mat.emissive.rgb * u_mat.emissive.w;\n"
+"  float outA = (mflags & 512u) != 0u ? base.a : 1.0;\n"
+"  if (u_mat.flags.w != 0u || (mflags & 1u) != 0u) {\n"
+"    vec3 unlitCol = base.rgb + emissiveAdd;\n"
+"    frag_color = vec4(u_apply_tonemap > 0.5 ? acesFilmic(unlitCol) : unlitCol, outA);\n"
+"    return;\n"
+"  }\n"
+"  vec4 shade = u_mat.shade_color * surface;\n"
+"  vec3 n = normalize(v_world_normal);\n"
+"  bool isMirrorCam = dot(u_cam.clip_plane.xyz, u_cam.clip_plane.xyz) > 0.0001;\n"
+"  bool isFront = isMirrorCam ? !gl_FrontFacing : gl_FrontFacing;\n"
+"  if (!isFront) n = -n;\n"
+"  vec3 l = normalize(u_cam.sun_dir.xyz);\n"
+"  vec3 viewVec = u_cam.eye.xyz - v_world_pos;\n"
+"  float camDist = length(viewVec);\n"
+"  vec3 viewDir = viewVec / max(camDist, 0.00001);\n"
+"  vec3 sunRgb = u_cam.sun_color.rgb * u_cam.sun_dir.w;\n"
+"  float shadowVis = sampleShadowPcf(v_world_pos, n);\n"
+"  if ((mflags & 16u) != 0u) base = vec4(evalTerrainAlbedo(v_world_pos, n, v_color.rgb), base.a);\n"
+"  vec3 color = vec3(0.0);\n"
+"  if ((mflags & 2u) != 0u) {\n"
+"    float ndvM = clamp(dot(n, viewDir), 0.0, 1.0);\n"
+"    float edgeFres = pow(1.0 - ndvM, 4.0) * 0.14;\n"
+"    color = tex.rgb * vec3(0.95, 0.97, 1.0) + vec3(0.82, 0.90, 1.0) * edgeFres;\n"
+"  } else if ((mflags & 4u) != 0u) {\n"
+"    float t = u_sky.cloud_params.y;\n"
+"    float wx = sin(v_world_pos.x * 1.45 + v_world_pos.z * 0.95 + t * 1.35) * 0.045\n"
+"             + cos(v_world_pos.x * 3.10 - v_world_pos.z * 2.40 - t * 1.85) * 0.022;\n"
+"    float wz = cos(v_world_pos.z * 1.65 - v_world_pos.x * 0.85 - t * 1.10) * 0.045\n"
+"             + sin(v_world_pos.z * 3.40 + v_world_pos.x * 2.10 + t * 1.60) * 0.022;\n"
+"    vec3 nw = normalize(vec3(n.x + wx, n.y, n.z + wz));\n"
+"    float ndv = clamp(dot(nw, viewDir), 0.0, 1.0);\n"
+"    float fres = clamp(0.05 + 0.95 * pow(1.0 - ndv, 4.0), 0.05, 0.92);\n"
+"    vec3 reflD = normalize(reflect(-viewDir, nw));\n"
+"    vec3 skyR = evalSkyReflection(vec3(reflD.x, max(reflD.y, 0.02), reflD.z));\n"
+"    float depthT = smoothstep(3.0, 42.0, camDist);\n"
+"    vec3 body = mix(vec3(0.10, 0.52, 0.58), vec3(0.05, 0.19, 0.36), depthT) * (0.78 + 0.36 * base.g);\n"
+"    color = mix(body, skyR, fres * 0.80);\n"
+"    float glint = (ggxSpecular(nw, l, viewDir, 0.16, 0.04) * 0.55\n"
+"                 + ggxSpecular(nw, l, viewDir, 0.055, 0.06) * 1.05) * shadowVis;\n"
+"    color += sunRgb * glint;\n"
+"    float edgeR = length(v_world_pos.xz - vec2(0.0, 16.5));\n"
+"    float foamW = 0.5 + 0.5 * sin(edgeR * 3.8 - t * 2.1);\n"
+"    float foam = smoothstep(9.0, 12.2, edgeR) * (1.0 - smoothstep(12.2, 14.0, edgeR))\n"
+"               * smoothstep(0.55, 0.92, foamW) * 0.42;\n"
+"    color = mix(color, vec3(0.95, 0.96, 0.98), foam);\n"
+"  } else if ((mflags & 32u) != 0u) {\n"
+"    float ndl = dot(n, l);\n"
+"    float wrapNdl = clamp((ndl + 0.35) / 1.35, 0.0, 1.0);\n"
+"    float litT = smoothstep(0.10, 0.65, wrapNdl) * (0.35 + 0.65 * shadowVis);\n"
+"    vec3 hemi = mix(u_cam.ground.rgb, u_cam.ambient.rgb, n.y * 0.5 + 0.5);\n"
+"    float backDot = clamp(dot(viewDir, -l), 0.0, 1.0);\n"
+"    float sss = pow(backDot, 2.5) * (0.45 + 0.55 * clamp(1.0 - ndl, 0.0, 1.0)) * 0.48 * shadowVis;\n"
+"    color = mix(shade.rgb, base.rgb, litT) * sunRgb\n"
+"          + base.rgb * sunRgb * vec3(1.18, 1.12, 0.72) * sss\n"
+"          + base.rgb * hemi * (u_cam.ambient.w * 0.92);\n"
+"  } else if (u_mat.flags.z != 0u || (mflags & 64u) != 0u) {\n"
+"    float ndl = dot(n, l);\n"
+"    float litT = toonStep(ndl + u_mat.params.y) * (0.32 + 0.68 * shadowVis);\n"
+"    vec3 hemi = mix(u_cam.ground.rgb, u_cam.ambient.rgb, n.y * 0.5 + 0.5);\n"
+"    color = mix(shade.rgb, base.rgb, litT) * (sunRgb * 0.72) + base.rgb * hemi * (u_cam.ambient.w * 0.78);\n"
+"  } else {\n"
+"    float ndl = dot(n, l); float ndlC = clamp(ndl, 0.0, 1.0) * shadowVis;\n"
+"    bool isTerr = (mflags & 16u) != 0u;\n"
+"    float rough = isTerr ? 0.84 : 0.40; float specMul = isTerr ? 0.14 : 0.36;\n"
+"    float spec = ggxSpecular(n, l, viewDir, rough, 0.04) * specMul * shadowVis;\n"
+"    vec3 hemi = mix(u_cam.ground.rgb, u_cam.ambient.rgb, n.y * 0.5 + 0.5);\n"
+"    float glaze = isTerr ? 0.0 : pow(1.0 - clamp(dot(n, viewDir), 0.0, 1.0), 4.2) * 0.08 * clamp(n.y * 0.5 + 0.5, 0.0, 1.0);\n"
+"    color = base.rgb * sunRgb * ndlC + sunRgb * spec + base.rgb * hemi * u_cam.ambient.w + u_cam.ambient.rgb * glaze;\n"
+"  }\n"
+"  uint lightCount = min(u_cam.counts.x, 16u);\n"
+"  for (uint i = 0u; i < lightCount; i++) {\n"
+"    PointLightGpu pl = u_lights.lights[i];\n"
+"    vec3 d = pl.position_range.xyz - v_world_pos;\n"
+"    float dist = length(d); float rng = pl.position_range.w;\n"
+"    if (dist < rng && dist > 0.00001) {\n"
+"      float falloff = 1.0 - dist / rng;\n"
+"      float att = falloff * falloff * pl.color_intensity.w;\n"
+"      float pndl = dot(n, d / dist);\n"
+"      float term = (u_mat.flags.z != 0u || (mflags & 64u) != 0u) ? toonStep(pndl) : clamp(pndl, 0.0, 1.0);\n"
+"      color += base.rgb * pl.color_intensity.rgb * (att * term);\n"
+"    }\n"
+"  }\n"
+"  if (u_mat.params.x > 0.0) {\n"
+"    float rim = pow(1.0 - clamp(dot(n, viewDir), 0.0, 1.0), u_mat.params.x) * u_mat.rim_color.a;\n"
+"    color += u_mat.rim_color.rgb * rim;\n"
+"  }\n"
+"  color += emissiveAdd;\n"
+"  if (u_cam.fog_color.w > 0.0001) {\n"
+"    float fogD = max(camDist - u_cam.fog_params.x, 0.0);\n"
+"    float fogT = 1.0 - exp(-fogD * u_cam.fog_color.w);\n"
+"    float sunSc = pow(clamp(dot(-viewDir, l), 0.0, 1.0), 4.0) * 0.35;\n"
+"    vec3 aerial = mix(u_cam.fog_color.rgb, u_cam.sun_color.rgb * vec3(1.0, 0.92, 0.80), sunSc);\n"
+"    color = mix(color, aerial, clamp(fogT, 0.0, 0.92));\n"
+"  }\n"
+"  frag_color = vec4(u_apply_tonemap > 0.5 ? acesFilmic(color) : color, outA);\n"
+"}\n";
+
+static const char *GL3_SKY_VS =
+"#version 330 core\n"
+"out vec2 v_ndc;\n"
+"void main() {\n"
+"  float x = float((gl_VertexID << 1) & 2) * 2.0 - 1.0;\n"
+"  float y = float(gl_VertexID & 2) * 2.0 - 1.0;\n"
+"  gl_Position = vec4(x, y, 1.0, 1.0);\n"
+"  v_ndc = vec2(x, y);\n"
+"}\n";
+
+static const char *GL3_SKY_FS =
+"#version 330 core\n"
+"layout(std140) uniform SkyUniforms {\n"
+"  mat4 inv_view_proj; vec4 zenith; vec4 horizon; vec4 ground;\n"
+"  vec4 sun_dir; vec4 sun_color; vec4 cloud_params;\n"
+"} u_sky;\n"
+"uniform float u_apply_tonemap;\n"
+"in vec2 v_ndc;\n"
+"out vec4 frag_color;\n"
+"float skyHash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123); }\n"
+"float skyNoise(vec2 p) {\n"
+"  vec2 i = floor(p); vec2 f = fract(p); vec2 u = f * f * (3.0 - 2.0 * f);\n"
+"  return mix(mix(skyHash(i), skyHash(i + vec2(1.0, 0.0)), u.x),\n"
+"             mix(skyHash(i + vec2(0.0, 1.0)), skyHash(i + vec2(1.0, 1.0)), u.x), u.y);\n"
+"}\n"
+"float skyFbm(vec2 p) {\n"
+"  float v = 0.0; float amp = 0.5; vec2 q = p;\n"
+"  for (int i = 0; i < 4; i++) { v += amp * skyNoise(q); q = q * 2.03 + vec2(11.7, -5.3); amp *= 0.5; }\n"
+"  return v;\n"
+"}\n"
+"vec3 acesSky(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }\n"
+"void main() {\n"
+"  vec4 nearH = u_sky.inv_view_proj * vec4(v_ndc.x, v_ndc.y, 0.0, 1.0);\n"
+"  vec4 farH = u_sky.inv_view_proj * vec4(v_ndc.x, v_ndc.y, 1.0, 1.0);\n"
+"  vec3 dir = normalize(farH.xyz / farH.w - nearH.xyz / nearH.w);\n"
+"  float e = clamp(dir.y, -1.0, 1.0);\n"
+"  vec3 c;\n"
+"  if (e >= 0.0) {\n"
+"    vec3 midSky = mix(u_sky.horizon.rgb, u_sky.zenith.rgb, vec3(0.58, 0.48, 0.40)) * vec3(0.94, 1.02, 1.10);\n"
+"    c = mix(mix(u_sky.horizon.rgb, midSky, smoothstep(0.0, 0.28, e)), u_sky.zenith.rgb, smoothstep(0.18, 0.88, e));\n"
+"  } else {\n"
+"    c = mix(u_sky.horizon.rgb, u_sky.ground.rgb, clamp(-e * 3.5, 0.0, 1.0));\n"
+"  }\n"
+"  vec3 sunDir = normalize(u_sky.sun_dir.xyz);\n"
+"  float sunSize = u_sky.sun_dir.w;\n"
+"  float cosAng = clamp(dot(dir, sunDir), -1.0, 1.0);\n"
+"  if (sunSize > 0.0001 && dir.y > -0.15) {\n"
+"    float diskEdge = 1.0 - sunSize * sunSize * 0.5;\n"
+"    float disk = smoothstep(diskEdge - 0.0018, diskEdge + 0.0007, cosAng);\n"
+"    float haloWide = pow(clamp((cosAng + 0.30) / 1.30, 0.0, 1.0), 3.0) * 0.34;\n"
+"    float haloTight = pow(clamp((cosAng - 0.80) / 0.20, 0.0, 1.0), 3.0) * 0.65;\n"
+"    float hBoost = (1.0 - smoothstep(0.0, 0.45, max(dir.y, 0.0))) * 0.24;\n"
+"    float glow = haloWide * (1.0 + hBoost) + haloTight;\n"
+"    c += u_sky.sun_color.rgb * vec3(1.0, 0.86, 0.64) * glow + u_sky.sun_color.rgb * (disk * 2.4);\n"
+"  }\n"
+"  float tod = u_sky.sun_color.w;\n"
+"  if ((tod >= 18.8 || tod <= 6.2) && dir.y > 0.08) {\n"
+"    vec2 sg = floor((dir.xz / (dir.y + 0.25)) * 42.0);\n"
+"    float sh = skyHash(sg);\n"
+"    if (sh > 0.986) {\n"
+"      float tw = 0.65 + 0.35 * sin(u_sky.cloud_params.y * 2.4 + sh * 180.0);\n"
+"      float sb = ((sh - 0.986) / 0.014) * smoothstep(0.08, 0.38, dir.y) * tw * 0.85;\n"
+"      c += vec3(0.92, 0.95, 1.0) * sb;\n"
+"    }\n"
+"  }\n"
+"  float coverage = u_sky.cloud_params.x;\n"
+"  if (coverage > 0.001 && dir.y > 0.025) {\n"
+"    float invY = 1.0 / (dir.y + 0.17);\n"
+"    float drift = u_sky.cloud_params.y * 0.032;\n"
+"    vec2 uv = vec2(dir.x * invY * 1.25 + drift, dir.z * invY * 1.25 + drift * 0.35);\n"
+"    float fbm1 = skyFbm(uv); float fbm2 = skyFbm(uv * 1.85 + vec2(7.3 - drift * 0.4, 3.1));\n"
+"    float combined = fbm1 * 0.72 + fbm2 * 0.28;\n"
+"    float thresh = 1.0 - clamp(coverage, 0.0, 0.92);\n"
+"    float dens = smoothstep(thresh, thresh + 0.32, combined) * smoothstep(0.025, 0.22, dir.y);\n"
+"    float sunFwd = clamp((cosAng + 0.25) / 1.25, 0.0, 1.0);\n"
+"    float rim = sunFwd * sunFwd * (1.0 - dens * 0.45);\n"
+"    vec3 cTop = mix(u_sky.horizon.rgb, u_sky.sun_color.rgb, 0.55 + rim * 0.45);\n"
+"    vec3 cBelly = mix(u_sky.zenith.rgb, u_sky.horizon.rgb, 0.45);\n"
+"    float litMix = clamp(0.40 + (fbm1 - thresh) * 1.15 + rim * 0.45, 0.15, 1.0);\n"
+"    c = mix(c, mix(cBelly, cTop, litMix), clamp(dens * 0.84, 0.0, 0.88));\n"
+"  }\n"
+"  frag_color = vec4(u_apply_tonemap > 0.5 ? acesSky(c) : min(c, vec3(3.5)), 1.0);\n"
+"}\n";
+
+static const char *GL3_POST_VS =
+"#version 330 core\n"
+"out vec2 v_uv;\n"
+"void main() {\n"
+"  float x = float((gl_VertexID << 1) & 2) * 2.0 - 1.0;\n"
+"  float y = float(gl_VertexID & 2) * 2.0 - 1.0;\n"
+"  gl_Position = vec4(x, y, 0.0, 1.0);\n"
+"  v_uv = vec2(x * 0.5 + 0.5, y * 0.5 + 0.5);\n"
+"}\n";
+
+static const char *GL3_BLOOM_THRESH_FS =
+"#version 330 core\n"
+"uniform sampler2D u_src_tex;\n"
+"uniform vec4 u_bloom_params;\n"
+"in vec2 v_uv;\n"
+"out vec4 frag_color;\n"
+"void main() {\n"
+"  vec3 c = texture(u_src_tex, v_uv).rgb;\n"
+"  float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));\n"
+"  float thresh = u_bloom_params.x;\n"
+"  float soft = clamp(lum - thresh + 0.25, 0.0, 0.50);\n"
+"  float contrib = max(lum - thresh, soft * soft) / max(lum, 0.0001);\n"
+"  frag_color = vec4(c * clamp(contrib, 0.0, 1.0), 1.0);\n"
+"}\n";
+
+static const char *GL3_BLOOM_BLUR_FS =
+"#version 330 core\n"
+"uniform sampler2D u_src_tex;\n"
+"uniform vec4 u_dir_texel;\n"
+"in vec2 v_uv;\n"
+"out vec4 frag_color;\n"
+"void main() {\n"
+"  vec2 stepUv = u_dir_texel.xy * u_dir_texel.zw;\n"
+"  vec3 acc = texture(u_src_tex, v_uv).rgb * 0.204164;\n"
+"  acc += texture(u_src_tex, v_uv + stepUv * 1.407333).rgb * 0.304005;\n"
+"  acc += texture(u_src_tex, v_uv - stepUv * 1.407333).rgb * 0.304005;\n"
+"  acc += texture(u_src_tex, v_uv + stepUv * 3.294215).rgb * 0.093913;\n"
+"  acc += texture(u_src_tex, v_uv - stepUv * 3.294215).rgb * 0.093913;\n"
+"  frag_color = vec4(acc, 1.0);\n"
+"}\n";
+
+static const char *GL3_BLOOM_COMP_FS =
+"#version 330 core\n"
+"uniform sampler2D u_src_tex;\n"
+"uniform sampler2D u_bloom_tex;\n"
+"uniform vec4 u_bloom_params;\n"
+"in vec2 v_uv;\n"
+"out vec4 frag_color;\n"
+"vec3 acesFilmic(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }\n"
+"void main() {\n"
+"  vec3 hdr = texture(u_src_tex, v_uv).rgb;\n"
+"  vec3 glow = texture(u_bloom_tex, v_uv).rgb;\n"
+"  vec3 combined = hdr + glow * u_bloom_params.y;\n"
+"  vec3 mapped = acesFilmic(combined * max(u_bloom_params.z, 0.01));\n"
+"  float vigStr = clamp(u_bloom_params.w, 0.0, 0.5);\n"
+"  vec2 d = v_uv * 2.0 - vec2(1.0, 1.0);\n"
+"  float vig = 1.0 - clamp(dot(d, d) * 0.42, 0.0, 1.0) * vigStr;\n"
+"  frag_color = vec4(clamp(mapped * vig, 0.0, 1.0), 1.0);\n"
+"}\n";
+
+static const char *GL3_PARTICLE_VS =
+"#version 330 core\n"
+"layout(std140) uniform CameraUniforms {\n"
+"  mat4 view_proj; mat4 view; vec4 eye; vec4 sun_dir; vec4 sun_color;\n"
+"  vec4 ambient; vec4 ground; uvec4 counts; vec4 clip_plane; vec4 fog_color; vec4 fog_params;\n"
+"} u_cam;\n"
+"layout(location = 0) in vec3 a_pos;\n"
+"layout(location = 1) in vec2 a_uv;\n"
+"layout(location = 2) in vec4 a_color;\n"
+"out vec2 v_uv;\n"
+"out vec4 v_color;\n"
+"void main() {\n"
+"  vec4 clip = u_cam.view_proj * vec4(a_pos, 1.0);\n"
+"  clip.z = clip.z * 2.0 - clip.w;\n"
+"  gl_Position = clip; v_uv = a_uv; v_color = a_color;\n"
+"}\n";
+
+static const char *GL3_PARTICLE_FS =
+"#version 330 core\n"
+"uniform sampler2D u_sprite_tex;\n"
+"in vec2 v_uv; in vec4 v_color;\n"
+"out vec4 frag_color;\n"
+"void main() {\n"
+"  vec4 s = texture(u_sprite_tex, v_uv);\n"
+"  float a = s.a * v_color.a;\n"
+"  if (a < 0.005) discard;\n"
+"  frag_color = vec4(v_color.rgb * s.rgb, a);\n"
+"}\n";
+
+static const char *GL3_LINE_VS =
+"#version 330 core\n"
+"layout(std140) uniform CameraUniforms {\n"
+"  mat4 view_proj; mat4 view; vec4 eye; vec4 sun_dir; vec4 sun_color;\n"
+"  vec4 ambient; vec4 ground; uvec4 counts; vec4 clip_plane; vec4 fog_color; vec4 fog_params;\n"
+"} u_cam;\n"
+"layout(location = 0) in vec3 a_pos;\n"
+"layout(location = 1) in vec4 a_color;\n"
+"out vec4 v_color;\n"
+"void main() {\n"
+"  vec4 clip = u_cam.view_proj * vec4(a_pos, 1.0);\n"
+"  clip.z = clip.z * 2.0 - clip.w;\n"
+"  gl_Position = clip; v_color = a_color;\n"
+"}\n";
+
+static const char *GL3_LINE_FS =
+"#version 330 core\n"
+"in vec4 v_color; out vec4 frag_color;\n"
+"void main() { frag_color = v_color; }\n";
+
+// =========================================================================
+// OpenGL 3.3 Core Renderer State
+// =========================================================================
+
+typedef struct {
+    int valid;
+    GLuint vao, vb, ib;
+    size_t vb_cap, ib_cap;
+    uint32_t index_count;
+} GlMesh;
+
+typedef struct {
+    int valid;
+    GLuint tex;
+    uint32_t w, h;
+} GlTex;
+
+typedef struct {
+    GLuint shadow_prog, mesh_prog, sky_prog, part_prog, line_prog;
+    GLuint bloom_thresh_prog, bloom_blur_prog, bloom_comp_prog;
+    GLint mesh_tonemap_loc, sky_tonemap_loc;
+    GLint bloom_thresh_params_loc, bloom_blur_dir_loc, bloom_comp_params_loc;
+
+    GLuint shadow_fbo, shadow_tex;
+    GLuint mirror_fbo, mirror_tex, mirror_depth_rb;
+    GLuint scene_fbo, scene_color_tex, scene_depth_rb;
+    GLuint bloom_fbo_a, bloom_tex_a, bloom_fbo_b, bloom_tex_b;
+    int post_w, post_h, bloom_w, bloom_h;
+
+    GLuint cam_ubo, sky_ubo, shadow_ubo, lights_ubo, mat_ubo, draw_ubo;
+    size_t cam_ubo_cap, sky_ubo_cap, shadow_ubo_cap, mat_ubo_cap, draw_ubo_cap;
+
+    GLuint bone_tex;
+    uint32_t bone_tex_cap;
+    GLuint white_tex;
+    GLuint sky_vao;
+
+    GLuint part_vao, part_vbo, part_ibo;
+    size_t part_vbo_cap, part_ibo_cap;
+    GLuint line_vao, line_vbo;
+    size_t line_vbo_cap;
+
+    GlMesh *meshes;
+    size_t mesh_count, mesh_cap;
+    GlTex *textures;
+    size_t tex_count, tex_cap;
+
+    uint32_t synced_epoch;
+    uint32_t synced_reset_epoch;
+    int has_synced;
+} GlRenderer;
+
+static GLuint compile_shader(GLenum type, const char *src) {
+    GLuint sh = p_glCreateShader(type);
+    p_glShaderSource(sh, 1, &src, NULL);
+    p_glCompileShader(sh);
+    GLint ok = 0;
+    p_glGetShaderiv(sh, GL_COMPILE_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        p_glGetShaderInfoLog(sh, sizeof(log), NULL, log);
+        fprintf(stderr, "GLSL compile error (%u):\n%s\n", (unsigned)type, log);
+        return 0;
+    }
+    return sh;
+}
+
+static GLuint compile_program(const char *vs_src, const char *fs_src) {
+    GLuint vs = compile_shader(GL_VERTEX_SHADER, vs_src);
+    GLuint fs = compile_shader(GL_FRAGMENT_SHADER, fs_src);
+    if (!vs || !fs) return 0;
+    GLuint prog = p_glCreateProgram();
+    p_glAttachShader(prog, vs);
+    p_glAttachShader(prog, fs);
+    p_glLinkProgram(prog);
+    p_glDeleteShader(vs);
+    p_glDeleteShader(fs);
+    GLint ok = 0;
+    p_glGetProgramiv(prog, GL_LINK_STATUS, &ok);
+    if (!ok) {
+        char log[2048];
+        p_glGetProgramInfoLog(prog, sizeof(log), NULL, log);
+        fprintf(stderr, "GLSL link error:\n%s\n", log);
+        return 0;
+    }
+    return prog;
+}
+
+static void bind_ubo(GLuint prog, const char *name, GLuint slot) {
+    GLuint idx = p_glGetUniformBlockIndex(prog, name);
+    if (idx != GL_INVALID_INDEX) p_glUniformBlockBinding(prog, idx, slot);
+}
+
+static GLuint make_ubo(size_t cap) {
+    GLuint b = 0;
+    p_glGenBuffers(1, &b);
+    p_glBindBuffer(GL_UNIFORM_BUFFER, b);
+    p_glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)cap, NULL, GL_DYNAMIC_DRAW);
+    return b;
+}
+
+static void upload_dyn_buf(GLenum target, GLuint buf, const void *data, size_t len, size_t *cap) {
+    if (!data || len == 0) return;
+    p_glBindBuffer(target, buf);
+    if (len > *cap) {
+        size_t next_cap = (*cap * 2 > len) ? (*cap * 2) : len;
+        p_glBufferData(target, (GLsizeiptr)next_cap, NULL, GL_DYNAMIC_DRAW);
+        *cap = next_cap;
+    }
+    p_glBufferSubData(target, 0, (GLsizeiptr)len, data);
+}
+
+static void create_gl_mesh(GlMesh *out, const void *vb_data, size_t vb_len,
+                           const void *ib_data, size_t ib_len, uint32_t idx_count) {
+    memset(out, 0, sizeof(*out));
+    if (!vb_data || vb_len == 0 || !ib_data || ib_len == 0 || idx_count == 0) return;
+    p_glGenVertexArrays(1, &out->vao);
+    p_glGenBuffers(1, &out->vb);
+    p_glGenBuffers(1, &out->ib);
+    p_glBindVertexArray(out->vao);
+    p_glBindBuffer(GL_ARRAY_BUFFER, out->vb);
+    p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)vb_len, vb_data, GL_DYNAMIC_DRAW);
+    p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, out->ib);
+    p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)ib_len, ib_data, GL_DYNAMIC_DRAW);
+    p_glEnableVertexAttribArray(0); p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 72, (void *)0);
+    p_glEnableVertexAttribArray(1); p_glVertexAttribPointer(1, 3, GL_FLOAT, GL_FALSE, 72, (void *)12);
+    p_glEnableVertexAttribArray(2); p_glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, 72, (void *)24);
+    p_glEnableVertexAttribArray(3); p_glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, 72, (void *)32);
+    p_glEnableVertexAttribArray(4); p_glVertexAttribIPointer(4, 4, GL_UNSIGNED_SHORT, 72, (void *)48);
+    p_glEnableVertexAttribArray(5); p_glVertexAttribPointer(5, 4, GL_FLOAT, GL_FALSE, 72, (void *)56);
+    p_glBindVertexArray(0);
+    out->vb_cap = vb_len;
+    out->ib_cap = ib_len;
+    out->index_count = idx_count;
+    out->valid = 1;
+}
+
+static void alloc_rt_tex(GLuint tex, int w, int h) {
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_HALF_FLOAT, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+}
+
+static void ensure_post_targets(GlRenderer *r, int w, int h) {
+    if (r->post_w == w && r->post_h == h) return;
+    r->post_w = w;
+    r->post_h = h;
+    r->bloom_w = (w >> 1) > 32 ? (w >> 1) : 32;
+    r->bloom_h = (h >> 1) > 32 ? (h >> 1) : 32;
+
+    alloc_rt_tex(r->scene_color_tex, w, h);
+    p_glBindRenderbuffer(GL_RENDERBUFFER, r->scene_depth_rb);
+    p_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->scene_fbo);
+    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->scene_color_tex, 0);
+    p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, r->scene_depth_rb);
+
+    alloc_rt_tex(r->bloom_tex_a, r->bloom_w, r->bloom_h);
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->bloom_fbo_a);
+    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->bloom_tex_a, 0);
+
+    alloc_rt_tex(r->bloom_tex_b, r->bloom_w, r->bloom_h);
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->bloom_fbo_b);
+    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->bloom_tex_b, 0);
+
+    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+static int gl_renderer_init(GlRenderer *r) {
+    memset(r, 0, sizeof(*r));
+    r->shadow_prog = compile_program(GL3_SHADOW_VS, GL3_SHADOW_FS);
+    r->mesh_prog = compile_program(GL3_MESH_VS, GL3_MESH_FS);
+    r->sky_prog = compile_program(GL3_SKY_VS, GL3_SKY_FS);
+    r->part_prog = compile_program(GL3_PARTICLE_VS, GL3_PARTICLE_FS);
+    r->line_prog = compile_program(GL3_LINE_VS, GL3_LINE_FS);
+    r->bloom_thresh_prog = compile_program(GL3_POST_VS, GL3_BLOOM_THRESH_FS);
+    r->bloom_blur_prog = compile_program(GL3_POST_VS, GL3_BLOOM_BLUR_FS);
+    r->bloom_comp_prog = compile_program(GL3_POST_VS, GL3_BLOOM_COMP_FS);
+    if (!r->shadow_prog || !r->mesh_prog || !r->sky_prog || !r->part_prog || !r->line_prog ||
+        !r->bloom_thresh_prog || !r->bloom_blur_prog || !r->bloom_comp_prog) {
+        return 0;
+    }
+
+    bind_ubo(r->shadow_prog, "ShadowUniforms", 5);
+    bind_ubo(r->shadow_prog, "DrawUniforms", 2);
+    p_glUseProgram(r->shadow_prog);
+    p_glUniform1i(p_glGetUniformLocation(r->shadow_prog, "u_bones"), 1);
+
+    bind_ubo(r->mesh_prog, "CameraUniforms", 0);
+    bind_ubo(r->mesh_prog, "MaterialUniforms", 1);
+    bind_ubo(r->mesh_prog, "DrawUniforms", 2);
+    bind_ubo(r->mesh_prog, "SkyUniforms", 3);
+    bind_ubo(r->mesh_prog, "PointLights", 4);
+    bind_ubo(r->mesh_prog, "ShadowUniforms", 5);
+    p_glUseProgram(r->mesh_prog);
+    p_glUniform1i(p_glGetUniformLocation(r->mesh_prog, "u_base_tex"), 0);
+    p_glUniform1i(p_glGetUniformLocation(r->mesh_prog, "u_bones"), 1);
+    p_glUniform1i(p_glGetUniformLocation(r->mesh_prog, "u_shadow_map"), 2);
+    r->mesh_tonemap_loc = p_glGetUniformLocation(r->mesh_prog, "u_apply_tonemap");
+
+    bind_ubo(r->sky_prog, "SkyUniforms", 3);
+    p_glUseProgram(r->sky_prog);
+    r->sky_tonemap_loc = p_glGetUniformLocation(r->sky_prog, "u_apply_tonemap");
+
+    bind_ubo(r->part_prog, "CameraUniforms", 0);
+    p_glUseProgram(r->part_prog);
+    p_glUniform1i(p_glGetUniformLocation(r->part_prog, "u_sprite_tex"), 0);
+
+    bind_ubo(r->line_prog, "CameraUniforms", 0);
+
+    p_glUseProgram(r->bloom_thresh_prog);
+    p_glUniform1i(p_glGetUniformLocation(r->bloom_thresh_prog, "u_src_tex"), 0);
+    r->bloom_thresh_params_loc = p_glGetUniformLocation(r->bloom_thresh_prog, "u_bloom_params");
+
+    p_glUseProgram(r->bloom_blur_prog);
+    p_glUniform1i(p_glGetUniformLocation(r->bloom_blur_prog, "u_src_tex"), 0);
+    r->bloom_blur_dir_loc = p_glGetUniformLocation(r->bloom_blur_prog, "u_dir_texel");
+
+    p_glUseProgram(r->bloom_comp_prog);
+    p_glUniform1i(p_glGetUniformLocation(r->bloom_comp_prog, "u_src_tex"), 0);
+    p_glUniform1i(p_glGetUniformLocation(r->bloom_comp_prog, "u_bloom_tex"), 1);
+    r->bloom_comp_params_loc = p_glGetUniformLocation(r->bloom_comp_prog, "u_bloom_params");
+
+    // Offscreen FBOs
+    p_glGenFramebuffers(1, &r->scene_fbo);
+    glGenTextures(1, &r->scene_color_tex);
+    p_glGenRenderbuffers(1, &r->scene_depth_rb);
+    p_glGenFramebuffers(1, &r->bloom_fbo_a);
+    glGenTextures(1, &r->bloom_tex_a);
+    p_glGenFramebuffers(1, &r->bloom_fbo_b);
+    glGenTextures(1, &r->bloom_tex_b);
+
+    // Shadow map FBO
+    glGenTextures(1, &r->shadow_tex);
+    glBindTexture(GL_TEXTURE_2D, r->shadow_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_DEPTH_COMPONENT24, SHADOW_SIZE, SHADOW_SIZE, 0,
+                 GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_FUNC, GL_LEQUAL);
+    p_glGenFramebuffers(1, &r->shadow_fbo);
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->shadow_fbo);
+    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, r->shadow_tex, 0);
+    GLenum none_buf = GL_NONE;
+    p_glDrawBuffers(1, &none_buf);
+    glReadBuffer(GL_NONE);
+
+    // Planar mirror FBO
+    glGenTextures(1, &r->mirror_tex);
+    glBindTexture(GL_TEXTURE_2D, r->mirror_tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, MIRROR_SIZE, MIRROR_SIZE, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    p_glGenRenderbuffers(1, &r->mirror_depth_rb);
+    p_glBindRenderbuffer(GL_RENDERBUFFER, r->mirror_depth_rb);
+    p_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, MIRROR_SIZE, MIRROR_SIZE);
+    p_glGenFramebuffers(1, &r->mirror_fbo);
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->mirror_fbo);
+    p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, r->mirror_tex, 0);
+    p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, r->mirror_depth_rb);
+    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+
+    // Dynamic UBOs
+    r->cam_ubo_cap = 288;    r->cam_ubo = make_ubo(r->cam_ubo_cap);
+    r->sky_ubo_cap = 176;    r->sky_ubo = make_ubo(r->sky_ubo_cap);
+    r->shadow_ubo_cap = 96;  r->shadow_ubo = make_ubo(r->shadow_ubo_cap);
+    r->lights_ubo = make_ubo(512);
+    p_glGenBuffers(1, &r->mat_ubo);
+    r->draw_ubo_cap = 262144; r->draw_ubo = make_ubo(r->draw_ubo_cap);
+
+    // Bone texture
+    glGenTextures(1, &r->bone_tex);
+    glBindTexture(GL_TEXTURE_2D, r->bone_tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    // 1x1 white fallback texture
+    glGenTextures(1, &r->white_tex);
+    glBindTexture(GL_TEXTURE_2D, r->white_tex);
+    uint8_t white_px[4] = {255, 255, 255, 255};
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, white_px);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+
+    p_glGenVertexArrays(1, &r->sky_vao);
+
+    // Particle VAO/VBO/IBO
+    p_glGenVertexArrays(1, &r->part_vao);
+    p_glGenBuffers(1, &r->part_vbo);
+    p_glGenBuffers(1, &r->part_ibo);
+    r->part_vbo_cap = 32768;
+    r->part_ibo_cap = 8192;
+    p_glBindVertexArray(r->part_vao);
+    p_glBindBuffer(GL_ARRAY_BUFFER, r->part_vbo);
+    p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)r->part_vbo_cap, NULL, GL_DYNAMIC_DRAW);
+    p_glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, r->part_ibo);
+    p_glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)r->part_ibo_cap, NULL, GL_DYNAMIC_DRAW);
+    p_glEnableVertexAttribArray(0); p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 36, (void *)0);
+    p_glEnableVertexAttribArray(1); p_glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 36, (void *)12);
+    p_glEnableVertexAttribArray(2); p_glVertexAttribPointer(2, 4, GL_FLOAT, GL_FALSE, 36, (void *)20);
+    p_glBindVertexArray(0);
+
+    // Line VAO/VBO
+    p_glGenVertexArrays(1, &r->line_vao);
+    p_glGenBuffers(1, &r->line_vbo);
+    r->line_vbo_cap = 8192;
+    p_glBindVertexArray(r->line_vao);
+    p_glBindBuffer(GL_ARRAY_BUFFER, r->line_vbo);
+    p_glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)r->line_vbo_cap, NULL, GL_DYNAMIC_DRAW);
+    p_glEnableVertexAttribArray(0); p_glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (void *)0);
+    p_glEnableVertexAttribArray(1); p_glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 28, (void *)12);
+    p_glBindVertexArray(0);
+    return 1;
+}
+
+static void sync_static_assets(GlRenderer *r, uintptr_t ctx, uint32_t epoch) {
+    uint32_t reset_epoch = nexus_native_reset_epoch(ctx);
+    int did_reset = r->has_synced && (reset_epoch != r->synced_reset_epoch);
+    if (!r->has_synced || epoch != r->synced_epoch || did_reset) {
+        uint32_t mc = nexus_native_mesh_count(ctx);
+        if (did_reset || mc < r->mesh_count) {
+            for (size_t i = 0; i < r->mesh_count; i++) {
+                if (r->meshes[i].valid) {
+                    p_glDeleteVertexArrays(1, &r->meshes[i].vao);
+                    p_glDeleteBuffers(1, &r->meshes[i].vb);
+                    p_glDeleteBuffers(1, &r->meshes[i].ib);
+                }
+            }
+            r->mesh_count = 0;
+        }
+        if (mc > r->mesh_cap) {
+            size_t ncap = mc + 64;
+            r->meshes = (GlMesh *)realloc(r->meshes, ncap * sizeof(GlMesh));
+            r->mesh_cap = ncap;
+        }
+        for (uint32_t i = (uint32_t)r->mesh_count; i < mc; i++) {
+            const void *vb = (const void *)nexus_native_mesh_vb_ptr(ctx, i);
+            size_t vb_len = nexus_native_mesh_vb_len(ctx, i);
+            const void *ib = (const void *)nexus_native_mesh_ib_ptr(ctx, i);
+            size_t ib_len = nexus_native_mesh_ib_len(ctx, i);
+            uint32_t ic = nexus_native_mesh_index_count(ctx, i);
+            create_gl_mesh(&r->meshes[i], vb, vb_len, ib, ib_len, ic);
+        }
+        r->mesh_count = mc;
+
+        uint32_t tc = nexus_native_texture_count(ctx);
+        if (did_reset || tc < r->tex_count) {
+            for (size_t i = 0; i < r->tex_count; i++) {
+                if (r->textures[i].valid) glDeleteTextures(1, &r->textures[i].tex);
+            }
+            r->tex_count = 0;
+        }
+        if (tc > r->tex_cap) {
+            size_t ncap = tc + 32;
+            r->textures = (GlTex *)realloc(r->textures, ncap * sizeof(GlTex));
+            r->tex_cap = ncap;
+        }
+        for (uint32_t i = (uint32_t)r->tex_count; i < tc; i++) {
+            uint32_t tw = nexus_native_texture_width(ctx, i);
+            uint32_t th = nexus_native_texture_height(ctx, i);
+            const void *px = (const void *)nexus_native_texture_ptr(ctx, i);
+            size_t plen = nexus_native_texture_len(ctx, i);
+            memset(&r->textures[i], 0, sizeof(GlTex));
+            if (tw > 0 && th > 0 && px && plen >= (size_t)tw * th * 4) {
+                glGenTextures(1, &r->textures[i].tex);
+                glBindTexture(GL_TEXTURE_2D, r->textures[i].tex);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)tw, (GLsizei)th, 0,
+                             GL_RGBA, GL_UNSIGNED_BYTE, px);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                p_glGenerateMipmap(GL_TEXTURE_2D);
+                r->textures[i].w = tw;
+                r->textures[i].h = th;
+                r->textures[i].valid = 1;
+            }
+        }
+        r->tex_count = tc;
+
+        const void *mats = (const void *)nexus_native_materials_ptr(ctx);
+        size_t mats_len = nexus_native_materials_len(ctx);
+        if (mats && mats_len > 0) {
+            p_glBindBuffer(GL_UNIFORM_BUFFER, r->mat_ubo);
+            p_glBufferData(GL_UNIFORM_BUFFER, (GLsizeiptr)mats_len, mats, GL_DYNAMIC_DRAW);
+            r->mat_ubo_cap = mats_len;
+        }
+        r->synced_epoch = epoch;
+        r->synced_reset_epoch = reset_epoch;
+        r->has_synced = 1;
+    }
+
+    if (nexus_native_materials_dirty(ctx)) {
+        const void *mats = (const void *)nexus_native_materials_ptr(ctx);
+        size_t mats_len = nexus_native_materials_len(ctx);
+        if (mats && mats_len > 0 && mats_len <= r->mat_ubo_cap) {
+            p_glBindBuffer(GL_UNIFORM_BUFFER, r->mat_ubo);
+            p_glBufferSubData(GL_UNIFORM_BUFFER, 0, (GLsizeiptr)mats_len, mats);
+        }
+    }
+
+    uint32_t dmc = nexus_native_dirty_mesh_count(ctx);
+    if (dmc > 0) {
+        p_glBindVertexArray(0);
+        for (uint32_t d = 0; d < dmc; d++) {
+            int32_t mid = nexus_native_dirty_mesh_id(ctx, d);
+            if (mid >= 0 && (size_t)mid < r->mesh_count) {
+                const void *vb = (const void *)nexus_native_mesh_vb_ptr(ctx, (uint32_t)mid);
+                size_t vb_len = nexus_native_mesh_vb_len(ctx, (uint32_t)mid);
+                const void *ib = (const void *)nexus_native_mesh_ib_ptr(ctx, (uint32_t)mid);
+                size_t ib_len = nexus_native_mesh_ib_len(ctx, (uint32_t)mid);
+                uint32_t ic = nexus_native_mesh_index_count(ctx, (uint32_t)mid);
+                GlMesh *m = &r->meshes[mid];
+                if (!vb || vb_len == 0 || !ib || ib_len == 0 || ic == 0) {
+                    if (m->valid) m->index_count = 0;
+                    continue;
+                }
+                if (!m->valid) {
+                    create_gl_mesh(m, vb, vb_len, ib, ib_len, ic);
+                    continue;
+                }
+                upload_dyn_buf(GL_ARRAY_BUFFER, m->vb, vb, vb_len, &m->vb_cap);
+                upload_dyn_buf(GL_ELEMENT_ARRAY_BUFFER, m->ib, ib, ib_len, &m->ib_cap);
+                m->index_count = ic;
+            }
+        }
+        nexus_native_clear_dirty_meshes(ctx);
+    }
+
+    uint32_t dtc = nexus_native_dirty_tex_count(ctx);
+    if (dtc > 0) {
+        p_glActiveTexture(GL_TEXTURE0);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        for (uint32_t d = 0; d < dtc; d++) {
+            int32_t tid = nexus_native_dirty_tex_id(ctx, d);
+            if (tid >= 0 && (size_t)tid < r->tex_count && r->textures[tid].valid) {
+                GlTex *t = &r->textures[tid];
+                uint32_t tw = nexus_native_texture_width(ctx, (uint32_t)tid);
+                uint32_t th = nexus_native_texture_height(ctx, (uint32_t)tid);
+                const void *px = (const void *)nexus_native_texture_ptr(ctx, (uint32_t)tid);
+                size_t plen = nexus_native_texture_len(ctx, (uint32_t)tid);
+                if (tw == t->w && th == t->h && px && plen >= (size_t)tw * th * 4) {
+                    glBindTexture(GL_TEXTURE_2D, t->tex);
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)tw, (GLsizei)th,
+                                    GL_RGBA, GL_UNSIGNED_BYTE, px);
+                    p_glGenerateMipmap(GL_TEXTURE_2D);
+                }
+            }
+        }
+        nexus_native_clear_dirty_textures(ctx);
+    }
+}
+
+static void draw_scene_meshes(GlRenderer *r, const uint32_t *packets, uint32_t packet_count,
+                              int mirror_active, int is_mirror_pass) {
+    p_glUseProgram(r->mesh_prog);
+    p_glUniform1f(r->mesh_tonemap_loc, is_mirror_pass ? 1.0f : 0.0f);
+    p_glActiveTexture(GL_TEXTURE0);
+    GLuint last_tex = 0;
+    int last_cull = -1;
+
+    for (int blend_pass = 0; blend_pass < 2; blend_pass++) {
+        if (blend_pass == 1) {
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glDepthMask(GL_FALSE);
+        } else {
+            glDisable(GL_BLEND);
+            glDepthMask(GL_TRUE);
+        }
+        for (uint32_t i = 0; i < packet_count; i++) {
+            const uint32_t *p = packets + (size_t)i * PACKET_WORDS;
+            uint32_t mesh_id = p[0];
+            uint32_t idx_count = p[2];
+            uint32_t draw_off = p[3];
+            uint32_t mat_off = p[4];
+            uint32_t has_tex = p[7];
+            uint32_t tex_id = p[8];
+            uint32_t double_sided = p[9];
+            uint32_t mat_flags = p[10];
+
+            int is_mirror_mat = (mat_flags & MAT_MIRROR_FLAG) != 0;
+            if (is_mirror_pass && is_mirror_mat) continue;
+            if (!is_mirror_pass && (mat_flags & MAT_HIDE_IN_MAIN_FLAG) != 0) continue;
+            int is_blend = (mat_flags & MAT_ALPHA_BLEND_FLAG) != 0;
+            if ((blend_pass == 1) != is_blend) continue;
+            if (mesh_id >= r->mesh_count || !r->meshes[mesh_id].valid || idx_count == 0) continue;
+
+            int no_cull = is_mirror_pass || double_sided || ((mat_flags & MAT_DOUBLE_SIDED_FLAG) != 0);
+            int want_cull = no_cull ? 0 : 1;
+            if (want_cull != last_cull) {
+                if (want_cull) glEnable(GL_CULL_FACE);
+                else glDisable(GL_CULL_FACE);
+                last_cull = want_cull;
+            }
+
+            GLuint tex_obj = r->white_tex;
+            if (is_mirror_mat && mirror_active) {
+                tex_obj = r->mirror_tex;
+            } else if (has_tex && tex_id < r->tex_count && r->textures[tex_id].valid) {
+                tex_obj = r->textures[tex_id].tex;
+            }
+            if (tex_obj != last_tex) {
+                glBindTexture(GL_TEXTURE_2D, tex_obj);
+                last_tex = tex_obj;
+            }
+
+            p_glBindBufferRange(GL_UNIFORM_BUFFER, 1, r->mat_ubo, mat_off, UNIFORM_STRIDE);
+            p_glBindBufferRange(GL_UNIFORM_BUFFER, 2, r->draw_ubo, draw_off, UNIFORM_STRIDE);
+            p_glBindVertexArray(r->meshes[mesh_id].vao);
+            glDrawElements(GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, 0);
+        }
+    }
+    glDisable(GL_BLEND);
+    glDepthMask(GL_TRUE);
+}
+
+static void gl_renderer_render(GlRenderer *r, uintptr_t ctx, uint32_t epoch, int w, int h) {
+    if (w < 2 || h < 2) return;
+    ensure_post_targets(r, w, h);
+    sync_static_assets(r, ctx, epoch);
+
+    const void *cam = (const void *)nexus_native_camera_ptr(ctx);
+    size_t cam_len = nexus_native_camera_len(ctx);
+    const void *sky = (const void *)nexus_native_sky_ptr(ctx);
+    size_t sky_len = nexus_native_sky_len(ctx);
+    const void *shadow = (const void *)nexus_native_shadow_ptr(ctx);
+    size_t shadow_len = nexus_native_shadow_len(ctx);
+    int mirror_active = nexus_native_mirror_active(ctx) != 0;
+    const void *mcam = (const void *)nexus_native_mirror_camera_ptr(ctx);
+    size_t mcam_len = nexus_native_mirror_camera_len(ctx);
+    const void *msky = (const void *)nexus_native_mirror_sky_ptr(ctx);
+    size_t msky_len = nexus_native_mirror_sky_len(ctx);
+    const void *lights = (const void *)nexus_native_lights_ptr(ctx);
+    size_t lights_len = nexus_native_lights_len(ctx);
+    const void *bones = (const void *)nexus_native_bones_ptr(ctx);
+    size_t bones_len = nexus_native_bones_len(ctx);
+    const void *draws = (const void *)nexus_native_draws_ptr(ctx);
+    size_t draws_len = nexus_native_draws_len(ctx);
+    const uint32_t *packets = (const uint32_t *)nexus_native_packets_ptr(ctx);
+    uint32_t packet_count = nexus_native_packet_count(ctx);
+    const void *lines = (const void *)nexus_native_lines_ptr(ctx);
+    size_t lines_len = nexus_native_lines_len(ctx);
+    uint32_t line_verts = nexus_native_line_vertex_count(ctx);
+    const void *part_vb = (const void *)nexus_native_particle_verts_ptr(ctx);
+    size_t part_vb_len = nexus_native_particle_verts_len(ctx);
+    const void *part_ib = (const void *)nexus_native_particle_indices_ptr(ctx);
+    size_t part_ib_len = nexus_native_particle_indices_len(ctx);
+    uint32_t part_idx_count = nexus_native_particle_index_count(ctx);
+
+    upload_dyn_buf(GL_UNIFORM_BUFFER, r->shadow_ubo, shadow, shadow_len, &r->shadow_ubo_cap);
+    p_glBindBufferBase(GL_UNIFORM_BUFFER, 5, r->shadow_ubo);
+    if (lights && lights_len > 0) {
+        size_t clen = lights_len < 512 ? lights_len : 512;
+        p_glBindBuffer(GL_UNIFORM_BUFFER, r->lights_ubo);
+        p_glBufferSubData(GL_UNIFORM_BUFFER, 0, (GLsizeiptr)clen, lights);
+    }
+    p_glBindBufferBase(GL_UNIFORM_BUFFER, 4, r->lights_ubo);
+    upload_dyn_buf(GL_UNIFORM_BUFFER, r->draw_ubo, draws, draws_len, &r->draw_ubo_cap);
+
+    uint32_t bone_count = (uint32_t)(bones_len >> 6);
+    if (bones && bone_count > 0) {
+        p_glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D, r->bone_tex);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        if (bone_count > r->bone_tex_cap) {
+            uint32_t nrows = r->bone_tex_cap * 2 > bone_count ? r->bone_tex_cap * 2 : bone_count;
+            if (nrows < 512) nrows = 512;
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, (GLsizei)nrows, 0, GL_RGBA, GL_FLOAT, NULL);
+            r->bone_tex_cap = nrows;
+        }
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, (GLsizei)bone_count, GL_RGBA, GL_FLOAT, bones);
+    }
+
+    // PASS 1: Directional Shadow Map
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->shadow_fbo);
+    glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LESS);
+    glDepthMask(GL_TRUE);
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_POLYGON_OFFSET_FILL);
+    glPolygonOffset(1.5f, 2.0f);
+    glClear(GL_DEPTH_BUFFER_BIT);
+    p_glUseProgram(r->shadow_prog);
+    for (uint32_t i = 0; i < packet_count; i++) {
+        const uint32_t *p = packets + (size_t)i * PACKET_WORDS;
+        uint32_t mesh_id = p[0], idx_count = p[2], draw_off = p[3], mat_flags = p[10];
+        if ((mat_flags & (MAT_MIRROR_FLAG | MAT_WATER_FLAG | MAT_ALPHA_BLEND_FLAG)) != 0) continue;
+        if (mesh_id >= r->mesh_count || !r->meshes[mesh_id].valid || idx_count == 0) continue;
+        p_glBindBufferRange(GL_UNIFORM_BUFFER, 2, r->draw_ubo, draw_off, UNIFORM_STRIDE);
+        p_glBindVertexArray(r->meshes[mesh_id].vao);
+        glDrawElements(GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, 0);
+    }
+    glDisable(GL_POLYGON_OFFSET_FILL);
+
+    p_glActiveTexture(GL_TEXTURE2);
+    glBindTexture(GL_TEXTURE_2D, r->shadow_tex);
+
+    // PASS 2: Planar Mirror
+    if (mirror_active && mcam && mcam_len > 0) {
+        upload_dyn_buf(GL_UNIFORM_BUFFER, r->cam_ubo, mcam, mcam_len, &r->cam_ubo_cap);
+        p_glBindBufferBase(GL_UNIFORM_BUFFER, 0, r->cam_ubo);
+        upload_dyn_buf(GL_UNIFORM_BUFFER, r->sky_ubo, msky, msky_len, &r->sky_ubo_cap);
+        p_glBindBufferBase(GL_UNIFORM_BUFFER, 3, r->sky_ubo);
+
+        p_glBindFramebuffer(GL_FRAMEBUFFER, r->mirror_fbo);
+        glViewport(0, 0, MIRROR_SIZE, MIRROR_SIZE);
+        glClearColor(0.14f, 0.22f, 0.36f, 1.0f);
+        glClearDepth(1.0);
+        glDepthMask(GL_TRUE);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+        glDisable(GL_CULL_FACE);
+        glDepthFunc(GL_LEQUAL);
+        glDepthMask(GL_FALSE);
+        p_glUseProgram(r->sky_prog);
+        p_glUniform1f(r->sky_tonemap_loc, 1.0f);
+        p_glBindVertexArray(r->sky_vao);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+
+        glDepthMask(GL_TRUE);
+        glDepthFunc(GL_LESS);
+        draw_scene_meshes(r, packets, packet_count, 0, 1);
+    }
+
+    // PASS 3: Main HDR Scene Pass
+    upload_dyn_buf(GL_UNIFORM_BUFFER, r->cam_ubo, cam, cam_len, &r->cam_ubo_cap);
+    p_glBindBufferBase(GL_UNIFORM_BUFFER, 0, r->cam_ubo);
+    upload_dyn_buf(GL_UNIFORM_BUFFER, r->sky_ubo, sky, sky_len, &r->sky_ubo_cap);
+    p_glBindBufferBase(GL_UNIFORM_BUFFER, 3, r->sky_ubo);
+
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->scene_fbo);
+    glViewport(0, 0, w, h);
+    glClearColor(0.12f, 0.22f, 0.42f, 1.0f);
+    glClearDepth(1.0);
+    glDepthMask(GL_TRUE);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+
+    glDisable(GL_CULL_FACE);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_LEQUAL);
+    glDepthMask(GL_FALSE);
+    p_glUseProgram(r->sky_prog);
+    p_glUniform1f(r->sky_tonemap_loc, 0.0f);
+    p_glBindVertexArray(r->sky_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    glDepthMask(GL_TRUE);
+    glDepthFunc(GL_LESS);
+    glFrontFace(GL_CCW);
+    glCullFace(GL_BACK);
+    draw_scene_meshes(r, packets, packet_count, mirror_active, 0);
+
+    // PASS 4: Additive GPU Particles
+    if (part_idx_count > 0 && part_vb && part_vb_len > 0 && part_ib && part_ib_len > 0) {
+        glEnable(GL_BLEND);
+        glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+        glDisable(GL_CULL_FACE);
+        glDepthMask(GL_FALSE);
+        glDepthFunc(GL_LEQUAL);
+        p_glUseProgram(r->part_prog);
+        int32_t ptid = nexus_native_particle_tex_id(ctx);
+        p_glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D,
+                      (ptid >= 0 && (size_t)ptid < r->tex_count && r->textures[ptid].valid)
+                          ? r->textures[ptid].tex : r->white_tex);
+        p_glBindVertexArray(r->part_vao);
+        upload_dyn_buf(GL_ARRAY_BUFFER, r->part_vbo, part_vb, part_vb_len, &r->part_vbo_cap);
+        upload_dyn_buf(GL_ELEMENT_ARRAY_BUFFER, r->part_ibo, part_ib, part_ib_len, &r->part_ibo_cap);
+        glDrawElements(GL_TRIANGLES, (GLsizei)part_idx_count, GL_UNSIGNED_INT, 0);
+        glDisable(GL_BLEND);
+        glDepthMask(GL_TRUE);
+    }
+
+    // PASS 5: 3D Lasers & Debug Lines
+    if (line_verts > 0 && lines && lines_len > 0) {
+        glDisable(GL_CULL_FACE);
+        glDepthMask(GL_FALSE);
+        glDepthFunc(GL_LEQUAL);
+        p_glUseProgram(r->line_prog);
+        p_glBindVertexArray(r->line_vao);
+        upload_dyn_buf(GL_ARRAY_BUFFER, r->line_vbo, lines, lines_len, &r->line_vbo_cap);
+        glDrawArrays(GL_LINES, 0, (GLsizei)line_verts);
+        glDepthMask(GL_TRUE);
+    }
+
+    // PASS 6: Half-Res Emissive Bloom + ACES Filmic Composite
+    glDisable(GL_DEPTH_TEST);
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_BLEND);
+    p_glBindVertexArray(r->sky_vao);
+    float b_thresh = 0.96f, b_intens = 0.30f;
+    float tx = 1.0f / (float)r->bloom_w;
+    float ty = 1.0f / (float)r->bloom_h;
+
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->bloom_fbo_a);
+    glViewport(0, 0, r->bloom_w, r->bloom_h);
+    p_glUseProgram(r->bloom_thresh_prog);
+    p_glUniform4f(r->bloom_thresh_params_loc, b_thresh, b_intens, 1.06f, 0.14f);
+    p_glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, r->scene_color_tex);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->bloom_fbo_b);
+    p_glUseProgram(r->bloom_blur_prog);
+    p_glUniform4f(r->bloom_blur_dir_loc, 1.0f, 0.0f, tx, ty);
+    glBindTexture(GL_TEXTURE_2D, r->bloom_tex_a);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    p_glBindFramebuffer(GL_FRAMEBUFFER, r->bloom_fbo_a);
+    p_glUniform4f(r->bloom_blur_dir_loc, 0.0f, 1.0f, tx, ty);
+    glBindTexture(GL_TEXTURE_2D, r->bloom_tex_b);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glViewport(0, 0, w, h);
+    p_glUseProgram(r->bloom_comp_prog);
+    p_glUniform4f(r->bloom_comp_params_loc, b_thresh, b_intens, 1.06f, 0.14f);
+    p_glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, r->scene_color_tex);
+    p_glActiveTexture(GL_TEXTURE1);
+    glBindTexture(GL_TEXTURE_2D, r->bloom_tex_a);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+
+    p_glBindVertexArray(0);
+}
+
+// =========================================================================
+// SDL2 Key -> Canonical Evdev Keycode Mapping for `worldspace_ui.glorious`
+// =========================================================================
+
+static uint32_t sdl_key_to_ws_code(SDL_Keycode sym) {
+    switch (sym) {
+        case SDLK_ESCAPE:    return WS_KEY_ESCAPE;
+        case SDLK_BACKSPACE: return WS_KEY_BACKSPACE;
+        case SDLK_TAB:       return WS_KEY_TAB;
+        case SDLK_RETURN:
+        case SDLK_KP_ENTER:  return WS_KEY_ENTER;
+        case SDLK_BACKQUOTE: return WS_KEY_GRAVE;
+        case SDLK_i:         return WS_KEY_I;
+        case SDLK_k:         return WS_KEY_K;
+        case SDLK_m:         return WS_KEY_M;
+        case SDLK_a:         return WS_KEY_A;
+        case SDLK_c:         return WS_KEY_C;
+        case SDLK_HOME:      return WS_KEY_HOME;
+        case SDLK_END:       return WS_KEY_END;
+        case SDLK_UP:        return WS_KEY_UP;
+        case SDLK_DOWN:      return WS_KEY_DOWN;
+        case SDLK_LEFT:      return WS_KEY_LEFT;
+        case SDLK_RIGHT:     return WS_KEY_RIGHT;
+        case SDLK_DELETE:    return WS_KEY_DELETE;
+        default:             return 0u;
+    }
+}
+
+static uint32_t poll_movement_keys(int ui_open) {
+    if (ui_open) return 0u;
+    const Uint8 *ks = SDL_GetKeyboardState(NULL);
+    uint32_t m = 0u;
+    if (ks[SDL_SCANCODE_W]) m |= KEY_W;
+    if (ks[SDL_SCANCODE_S]) m |= KEY_S;
+    if (ks[SDL_SCANCODE_A]) m |= KEY_A;
+    if (ks[SDL_SCANCODE_D]) m |= KEY_D;
+    if (ks[SDL_SCANCODE_SPACE]) m |= KEY_JUMP;
+    if (ks[SDL_SCANCODE_LSHIFT] || ks[SDL_SCANCODE_RSHIFT]) m |= KEY_SPRINT;
+    if (ks[SDL_SCANCODE_C]) m |= KEY_CROUCH;
+    if (ks[SDL_SCANCODE_Q]) m |= KEY_ROT_LEFT;
+    return m;
+}
+
+int nexus_gl_host_main(void) {
+    uint32_t init_w = 1440, init_h = 900;
+    const char *vrm_path = getenv("NEXUS_VRM");
+    const char *room_slug = getenv("NEXUS_ROOM");
+    const char *w_env = getenv("NEXUS_WIDTH");
+    const char *h_env = getenv("NEXUS_HEIGHT");
+    const char *f_env = getenv("NEXUS_FRAMES");
+    if (!vrm_path) vrm_path = "";
+    if (!room_slug || !room_slug[0]) room_slug = "sanctuary-01";
+    if (w_env) init_w = (uint32_t)atoi(w_env);
+    if (h_env) init_h = (uint32_t)atoi(h_env);
+    int max_frames = f_env ? atoi(f_env) : 0;
+    if (init_w < 320) init_w = 1440;
+    if (init_h < 240) init_h = 900;
+
+    SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
+    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_TIMER) != 0) {
+        fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
+    SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+    SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
+
+    SDL_Window *win = SDL_CreateWindow(
+        "Nexus — All-Worldspace 3D Metaverse",
+        SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
+        (int)init_w, (int)init_h,
+        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN
+    );
+    if (!win) {
+        fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        SDL_Quit();
+        return 1;
+    }
+
+    SDL_GLContext gl_ctx = SDL_GL_CreateContext(win);
+    if (!gl_ctx) {
+        fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+    SDL_GL_MakeCurrent(win, gl_ctx);
+    SDL_GL_SetSwapInterval(1);
+
+    printf("Nexus Native Desktop GL | Driver: %s | GPU: %s | OpenGL: %s\n",
+           SDL_GetCurrentVideoDriver(),
+           (const char *)glGetString(GL_RENDERER),
+           (const char *)glGetString(GL_VERSION));
+    fflush(stdout);
+
+    if (!load_gl_procs()) {
+        SDL_GL_DeleteContext(gl_ctx);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+
+    GlRenderer renderer;
+    if (!gl_renderer_init(&renderer)) {
+        fprintf(stderr, "Failed to initialize OpenGL 3.3 Core renderer\n");
+        SDL_GL_DeleteContext(gl_ctx);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        return 1;
+    }
+
+    int draw_w = (int)init_w, draw_h = (int)init_h;
+    SDL_GL_GetDrawableSize(win, &draw_w, &draw_h);
+    uintptr_t ctx = nexus_native_init((uint32_t)draw_w, (uint32_t)draw_h,
+                                      (uintptr_t)vrm_path, strlen(vrm_path),
+                                      (uintptr_t)room_slug, strlen(room_slug));
+    if (!ctx) {
+        fprintf(stderr, "nexus_native_init failed\n");
+        return 1;
+    }
+
+    SDL_StartTextInput();
+
+    int running = 1;
+    int rmb_down = 0, lmb_world_held = 0;
+    float rmb_start_x = 0.0f, rmb_start_y = 0.0f, rmb_moved = 0.0f;
+    Uint64 perf_freq = SDL_GetPerformanceFrequency();
+    Uint64 last_tick = SDL_GetPerformanceCounter();
+    double title_timer = 0.0;
+    int frame_count = 0;
+    int win_w = (int)init_w, win_h = (int)init_h;
+
+    while (running) {
+        Uint64 now = SDL_GetPerformanceCounter();
+        float dt = (float)((double)(now - last_tick) / (double)perf_freq);
+        last_tick = now;
+        if (dt < 0.0005f || dt > 0.1f) dt = 1.0f / 60.0f;
+
+        float mouse_dx = 0.0f, mouse_dy = 0.0f, wheel_delta = 0.0f;
+        uint32_t actions = 0u;
+
+        SDL_GetWindowSize(win, &win_w, &win_h);
+        SDL_GL_GetDrawableSize(win, &draw_w, &draw_h);
+        if (win_w < 1) win_w = 1;
+        if (win_h < 1) win_h = 1;
+
+        SDL_Event ev;
+        while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_QUIT) {
+                running = 0;
+            } else if (ev.type == SDL_WINDOWEVENT) {
+                if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+                    ev.window.event == SDL_WINDOWEVENT_RESIZED) {
+                    SDL_GL_GetDrawableSize(win, &draw_w, &draw_h);
+                    if (draw_w >= 64 && draw_h >= 48) {
+                        nexus_native_resize(ctx, (uint32_t)draw_w, (uint32_t)draw_h);
+                    }
+                }
+            } else if (ev.type == SDL_MOUSEMOTION) {
+                float nx = (float)ev.motion.x / (float)win_w;
+                float ny = (float)ev.motion.y / (float)win_h;
+                nexus_native_ws_ui_pointer_move(ctx, nx, ny);
+                if (rmb_down) {
+                    mouse_dx += (float)ev.motion.xrel;
+                    mouse_dy += (float)ev.motion.yrel;
+                    float ddx = (float)ev.motion.x - rmb_start_x;
+                    float ddy = (float)ev.motion.y - rmb_start_y;
+                    float dist = sqrtf(ddx * ddx + ddy * ddy);
+                    if (dist > rmb_moved) rmb_moved = dist;
+                }
+            } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
+                float nx = (float)ev.button.x / (float)win_w;
+                float ny = (float)ev.button.y / (float)win_h;
+                if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    rmb_down = 1;
+                    rmb_start_x = (float)ev.button.x;
+                    rmb_start_y = (float)ev.button.y;
+                    rmb_moved = 0.0f;
+                } else if (ev.button.button == SDL_BUTTON_LEFT) {
+                    int hit = nexus_native_ws_ui_pointer_down(ctx, nx, ny, 0u);
+                    if (!hit && !nexus_native_ws_ui_has_any_open(ctx)) {
+                        actions |= ACT_THROW;
+                        lmb_world_held = 1;
+                    }
+                }
+            } else if (ev.type == SDL_MOUSEBUTTONUP) {
+                if (ev.button.button == SDL_BUTTON_RIGHT) {
+                    rmb_down = 0;
+                    if (rmb_moved < 7.0f) {
+                        nexus_native_ws_ui_key_down(ctx, WS_KEY_GRAVE, 0u, 0);
+                    }
+                } else if (ev.button.button == SDL_BUTTON_LEFT) {
+                    lmb_world_held = 0;
+                    nexus_native_ws_ui_pointer_up(ctx);
+                }
+            } else if (ev.type == SDL_MOUSEWHEEL) {
+                float wy = (float)ev.wheel.y;
+                if (!nexus_native_ws_ui_wheel(ctx, -wy * 120.0f)) {
+                    wheel_delta += wy;
+                }
+            } else if (ev.type == SDL_TEXTINPUT) {
+                if (nexus_native_ws_ui_is_text_focused(ctx)) {
+                    size_t n = strlen(ev.text.text);
+                    if (n > 0) {
+                        nexus_native_ws_ui_insert_text(ctx, (uintptr_t)ev.text.text, n);
+                    }
+                }
+            } else if (ev.type == SDL_KEYDOWN) {
+                SDL_Keycode sym = ev.key.keysym.sym;
+                int ctrl = (ev.key.keysym.mod & KMOD_CTRL) != 0;
+                int repeat = ev.key.repeat != 0;
+
+                if (ctrl && sym == SDLK_v && nexus_native_ws_ui_is_text_focused(ctx)) {
+                    char *clip = SDL_GetClipboardText();
+                    if (clip) {
+                        size_t n = strlen(clip);
+                        if (n > 0) nexus_native_ws_ui_insert_text(ctx, (uintptr_t)clip, n);
+                        SDL_free(clip);
+                    }
+                    continue;
+                }
+
+                uint32_t wscode = sdl_key_to_ws_code(sym);
+                int handled = 0;
+                if (wscode != 0u && (!repeat || nexus_native_ws_ui_is_text_focused(ctx))) {
+                    // Do not send raw printable ASCII via key_down when text is focused;
+                    // `SDL_TEXTINPUT` delivers exact shifted UTF-8 text cleanly!
+                    handled = nexus_native_ws_ui_key_down(ctx, wscode, 0u, ctrl ? 1 : 0);
+                }
+
+                if (!handled && !repeat && !nexus_native_ws_ui_has_any_open(ctx)) {
+                    if (sym == SDLK_e) actions |= ACT_INTERACT;
+                    else if (sym == SDLK_p) actions |= ACT_SPAWN_PROP;
+                    else if (sym == SDLK_v) actions |= ACT_CYCLE_DEBUG;
+                    else if (sym == SDLK_t) actions |= ACT_TOGGLE_BOT;
+                    else if (sym == SDLK_f) nexus_native_toggle_sit(ctx);
+                    else if (sym == SDLK_l) nexus_native_toggle_mirror(ctx);
+                    else if (sym == SDLK_1) nexus_native_set_tool(ctx, 0u);
+                    else if (sym == SDLK_2) nexus_native_set_tool(ctx, 1u);
+                    else if (sym == SDLK_3) nexus_native_set_tool(ctx, 2u);
+                    else if (sym == SDLK_4) nexus_native_set_tool(ctx, 3u);
+                    else if (sym == SDLK_5 || sym == SDLK_b) nexus_native_set_tool(ctx, 4u);
+                    else if (sym == SDLK_6) nexus_native_set_tool(ctx, 5u);
+                    else if (sym == SDLK_7) nexus_native_set_emote(ctx, 1u);
+                    else if (sym == SDLK_8) nexus_native_set_emote(ctx, 2u);
+                    else if (sym == SDLK_9) nexus_native_set_emote(ctx, 3u);
+                    else if (sym == SDLK_0) nexus_native_set_emote(ctx, 0u);
+                    else if (sym == SDLK_g) nexus_native_set_gizmo(ctx, 0);
+                    else if (sym == SDLK_r) nexus_native_set_gizmo(ctx, 1);
+                    else if (sym == SDLK_x) nexus_native_set_gizmo(ctx, 2);
+                    else if (sym == SDLK_LEFTBRACKET) nexus_native_cycle_avatar(ctx, -1);
+                    else if (sym == SDLK_RIGHTBRACKET) nexus_native_cycle_avatar(ctx, 1);
+                }
+            }
+        }
+
+        int ui_open = nexus_native_ws_ui_has_any_open(ctx);
+        uint32_t keys = poll_movement_keys(ui_open);
+        if (lmb_world_held && !ui_open) keys |= KEY_PRIMARY_HELD;
+
+        uint32_t epoch = nexus_native_step(ctx, dt, keys, mouse_dx, mouse_dy, wheel_delta, actions);
+
+        size_t act_len = nexus_native_ws_ui_take_host_action(ctx);
+        if (act_len > 0) {
+            const char *act_ptr = (const char *)nexus_native_out_buf_ptr(ctx);
+            if (act_ptr && act_len == 11 && memcmp(act_ptr, "copy_invite", 11) == 0) {
+                char invite[256];
+                snprintf(invite, sizeof(invite), "https://malekire.github.io/glorious/nexus/?room=%s", room_slug);
+                SDL_SetClipboardText(invite);
+                printf("Copied room invite to clipboard: %s\n", invite);
+                fflush(stdout);
+            }
+        }
+
+        gl_renderer_render(&renderer, ctx, epoch, draw_w, draw_h);
+        SDL_GL_SwapWindow(win);
+
+        frame_count++;
+        title_timer += (double)dt;
+        if (title_timer >= 0.5) {
+            title_timer = 0.0;
+            float fps = nexus_native_fps(ctx);
+            char title[256];
+            snprintf(title, sizeof(title),
+                     "Nexus 3D — %.0f FPS | MCP :7331 | Tab Dash | ~ / RMB Radial | K Scripts | Enter Chat",
+                     fps > 0.5f ? fps : 60.0f);
+            SDL_SetWindowTitle(win, title);
+        }
+        if (max_frames > 0 && frame_count >= max_frames) running = 0;
+    }
+
+    nexus_native_destroy(ctx);
+    SDL_GL_DeleteContext(gl_ctx);
+    SDL_DestroyWindow(win);
+    SDL_Quit();
+    return 0;
+}

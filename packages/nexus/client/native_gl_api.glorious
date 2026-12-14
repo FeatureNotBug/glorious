@@ -1,0 +1,1097 @@
+// Nexus Native GPU Desktop C-ABI Bridge (`native_gl_api.glorious`):
+// 64-bit safe C-ABI entrypoints exposing the unified pure-Glorious `NexusApp`,
+// `WorldspaceUi`, `NexusDb`, `GbcVm`, and always-on `DesktopMcpServer` (`127.0.0.1:7331/mcp`)
+// to the thin native SDL2 + OpenGL 3.3 Core desktop host (`desktop_gl/main.c`).
+//
+// Zero gameplay or UI logic lives in C — this bridge packs the exact same GPU buffers as
+// `web.glorious` (camera, sky, shadow, mirror, lights, bones, draws, packets, particles,
+// lines, dirty meshes, dirty 3D UI textures) with full 64-bit `usize` pointers.
+
+use std::vec::{Vec};
+use std::intrinsics::{mem_alloc, mem_free, mem_copy, ptr_mut_at, ptr_ref, ptr_mut_ref,
+    ptr_mut_address};
+use std::host::{run_host, console, read_file, println, FileRead};
+use covey_math::{Vec4, Mat4};
+use nexus_render::{GpuMeshBuffers, CameraUniforms, UNIFORM_STRIDE, BONE_MATRIX_SIZE,
+    POINT_LIGHT_SIZE, LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE,
+    SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, pack_vertex};
+use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32, put_u32};
+use nexus_tools::{GizmoMode};
+use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
+
+mod mcp_server;
+use mcp_server::{DesktopMcpServer, DEFAULT_MCP_PORT};
+
+// Input & action bitmasks (identical to `web.glorious` and `nexus.js`)
+const KEY_W: u32 = 1u32;
+const KEY_S: u32 = 2u32;
+const KEY_A: u32 = 4u32;
+const KEY_D: u32 = 8u32;
+const KEY_JUMP: u32 = 16u32;
+const KEY_SPRINT: u32 = 32u32;
+const KEY_CROUCH: u32 = 64u32;
+const ACT_THROW: u32 = 128u32;
+const ACT_SPAWN_PROP: u32 = 256u32;
+const ACT_CYCLE_DEBUG: u32 = 512u32;
+const ACT_TOGGLE_BOT: u32 = 1024u32;
+const ACT_RESET: u32 = 2048u32;
+const ACT_INTERACT: u32 = 4096u32;
+const KEY_ROT_LEFT: u32 = 8192u32;
+const KEY_ROT_RIGHT: u32 = 16384u32;
+const KEY_PRIMARY_HELD: u32 = 32768u32;
+
+struct NativeState {
+    app: NexusApp,
+    mcp: DesktopMcpServer,
+    asset_epoch: u32,
+    reset_epoch: u32,
+    preset_idx: usize,
+    packed_meshes: Vec<GpuMeshBuffers>,
+    pending_gpu_dirty_meshes: Vec<u32>,
+    packed_materials: Vec<u8>,
+    material_tex_ids: Vec<i32>,
+    materials_dirty_frame: Bool,
+    camera_buf: Vec<u8>,
+    sky_buf: Vec<u8>,
+    shadow_buf: Vec<u8>,
+    mirror_camera_buf: Vec<u8>,
+    mirror_sky_buf: Vec<u8>,
+    lights_buf: Vec<u8>,
+    bones_buf: Vec<u8>,
+    draws_buf: Vec<u8>,
+    packets_buf: Vec<u32>,
+    packet_count: u32,
+    lines_buf: Vec<u8>,
+    line_vertex_count: u32,
+    out_buf: Vec<u8>,
+    saved_local_vrm: Option<Vec<u8>>,
+    saved_bot_vrm: Option<Vec<u8>>
+}
+
+#[inline(always)]
+fn state_mut<'a>(ctx: usize) -> Option<&'a mut NativeState> {
+    if(ctx == 0usize) {
+        None
+    } else {
+        // SAFETY: `ctx` is an opaque 64-bit heap pointer allocated by `nexus_native_init`
+        // and used strictly from the single SDL2/OpenGL main thread until `nexus_native_destroy`.
+        Some(unsafe { ptr_mut_ref(ptr_mut_at(ctx)) })
+    }
+}
+
+#[inline(always)]
+fn state_ref<'a>(ctx: usize) -> Option<&'a NativeState> {
+    if(ctx == 0usize) {
+        None
+    } else {
+        // SAFETY: `ctx` points to a live initialized `NativeState` created by `nexus_native_init`.
+        Some(unsafe { ptr_ref(ptr_mut_at(ctx)) })
+    }
+}
+
+#[inline(always)]
+fn vec_u8_addr(v: &Vec<u8>) -> usize {
+    if(v.len() == 0usize) { 0usize } else { ptr_mut_address(Vec::as_mut_ptr(v)) }
+}
+
+#[inline(always)]
+fn vec_u32_addr(v: &Vec<u32>) -> usize {
+    if(v.len() == 0usize) { 0usize } else { ptr_mut_address(Vec::as_mut_ptr(v)) }
+}
+
+fn copy_c_bytes(ptr: usize, len: usize) -> Vec<u8> {
+    if(ptr == 0usize or { len == 0usize }) {
+        Vec::new()
+    } else {
+        let buf: Vec<u8> = Vec::filled(len, 0u8);
+        let dst = ptr_mut_address(Vec::as_mut_ptr(&buf));
+        // SAFETY: Caller passes a valid C buffer `[ptr, ptr + len)` for the duration of the call;
+        // `buf` owns `len` freshly allocated disjoint bytes.
+        unsafe { mem_copy(dst, ptr, len) };
+        buf
+    }
+}
+
+fn copy_c_utf8(ptr: usize, len: usize) -> String {
+    let bytes = copy_c_bytes(ptr, len);
+    String::from_utf8(bytes) else { _ => String::new() }
+}
+
+fn write_str_into(dst: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    Vec::truncate(dst, 0usize);
+    for(0usize..b.len()) { i => Vec::push(dst, b[i]) }
+}
+
+fn try_read_asset(fname: &str) -> Option<Vec<u8>> / FileRead {
+    let p1 = String::from("packages/nexus/client/assets/") + fname;
+    if(read_file(p1)) { bytes => return(Some(bytes), @try_read_asset) };
+    let p2 = String::from("docs/site/nexus/assets/") + fname;
+    if(read_file(p2)) { bytes => return(Some(bytes), @try_read_asset) };
+    let p3 = String::from("assets/") + fname;
+    if(read_file(p3)) { bytes => return(Some(bytes), @try_read_asset) };
+    let p4 = String::from("/home/malek/Projects/grandiose-lower/packages/nexus/client/assets/")
+        + fname;
+    if(read_file(p4)) { bytes => return(Some(bytes), @try_read_asset) };
+    None
+}
+
+fn preset_filename(idx: usize) -> &'static str {
+    let m = idx % 4usize;
+    if(m == 0usize) { "vita.vrm" }
+    else if(m == 1usize) { "shino.vrm" }
+    else if(m == 2usize) { "kai.vrm" }
+    else { "builtin" }
+}
+
+fn apply_avatar_request(st: &mut NativeState, fname: &str) {
+    if(fname == "builtin") {
+        let fb = synthesize_default_vrm_glb("Built-in", 0.32f32, 0.72f32, 0.96f32);
+        if(st.app.load_vrm_bytes(&fb)) {
+            _ => {
+                st.saved_local_vrm = None;
+                st.app.ws_ui_set_avatar_key("builtin");
+                sync_static_assets(st)
+            }
+        };
+        return((), @apply_avatar_request)
+    };
+    let mut loaded: Option<Vec<u8>> = None;
+    run_host(fn() {
+        loaded = try_read_asset(fname);
+    });
+    if(loaded) {
+        bytes => {
+            if(st.app.load_vrm_bytes(&bytes)) {
+                _ => {
+                    st.saved_local_vrm = Some(bytes);
+                    st.app.ws_ui_set_avatar_key(fname);
+                    sync_static_assets(st)
+                }
+            };
+        }
+    };
+}
+
+// =========================================================================
+// Zero-allocation in-place GPU Buffer Packers (identical to `web.glorious`)
+// =========================================================================
+
+fn pack_cam_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &nexus_render::SceneDrawList) {
+    Vec::truncate(out, 0usize);
+    put_mat4(out, cam.view_proj);
+    put_mat4(out, cam.view);
+    put_vec3_w(out, cam.eye, 1.0f32);
+    put_vec3_w(out, scene.sun.to_light_dir(), scene.sun.intensity);
+    put_color(out, scene.sun.color);
+    let amb = scene.sky.ambient_color;
+    put_vec4(out, Vec4::new(amb.r, amb.g, amb.b, scene.sky.ambient_intensity));
+    put_color(out, scene.sky.ground_color);
+    put_uvec4(out, Vec::len(&scene.point_lights) as u32, Vec::len(&scene.draws) as u32, 0u32, 0u32);
+    put_vec4(out, cam.clip_plane);
+    let fc = scene.sky.fog_color;
+    put_vec4(out, Vec4::new(fc.r, fc.g, fc.b, scene.sky.fog_density));
+    put_vec4(out, Vec4::new(scene.sky.fog_start, scene.sky.time_of_day, 1.0f32, 1.0f32))
+}
+
+fn pack_sky_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &nexus_render::SceneDrawList) {
+    Vec::truncate(out, 0usize);
+    let inv = cam.view_proj.inverse() else { Mat4::IDENTITY };
+    put_mat4(out, inv);
+    put_color(out, scene.sky.zenith_color);
+    put_color(out, scene.sky.horizon_color);
+    put_color(out, scene.sky.ground_color);
+    put_vec3_w(out, scene.sun.to_light_dir(), scene.sky.sun_size);
+    put_vec4(
+        out,
+        Vec4::new(scene.sun.color.r, scene.sun.color.g, scene.sun.color.b, scene.sky.time_of_day)
+    );
+    put_vec4(
+        out,
+        Vec4::new(
+            scene.sky.cloud_coverage,
+            scene.sky.cloud_time,
+            scene.sky.fog_density,
+            scene.sky.fog_start
+        )
+    )
+}
+
+fn pack_shadow_into(out: &mut Vec<u8>, shadow: nexus_render::ShadowUniforms) {
+    Vec::truncate(out, 0usize);
+    put_mat4(out, shadow.light_view_proj);
+    put_vec4(
+        out,
+        Vec4::new(
+            shadow.bias,
+            shadow.texel_size,
+            shadow.strength,
+            if(shadow.enabled) { 1.0f32 } else { 0.0f32 }
+        )
+    )
+}
+
+fn pack_mesh_into(dst: &mut GpuMeshBuffers, mesh: &nexus_render::MeshData) {
+    Vec::truncate(&mut dst.vertices, 0usize);
+    Vec::truncate(&mut dst.indices, 0usize);
+    let vc = Vec::len(&mesh.vertices);
+    let ic = Vec::len(&mesh.indices);
+    for(0usize..vc) { i => pack_vertex(&mut dst.vertices, mesh.vertices[i]) };
+    for(0usize..ic) { i => put_u32(&mut dst.indices, mesh.indices[i]) };
+    dst.vertex_count = vc as u32;
+    dst.index_count = ic as u32
+}
+
+fn sync_static_assets(st: &mut NativeState) {
+    let mut changed = false;
+    let scene = &st.app.scene;
+    let mesh_total = scene.meshes.len();
+    let cur_meshes = st.packed_meshes.len();
+    if(mesh_total > cur_meshes) {
+        for(cur_meshes..mesh_total) {
+            i => Vec::push(&mut st.packed_meshes, pack_mesh(&scene.meshes[i]))
+        };
+        changed = true
+    };
+    let dirty_mc = st.app.dirty_meshes.len();
+    if(dirty_mc > 0usize) {
+        for(0usize..dirty_mc) {
+            di =>
+                let mid_u32 = st.app.dirty_meshes[di];
+                let mid = mid_u32 as usize;
+                if(mid < st.packed_meshes.len() and { mid < scene.meshes.len() }) {
+                    pack_mesh_into(&mut st.packed_meshes[mid], &scene.meshes[mid]);
+                    let mut dup = false;
+                    for(0usize..st.pending_gpu_dirty_meshes.len()) {
+                        k => if(st.pending_gpu_dirty_meshes[k] == mid_u32) { dup = true };
+                    };
+                    if(not(dup)) { Vec::push(&mut st.pending_gpu_dirty_meshes, mid_u32) };
+                };
+        };
+    };
+    let mat_total = scene.materials.len();
+    let cur_mats = st.material_tex_ids.len();
+    if(mat_total > cur_mats) {
+        for(cur_mats..mat_total) {
+            i =>
+                let m = scene.materials[i];
+                pack_material(&mut st.packed_materials, m);
+                let tid = match(m.texture_id) {
+                    Some(t) => t as i32,
+                    None => -1i32
+                };
+                Vec::push(&mut st.material_tex_ids, tid)
+        };
+        changed = true
+    };
+    if(dirty_mc > 0usize) { Vec::truncate(&mut st.app.dirty_meshes, 0usize) };
+    if(changed or { st.asset_epoch == 0u32 }) {
+        st.asset_epoch = st.asset_epoch + 1u32
+    };
+}
+
+fn sync_dirty_materials(st: &mut NativeState) {
+    st.materials_dirty_frame = st.app.materials_dirty;
+    if(st.app.materials_dirty) {
+        st.app.materials_dirty = false;
+        Vec::truncate(&mut st.packed_materials, 0usize);
+        let mc = st.app.scene.materials.len();
+        for(0usize..mc) { i => pack_material(&mut st.packed_materials, st.app.scene.materials[i]) };
+    };
+}
+
+fn pack_dynamic_gpu(st: &mut NativeState) {
+    sync_static_assets(st);
+    sync_dirty_materials(st);
+    let scene = &st.app.scene;
+
+    pack_cam_into(&mut st.camera_buf, scene.camera, scene);
+    pack_sky_into(&mut st.sky_buf, scene.camera, scene);
+    pack_shadow_into(&mut st.shadow_buf, scene.shadow);
+    pack_cam_into(&mut st.mirror_camera_buf, st.app.mirror_camera, scene);
+    pack_sky_into(&mut st.mirror_sky_buf, st.app.mirror_camera, scene);
+
+    Vec::truncate(&mut st.lights_buf, 0usize);
+    let pc = scene.point_lights.len();
+    for(0usize..pc) {
+        i =>
+            let pl = scene.point_lights[i];
+            put_vec3_w(&mut st.lights_buf, pl.position, pl.range);
+            put_vec4(
+                &mut st.lights_buf,
+                Vec4::new(pl.color.r, pl.color.g, pl.color.b, pl.intensity)
+            )
+    };
+    if(pc == 0usize) {
+        for(0usize..POINT_LIGHT_SIZE) { _ => Vec::push(&mut st.lights_buf, 0u8) }
+    };
+
+    Vec::truncate(&mut st.bones_buf, 0usize);
+    let bc = scene.skin_matrices.len();
+    for(0usize..bc) { i => put_mat4(&mut st.bones_buf, scene.skin_matrices[i]) };
+    if(bc == 0usize) { put_mat4(&mut st.bones_buf, Mat4::IDENTITY) };
+
+    Vec::truncate(&mut st.draws_buf, 0usize);
+    Vec::truncate(&mut st.packets_buf, 0usize);
+    let mesh_count = st.packed_meshes.len();
+    let mat_count = scene.materials.len();
+    let dc = scene.draws.len();
+    let mut vis_count = 0u32;
+    let mirror_dist_sq = (st.app.character.position - st.app.homeworld.mirror.origin).length_sq();
+    let mirror_on = st.app.homeworld.mirror.enabled and { mirror_dist_sq < 32.0f32 * 32.0f32 };
+    for(0usize..dc) {
+        d =>
+            let cmd = scene.draws[d];
+            if(cmd.mesh_id < mesh_count and { cmd.material_id < mat_count }) {
+                let (ss, sc) = match(cmd.skin_offset) {
+                    Some((s, c)) => (s as u32, c as u32),
+                    None => (0u32, 0u32)
+                };
+                let world_bounds = scene.meshes[cmd.mesh_id].bounds.transformed(cmd.model);
+                let visible = sc > 0u32 or { scene.camera.frustum.intersects_aabb(world_bounds) }
+                    or {
+                        mirror_on and { st.app.mirror_camera.frustum.intersects_aabb(world_bounds) }
+                    };
+                if(visible) {
+                    let mat = scene.materials[cmd.material_id];
+                    let draw_off = st.draws_buf.len() as u32;
+                    pack_draw(
+                        &mut st.draws_buf,
+                        cmd.model,
+                        ss,
+                        sc,
+                        cmd.material_id as u32,
+                        d as u32
+                    );
+                    let (has_tex, tex_id) = match(mat.texture_id) {
+                        Some(t) => (1u32, t as u32),
+                        None => (0u32, 0u32)
+                    };
+                    let idx_cnt = st.packed_meshes[cmd.mesh_id].index_count;
+                    Vec::push(&mut st.packets_buf, cmd.mesh_id as u32);
+                    Vec::push(&mut st.packets_buf, cmd.material_id as u32);
+                    Vec::push(&mut st.packets_buf, idx_cnt);
+                    Vec::push(&mut st.packets_buf, draw_off);
+                    Vec::push(&mut st.packets_buf, (cmd.material_id * UNIFORM_STRIDE) as u32);
+                    Vec::push(&mut st.packets_buf, ss);
+                    Vec::push(&mut st.packets_buf, sc);
+                    Vec::push(&mut st.packets_buf, has_tex);
+                    Vec::push(&mut st.packets_buf, tex_id);
+                    Vec::push(&mut st.packets_buf, if(mat.double_sided) { 1u32 } else { 0u32 });
+                    Vec::push(&mut st.packets_buf, mat.material_flags);
+                    vis_count = vis_count + 1u32
+                };
+            };
+    };
+    if(st.draws_buf.len() == 0usize) {
+        for(0usize..UNIFORM_STRIDE) { _ => Vec::push(&mut st.draws_buf, 0u8) }
+    };
+    st.packet_count = vis_count;
+
+    Vec::truncate(&mut st.lines_buf, 0usize);
+    let lc = scene.debug_lines.len();
+    for(0usize..lc) {
+        i =>
+            let l = scene.debug_lines[i];
+            put_f32(&mut st.lines_buf, l.start.x);
+            put_f32(&mut st.lines_buf, l.start.y);
+            put_f32(&mut st.lines_buf, l.start.z);
+            put_color(&mut st.lines_buf, l.color);
+            put_f32(&mut st.lines_buf, l.end.x);
+            put_f32(&mut st.lines_buf, l.end.y);
+            put_f32(&mut st.lines_buf, l.end.z);
+            put_color(&mut st.lines_buf, l.color)
+    };
+    st.line_vertex_count = (lc * 2usize) as u32
+}
+
+fn rebuild_world_preserving_vrms(st: &mut NativeState) {
+    let w = st.app.width;
+    let h = st.app.height;
+    let room_slug = clone(&st.app.room.slug);
+    let local_opt = match(&st.saved_local_vrm) { Some(v) => Some(v), None => None };
+    let bot_opt = match(&st.saved_bot_vrm) { Some(v) => Some(v), None => None };
+    st.app = NexusApp::new_for_web(w, h, local_opt, bot_opt, 10usize);
+    st.app.hud_enabled = false;
+    st.app.set_room_slug(room_slug.as_str());
+    st.packed_meshes = Vec::new();
+    Vec::truncate(&mut st.pending_gpu_dirty_meshes, 0usize);
+    Vec::truncate(&mut st.packed_materials, 0usize);
+    Vec::truncate(&mut st.material_tex_ids, 0usize);
+    st.reset_epoch = st.reset_epoch + 1u32;
+    sync_static_assets(st)
+}
+
+// =========================================================================
+// 64-bit Exported Native C-ABI
+// =========================================================================
+
+fn make_app_with_vrms(
+    w: u32,
+    h: u32,
+    local_vrm: &Option<Vec<u8>>,
+    bot_vrm: &Option<Vec<u8>>
+) -> NexusApp {
+    let local_ref = match(local_vrm) { Some(v) => Some(v), None => None };
+    let bot_ref = match(bot_vrm) { Some(v) => Some(v), None => None };
+    NexusApp::new_for_web(w, h, local_ref, bot_ref, 10usize)
+}
+
+#[export_name = "nexus_native_init"]
+pub extern "C" fn nexus_native_init(
+    width: u32,
+    height: u32,
+    vrm_ptr: usize,
+    vrm_len: usize,
+    room_ptr: usize,
+    room_len: usize
+) -> usize {
+    let w = if(width < 64u32) { 1440u32 } else { width };
+    let h = if(height < 48u32) { 900u32 } else { height };
+    let vrm_path = copy_c_utf8(vrm_ptr, vrm_len);
+    let room_arg = copy_c_utf8(room_ptr, room_len);
+    let room_slug = if(room_arg.len() > 0usize) { room_arg } else { String::from("sanctuary-01") };
+
+    let mut local_vrm: Option<Vec<u8>> = None;
+    let mut bot_vrm: Option<Vec<u8>> = None;
+    let mut avatar_key = String::from("builtin");
+    let mut mcp = DesktopMcpServer::disabled();
+
+    console(fn() {
+        run_host(fn() {
+            if(vrm_path.len() > 0usize) {
+                if(read_file(clone(&vrm_path))) {
+                    bytes => {
+                        local_vrm = Some(bytes);
+                        avatar_key = clone(&vrm_path);
+                        println("Loaded --vrm avatar: " + vrm_path.as_str())
+                    }
+                };
+            };
+            if(local_vrm.is_none()) {
+                if(try_read_asset("vita.vrm")) {
+                    bytes => {
+                        local_vrm = Some(bytes);
+                        avatar_key = String::from("vita.vrm");
+                        println("Loaded bundled CC0 VRM avatar: vita.vrm")
+                    }
+                };
+            };
+            if(try_read_asset("shino.vrm")) {
+                bytes => { bot_vrm = Some(bytes); }
+            };
+            mcp = DesktopMcpServer::start(DEFAULT_MCP_PORT, room_slug.as_str());
+        })
+    });
+
+    let mut app = make_app_with_vrms(w, h, &local_vrm, &bot_vrm);
+    app.hud_enabled = false;
+    app.set_room_slug(room_slug.as_str());
+    app.ws_ui_set_avatar_key(avatar_key.as_str());
+
+    let mut st = NativeState {
+        app: app,
+        mcp: mcp,
+        asset_epoch: 0u32,
+        reset_epoch: 0u32,
+        preset_idx: 0usize,
+        packed_meshes: Vec::with_capacity(256),
+        pending_gpu_dirty_meshes: Vec::with_capacity(64),
+        packed_materials: Vec::with_capacity(UNIFORM_STRIDE * 128),
+        material_tex_ids: Vec::with_capacity(128),
+        materials_dirty_frame: false,
+        camera_buf: Vec::with_capacity(CAMERA_UNIFORM_SIZE),
+        sky_buf: Vec::with_capacity(SKY_UNIFORM_SIZE),
+        shadow_buf: Vec::with_capacity(SHADOW_UNIFORM_SIZE),
+        mirror_camera_buf: Vec::with_capacity(CAMERA_UNIFORM_SIZE),
+        mirror_sky_buf: Vec::with_capacity(SKY_UNIFORM_SIZE),
+        lights_buf: Vec::with_capacity(POINT_LIGHT_SIZE * 16),
+        bones_buf: Vec::with_capacity(BONE_MATRIX_SIZE * 512),
+        draws_buf: Vec::with_capacity(UNIFORM_STRIDE * 1024),
+        packets_buf: Vec::with_capacity(11264),
+        packet_count: 0u32,
+        lines_buf: Vec::with_capacity(LINE_VERTEX_STRIDE * 256),
+        line_vertex_count: 0u32,
+        out_buf: Vec::with_capacity(4096),
+        saved_local_vrm: local_vrm,
+        saved_bot_vrm: bot_vrm
+    };
+    sync_static_assets(&mut st);
+    st.app.step_scene(&InputState::idle(), 1.0f32 / 60.0f32);
+    pack_dynamic_gpu(&mut st);
+
+    // SAFETY: Allocates aligned permanent heap storage for `NativeState`, initializes it in-place
+    // via `overwrite`, and returns the 64-bit address as an opaque handle to the C host.
+    unsafe {
+        let raw = mem_alloc(size_of<NativeState>(), align_of<NativeState>());
+        let p: *mut NativeState = ptr_mut_at(raw);
+        overwrite(ptr_mut_ref(p), st);
+        raw
+    }
+}
+
+#[export_name = "nexus_native_destroy"]
+pub extern "C" fn nexus_native_destroy(ctx: usize) {
+    if(ctx != 0usize) {
+        // SAFETY: `ctx` was allocated by `nexus_native_init` and is destroyed at most once.
+        unsafe { mem_free(ctx) }
+    };
+}
+
+#[export_name = "nexus_native_resize"]
+pub extern "C" fn nexus_native_resize(ctx: usize, width: u32, height: u32) {
+    let w = if(width < 64u32) { 64u32 } else { width };
+    let h = if(height < 48u32) { 48u32 } else { height };
+    if(state_mut(ctx)) { st => st.app.resize_viewport(w, h) };
+}
+
+#[export_name = "nexus_native_step"]
+pub extern "C" fn nexus_native_step(
+    ctx: usize,
+    dt: f32,
+    keys: u32,
+    mouse_dx: f32,
+    mouse_dy: f32,
+    wheel: f32,
+    actions: u32
+) -> u32 {
+    if(state_mut(ctx)) {
+        st => {
+            let k = keys | actions;
+            if((k & ACT_RESET) != 0u32) { rebuild_world_preserving_vrms(st) };
+            let inp = InputState {
+                forward: (k & KEY_W) != 0u32,
+                backward: (k & KEY_S) != 0u32,
+                left: (k & KEY_A) != 0u32,
+                right: (k & KEY_D) != 0u32,
+                jump: (k & KEY_JUMP) != 0u32,
+                sprint: (k & KEY_SPRINT) != 0u32,
+                crouch: (k & KEY_CROUCH) != 0u32,
+                mouse_dx: mouse_dx,
+                mouse_dy: mouse_dy,
+                scroll_delta: wheel,
+                trigger_throw: (k & ACT_THROW) != 0u32,
+                trigger_spawn_prop: (k & ACT_SPAWN_PROP) != 0u32,
+                trigger_cycle_debug: (k & ACT_CYCLE_DEBUG) != 0u32,
+                trigger_toggle_bot: (k & ACT_TOGGLE_BOT) != 0u32,
+                trigger_interact: (k & ACT_INTERACT) != 0u32,
+                tool_select: -1i32,
+                emote_select: -1i32,
+                rotate_left: (k & KEY_ROT_LEFT) != 0u32,
+                rotate_right: (k & KEY_ROT_RIGHT) != 0u32,
+                primary_held: (k & KEY_PRIMARY_HELD) != 0u32
+            };
+            let step_dt = if(dt > 0.0005f32 and { dt < 0.1f32 }) { dt } else { 1.0f32 / 60.0f32 };
+            st.mcp.poll(&mut st.app);
+            st.app.step_scene(&inp, step_dt);
+
+            let av_req = replace(&mut st.app.pending_avatar_request, None);
+            if(av_req) { fname => apply_avatar_request(st, fname.as_str()) };
+            let p_room = replace(&mut st.app.pending_portal_room, None);
+            if(p_room) { slug => st.app.set_room_slug(slug.as_str()) };
+
+            pack_dynamic_gpu(st);
+            st.asset_epoch
+        }
+    } else {
+        0u32
+    }
+}
+
+#[export_name = "nexus_native_asset_epoch"]
+pub extern "C" fn nexus_native_asset_epoch(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.asset_epoch } else { 0u32 }
+}
+
+#[export_name = "nexus_native_reset_epoch"]
+pub extern "C" fn nexus_native_reset_epoch(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.reset_epoch } else { 0u32 }
+}
+
+// =========================================================================
+// Static Mesh, Texture & Material Buffer Getters (64-bit `usize` pointers)
+// =========================================================================
+
+#[export_name = "nexus_native_mesh_count"]
+pub extern "C" fn nexus_native_mesh_count(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.packed_meshes.len() as u32 } else { 0u32 }
+}
+
+#[export_name = "nexus_native_mesh_vb_ptr"]
+pub extern "C" fn nexus_native_mesh_vb_ptr(ctx: usize, idx: u32) -> usize {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.packed_meshes.len()) { vec_u8_addr(&st.packed_meshes[i].vertices) }
+            else { 0usize }
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_mesh_vb_len"]
+pub extern "C" fn nexus_native_mesh_vb_len(ctx: usize, idx: u32) -> usize {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.packed_meshes.len()) { st.packed_meshes[i].vertices.len() } else { 0usize }
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_mesh_ib_ptr"]
+pub extern "C" fn nexus_native_mesh_ib_ptr(ctx: usize, idx: u32) -> usize {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.packed_meshes.len()) { vec_u8_addr(&st.packed_meshes[i].indices) }
+            else { 0usize }
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_mesh_ib_len"]
+pub extern "C" fn nexus_native_mesh_ib_len(ctx: usize, idx: u32) -> usize {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.packed_meshes.len()) { st.packed_meshes[i].indices.len() } else { 0usize }
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_mesh_index_count"]
+pub extern "C" fn nexus_native_mesh_index_count(ctx: usize, idx: u32) -> u32 {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.packed_meshes.len()) { st.packed_meshes[i].index_count } else { 0u32 }
+        }
+    } else { 0u32 }
+}
+
+#[export_name = "nexus_native_dirty_mesh_count"]
+pub extern "C" fn nexus_native_dirty_mesh_count(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.pending_gpu_dirty_meshes.len() as u32 } else { 0u32 }
+}
+
+#[export_name = "nexus_native_dirty_mesh_id"]
+pub extern "C" fn nexus_native_dirty_mesh_id(ctx: usize, idx: u32) -> i32 {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.pending_gpu_dirty_meshes.len()) { st.pending_gpu_dirty_meshes[i] as i32 }
+            else { -1i32 }
+        }
+    } else { -1i32 }
+}
+
+#[export_name = "nexus_native_clear_dirty_meshes"]
+pub extern "C" fn nexus_native_clear_dirty_meshes(ctx: usize) {
+    if(state_mut(ctx)) { st => Vec::truncate(&mut st.pending_gpu_dirty_meshes, 0usize) };
+}
+
+#[export_name = "nexus_native_texture_count"]
+pub extern "C" fn nexus_native_texture_count(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.app.scene.textures.len() as u32 } else { 0u32 }
+}
+
+#[export_name = "nexus_native_texture_width"]
+pub extern "C" fn nexus_native_texture_width(ctx: usize, idx: u32) -> u32 {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.app.scene.textures.len()) { st.app.scene.textures[i].width } else { 0u32 }
+        }
+    } else { 0u32 }
+}
+
+#[export_name = "nexus_native_texture_height"]
+pub extern "C" fn nexus_native_texture_height(ctx: usize, idx: u32) -> u32 {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.app.scene.textures.len()) { st.app.scene.textures[i].height } else { 0u32 }
+        }
+    } else { 0u32 }
+}
+
+#[export_name = "nexus_native_texture_ptr"]
+pub extern "C" fn nexus_native_texture_ptr(ctx: usize, idx: u32) -> usize {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.app.scene.textures.len()) { vec_u8_addr(&st.app.scene.textures[i].pixels) }
+            else { 0usize }
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_texture_len"]
+pub extern "C" fn nexus_native_texture_len(ctx: usize, idx: u32) -> usize {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.app.scene.textures.len()) { st.app.scene.textures[i].pixels.len() }
+            else { 0usize }
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_dirty_tex_count"]
+pub extern "C" fn nexus_native_dirty_tex_count(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.app.dirty_textures.len() as u32 } else { 0u32 }
+}
+
+#[export_name = "nexus_native_dirty_tex_id"]
+pub extern "C" fn nexus_native_dirty_tex_id(ctx: usize, idx: u32) -> i32 {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i < st.app.dirty_textures.len()) { st.app.dirty_textures[i] as i32 } else { -1i32 }
+        }
+    } else { -1i32 }
+}
+
+#[export_name = "nexus_native_clear_dirty_textures"]
+pub extern "C" fn nexus_native_clear_dirty_textures(ctx: usize) {
+    if(state_mut(ctx)) { st => Vec::truncate(&mut st.app.dirty_textures, 0usize) };
+}
+
+#[export_name = "nexus_native_materials_ptr"]
+pub extern "C" fn nexus_native_materials_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.packed_materials) } else { 0usize }
+}
+
+#[export_name = "nexus_native_materials_len"]
+pub extern "C" fn nexus_native_materials_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.packed_materials.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_materials_dirty"]
+pub extern "C" fn nexus_native_materials_dirty(ctx: usize) -> i32 {
+    if(state_ref(ctx)) { st => if(st.materials_dirty_frame) { 1i32 } else { 0i32 } } else { 0i32 }
+}
+
+// =========================================================================
+// Per-Frame Dynamic Buffer Getters
+// =========================================================================
+
+#[export_name = "nexus_native_camera_ptr"]
+pub extern "C" fn nexus_native_camera_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.camera_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_camera_len"]
+pub extern "C" fn nexus_native_camera_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.camera_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_sky_ptr"]
+pub extern "C" fn nexus_native_sky_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.sky_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_sky_len"]
+pub extern "C" fn nexus_native_sky_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.sky_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_shadow_ptr"]
+pub extern "C" fn nexus_native_shadow_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.shadow_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_shadow_len"]
+pub extern "C" fn nexus_native_shadow_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.shadow_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_mirror_active"]
+pub extern "C" fn nexus_native_mirror_active(ctx: usize) -> i32 {
+    if(state_ref(ctx)) { st => if(st.app.homeworld.mirror.enabled) { 1i32 } else { 0i32 } }
+    else { 0i32 }
+}
+
+#[export_name = "nexus_native_mirror_camera_ptr"]
+pub extern "C" fn nexus_native_mirror_camera_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.mirror_camera_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_mirror_camera_len"]
+pub extern "C" fn nexus_native_mirror_camera_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.mirror_camera_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_mirror_sky_ptr"]
+pub extern "C" fn nexus_native_mirror_sky_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.mirror_sky_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_mirror_sky_len"]
+pub extern "C" fn nexus_native_mirror_sky_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.mirror_sky_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_lights_ptr"]
+pub extern "C" fn nexus_native_lights_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.lights_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_lights_len"]
+pub extern "C" fn nexus_native_lights_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.lights_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_bones_ptr"]
+pub extern "C" fn nexus_native_bones_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.bones_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_bones_len"]
+pub extern "C" fn nexus_native_bones_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.bones_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_draws_ptr"]
+pub extern "C" fn nexus_native_draws_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.draws_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_draws_len"]
+pub extern "C" fn nexus_native_draws_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.draws_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_packets_ptr"]
+pub extern "C" fn nexus_native_packets_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u32_addr(&st.packets_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_packet_count"]
+pub extern "C" fn nexus_native_packet_count(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.packet_count } else { 0u32 }
+}
+
+#[export_name = "nexus_native_lines_ptr"]
+pub extern "C" fn nexus_native_lines_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.lines_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_lines_len"]
+pub extern "C" fn nexus_native_lines_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.lines_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_line_vertex_count"]
+pub extern "C" fn nexus_native_line_vertex_count(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.line_vertex_count } else { 0u32 }
+}
+
+#[export_name = "nexus_native_particle_verts_ptr"]
+pub extern "C" fn nexus_native_particle_verts_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.app.particle_verts) } else { 0usize }
+}
+
+#[export_name = "nexus_native_particle_verts_len"]
+pub extern "C" fn nexus_native_particle_verts_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.app.particle_verts.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_particle_indices_ptr"]
+pub extern "C" fn nexus_native_particle_indices_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.app.particle_indices) } else { 0usize }
+}
+
+#[export_name = "nexus_native_particle_indices_len"]
+pub extern "C" fn nexus_native_particle_indices_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.app.particle_indices.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_particle_index_count"]
+pub extern "C" fn nexus_native_particle_index_count(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.app.particle_idx_count as u32 } else { 0u32 }
+}
+
+#[export_name = "nexus_native_particle_tex_id"]
+pub extern "C" fn nexus_native_particle_tex_id(ctx: usize) -> i32 {
+    if(state_ref(ctx)) { st => st.app.particle_tex_id as i32 } else { -1i32 }
+}
+
+// =========================================================================
+// Unified 3D Worldspace UI, Tool & Gameplay Actions
+// =========================================================================
+
+#[export_name = "nexus_native_ws_ui_pointer_move"]
+pub extern "C" fn nexus_native_ws_ui_pointer_move(ctx: usize, nx: f32, ny: f32) -> i32 {
+    if(state_mut(ctx)) { st => if(st.app.ws_ui_pointer_move(nx, ny)) { 1i32 } else { 0i32 } }
+    else { 0i32 }
+}
+
+#[export_name = "nexus_native_ws_ui_pointer_down"]
+pub extern "C" fn nexus_native_ws_ui_pointer_down(
+    ctx: usize,
+    nx: f32,
+    ny: f32,
+    button: u32
+) -> i32 {
+    if(state_mut(ctx)) {
+        st => if(st.app.ws_ui_pointer_down(nx, ny, button)) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_ws_ui_pointer_up"]
+pub extern "C" fn nexus_native_ws_ui_pointer_up(ctx: usize) -> i32 {
+    if(state_mut(ctx)) { st => if(st.app.ws_ui_pointer_up()) { 1i32 } else { 0i32 } } else { 0i32 }
+}
+
+#[export_name = "nexus_native_ws_ui_wheel"]
+pub extern "C" fn nexus_native_ws_ui_wheel(ctx: usize, delta_y: f32) -> i32 {
+    if(state_mut(ctx)) { st => if(st.app.ws_ui_wheel(delta_y)) { 1i32 } else { 0i32 } }
+    else { 0i32 }
+}
+
+#[export_name = "nexus_native_ws_ui_key_down"]
+pub extern "C" fn nexus_native_ws_ui_key_down(
+    ctx: usize,
+    code: u32,
+    ch: u32,
+    ctrl: i32
+) -> i32 {
+    if(state_mut(ctx)) {
+        st => if(st.app.ws_ui_key_down(code as u16, ch, ctrl != 0i32)) { 1i32 } else { 0i32 }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_ws_ui_insert_text"]
+pub extern "C" fn nexus_native_ws_ui_insert_text(ctx: usize, ptr: usize, len: usize) {
+    if(len == 0usize) { return((), @nexus_native_ws_ui_insert_text) };
+    if(state_mut(ctx)) {
+        st => {
+            let s = copy_c_utf8(ptr, len);
+            st.app.ws_ui_insert_text(s.as_str())
+        }
+    };
+}
+
+#[export_name = "nexus_native_ws_ui_set_open"]
+pub extern "C" fn nexus_native_ws_ui_set_open(
+    ctx: usize,
+    kind: u32,
+    open: i32,
+    ptr: usize,
+    len: usize
+) {
+    if(state_mut(ctx)) {
+        st => {
+            let sub = copy_c_utf8(ptr, len);
+            st.app.ws_ui_set_open(kind, open != 0i32, sub.as_str())
+        }
+    };
+}
+
+#[export_name = "nexus_native_ws_ui_has_any_open"]
+pub extern "C" fn nexus_native_ws_ui_has_any_open(ctx: usize) -> i32 {
+    if(state_ref(ctx)) { st => if(st.app.ws_ui_has_any_open()) { 1i32 } else { 0i32 } }
+    else { 0i32 }
+}
+
+#[export_name = "nexus_native_ws_ui_is_text_focused"]
+pub extern "C" fn nexus_native_ws_ui_is_text_focused(ctx: usize) -> i32 {
+    if(state_ref(ctx)) { st => if(st.app.ws_ui_is_text_focused()) { 1i32 } else { 0i32 } }
+    else { 0i32 }
+}
+
+#[export_name = "nexus_native_ws_ui_take_host_action"]
+pub extern "C" fn nexus_native_ws_ui_take_host_action(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let a = st.app.ws_ui_take_host_action();
+            write_str_into(&mut st.out_buf, a.as_str());
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_out_buf_ptr"]
+pub extern "C" fn nexus_native_out_buf_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_u8_addr(&st.out_buf) } else { 0usize }
+}
+
+#[export_name = "nexus_native_out_buf_len"]
+pub extern "C" fn nexus_native_out_buf_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => st.out_buf.len() } else { 0usize }
+}
+
+#[export_name = "nexus_native_set_tool"]
+pub extern "C" fn nexus_native_set_tool(ctx: usize, tool_id: u32) {
+    if(state_mut(ctx)) { st => st.app.set_extra_tool(tool_id) };
+}
+
+#[export_name = "nexus_native_set_emote"]
+pub extern "C" fn nexus_native_set_emote(ctx: usize, emote_id: u32) {
+    if(state_mut(ctx)) { st => st.app.set_emote(emote_id) };
+}
+
+#[export_name = "nexus_native_set_gizmo"]
+pub extern "C" fn nexus_native_set_gizmo(ctx: usize, mode: i32) {
+    if(state_mut(ctx)) {
+        st => {
+            if(mode < 0i32) {
+                st.app.gizmo_enabled = false
+            } else {
+                st.app.gizmo_enabled = true;
+                st.app.gizmo.mode = if(mode == 1i32) {
+                    GizmoMode::Rotate
+                } else if(mode == 2i32) {
+                    GizmoMode::Scale
+                } else {
+                    GizmoMode::Translate
+                }
+            }
+        }
+    };
+}
+
+#[export_name = "nexus_native_cycle_avatar"]
+pub extern "C" fn nexus_native_cycle_avatar(ctx: usize, dir: i32) {
+    if(state_mut(ctx)) {
+        st => {
+            st.preset_idx = if(dir < 0i32) { (st.preset_idx + 3usize) % 4usize }
+            else { (st.preset_idx + 1usize) % 4usize };
+            let fname = preset_filename(st.preset_idx);
+            apply_avatar_request(st, fname)
+        }
+    };
+}
+
+#[export_name = "nexus_native_toggle_sit"]
+pub extern "C" fn nexus_native_toggle_sit(ctx: usize) {
+    if(state_mut(ctx)) {
+        st => {
+            if(not(st.app.exit_active_seat())) {
+                let next_emote = if(st.app.hud.active_emote_id == 3u32) { 0u32 } else { 3u32 };
+                st.app.set_emote(next_emote)
+            };
+        }
+    };
+}
+
+#[export_name = "nexus_native_toggle_mirror"]
+pub extern "C" fn nexus_native_toggle_mirror(ctx: usize) {
+    if(state_mut(ctx)) { st => st.app.toggle_mirror() };
+}
+
+#[export_name = "nexus_native_fps"]
+pub extern "C" fn nexus_native_fps(ctx: usize) -> f32 {
+    if(state_ref(ctx)) { st => st.app.hud.fps } else { 0.0f32 }
+}
+
+extern "C" {
+    fn nexus_gl_host_main() -> i32;
+}
+
+fn main() {
+    // SAFETY: `nexus_gl_host_main` is provided by `desktop_gl/main.c` linked into the native
+    // `nexus-desktop-gl` binary and enters the SDL2 + OpenGL 3.3 Core window/render loop.
+    let _ = unsafe { nexus_gl_host_main() };
+}
