@@ -1,0 +1,310 @@
+// Nexus Native Desktop Procedural Audio Mixer (`native_audio.h`):
+// SDL2 44.1 kHz stereo float32 audio output mixing:
+//   - Continuous ambient beds (ocean surf, hilltop wind, hearth crackle)
+//   - Pre-synthesized material-aware footsteps from `nexus_creative::ambient::synth_footstep_pcm`
+//   - Spatial chimes & UI tones from `nexus_creative::ambient::synth_chime_pcm`
+//
+// CRITICAL SAFETY GUARANTEE:
+// Whenever `NEXUS_HIDDEN=1`, `NEXUS_MUTE=1`, or `SDL_AUDIODRIVER=dummy`, this module
+// NEVER opens an audible SDL audio device and emits 0 sound to host speakers.
+
+#ifndef NEXUS_NATIVE_AUDIO_H
+#define NEXUS_NATIVE_AUDIO_H
+
+#include <SDL2/SDL.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NEXUS_AUDIO_SR         44100
+#define NEXUS_AUDIO_MAX_VOICES 16
+#define NEXUS_FOOTSTEP_MATS    5
+
+typedef struct {
+    int active;
+    const float *pcm;
+    size_t len;
+    size_t pos;
+    int owns_pcm;
+    float gain_l;
+    float gain_r;
+} NexusAudioVoice;
+
+typedef struct {
+    int enabled;
+    int muted;
+    SDL_AudioDeviceID dev;
+
+    float target_surf;
+    float target_wind;
+    float target_hearth;
+    float cur_surf;
+    float cur_wind;
+    float cur_hearth;
+
+    uint32_t rng_state;
+    float surf_lp;
+    float wind_lp1, wind_lp2;
+    float hearth_lp1, hearth_lp2;
+
+    float *footstep_pcm[NEXUS_FOOTSTEP_MATS];
+    size_t footstep_len[NEXUS_FOOTSTEP_MATS];
+
+    NexusAudioVoice voices[NEXUS_AUDIO_MAX_VOICES];
+} NexusNativeAudio;
+
+static float nexus_audio_noise(uint32_t *st) {
+    uint32_t x = *st;
+    if (x == 0u) x = 2463534242u;
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    *st = x;
+    return ((float)(x & 65535u) / 32767.5f) - 1.0f;
+}
+
+static void nexus_audio_callback(void *userdata, Uint8 *stream, int len_bytes) {
+    NexusNativeAudio *a = (NexusNativeAudio *)userdata;
+    float *out = (float *)stream;
+    int frames = len_bytes / (int)(sizeof(float) * 2);
+    if (!a || a->muted || !a->enabled) {
+        memset(stream, 0, (size_t)len_bytes);
+        return;
+    }
+
+    for (int i = 0; i < frames; i++) {
+        // Smooth ambient bed gains (~120ms time constant)
+        a->cur_surf   += (a->target_surf   - a->cur_surf)   * 0.00025f;
+        a->cur_wind   += (a->target_wind   - a->cur_wind)   * 0.00025f;
+        a->cur_hearth += (a->target_hearth - a->cur_hearth) * 0.00025f;
+
+        float n = nexus_audio_noise(&a->rng_state);
+        // Ocean surf: warm lowpass brown/pink noise (~240 Hz)
+        a->surf_lp += 0.034f * (n - a->surf_lp);
+        float surf_s = a->surf_lp * a->cur_surf * 0.10f;
+
+        // Hilltop wind: gentle bandpass around ~520 Hz
+        float n2 = nexus_audio_noise(&a->rng_state);
+        a->wind_lp1 += 0.075f * (n2 - a->wind_lp1);
+        a->wind_lp2 += 0.025f * (a->wind_lp1 - a->wind_lp2);
+        float wind_s = (a->wind_lp1 - a->wind_lp2) * a->cur_wind * 0.09f;
+
+        // Hearth crackle: subtle high-mid filtered sparks (~1550 Hz)
+        float n3 = nexus_audio_noise(&a->rng_state);
+        a->hearth_lp1 += 0.22f * (n3 - a->hearth_lp1);
+        a->hearth_lp2 += 0.09f * (a->hearth_lp1 - a->hearth_lp2);
+        float crackle = (a->hearth_lp1 - a->hearth_lp2);
+        float hearth_s = crackle * a->cur_hearth * 0.07f;
+
+        float mix_l = surf_s + wind_s + hearth_s;
+        float mix_r = surf_s * 0.96f + wind_s * 1.04f + hearth_s;
+
+        for (int v = 0; v < NEXUS_AUDIO_MAX_VOICES; v++) {
+            NexusAudioVoice *vc = &a->voices[v];
+            if (!vc->active || !vc->pcm) continue;
+            if (vc->pos < vc->len) {
+                float s = vc->pcm[vc->pos++];
+                mix_l += s * vc->gain_l;
+                mix_r += s * vc->gain_r;
+            } else {
+                if (vc->owns_pcm) free((void *)vc->pcm);
+                vc->pcm = NULL;
+                vc->owns_pcm = 0;
+                vc->active = 0;
+            }
+        }
+
+        if (mix_l > 0.95f) mix_l = 0.95f;
+        else if (mix_l < -0.95f) mix_l = -0.95f;
+        if (mix_r > 0.95f) mix_r = 0.95f;
+        else if (mix_r < -0.95f) mix_r = -0.95f;
+        out[i * 2 + 0] = mix_l;
+        out[i * 2 + 1] = mix_r;
+    }
+}
+
+static int nexus_audio_should_mute(int is_hidden, int cli_mute) {
+    if (is_hidden || cli_mute) return 1;
+    const char *mute_env = getenv("NEXUS_MUTE");
+    if (mute_env && atoi(mute_env) != 0) return 1;
+    const char *drv = getenv("SDL_AUDIODRIVER");
+    if (drv && strcmp(drv, "dummy") == 0) return 1;
+    return 0;
+}
+
+static void nexus_audio_init(NexusNativeAudio *a, uintptr_t ctx, int is_hidden, int cli_mute,
+                             size_t (*synth_step_fn)(uintptr_t, uint32_t, uint32_t),
+                             uintptr_t (*buf_ptr_fn)(uintptr_t)) {
+    memset(a, 0, sizeof(*a));
+    a->rng_state = 0x12345678u;
+    a->muted = nexus_audio_should_mute(is_hidden, cli_mute);
+
+    // Pre-synthesize the 5 material-aware footstep buffers via Glorious `nexus_creative::ambient`
+    if (synth_step_fn && buf_ptr_fn && ctx) {
+        for (uint32_t m = 0; m < NEXUS_FOOTSTEP_MATS; m++) {
+            size_t n = synth_step_fn(ctx, m, NEXUS_AUDIO_SR);
+            const float *src = (const float *)buf_ptr_fn(ctx);
+            if (n > 0 && src) {
+                a->footstep_pcm[m] = (float *)malloc(n * sizeof(float));
+                if (a->footstep_pcm[m]) {
+                    memcpy(a->footstep_pcm[m], src, n * sizeof(float));
+                    a->footstep_len[m] = n;
+                }
+            }
+        }
+    }
+
+    if (a->muted) {
+        // Never open host audio device when hidden, muted, or dummy driver!
+        a->enabled = 0;
+        a->dev = 0;
+        return;
+    }
+
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+        a->enabled = 0;
+        a->dev = 0;
+        return;
+    }
+
+    SDL_AudioSpec want, have;
+    memset(&want, 0, sizeof(want));
+    want.freq = NEXUS_AUDIO_SR;
+    want.format = AUDIO_F32SYS;
+    want.channels = 2;
+    want.samples = 1024;
+    want.callback = nexus_audio_callback;
+    want.userdata = a;
+
+    a->dev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
+    if (a->dev == 0) {
+        a->enabled = 0;
+        return;
+    }
+    a->enabled = 1;
+    SDL_PauseAudioDevice(a->dev, 0);
+}
+
+static void nexus_audio_trigger_voice_locked(NexusNativeAudio *a, const float *pcm, size_t len,
+                                             int owns_pcm, float vol, float pan) {
+    if (!pcm || len == 0) {
+        if (owns_pcm) free((void *)pcm);
+        return;
+    }
+    int slot = -1;
+    for (int i = 0; i < NEXUS_AUDIO_MAX_VOICES; i++) {
+        if (!a->voices[i].active) { slot = i; break; }
+    }
+    if (slot < 0) slot = 0;
+    if (a->voices[slot].active && a->voices[slot].owns_pcm && a->voices[slot].pcm) {
+        free((void *)a->voices[slot].pcm);
+    }
+    float p = pan < -1.0f ? -1.0f : (pan > 1.0f ? 1.0f : pan);
+    float gl = vol * sqrtf(0.5f * (1.0f - p));
+    float gr = vol * sqrtf(0.5f * (1.0f + p));
+    a->voices[slot].active = 1;
+    a->voices[slot].pcm = pcm;
+    a->voices[slot].len = len;
+    a->voices[slot].pos = 0;
+    a->voices[slot].owns_pcm = owns_pcm;
+    a->voices[slot].gain_l = gl;
+    a->voices[slot].gain_r = gr;
+}
+
+static void nexus_audio_update(
+    NexusNativeAudio *a,
+    uintptr_t ctx,
+    float (*amb_fn)(uintptr_t, uint32_t),
+    uint32_t (*tone_cnt_fn)(uintptr_t),
+    float (*tone_fld_fn)(uintptr_t, uint32_t, uint32_t),
+    void (*clear_fn)(uintptr_t),
+    size_t (*synth_chime_fn)(uintptr_t, float, uint32_t),
+    uintptr_t (*buf_ptr_fn)(uintptr_t)
+) {
+    if (!a || !ctx) return;
+    if (!a->enabled || a->muted || a->dev == 0) {
+        clear_fn(ctx);
+        return;
+    }
+
+    float surf = amb_fn(ctx, 0u);
+    float wind = amb_fn(ctx, 1u);
+    float hearth = amb_fn(ctx, 2u);
+    int step_trig = amb_fn(ctx, 3u) > 0.5f;
+    int step_mat = (int)amb_fn(ctx, 4u);
+    float step_gain = amb_fn(ctx, 5u);
+    uint32_t tcnt = tone_cnt_fn(ctx);
+    if (tcnt > 4u) tcnt = 4u;
+
+    SDL_LockAudioDevice(a->dev);
+    a->target_surf = surf;
+    a->target_wind = wind;
+    a->target_hearth = hearth;
+    if (step_trig) {
+        if (step_mat < 0 || step_mat >= NEXUS_FOOTSTEP_MATS) step_mat = 0;
+        if (a->footstep_pcm[step_mat] && a->footstep_len[step_mat] > 0) {
+            float v = step_gain * 0.24f;
+            if (v > 0.28f) v = 0.28f;
+            nexus_audio_trigger_voice_locked(a, a->footstep_pcm[step_mat],
+                                             a->footstep_len[step_mat], 0, v, 0.0f);
+        }
+    }
+    SDL_UnlockAudioDevice(a->dev);
+
+    for (uint32_t i = 0; i < tcnt; i++) {
+        float freq = tone_fld_fn(ctx, i, 0u);
+        float dur = tone_fld_fn(ctx, i, 1u);
+        float vol = tone_fld_fn(ctx, i, 2u) * 0.35f;
+        float pan = tone_fld_fn(ctx, i, 3u);
+        if (vol < 0.005f) continue;
+        size_t n = synth_chime_fn(ctx, freq, NEXUS_AUDIO_SR);
+        const float *src = (const float *)buf_ptr_fn(ctx);
+        if (n > 0 && src) {
+            size_t max_n = (size_t)(dur * (float)NEXUS_AUDIO_SR);
+            if (max_n < 1200) max_n = 1200;
+            if (max_n < n) n = max_n;
+            float *copy = (float *)malloc(n * sizeof(float));
+            if (copy) {
+                memcpy(copy, src, n * sizeof(float));
+                // Short fade-out tail if truncated so there is zero click
+                size_t fade = n > 256 ? 256 : n;
+                for (size_t k = 0; k < fade; k++) {
+                    copy[n - fade + k] *= (float)(fade - k) / (float)fade;
+                }
+                SDL_LockAudioDevice(a->dev);
+                nexus_audio_trigger_voice_locked(a, copy, n, 1, vol, pan);
+                SDL_UnlockAudioDevice(a->dev);
+            }
+        }
+    }
+    clear_fn(ctx);
+}
+
+static void nexus_audio_shutdown(NexusNativeAudio *a) {
+    if (!a) return;
+    if (a->dev != 0) {
+        SDL_LockAudioDevice(a->dev);
+        a->muted = 1;
+        a->enabled = 0;
+        for (int i = 0; i < NEXUS_AUDIO_MAX_VOICES; i++) {
+            if (a->voices[i].active && a->voices[i].owns_pcm && a->voices[i].pcm) {
+                free((void *)a->voices[i].pcm);
+            }
+            a->voices[i].active = 0;
+            a->voices[i].pcm = NULL;
+        }
+        SDL_UnlockAudioDevice(a->dev);
+        SDL_CloseAudioDevice(a->dev);
+        a->dev = 0;
+    }
+    for (int m = 0; m < NEXUS_FOOTSTEP_MATS; m++) {
+        if (a->footstep_pcm[m]) {
+            free(a->footstep_pcm[m]);
+            a->footstep_pcm[m] = NULL;
+        }
+        a->footstep_len[m] = 0;
+    }
+}
+
+#endif // NEXUS_NATIVE_AUDIO_H

@@ -9,20 +9,28 @@
 #include <SDL2/SDL.h>
 #include <GL/gl.h>
 #include <GL/glext.h>
+#include <ctype.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/select.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 #include <unistd.h>
+
+#include "native_persist.h"
+#include "native_audio.h"
+#include "native_ws.h"
 
 // =========================================================================
 // 64-bit C-ABI from `packages/nexus/client/native_gl_api.glorious`
 // =========================================================================
 
 extern uintptr_t nexus_native_init(uint32_t w, uint32_t h, uintptr_t vrm_ptr, size_t vrm_len,
-                                   uintptr_t room_ptr, size_t room_len);
+                                   uintptr_t room_ptr, size_t room_len,
+                                   uintptr_t exe_dir_ptr, size_t exe_dir_len, int32_t offline);
 extern void      nexus_native_destroy(uintptr_t ctx);
 extern void      nexus_native_resize(uintptr_t ctx, uint32_t w, uint32_t h);
 extern uint32_t  nexus_native_step(uintptr_t ctx, float dt, uint32_t keys, float dx, float dy,
@@ -108,6 +116,63 @@ extern size_t    nexus_native_e2e_state_json(uintptr_t ctx);
 extern int32_t   nexus_native_undo(uintptr_t ctx);
 extern int32_t   nexus_native_redo(uintptr_t ctx);
 extern void      nexus_native_mcp_poll(uintptr_t ctx);
+
+// Multiplayer / Iroh Relay & PKARR
+extern void      nexus_native_ws_ui_set_offline(uintptr_t ctx, int32_t off);
+extern void      nexus_native_set_identity_seed(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern void      nexus_native_set_room(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern size_t    nexus_native_room_slug(uintptr_t ctx);
+extern void      nexus_native_set_status_msg(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern void      nexus_native_relay_set_url(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern void      nexus_native_relay_set_protocol(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern int32_t   nexus_native_relay_on_ws_frame(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern uintptr_t nexus_native_relay_poll_tx_ptr(uintptr_t ctx);
+extern size_t    nexus_native_relay_poll_tx_len(uintptr_t ctx);
+extern void      nexus_native_relay_poll_tx_pop(uintptr_t ctx);
+extern void      nexus_native_relay_keepalive(uintptr_t ctx);
+extern void      nexus_native_relay_send_pose(uintptr_t ctx);
+extern size_t    nexus_native_relay_poll_gone(uintptr_t ctx);
+extern int32_t   nexus_native_relay_dial_host(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern int32_t   nexus_native_relay_connected(uintptr_t ctx);
+extern size_t    nexus_native_relay_my_node_id(uintptr_t ctx);
+extern uint32_t  nexus_native_relay_gossip_peer_count(uintptr_t ctx);
+extern size_t    nexus_native_relay_gossip_peers_csv(uintptr_t ctx);
+extern size_t    nexus_native_relay_status_json(uintptr_t ctx);
+extern size_t    nexus_native_room_pkarr_url(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern size_t    nexus_native_encode_pkarr_payload(uintptr_t ctx, uint64_t ts_us, uint32_t ttl,
+                                                   uintptr_t peers_ptr, size_t peers_len);
+extern int32_t   nexus_native_verify_pkarr_payload(uintptr_t ctx, uintptr_t ptr, size_t len);
+
+// Disk Persistence (`NexusDb`)
+extern size_t    nexus_native_db_export_snapshot(uintptr_t ctx);
+extern size_t    nexus_native_db_import_snapshot(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern uint64_t  nexus_native_db_merkle_u64(uintptr_t ctx);
+extern size_t    nexus_native_db_stats_json(uintptr_t ctx);
+
+// File Drag-and-Drop & Peer-Streamed Assets
+extern int32_t   nexus_native_load_vrm_bytes(uintptr_t ctx, uintptr_t ptr, size_t len,
+                                             uintptr_t name_ptr, size_t name_len);
+extern int32_t   nexus_native_load_glb_prop(uintptr_t ctx, uintptr_t ptr, size_t len,
+                                            uintptr_t name_ptr, size_t name_len);
+extern int32_t   nexus_native_import_world_bytes(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern int32_t   nexus_native_import_slot_bytes(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern int32_t   nexus_native_poll_incoming_asset(uintptr_t ctx);
+
+// Live `#[gpu]` Shaders
+extern size_t    nexus_native_shader_preset_source(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern int32_t   nexus_native_compile_live_shader(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern int32_t   nexus_native_poll_remote_shader(uintptr_t ctx);
+extern int32_t   nexus_native_last_shader_mat_id(uintptr_t ctx);
+extern int32_t   nexus_native_last_shader_has_alpha(uintptr_t ctx);
+
+// Procedural Ambient & Spatial Audio
+extern float     nexus_native_audio_ambient(uintptr_t ctx, uint32_t field);
+extern uint32_t  nexus_native_audio_tone_count(uintptr_t ctx);
+extern float     nexus_native_audio_tone_field(uintptr_t ctx, uint32_t idx, uint32_t field);
+extern void      nexus_native_audio_clear_tones(uintptr_t ctx);
+extern size_t    nexus_native_synth_footstep_pcm(uintptr_t ctx, uint32_t mat_id, uint32_t sr);
+extern size_t    nexus_native_synth_chime_pcm(uintptr_t ctx, float freq_hz, uint32_t sr);
+extern uintptr_t nexus_native_audio_buf_ptr(uintptr_t ctx);
 
 // =========================================================================
 // Constants (matching `native_gl_api.glorious` and `worldspace_ui.glorious`)
@@ -821,6 +886,12 @@ typedef struct {
 } GlTex;
 
 typedef struct {
+    uint32_t mat_id;
+    GLuint prog;
+    GLint tonemap_loc;
+} GlCustomProg;
+
+typedef struct {
     GLuint shadow_prog, mesh_prog, sky_prog, part_prog, line_prog;
     GLuint bloom_thresh_prog, bloom_blur_prog, bloom_comp_prog;
     GLint mesh_tonemap_loc, sky_tonemap_loc;
@@ -849,6 +920,8 @@ typedef struct {
     size_t mesh_count, mesh_cap;
     GlTex *textures;
     size_t tex_count, tex_cap;
+    GlCustomProg *custom_progs;
+    size_t custom_prog_count, custom_prog_cap;
 
     uint32_t synced_epoch;
     uint32_t synced_reset_epoch;
@@ -1128,9 +1201,139 @@ static int gl_renderer_init(GlRenderer *r) {
     return 1;
 }
 
+static const char *GL3_LIVE_FS_PREFIX =
+"#version 330 core\n"
+"layout(std140) uniform CameraUniforms {\n"
+"  mat4 view_proj;\n"
+"  mat4 view;\n"
+"  vec4 eye;\n"
+"  vec4 sun_dir;\n"
+"  vec4 sun_color;\n"
+"  vec4 ambient;\n"
+"  vec4 ground;\n"
+"  uvec4 counts;\n"
+"  vec4 clip_plane;\n"
+"  vec4 fog_color;\n"
+"  vec4 fog_params;\n"
+"} u_cam;\n"
+"layout(std140) uniform MaterialUniforms {\n"
+"  vec4 base_color;\n"
+"  vec4 shade_color;\n"
+"  vec4 rim_color;\n"
+"  vec4 params;\n"
+"  uvec4 flags;\n"
+"  vec4 emissive;\n"
+"  uvec4 extra_flags;\n"
+"} u_mat;\n"
+"layout(std140) uniform SkyUniforms {\n"
+"  mat4 inv_view_proj;\n"
+"  vec4 zenith;\n"
+"  vec4 horizon;\n"
+"  vec4 ground;\n"
+"  vec4 sun_dir;\n"
+"  vec4 sun_color;\n"
+"  vec4 cloud_params;\n"
+"} u_sky;\n"
+"uniform float u_apply_tonemap;\n"
+"in vec3 v_world_pos;\n"
+"in vec3 v_world_normal;\n"
+"in vec2 v_uv;\n"
+"in vec4 v_color;\n"
+"out vec4 frag_color;\n"
+"vec3 acesFilmicLive(vec3 x) {\n"
+"  return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);\n"
+"}\n"
+"void main() {\n"
+"  if (dot(u_cam.clip_plane.xyz, u_cam.clip_plane.xyz) > 0.0001) {\n"
+"    if (dot(v_world_pos, u_cam.clip_plane.xyz) + u_cam.clip_plane.w < 0.0) discard;\n"
+"  }\n"
+"  vec3 v_normal = normalize(v_world_normal);\n"
+"  vec3 viewVec = u_cam.eye.xyz - v_world_pos;\n"
+"  float camDist = length(viewVec);\n"
+"  vec3 v_view_dir = viewVec / max(camDist, 0.00001);\n"
+"  float u_time = u_sky.cloud_params.y;\n";
+
+static const char *GL3_LIVE_FS_SUFFIX =
+"\n"
+"  vec3 l = normalize(u_cam.sun_dir.xyz);\n"
+"  float ndl = clamp(dot(v_normal, l), 0.0, 1.0);\n"
+"  vec3 color = out_color * (0.35 + 0.65 * ndl) + out_emissive;\n"
+"  if (u_cam.fog_color.w > 0.0001) {\n"
+"    float fogD = max(camDist - u_cam.fog_params.x, 0.0);\n"
+"    float fogT = 1.0 - exp(-fogD * u_cam.fog_color.w);\n"
+"    color = mix(color, u_cam.fog_color.rgb, clamp(fogT, 0.0, 0.92));\n"
+"  }\n"
+"  frag_color = vec4(u_apply_tonemap > 0.5 ? acesFilmicLive(color) : color, clamp(out_alpha, 0.0, 1.0));\n"
+"}\n";
+
+static void gl_renderer_clear_custom_progs(GlRenderer *r) {
+    for (size_t i = 0; i < r->custom_prog_count; i++) {
+        if (r->custom_progs[i].prog) p_glDeleteProgram(r->custom_progs[i].prog);
+    }
+    r->custom_prog_count = 0;
+}
+
+static GlCustomProg *gl_renderer_find_custom_prog(GlRenderer *r, uint32_t mat_id) {
+    for (size_t i = 0; i < r->custom_prog_count; i++) {
+        if (r->custom_progs[i].mat_id == mat_id) return &r->custom_progs[i];
+    }
+    return NULL;
+}
+
+static int gl_renderer_set_live_shader(GlRenderer *r, uint32_t mat_id, const char *glsl_body) {
+    if (!r || !glsl_body || !glsl_body[0]) return 0;
+    size_t p_len = strlen(GL3_LIVE_FS_PREFIX);
+    size_t b_len = strlen(glsl_body);
+    size_t s_len = strlen(GL3_LIVE_FS_SUFFIX);
+    char *fs_src = (char *)malloc(p_len + b_len + s_len + 1);
+    if (!fs_src) return 0;
+    memcpy(fs_src, GL3_LIVE_FS_PREFIX, p_len);
+    memcpy(fs_src + p_len, glsl_body, b_len);
+    memcpy(fs_src + p_len + b_len, GL3_LIVE_FS_SUFFIX, s_len + 1);
+
+    GLuint prog = compile_program(GL3_MESH_VS, fs_src);
+    free(fs_src);
+    if (!prog) return 0;
+
+    bind_ubo(prog, "CameraUniforms", 0);
+    bind_ubo(prog, "MaterialUniforms", 1);
+    bind_ubo(prog, "DrawUniforms", 2);
+    bind_ubo(prog, "SkyUniforms", 3);
+    p_glUseProgram(prog);
+    GLint bones_loc = p_glGetUniformLocation(prog, "u_bones");
+    if (bones_loc >= 0) p_glUniform1i(bones_loc, 1);
+    GLint tm_loc = p_glGetUniformLocation(prog, "u_apply_tonemap");
+
+    GlCustomProg *existing = gl_renderer_find_custom_prog(r, mat_id);
+    if (existing) {
+        if (existing->prog) p_glDeleteProgram(existing->prog);
+        existing->prog = prog;
+        existing->tonemap_loc = tm_loc;
+        return 1;
+    }
+    if (r->custom_prog_count >= r->custom_prog_cap) {
+        size_t ncap = r->custom_prog_cap == 0 ? 16 : (r->custom_prog_cap * 2);
+        GlCustomProg *np = (GlCustomProg *)realloc(r->custom_progs, ncap * sizeof(GlCustomProg));
+        if (!np) {
+            p_glDeleteProgram(prog);
+            return 0;
+        }
+        r->custom_progs = np;
+        r->custom_prog_cap = ncap;
+    }
+    r->custom_progs[r->custom_prog_count].mat_id = mat_id;
+    r->custom_progs[r->custom_prog_count].prog = prog;
+    r->custom_progs[r->custom_prog_count].tonemap_loc = tm_loc;
+    r->custom_prog_count++;
+    return 1;
+}
+
 static void sync_static_assets(GlRenderer *r, uintptr_t ctx, uint32_t epoch) {
     uint32_t reset_epoch = nexus_native_reset_epoch(ctx);
     int did_reset = r->has_synced && (reset_epoch != r->synced_reset_epoch);
+    if (did_reset) {
+        gl_renderer_clear_custom_progs(r);
+    }
     if (!r->has_synced || epoch != r->synced_epoch || did_reset) {
         uint32_t mc = nexus_native_mesh_count(ctx);
         if (did_reset || mc < r->mesh_count) {
@@ -1269,7 +1472,8 @@ static void sync_static_assets(GlRenderer *r, uintptr_t ctx, uint32_t epoch) {
 
 static void draw_scene_meshes(GlRenderer *r, const uint32_t *packets, uint32_t packet_count,
                               int mirror_active, int is_mirror_pass) {
-    p_glUseProgram(r->mesh_prog);
+    GLuint active_prog = r->mesh_prog;
+    p_glUseProgram(active_prog);
     p_glUniform1f(r->mesh_tonemap_loc, is_mirror_pass ? 1.0f : 0.0f);
     p_glActiveTexture(GL_TEXTURE0);
     GLuint last_tex = 0;
@@ -1287,6 +1491,7 @@ static void draw_scene_meshes(GlRenderer *r, const uint32_t *packets, uint32_t p
         for (uint32_t i = 0; i < packet_count; i++) {
             const uint32_t *p = packets + (size_t)i * PACKET_WORDS;
             uint32_t mesh_id = p[0];
+            uint32_t mat_id = p[1];
             uint32_t idx_count = p[2];
             uint32_t draw_off = p[3];
             uint32_t mat_off = p[4];
@@ -1301,6 +1506,15 @@ static void draw_scene_meshes(GlRenderer *r, const uint32_t *packets, uint32_t p
             int is_blend = (mat_flags & MAT_ALPHA_BLEND_FLAG) != 0;
             if ((blend_pass == 1) != is_blend) continue;
             if (mesh_id >= r->mesh_count || !r->meshes[mesh_id].valid || idx_count == 0) continue;
+
+            GlCustomProg *custom = gl_renderer_find_custom_prog(r, mat_id);
+            GLuint want_prog = custom ? custom->prog : r->mesh_prog;
+            if (want_prog != active_prog) {
+                p_glUseProgram(want_prog);
+                GLint tm_loc = custom ? custom->tonemap_loc : r->mesh_tonemap_loc;
+                if (tm_loc >= 0) p_glUniform1f(tm_loc, is_mirror_pass ? 1.0f : 0.0f);
+                active_prog = want_prog;
+            }
 
             int no_cull = is_mirror_pass || double_sided || ((mat_flags & MAT_DOUBLE_SIDED_FLAG) != 0);
             int want_cull = no_cull ? 0 : 1;
@@ -1651,9 +1865,661 @@ static void drive_log_telemetry(FILE *logf, uintptr_t ctx, const char *tag,
     }
 }
 
+// =========================================================================
+// Unified Desktop Host Runtime (Relay, PKARR, Persistence, Audio, Drop, Shaders)
+// =========================================================================
+
+typedef struct {
+    uintptr_t ctx;
+    GlRenderer *renderer;
+    char exe_dir[1024];
+    char data_dir[1024];
+    char room_slug[128];
+    char relay_url[512];
+    char explicit_host_hex[128];
+    int offline_mode;
+    int explicit_relay;
+    int is_hidden;
+    int cli_mute;
+
+    NexusWsClient ws;
+    NexusPkarrJob pkarr;
+    int relay_fallback_idx;
+    uint64_t last_keepalive_ms;
+    uint64_t last_pkarr_step_ms;
+    uint64_t last_pkarr_publish_ms;
+    uint64_t last_seen_pkarr_ts_us;
+
+    uint64_t last_autosave_ms;
+    uint64_t last_saved_merkle;
+    int has_saved_merkle;
+
+    int live_shader_count;
+    int snapshot_save_count;
+    int snapshot_restore_cells;
+    int dropped_file_count;
+
+    NexusNativeAudio audio;
+
+    // Non-blocking native file dialog child process (`zenity`/`kdialog`)
+    pid_t picker_pid;
+    int picker_pipe_fd;
+    char picker_buf[1024];
+    size_t picker_len;
+} NexusHostState;
+
+static uint64_t host_now_ms(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (uint64_t)tv.tv_sec * 1000ULL + (uint64_t)(tv.tv_usec / 1000);
+}
+
+static void host_resolve_exe_dir(char *out, size_t cap) {
+    out[0] = '\0';
+    ssize_t n = readlink("/proc/self/exe", out, cap - 1);
+    if (n <= 0) return;
+    out[n] = '\0';
+    char *slash = strrchr(out, '/');
+    if (slash) *slash = '\0';
+}
+
+static void host_set_status(NexusHostState *h, const char *msg) {
+    if (!h || !h->ctx || !msg) return;
+    nexus_native_set_status_msg(h->ctx, (uintptr_t)msg, strlen(msg));
+}
+
+static int host_save_snapshot(NexusHostState *h, int quiet) {
+    if (!h || !h->ctx) return 0;
+    size_t len = nexus_native_db_export_snapshot(h->ctx);
+    const uint8_t *ptr = (const uint8_t *)nexus_native_out_buf_ptr(h->ctx);
+    if (!ptr || len < 8) return 0;
+    char path[1024];
+    nexus_world_snapshot_path(h->data_dir, h->room_slug, path, sizeof(path));
+    if (!nexus_write_file_atomic(path, ptr, len)) return 0;
+    h->last_saved_merkle = nexus_native_db_merkle_u64(h->ctx);
+    h->has_saved_merkle = 1;
+    h->snapshot_save_count++;
+    if (!quiet) {
+        char msg[160];
+        snprintf(msg, sizeof(msg), "Saved NexusDb (%zuB) to disk", len);
+        host_set_status(h, msg);
+    }
+    return 1;
+}
+
+static int host_restore_snapshot(NexusHostState *h) {
+    if (!h || !h->ctx) return 0;
+    char path[1024];
+    nexus_world_snapshot_path(h->data_dir, h->room_slug, path, sizeof(path));
+    size_t len = 0;
+    uint8_t *blob = nexus_read_file_all(path, &len);
+    int applied = 0;
+    if (blob && len >= 8) {
+        applied = (int)nexus_native_db_import_snapshot(h->ctx, (uintptr_t)blob, len);
+        h->snapshot_restore_cells = applied;
+        if (applied > 0) {
+            char msg[160];
+            snprintf(msg, sizeof(msg), "Restored %d NexusDb cells from disk", applied);
+            host_set_status(h, msg);
+        }
+    }
+    if (blob) free(blob);
+    h->last_saved_merkle = nexus_native_db_merkle_u64(h->ctx);
+    h->has_saved_merkle = 1;
+    h->last_autosave_ms = host_now_ms();
+    return applied;
+}
+
+static void host_flush_relay_tx(NexusHostState *h) {
+    if (!h || !h->ctx || h->ws.state != WS_OPEN) return;
+    for (int guard = 0; guard < 64; guard++) {
+        size_t len = nexus_native_relay_poll_tx_len(h->ctx);
+        if (len == 0) break;
+        const uint8_t *ptr = (const uint8_t *)nexus_native_relay_poll_tx_ptr(h->ctx);
+        if (ptr && len > 0) {
+            nexus_ws_send_binary(&h->ws, ptr, len);
+        }
+        nexus_native_relay_poll_tx_pop(h->ctx);
+        if (h->ws.state != WS_OPEN) break;
+    }
+}
+
+static void host_ws_on_binary(const uint8_t *data, size_t len, void *user) {
+    NexusHostState *h = (NexusHostState *)user;
+    if (!h || !h->ctx || !data || len == 0) return;
+    nexus_native_relay_on_ws_frame(h->ctx, (uintptr_t)data, len);
+    host_flush_relay_tx(h);
+    for (int g = 0; g < 16; g++) {
+        size_t glen = nexus_native_relay_poll_gone(h->ctx);
+        if (glen == 0) break;
+        h->last_pkarr_publish_ms = 0;
+        h->last_pkarr_step_ms = 0;
+    }
+}
+
+static int host_is_loopback_relay(const char *url) {
+    if (!url) return 0;
+    return (strstr(url, "127.0.0.1") != NULL || strstr(url, "localhost") != NULL ||
+            strstr(url, "[::1]") != NULL);
+}
+
+static void host_connect_relay(NexusHostState *h, const char *url) {
+    if (!h || !h->ctx || h->offline_mode) return;
+    const char *target = (url && url[0]) ? url : NEXUS_DEFAULT_IROH_RELAYS[0];
+    if (target != h->relay_url) {
+        snprintf(h->relay_url, sizeof(h->relay_url), "%s", target);
+    }
+    nexus_native_relay_set_url(h->ctx, (uintptr_t)h->relay_url, strlen(h->relay_url));
+    uint64_t now = host_now_ms();
+    h->last_keepalive_ms = now;
+    h->last_pkarr_step_ms = 0;
+    h->last_pkarr_publish_ms = 0;
+    if (nexus_ws_connect(&h->ws, h->relay_url, now)) {
+        host_set_status(h, "Connecting to Iroh Relay...");
+    } else {
+        host_set_status(h, "Offline / Local P2P");
+    }
+}
+
+static void host_handle_pkarr_done(NexusHostState *h) {
+    if (!h || !h->ctx) return;
+    if (h->pkarr.is_put) {
+        if (h->pkarr.ok) h->last_pkarr_publish_ms = host_now_ms();
+        return;
+    }
+    if (!h->pkarr.ok || h->pkarr.resp_len == 0) {
+        // No record found -> publish ourselves as room host
+        uint64_t now_us = host_now_ms() * 1000ULL;
+        if (now_us <= h->last_seen_pkarr_ts_us) now_us = h->last_seen_pkarr_ts_us + 1000ULL;
+        h->last_seen_pkarr_ts_us = now_us;
+        size_t ulen = nexus_native_room_pkarr_url(h->ctx, (uintptr_t)h->room_slug, strlen(h->room_slug));
+        char pkurl[512] = {0};
+        if (ulen > 0 && ulen < sizeof(pkurl)) {
+            memcpy(pkurl, (const char *)nexus_native_out_buf_ptr(h->ctx), ulen);
+            pkurl[ulen] = '\0';
+        }
+        size_t plen = nexus_native_encode_pkarr_payload(h->ctx, now_us, 60u, 0, 0);
+        const uint8_t *pbuf = (const uint8_t *)nexus_native_out_buf_ptr(h->ctx);
+        if (pkurl[0] && pbuf && plen > 0) {
+            nexus_pkarr_start(&h->pkarr, pkurl, 1, pbuf, plen);
+        }
+        return;
+    }
+
+    int ok = nexus_native_verify_pkarr_payload(h->ctx, (uintptr_t)h->pkarr.resp_body, h->pkarr.resp_len);
+    if (!ok) return;
+    size_t olen = nexus_native_out_buf_len(h->ctx);
+    const char *optr = (const char *)nexus_native_out_buf_ptr(h->ctx);
+    if (!optr || olen == 0) return;
+    char *copy = (char *)malloc(olen + 1);
+    if (!copy) return;
+    memcpy(copy, optr, olen);
+    copy[olen] = '\0';
+
+    size_t mlen = nexus_native_relay_my_node_id(h->ctx);
+    char my_id[128] = {0};
+    if (mlen > 0 && mlen < sizeof(my_id)) {
+        memcpy(my_id, (const char *)nexus_native_out_buf_ptr(h->ctx), mlen);
+        my_id[mlen] = '\0';
+    }
+
+    char *savep = NULL;
+    char *line0 = strtok_r(copy, "\n", &savep); // ts_us
+    char *line1 = strtok_r(NULL, "\n", &savep); // relay_url
+    uint64_t ts_us = line0 ? (uint64_t)strtoull(line0, NULL, 10) : 0ULL;
+    if (ts_us > h->last_seen_pkarr_ts_us) h->last_seen_pkarr_ts_us = ts_us;
+    uint64_t now_ms = host_now_ms();
+    uint64_t rec_ms = ts_us / 1000ULL;
+    int fresh = (ts_us > 0 && ((now_ms >= rec_ms ? (now_ms - rec_ms) : (rec_ms - now_ms)) < 120000ULL));
+
+    int dialed_any = 0;
+    if (fresh) {
+        if (line1 && line1[0] && !h->explicit_relay && strcmp(line1, h->relay_url) != 0) {
+            char *first_peer = strtok_r(NULL, "\n", &savep);
+            if (first_peer && strlen(first_peer) == 64 && strcmp(first_peer, my_id) != 0) {
+                snprintf(h->explicit_host_hex, sizeof(h->explicit_host_hex), "%s", first_peer);
+                host_connect_relay(h, line1);
+                free(copy);
+                return;
+            }
+        }
+        char *peer = NULL;
+        while ((peer = strtok_r(NULL, "\n", &savep)) != NULL) {
+            if (strlen(peer) == 64 && strcmp(peer, my_id) != 0) {
+                if (nexus_native_relay_dial_host(h->ctx, (uintptr_t)peer, 64)) {
+                    dialed_any = 1;
+                }
+            }
+        }
+    }
+    free(copy);
+    if (dialed_any) {
+        host_flush_relay_tx(h);
+    } else {
+        // Stale or only ourselves -> publish ourselves as host
+        uint64_t pub_us = host_now_ms() * 1000ULL;
+        if (pub_us <= h->last_seen_pkarr_ts_us) pub_us = h->last_seen_pkarr_ts_us + 1000ULL;
+        h->last_seen_pkarr_ts_us = pub_us;
+        size_t ulen = nexus_native_room_pkarr_url(h->ctx, (uintptr_t)h->room_slug, strlen(h->room_slug));
+        char pkurl[512] = {0};
+        if (ulen > 0 && ulen < sizeof(pkurl)) {
+            memcpy(pkurl, (const char *)nexus_native_out_buf_ptr(h->ctx), ulen);
+            pkurl[ulen] = '\0';
+        }
+        size_t plen = nexus_native_encode_pkarr_payload(h->ctx, pub_us, 60u, 0, 0);
+        const uint8_t *pbuf = (const uint8_t *)nexus_native_out_buf_ptr(h->ctx);
+        if (pkurl[0] && pbuf && plen > 0) {
+            nexus_pkarr_start(&h->pkarr, pkurl, 1, pbuf, plen);
+        }
+    }
+}
+
+static void host_pump_network(NexusHostState *h) {
+    if (!h || !h->ctx || h->offline_mode) return;
+    uint64_t now = host_now_ms();
+    nexus_ws_poll(&h->ws, now, host_ws_on_binary, h);
+
+    if (h->ws.just_opened) {
+        h->ws.just_opened = 0;
+        const char *proto = h->ws.protocol[0] ? h->ws.protocol : "iroh-relay-v3";
+        nexus_native_relay_set_protocol(h->ctx, (uintptr_t)proto, strlen(proto));
+        if (h->explicit_host_hex[0]) {
+            nexus_native_relay_dial_host(h->ctx, (uintptr_t)h->explicit_host_hex,
+                                         strlen(h->explicit_host_hex));
+        }
+        host_flush_relay_tx(h);
+        h->last_keepalive_ms = now;
+        h->last_pkarr_step_ms = 0;
+    }
+
+    if (h->ws.state == WS_OPEN) {
+        host_flush_relay_tx(h);
+        if (now >= h->last_keepalive_ms + 15000ULL) {
+            h->last_keepalive_ms = now;
+            nexus_native_relay_keepalive(h->ctx);
+            host_flush_relay_tx(h);
+        }
+        for (int a = 0; a < 2; a++) {
+            if (!nexus_native_poll_incoming_asset(h->ctx)) break;
+        }
+        if (nexus_pkarr_poll_done(&h->pkarr)) {
+            host_handle_pkarr_done(h);
+        }
+        int allow_pkarr = (!host_is_loopback_relay(h->relay_url)) ||
+                          (getenv("NEXUS_PKARR_ENABLE") && atoi(getenv("NEXUS_PKARR_ENABLE")) != 0);
+        if (allow_pkarr && !h->pkarr.busy && nexus_native_relay_connected(h->ctx)) {
+            uint32_t gpeers = nexus_native_relay_gossip_peer_count(h->ctx);
+            uint64_t interval = gpeers > 0 ? 25000ULL : 3000ULL;
+            if (h->last_pkarr_step_ms == 0 || now >= h->last_pkarr_step_ms + interval) {
+                h->last_pkarr_step_ms = now;
+                if (h->explicit_host_hex[0]) {
+                    if (gpeers == 0) {
+                        nexus_native_relay_dial_host(h->ctx, (uintptr_t)h->explicit_host_hex,
+                                                     strlen(h->explicit_host_hex));
+                        host_flush_relay_tx(h);
+                    }
+                } else if (gpeers > 0) {
+                    if (now >= h->last_pkarr_publish_ms + 25000ULL) {
+                        size_t clen = nexus_native_relay_gossip_peers_csv(h->ctx);
+                        char csv[512] = {0};
+                        if (clen > 0 && clen < sizeof(csv)) {
+                            memcpy(csv, (const char *)nexus_native_out_buf_ptr(h->ctx), clen);
+                            csv[clen] = '\0';
+                        }
+                        size_t ulen = nexus_native_room_pkarr_url(h->ctx, (uintptr_t)h->room_slug,
+                                                                  strlen(h->room_slug));
+                        char pkurl[512] = {0};
+                        if (ulen > 0 && ulen < sizeof(pkurl)) {
+                            memcpy(pkurl, (const char *)nexus_native_out_buf_ptr(h->ctx), ulen);
+                            pkurl[ulen] = '\0';
+                        }
+                        uint64_t ts_us = now * 1000ULL;
+                        if (ts_us <= h->last_seen_pkarr_ts_us) ts_us = h->last_seen_pkarr_ts_us + 1000ULL;
+                        h->last_seen_pkarr_ts_us = ts_us;
+                        size_t plen = nexus_native_encode_pkarr_payload(h->ctx, ts_us, 60u,
+                                                                        (uintptr_t)csv, strlen(csv));
+                        const uint8_t *pbuf = (const uint8_t *)nexus_native_out_buf_ptr(h->ctx);
+                        if (pkurl[0] && pbuf && plen > 0) {
+                            nexus_pkarr_start(&h->pkarr, pkurl, 1, pbuf, plen);
+                        }
+                    }
+                } else {
+                    size_t ulen = nexus_native_room_pkarr_url(h->ctx, (uintptr_t)h->room_slug,
+                                                              strlen(h->room_slug));
+                    char pkurl[512] = {0};
+                    if (ulen > 0 && ulen < sizeof(pkurl)) {
+                        memcpy(pkurl, (const char *)nexus_native_out_buf_ptr(h->ctx), ulen);
+                        pkurl[ulen] = '\0';
+                    }
+                    if (pkurl[0]) {
+                        nexus_pkarr_start(&h->pkarr, pkurl, 0, NULL, 0);
+                    }
+                }
+            }
+        }
+    } else if (h->ws.state == WS_CLOSED && !h->ws.opened_once && !h->explicit_relay &&
+               h->relay_fallback_idx + 1 < NEXUS_DEFAULT_IROH_RELAY_COUNT) {
+        h->relay_fallback_idx++;
+        host_connect_relay(h, NEXUS_DEFAULT_IROH_RELAYS[h->relay_fallback_idx]);
+    }
+}
+
+static int host_apply_shader_preset(NexusHostState *h, const char *name) {
+    if (!h || !h->ctx || !h->renderer || !name || !name[0]) return 0;
+    size_t slen = nexus_native_shader_preset_source(h->ctx, (uintptr_t)name, strlen(name));
+    const char *sptr = (const char *)nexus_native_out_buf_ptr(h->ctx);
+    if (!sptr || slen == 0) return 0;
+    char *src = (char *)malloc(slen + 1);
+    if (!src) return 0;
+    memcpy(src, sptr, slen);
+    src[slen] = '\0';
+    int ok = nexus_native_compile_live_shader(h->ctx, (uintptr_t)src, slen);
+    free(src);
+    if (!ok) return 0;
+    int32_t mat_id = nexus_native_last_shader_mat_id(h->ctx);
+    size_t glen = nexus_native_out_buf_len(h->ctx);
+    const char *gptr = (const char *)nexus_native_out_buf_ptr(h->ctx);
+    if (mat_id < 0 || !gptr || glen == 0) return 0;
+    char *glsl = (char *)malloc(glen + 1);
+    if (!glsl) return 0;
+    memcpy(glsl, gptr, glen);
+    glsl[glen] = '\0';
+    int gl_ok = gl_renderer_set_live_shader(h->renderer, (uint32_t)mat_id, glsl);
+    free(glsl);
+    if (gl_ok) {
+        h->live_shader_count++;
+        char msg[128];
+        snprintf(msg, sizeof(msg), "Applied #[gpu] shader: %s", name);
+        host_set_status(h, msg);
+        host_flush_relay_tx(h);
+    }
+    return gl_ok;
+}
+
+static void host_poll_remote_shaders(NexusHostState *h) {
+    if (!h || !h->ctx || !h->renderer) return;
+    for (int i = 0; i < 4; i++) {
+        if (!nexus_native_poll_remote_shader(h->ctx)) break;
+        int32_t mat_id = nexus_native_last_shader_mat_id(h->ctx);
+        size_t glen = nexus_native_out_buf_len(h->ctx);
+        const char *gptr = (const char *)nexus_native_out_buf_ptr(h->ctx);
+        if (mat_id >= 0 && gptr && glen > 0) {
+            char *glsl = (char *)malloc(glen + 1);
+            if (glsl) {
+                memcpy(glsl, gptr, glen);
+                glsl[glen] = '\0';
+                if (gl_renderer_set_live_shader(h->renderer, (uint32_t)mat_id, glsl)) {
+                    h->live_shader_count++;
+                }
+                free(glsl);
+            }
+        }
+    }
+}
+
+static int str_ends_with_ci(const char *s, const char *suffix) {
+    size_t slen = strlen(s), suflen = strlen(suffix);
+    if (slen < suflen) return 0;
+    const char *p = s + slen - suflen;
+    for (size_t i = 0; i < suflen; i++) {
+        if (tolower((unsigned char)p[i]) != tolower((unsigned char)suffix[i])) return 0;
+    }
+    return 1;
+}
+
+static int host_handle_dropped_file(NexusHostState *h, const char *path) {
+    if (!h || !h->ctx || !path || !path[0]) return 0;
+    size_t len = 0;
+    uint8_t *bytes = nexus_read_file_all(path, &len);
+    if (!bytes || len == 0) {
+        host_set_status(h, "Failed to read dropped file");
+        return 0;
+    }
+    const char *base = strrchr(path, '/');
+    base = base ? (base + 1) : path;
+    int ok = 0;
+    if (str_ends_with_ci(base, ".vrm")) {
+        ok = nexus_native_load_vrm_bytes(h->ctx, (uintptr_t)bytes, len, (uintptr_t)base, strlen(base));
+    } else if (str_ends_with_ci(base, ".glb")) {
+        ok = nexus_native_load_glb_prop(h->ctx, (uintptr_t)bytes, len, (uintptr_t)base, strlen(base));
+    } else if (str_ends_with_ci(base, ".nxworld")) {
+        ok = nexus_native_import_world_bytes(h->ctx, (uintptr_t)bytes, len);
+    } else if (str_ends_with_ci(base, ".nxslot")) {
+        ok = nexus_native_import_slot_bytes(h->ctx, (uintptr_t)bytes, len);
+    } else {
+        host_set_status(h, "Unsupported drop format (use .vrm/.glb/.nxworld/.nxslot)");
+    }
+    free(bytes);
+    if (ok) {
+        h->dropped_file_count++;
+        host_flush_relay_tx(h);
+    }
+    return ok;
+}
+
+static void host_launch_file_picker(NexusHostState *h) {
+    if (!h) return;
+    if (h->is_hidden) {
+        host_set_status(h, "Drag & drop .vrm/.glb/.nxworld/.nxslot onto the window");
+        return;
+    }
+    if (h->picker_pid > 0) return; // Already open
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        host_set_status(h, "Drop .vrm/.glb/.nxworld/.nxslot onto the window");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(pfd[0]);
+        dup2(pfd[1], STDOUT_FILENO);
+        close(pfd[1]);
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0) { dup2(devnull, STDERR_FILENO); close(devnull); }
+        execlp("zenity", "zenity", "--file-selection", "--title=Open Nexus Asset",
+               "--file-filter=Nexus Assets | *.vrm *.glb *.nxworld *.nxslot", (char *)NULL);
+        execlp("kdialog", "kdialog", "--getopenfilename", ".",
+               "*.vrm *.glb *.nxworld *.nxslot", (char *)NULL);
+        _exit(127);
+    } else if (pid > 0) {
+        close(pfd[1]);
+        int fl = fcntl(pfd[0], F_GETFL, 0);
+        if (fl >= 0) fcntl(pfd[0], F_SETFL, fl | O_NONBLOCK);
+        h->picker_pid = pid;
+        h->picker_pipe_fd = pfd[0];
+        h->picker_len = 0;
+        h->picker_buf[0] = '\0';
+    } else {
+        close(pfd[0]);
+        close(pfd[1]);
+        host_set_status(h, "Drop .vrm/.glb/.nxworld/.nxslot onto the window");
+    }
+}
+
+static void host_poll_file_picker(NexusHostState *h) {
+    if (!h || h->picker_pid <= 0) return;
+    if (h->picker_pipe_fd >= 0) {
+        char tmp[256];
+        ssize_t n = read(h->picker_pipe_fd, tmp, sizeof(tmp));
+        while (n > 0) {
+            size_t avail = sizeof(h->picker_buf) - 1 - h->picker_len;
+            size_t take = (size_t)n < avail ? (size_t)n : avail;
+            if (take > 0) {
+                memcpy(h->picker_buf + h->picker_len, tmp, take);
+                h->picker_len += take;
+                h->picker_buf[h->picker_len] = '\0';
+            }
+            n = read(h->picker_pipe_fd, tmp, sizeof(tmp));
+        }
+    }
+    int status = 0;
+    pid_t w = waitpid(h->picker_pid, &status, WNOHANG);
+    if (w == h->picker_pid) {
+        if (h->picker_pipe_fd >= 0) {
+            close(h->picker_pipe_fd);
+            h->picker_pipe_fd = -1;
+        }
+        h->picker_pid = 0;
+        while (h->picker_len > 0 &&
+               (h->picker_buf[h->picker_len - 1] == '\n' ||
+                h->picker_buf[h->picker_len - 1] == '\r')) {
+            h->picker_buf[--h->picker_len] = '\0';
+        }
+        if (WIFEXITED(status) && WEXITSTATUS(status) == 127) {
+            host_set_status(h, "Drop .vrm/.glb/.nxworld/.nxslot onto window (zenity/kdialog unavailable)");
+        } else if (h->picker_len > 0) {
+            host_handle_dropped_file(h, h->picker_buf);
+        }
+    }
+}
+
+static void host_check_room_switch(NexusHostState *h) {
+    if (!h || !h->ctx) return;
+    size_t rlen = nexus_native_room_slug(h->ctx);
+    const char *rptr = (const char *)nexus_native_out_buf_ptr(h->ctx);
+    if (!rptr || rlen == 0 || rlen >= sizeof(h->room_slug)) return;
+    if (strlen(h->room_slug) == rlen && memcmp(h->room_slug, rptr, rlen) == 0) return;
+
+    // Save old room snapshot before switching!
+    host_save_snapshot(h, 1);
+    memcpy(h->room_slug, rptr, rlen);
+    h->room_slug[rlen] = '\0';
+    host_restore_snapshot(h);
+    h->last_pkarr_step_ms = 0;
+    h->last_pkarr_publish_ms = 0;
+}
+
+static void drain_host_actions(NexusHostState *h) {
+    if (!h || !h->ctx) return;
+    uintptr_t ctx = h->ctx;
+    for (int k = 0; k < 8; k++) {
+        size_t act_len = nexus_native_ws_ui_take_host_action(ctx);
+        if (act_len == 0) break;
+        const char *act_ptr = (const char *)nexus_native_out_buf_ptr(ctx);
+        if (!act_ptr) break;
+        if (act_len == 11 && memcmp(act_ptr, "copy_invite", 11) == 0) {
+            char invite[256];
+            snprintf(invite, sizeof(invite), "https://malekire.github.io/glorious/nexus/?room=%s",
+                     h->room_slug);
+            SDL_SetClipboardText(invite);
+        } else if (act_len >= 10 && memcmp(act_ptr, "copy_text:", 10) == 0) {
+            size_t tlen = act_len - 10;
+            char *tmp = (char *)malloc(tlen + 1);
+            if (tmp) {
+                memcpy(tmp, act_ptr + 10, tlen);
+                tmp[tlen] = '\0';
+                SDL_SetClipboardText(tmp);
+                free(tmp);
+            }
+        } else if (act_len == 15 && memcmp(act_ptr, "reconnect_relay", 15) == 0) {
+            if (h->offline_mode) {
+                host_set_status(h, "Offline mode (--offline / NEXUS_OFFLINE=1)");
+            } else {
+                h->relay_fallback_idx = 0;
+                host_connect_relay(h, h->relay_url);
+            }
+        } else if (act_len == 13 && memcmp(act_ptr, "save_snapshot", 13) == 0) {
+            host_save_snapshot(h, 0);
+        } else if (act_len == 12 && memcmp(act_ptr, "upload_asset", 12) == 0) {
+            host_launch_file_picker(h);
+        } else if (act_len > 7 && memcmp(act_ptr, "shader:", 7) == 0) {
+            char sname[128];
+            size_t n = act_len - 7;
+            if (n >= sizeof(sname)) n = sizeof(sname) - 1;
+            memcpy(sname, act_ptr + 7, n);
+            sname[n] = '\0';
+            host_apply_shader_preset(h, sname);
+        } else if (act_len > 6 && memcmp(act_ptr, "toast:", 6) == 0) {
+            char msg[192];
+            size_t n = act_len - 6;
+            if (n >= sizeof(msg)) n = sizeof(msg) - 1;
+            memcpy(msg, act_ptr + 6, n);
+            msg[n] = '\0';
+            host_set_status(h, msg);
+        }
+    }
+}
+
+static void host_tick_after_step(NexusHostState *h) {
+    if (!h || !h->ctx) return;
+    drain_host_actions(h);
+    host_poll_file_picker(h);
+    host_poll_remote_shaders(h);
+    host_pump_network(h);
+    nexus_audio_update(&h->audio, h->ctx,
+                       nexus_native_audio_ambient,
+                       nexus_native_audio_tone_count,
+                       nexus_native_audio_tone_field,
+                       nexus_native_audio_clear_tones,
+                       nexus_native_synth_chime_pcm,
+                       nexus_native_audio_buf_ptr);
+    host_check_room_switch(h);
+
+    // Periodic dirty-Merkle autosave (15s, matching Web IndexedDB cadence)
+    uint64_t now = host_now_ms();
+    if (now >= h->last_autosave_ms + 15000ULL) {
+        h->last_autosave_ms = now;
+        uint64_t cur_merkle = nexus_native_db_merkle_u64(h->ctx);
+        if (!h->has_saved_merkle || cur_merkle != h->last_saved_merkle) {
+            host_save_snapshot(h, 1);
+        }
+    }
+}
+
+static void parse_cli_args(char *room_out, size_t room_cap,
+                           char *relay_out, size_t relay_cap,
+                           char *host_out, size_t host_cap,
+                           char *vrm_out, size_t vrm_cap,
+                           int *offline_out, int *explicit_relay_out, int *mute_out) {
+    FILE *fp = fopen("/proc/self/cmdline", "rb");
+    if (!fp) return;
+    char buf[8192];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, fp);
+    fclose(fp);
+    buf[n] = '\0';
+
+    size_t pos = 0;
+    int arg_idx = 0;
+    while (pos < n) {
+        const char *arg = buf + pos;
+        size_t alen = strlen(arg);
+        pos += alen + 1;
+        if (arg_idx++ == 0) continue; // skip argv[0]
+
+        if (strncmp(arg, "--room=", 7) == 0 && arg[7]) {
+            snprintf(room_out, room_cap, "%s", arg + 7);
+        } else if (strcmp(arg, "--room") == 0 && pos < n) {
+            snprintf(room_out, room_cap, "%s", buf + pos);
+            pos += strlen(buf + pos) + 1;
+        } else if (strncmp(arg, "--relay=", 8) == 0 && arg[8]) {
+            snprintf(relay_out, relay_cap, "%s", arg + 8);
+            *explicit_relay_out = 1;
+        } else if (strcmp(arg, "--relay") == 0 && pos < n) {
+            snprintf(relay_out, relay_cap, "%s", buf + pos);
+            *explicit_relay_out = 1;
+            pos += strlen(buf + pos) + 1;
+        } else if (strncmp(arg, "--host=", 7) == 0 && arg[7]) {
+            snprintf(host_out, host_cap, "%s", arg + 7);
+        } else if (strcmp(arg, "--host") == 0 && pos < n) {
+            snprintf(host_out, host_cap, "%s", buf + pos);
+            pos += strlen(buf + pos) + 1;
+        } else if (strncmp(arg, "--vrm=", 6) == 0 && arg[6]) {
+            snprintf(vrm_out, vrm_cap, "%s", arg + 6);
+        } else if (strcmp(arg, "--vrm") == 0 && pos < n) {
+            snprintf(vrm_out, vrm_cap, "%s", buf + pos);
+            pos += strlen(buf + pos) + 1;
+        } else if (strcmp(arg, "--offline") == 0) {
+            *offline_out = 1;
+        } else if (strcmp(arg, "--mute") == 0) {
+            *mute_out = 1;
+        }
+    }
+}
+
 typedef struct {
     SDL_Window *win;
     uintptr_t ctx;
+    NexusHostState *host;
     int is_hidden;
     int *running;
     int *pointer_locked;
@@ -1675,6 +2541,11 @@ typedef struct {
 static void handle_sdl_event(const SDL_Event *ev, EventCtx *ec) {
     if (ev->type == SDL_QUIT) {
         *ec->running = 0;
+    } else if (ev->type == SDL_DROPFILE) {
+        if (ev->drop.file) {
+            if (ec->host) host_handle_dropped_file(ec->host, ev->drop.file);
+            SDL_free(ev->drop.file);
+        }
     } else if (ev->type == SDL_WINDOWEVENT) {
         if (ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
             ev->window.event == SDL_WINDOWEVENT_RESIZED) {
@@ -1920,32 +2791,12 @@ static SDL_Keycode parse_drive_key(const char *name) {
     return 0;
 }
 
-static void drain_host_actions(uintptr_t ctx, const char *room_slug) {
-    for (int k = 0; k < 8; k++) {
-        size_t act_len = nexus_native_ws_ui_take_host_action(ctx);
-        if (act_len == 0) break;
-        const char *act_ptr = (const char *)nexus_native_out_buf_ptr(ctx);
-        if (!act_ptr) break;
-        if (act_len == 11 && memcmp(act_ptr, "copy_invite", 11) == 0) {
-            char invite[256];
-            snprintf(invite, sizeof(invite), "https://malekire.github.io/glorious/nexus/?room=%s", room_slug);
-            SDL_SetClipboardText(invite);
-        } else if (act_len >= 10 && memcmp(act_ptr, "copy_text:", 10) == 0) {
-            size_t tlen = act_len - 10;
-            char *tmp = (char *)malloc(tlen + 1);
-            if (tmp) {
-                memcpy(tmp, act_ptr + 10, tlen);
-                tmp[tlen] = '\0';
-                SDL_SetClipboardText(tmp);
-                free(tmp);
-            }
-        }
-    }
-}
-
-static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_t ctx,
-                                 const char *drive_dir, const char *room_slug,
-                                 int is_hidden, int win_w, int win_h, int draw_w, int draw_h) {
+static void run_stdin_drive_loop(SDL_Window *win, NexusHostState *host,
+                                 const char *drive_dir, int win_w, int win_h,
+                                 int draw_w, int draw_h) {
+    GlRenderer *renderer = host->renderer;
+    uintptr_t ctx = host->ctx;
+    int is_hidden = host->is_hidden;
     int running = 1;
     int pointer_locked = 0;
     int rmb_down = 0, lmb_world_held = 0;
@@ -1958,7 +2809,7 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
     // Warm up 2 frames so textures & camera matrices are valid immediately
     for (int i = 0; i < 2; i++) {
         epoch = nexus_native_step(ctx, 1.0f / 60.0f, 0u, 0.0f, 0.0f, 0.0f, 0u);
-        drain_host_actions(ctx, room_slug);
+        host_tick_after_step(host);
         gl_renderer_render(renderer, ctx, epoch, draw_w, draw_h);
         SDL_GL_SwapWindow(win);
     }
@@ -1967,7 +2818,7 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
 
     char line[4096];
     while (running) {
-        // Wait for stdin line while pumping MCP server every 5ms!
+        // Wait for stdin line while pumping MCP server + network relay every 5ms!
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(STDIN_FILENO, &rfds);
@@ -1977,6 +2828,7 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
         int sel = select(STDIN_FILENO + 1, &rfds, NULL, NULL, &tv);
         if (sel == 0) {
             nexus_native_mcp_poll(ctx);
+            host_pump_network(host);
             continue;
         }
         if (sel < 0) break;
@@ -1986,7 +2838,7 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
         if (llen == 0) continue;
 
         EventCtx ec = {
-            win, ctx, is_hidden, &running, &pointer_locked, &rmb_down, &lmb_world_held,
+            win, ctx, host, is_hidden, &running, &pointer_locked, &rmb_down, &lmb_world_held,
             &rmb_start_x, &rmb_start_y, &rmb_moved, &win_w, &win_h, &draw_w, &draw_h,
             &mouse_dx, &mouse_dy, &wheel_delta, &actions
         };
@@ -2015,7 +2867,7 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
                 uint32_t fa = (i == 0 ? actions : 0u);
                 if (i == 0) { mouse_dx = 0.0f; mouse_dy = 0.0f; wheel_delta = 0.0f; actions = 0u; }
                 epoch = nexus_native_step(ctx, 1.0f / 60.0f, keys, fx, fy, fw, fa);
-                drain_host_actions(ctx, room_slug);
+                host_tick_after_step(host);
                 gl_renderer_render(renderer, ctx, epoch, draw_w, draw_h);
                 SDL_GL_SwapWindow(win);
             }
@@ -2025,8 +2877,12 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
             GLenum gerr = glGetError();
             size_t jlen = nexus_native_e2e_state_json(ctx);
             const char *jptr = (const char *)nexus_native_out_buf_ptr(ctx);
-            printf("STATE {\"pointer_locked\":%d,\"mcp_port\":%u,\"gl_error\":%u,\"app\":",
-                   pointer_locked, nexus_native_mcp_port(ctx), (unsigned)gerr);
+            printf("STATE {\"pointer_locked\":%d,\"mcp_port\":%u,\"gl_error\":%u,"
+                   "\"custom_shaders\":%zu,\"snapshot_saves\":%d,\"restored_cells\":%d,"
+                   "\"dropped_files\":%d,\"audio_muted\":%d,\"app\":",
+                   pointer_locked, nexus_native_mcp_port(ctx), (unsigned)gerr,
+                   renderer->custom_prog_count, host->snapshot_save_count,
+                   host->snapshot_restore_cells, host->dropped_file_count, host->audio.muted);
             if (jptr && jlen > 0) fwrite(jptr, 1, jlen, stdout);
             else fputs("{}", stdout);
             fputs("}\n", stdout);
@@ -2038,13 +2894,13 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
             SDL_Keycode sym = parse_drive_key(kname);
             if (sym != 0) {
                 drive_emit_key(&ec, sym, ctrl ? KMOD_LCTRL : 0);
-                drain_host_actions(ctx, room_slug);
+                drain_host_actions(host);
             }
             printf("OK\n");
             fflush(stdout);
         } else if (strncmp(line, "TEXT ", 5) == 0) {
             drive_emit_text(&ec, line + 5);
-            drain_host_actions(ctx, room_slug);
+            drain_host_actions(host);
             printf("OK\n");
             fflush(stdout);
         } else if (strncmp(line, "CLIPBOARD_SET ", 14) == 0) {
@@ -2105,7 +2961,7 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
             ev.button.x = (int)(nx * win_w);
             ev.button.y = (int)(ny * win_h);
             handle_sdl_event(&ev, &ec);
-            drain_host_actions(ctx, room_slug);
+            drain_host_actions(host);
             printf("OK\n");
             fflush(stdout);
         } else if (strncmp(line, "MOUSE_UP ", 9) == 0) {
@@ -2122,7 +2978,7 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
             ev.button.x = (int)(nx * win_w);
             ev.button.y = (int)(ny * win_h);
             handle_sdl_event(&ev, &ec);
-            drain_host_actions(ctx, room_slug);
+            drain_host_actions(host);
             printf("OK\n");
             fflush(stdout);
         } else if (strncmp(line, "CLICK ", 6) == 0) {
@@ -2131,7 +2987,7 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
             sscanf(line + 6, "%d %f %f", &btn, &nx, &ny);
             Uint8 sb = (btn == 2) ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
             drive_emit_mouse_click(&ec, sb, (int)(nx * win_w), (int)(ny * win_h));
-            drain_host_actions(ctx, room_slug);
+            drain_host_actions(host);
             printf("OK\n");
             fflush(stdout);
         } else if (strncmp(line, "WHEEL ", 6) == 0) {
@@ -2147,6 +3003,70 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
             ev.window.event = SDL_WINDOWEVENT_FOCUS_LOST;
             handle_sdl_event(&ev, &ec);
             printf("OK\n");
+            fflush(stdout);
+        } else if (strncmp(line, "DROP_FILE ", 10) == 0) {
+            const char *fpath = line + 10;
+            char *dup = SDL_strdup(fpath);
+            if (dup) {
+                SDL_Event ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.type = SDL_DROPFILE;
+                ev.drop.file = dup;
+                int before = host->dropped_file_count;
+                handle_sdl_event(&ev, &ec);
+                epoch = nexus_native_asset_epoch(ctx);
+                gl_renderer_render(renderer, ctx, epoch, draw_w, draw_h);
+                SDL_GL_SwapWindow(win);
+                printf("%s\n", host->dropped_file_count > before ? "OK" : "ERR");
+            } else {
+                printf("ERR\n");
+            }
+            fflush(stdout);
+        } else if (strncmp(line, "SHADER_PRESET ", 14) == 0) {
+            int ok = host_apply_shader_preset(host, line + 14);
+            epoch = nexus_native_asset_epoch(ctx);
+            gl_renderer_render(renderer, ctx, epoch, draw_w, draw_h);
+            SDL_GL_SwapWindow(win);
+            GLenum gerr = glGetError();
+            printf("%s mat=%d progs=%zu gl_error=%u\n",
+                   ok ? "OK" : "ERR", nexus_native_last_shader_mat_id(ctx),
+                   renderer->custom_prog_count, (unsigned)gerr);
+            fflush(stdout);
+        } else if (strcmp(line, "SAVE_SNAPSHOT") == 0) {
+            int ok = host_save_snapshot(host, 0);
+            printf("%s saves=%d\n", ok ? "OK" : "ERR", host->snapshot_save_count);
+            fflush(stdout);
+        } else if (strcmp(line, "DB_STATS") == 0) {
+            size_t dlen = nexus_native_db_stats_json(ctx);
+            const char *dptr = (const char *)nexus_native_out_buf_ptr(ctx);
+            fputs("DB ", stdout);
+            if (dptr && dlen > 0) fwrite(dptr, 1, dlen, stdout);
+            else fputs("{}", stdout);
+            fputc('\n', stdout);
+            fflush(stdout);
+        } else if (strcmp(line, "RELAY_STATUS") == 0) {
+            host_pump_network(host);
+            size_t rlen = nexus_native_relay_status_json(ctx);
+            const char *rptr = (const char *)nexus_native_out_buf_ptr(ctx);
+            printf("RELAY {\"ws_state\":%d,\"url\":\"%s\",\"protocol\":\"%s\",\"app\":",
+                   (int)host->ws.state, host->relay_url, host->ws.protocol);
+            if (rptr && rlen > 0) fwrite(rptr, 1, rlen, stdout);
+            else fputs("{}", stdout);
+            fputs("}\n", stdout);
+            fflush(stdout);
+        } else if (strncmp(line, "RELAY_DIAL ", 11) == 0) {
+            const char *hex = line + 11;
+            int ok = nexus_native_relay_dial_host(ctx, (uintptr_t)hex, strlen(hex));
+            host_flush_relay_tx(host);
+            printf("%s\n", ok ? "OK" : "ERR");
+            fflush(stdout);
+        } else if (strcmp(line, "AUDIO_STATUS") == 0) {
+            int mats_ready = 0;
+            for (int m = 0; m < NEXUS_FOOTSTEP_MATS; m++) {
+                if (host->audio.footstep_len[m] > 0) mats_ready++;
+            }
+            printf("AUDIO {\"enabled\":%d,\"muted\":%d,\"dev\":%u,\"footstep_mats\":%d}\n",
+                   host->audio.enabled, host->audio.muted, (unsigned)host->audio.dev, mats_ready);
             fflush(stdout);
         } else if (strncmp(line, "SHOT ", 5) == 0) {
             char sname[128] = {0};
@@ -2166,16 +3086,39 @@ static void run_stdin_drive_loop(SDL_Window *win, GlRenderer *renderer, uintptr_
 
 int nexus_gl_host_main(void) {
     uint32_t init_w = 1440, init_h = 900;
-    const char *vrm_path = getenv("NEXUS_VRM");
-    const char *room_slug = getenv("NEXUS_ROOM");
+    char vrm_path[1024] = {0};
+    char room_slug[128] = {0};
+    char relay_url[512] = {0};
+    char explicit_host_hex[128] = {0};
+    int cli_offline = 0;
+    int explicit_relay = 0;
+    int cli_mute = 0;
+
+    const char *vrm_env = getenv("NEXUS_VRM");
+    const char *room_env = getenv("NEXUS_ROOM");
+    const char *relay_env = getenv("NEXUS_RELAY_URL");
+    const char *offline_env = getenv("NEXUS_OFFLINE");
     const char *w_env = getenv("NEXUS_WIDTH");
     const char *h_env = getenv("NEXUS_HEIGHT");
     const char *f_env = getenv("NEXUS_FRAMES");
     const char *hidden_env = getenv("NEXUS_HIDDEN");
     const char *drive_dir = getenv("NEXUS_DRIVE_DIR");
     const char *drive_stdin_env = getenv("NEXUS_DRIVE_STDIN");
-    if (!vrm_path) vrm_path = "";
-    if (!room_slug || !room_slug[0]) room_slug = "sanctuary-01";
+
+    if (vrm_env && vrm_env[0]) snprintf(vrm_path, sizeof(vrm_path), "%s", vrm_env);
+    if (room_env && room_env[0]) snprintf(room_slug, sizeof(room_slug), "%s", room_env);
+    if (relay_env && relay_env[0]) {
+        snprintf(relay_url, sizeof(relay_url), "%s", relay_env);
+        explicit_relay = 1;
+    }
+    if (offline_env && atoi(offline_env) != 0) cli_offline = 1;
+
+    parse_cli_args(room_slug, sizeof(room_slug), relay_url, sizeof(relay_url),
+                   explicit_host_hex, sizeof(explicit_host_hex),
+                   vrm_path, sizeof(vrm_path), &cli_offline, &explicit_relay, &cli_mute);
+
+    if (!room_slug[0]) snprintf(room_slug, sizeof(room_slug), "sanctuary-01");
+    if (!relay_url[0]) snprintf(relay_url, sizeof(relay_url), "%s", NEXUS_DEFAULT_IROH_RELAYS[0]);
     if (w_env) init_w = (uint32_t)atoi(w_env);
     if (h_env) init_h = (uint32_t)atoi(h_env);
     int max_frames = f_env ? atoi(f_env) : 0;
@@ -2185,14 +3128,20 @@ int nexus_gl_host_main(void) {
     if (init_w < 320) init_w = 1440;
     if (init_h < 240) init_h = 900;
 
+    // Hidden automated tests stay fast & offline-safe UNLESS --relay / NEXUS_RELAY_URL is explicit!
+    int offline_mode = cli_offline || (is_hidden && !explicit_relay);
+
     if (is_hidden) {
         setenv("SDL_AUDIODRIVER", "dummy", 1);
     }
+    curl_global_init(CURL_GLOBAL_DEFAULT);
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS | SDL_INIT_TIMER) != 0) {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        curl_global_cleanup();
         return 1;
     }
+    SDL_EventState(SDL_DROPFILE, SDL_ENABLE);
 
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
@@ -2211,6 +3160,7 @@ int nexus_gl_host_main(void) {
     if (!win) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
         SDL_Quit();
+        curl_global_cleanup();
         return 1;
     }
 
@@ -2219,22 +3169,24 @@ int nexus_gl_host_main(void) {
         fprintf(stderr, "SDL_GL_CreateContext failed: %s\n", SDL_GetError());
         SDL_DestroyWindow(win);
         SDL_Quit();
+        curl_global_cleanup();
         return 1;
     }
     SDL_GL_MakeCurrent(win, gl_ctx);
     SDL_GL_SetSwapInterval((is_hidden || drive_mode || drive_stdin) ? 0 : 1);
 
-    printf("Nexus Native Desktop GL | Driver: %s | GPU: %s | OpenGL: %s | Hidden: %d\n",
+    printf("Nexus Native Desktop GL | Driver: %s | GPU: %s | OpenGL: %s | Hidden: %d | Offline: %d\n",
            SDL_GetCurrentVideoDriver(),
            (const char *)glGetString(GL_RENDERER),
            (const char *)glGetString(GL_VERSION),
-           is_hidden);
+           is_hidden, offline_mode);
     fflush(stdout);
 
     if (!load_gl_procs()) {
         SDL_GL_DeleteContext(gl_ctx);
         SDL_DestroyWindow(win);
         SDL_Quit();
+        curl_global_cleanup();
         return 1;
     }
 
@@ -2244,6 +3196,7 @@ int nexus_gl_host_main(void) {
         SDL_GL_DeleteContext(gl_ctx);
         SDL_DestroyWindow(win);
         SDL_Quit();
+        curl_global_cleanup();
         return 1;
     }
 
@@ -2253,12 +3206,53 @@ int nexus_gl_host_main(void) {
         draw_w = (int)init_w;
         draw_h = (int)init_h;
     }
+
+    NexusHostState host;
+    memset(&host, 0, sizeof(host));
+    host.renderer = &renderer;
+    host.offline_mode = offline_mode;
+    host.explicit_relay = explicit_relay;
+    host.is_hidden = is_hidden;
+    host.cli_mute = cli_mute;
+    host.picker_pipe_fd = -1;
+    snprintf(host.room_slug, sizeof(host.room_slug), "%s", room_slug);
+    snprintf(host.relay_url, sizeof(host.relay_url), "%s", relay_url);
+    snprintf(host.explicit_host_hex, sizeof(host.explicit_host_hex), "%s", explicit_host_hex);
+    host_resolve_exe_dir(host.exe_dir, sizeof(host.exe_dir));
+    nexus_resolve_data_dir(host.data_dir, sizeof(host.data_dir));
+    nexus_ws_init(&host.ws);
+    nexus_pkarr_init(&host.pkarr);
+
     uintptr_t ctx = nexus_native_init((uint32_t)draw_w, (uint32_t)draw_h,
                                       (uintptr_t)vrm_path, strlen(vrm_path),
-                                      (uintptr_t)room_slug, strlen(room_slug));
+                                      (uintptr_t)room_slug, strlen(room_slug),
+                                      (uintptr_t)host.exe_dir, strlen(host.exe_dir),
+                                      offline_mode ? 1 : 0);
     if (!ctx) {
         fprintf(stderr, "nexus_native_init failed\n");
+        nexus_ws_destroy(&host.ws);
+        nexus_pkarr_destroy(&host.pkarr);
+        SDL_GL_DeleteContext(gl_ctx);
+        SDL_DestroyWindow(win);
+        SDL_Quit();
+        curl_global_cleanup();
         return 1;
+    }
+    host.ctx = ctx;
+
+    // Persistent desktop identity seed + auto-restore room NexusDb snapshot from disk
+    uint8_t id_seed[32];
+    nexus_load_or_create_identity_seed(host.data_dir, id_seed);
+    nexus_native_set_identity_seed(ctx, (uintptr_t)id_seed, sizeof(id_seed));
+    host_restore_snapshot(&host);
+
+    // Initialize procedural SDL2 audio (100% muted / unopened when hidden, muted, or dummy!)
+    nexus_audio_init(&host.audio, ctx, is_hidden, cli_mute,
+                     nexus_native_synth_footstep_pcm, nexus_native_audio_buf_ptr);
+
+    // Connect live to Iroh Relay unless offline
+    if (!offline_mode) {
+        host_connect_relay(&host, host.relay_url);
     }
 
     SDL_StartTextInput();
@@ -2268,12 +3262,18 @@ int nexus_gl_host_main(void) {
         SDL_GetWindowSize(win, &win_w_cur, &win_h_cur);
         if (win_w_cur < 64) win_w_cur = (int)init_w;
         if (win_h_cur < 48) win_h_cur = (int)init_h;
-        run_stdin_drive_loop(win, &renderer, ctx, drive_dir, room_slug, is_hidden,
-                             win_w_cur, win_h_cur, draw_w, draw_h);
+        run_stdin_drive_loop(win, &host, drive_dir, win_w_cur, win_h_cur, draw_w, draw_h);
+        host_save_snapshot(&host, 1);
+        nexus_audio_shutdown(&host.audio);
+        nexus_ws_destroy(&host.ws);
+        nexus_pkarr_destroy(&host.pkarr);
+        gl_renderer_clear_custom_progs(&renderer);
+        free(renderer.custom_progs);
         nexus_native_destroy(ctx);
         SDL_GL_DeleteContext(gl_ctx);
         SDL_DestroyWindow(win);
         SDL_Quit();
+        curl_global_cleanup();
         return 0;
     }
 
@@ -2318,7 +3318,7 @@ int nexus_gl_host_main(void) {
         if (draw_h < 48) draw_h = (int)init_h;
 
         EventCtx ec = {
-            win, ctx, is_hidden, &running, &pointer_locked, &rmb_down, &lmb_world_held,
+            win, ctx, &host, is_hidden, &running, &pointer_locked, &rmb_down, &lmb_world_held,
             &rmb_start_x, &rmb_start_y, &rmb_moved, &win_w, &win_h, &draw_w, &draw_h,
             &mouse_dx, &mouse_dy, &wheel_delta, &actions
         };
@@ -2412,7 +3412,7 @@ int nexus_gl_host_main(void) {
         if (lmb_world_held && !ui_open) keys |= KEY_PRIMARY_HELD;
 
         uint32_t epoch = nexus_native_step(ctx, dt, keys, mouse_dx, mouse_dy, wheel_delta, actions);
-        drain_host_actions(ctx, room_slug);
+        host_tick_after_step(&host);
 
         gl_renderer_render(&renderer, ctx, epoch, draw_w, draw_h);
 
@@ -2537,11 +3537,15 @@ int nexus_gl_host_main(void) {
         if (!is_hidden && title_timer >= 0.5) {
             title_timer = 0.0;
             float fps = nexus_native_fps(ctx);
+            const char *net_tag = offline_mode ? "Offline"
+                : (nexus_native_relay_connected(ctx) ? "Live Relay" : "Connecting...");
             char title[256];
             snprintf(title, sizeof(title),
-                     "Nexus 3D — %.0f FPS | %s | Tab Dash | ~ Radial | K Scripts | Enter Chat",
+                     "Nexus 3D — %.0f FPS | %s | ?room=%s | %s | Tab Dash | ~ Radial | K Scripts",
                      fps > 0.5f ? fps : 60.0f,
-                     pointer_locked ? "Cursor Captured (Esc to release)" : "Click to capture cursor");
+                     net_tag,
+                     host.room_slug,
+                     pointer_locked ? "Esc release" : "Click lock");
             SDL_SetWindowTitle(win, title);
         }
         if (max_frames > 0 && frame_count >= max_frames) running = 0;
@@ -2549,10 +3553,17 @@ int nexus_gl_host_main(void) {
 
     if (drive_log) fclose(drive_log);
     set_pointer_lock(win, &pointer_locked, 0, is_hidden);
+    host_save_snapshot(&host, 1);
+    nexus_audio_shutdown(&host.audio);
+    nexus_ws_destroy(&host.ws);
+    nexus_pkarr_destroy(&host.pkarr);
+    gl_renderer_clear_custom_progs(&renderer);
+    free(renderer.custom_progs);
 
     nexus_native_destroy(ctx);
     SDL_GL_DeleteContext(gl_ctx);
     SDL_DestroyWindow(win);
     SDL_Quit();
+    curl_global_cleanup();
     return drive_failures == 0 ? 0 : 2;
 }

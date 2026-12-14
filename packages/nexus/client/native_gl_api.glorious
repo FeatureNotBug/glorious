@@ -11,13 +11,16 @@ use std::vec::{Vec};
 use std::intrinsics::{mem_alloc, mem_free, mem_copy, ptr_mut_at, ptr_ref, ptr_mut_ref,
     ptr_mut_address};
 use std::host::{run_host, console, read_file, println, FileRead};
-use covey_math::{Vec4, Mat4};
+use covey_math::{Vec3, Vec4, Mat4, clamp_f32};
 use nexus_render::{GpuMeshBuffers, CameraUniforms, UNIFORM_STRIDE, BONE_MATRIX_SIZE,
     POINT_LIGHT_SIZE, LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE,
     SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, pack_vertex};
 use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32, put_u32};
+use nexus_net::{parse_node_id_hex, room_pkarr_url};
 use nexus_tools::{GizmoMode};
+use nexus_creative::{shader_preset_by_name, GroundMaterial, synth_footstep_pcm, synth_chime_pcm};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
+use nexus_client::world::{bytes_to_hex, ground_material_id, LIVE_PEER_TIMEOUT_S};
 
 mod mcp_server;
 use mcp_server::{DesktopMcpServer, DEFAULT_MCP_PORT};
@@ -64,6 +67,11 @@ struct NativeState {
     lines_buf: Vec<u8>,
     line_vertex_count: u32,
     out_buf: Vec<u8>,
+    audio_buf: Vec<f32>,
+    exe_dir: String,
+    offline_mode: Bool,
+    last_shader_mat_id: i32,
+    last_shader_has_alpha: Bool,
     saved_local_vrm: Option<Vec<u8>>,
     saved_bot_vrm: Option<Vec<u8>>
 }
@@ -99,6 +107,11 @@ fn vec_u32_addr(v: &Vec<u32>) -> usize {
     if(v.len() == 0usize) { 0usize } else { ptr_mut_address(Vec::as_mut_ptr(v)) }
 }
 
+#[inline(always)]
+fn vec_f32_addr(v: &Vec<f32>) -> usize {
+    if(v.len() == 0usize) { 0usize } else { ptr_mut_address(Vec::as_mut_ptr(v)) }
+}
+
 fn copy_c_bytes(ptr: usize, len: usize) -> Vec<u8> {
     if(ptr == 0usize or { len == 0usize }) {
         Vec::new()
@@ -123,7 +136,13 @@ fn write_str_into(dst: &mut Vec<u8>, s: &str) {
     for(0usize..b.len()) { i => Vec::push(dst, b[i]) }
 }
 
-fn try_read_asset(fname: &str) -> Option<Vec<u8>> / FileRead {
+fn try_read_asset(exe_dir: &str, fname: &str) -> Option<Vec<u8>> / FileRead {
+    if(exe_dir.len() > 0usize) {
+        let p0 = String::from(exe_dir) + "/assets/" + fname;
+        if(read_file(p0)) { bytes => return(Some(bytes), @try_read_asset) };
+        let p0b = String::from(exe_dir) + "/../assets/" + fname;
+        if(read_file(p0b)) { bytes => return(Some(bytes), @try_read_asset) };
+    };
     let p1 = String::from("packages/nexus/client/assets/") + fname;
     if(read_file(p1)) { bytes => return(Some(bytes), @try_read_asset) };
     let p2 = String::from("docs/site/nexus/assets/") + fname;
@@ -134,6 +153,12 @@ fn try_read_asset(fname: &str) -> Option<Vec<u8>> / FileRead {
         + fname;
     if(read_file(p4)) { bytes => return(Some(bytes), @try_read_asset) };
     None
+}
+
+fn clone_u8_vec(src: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(src.len());
+    for(0usize..src.len()) { i => Vec::push(&mut out, src[i]) };
+    out
 }
 
 fn preset_filename(idx: usize) -> &'static str {
@@ -157,13 +182,16 @@ fn apply_avatar_request(st: &mut NativeState, fname: &str) {
         return((), @apply_avatar_request)
     };
     let mut loaded: Option<Vec<u8>> = None;
+    let edir = clone(&st.exe_dir);
     run_host(fn() {
-        loaded = try_read_asset(fname);
+        loaded = try_read_asset(edir.as_str(), fname);
     });
     if(loaded) {
         bytes => {
             if(st.app.load_vrm_bytes(&bytes)) {
                 _ => {
+                    let adv = clone_u8_vec(&bytes);
+                    let _ = st.app.social.advertise_asset(1i32, adv, fname);
                     st.saved_local_vrm = Some(bytes);
                     st.app.ws_ui_set_avatar_key(fname);
                     sync_static_assets(st)
@@ -409,12 +437,16 @@ fn rebuild_world_preserving_vrms(st: &mut NativeState) {
     let w = st.app.width;
     let h = st.app.height;
     let room_slug = clone(&st.app.room.slug);
+    let relay_url = clone(&st.app.public_relay_url);
+    let seed = clone_u8_vec(&st.app.identity_seed);
     let local_opt = match(&st.saved_local_vrm) { Some(v) => Some(v), None => None };
     let bot_opt = match(&st.saved_bot_vrm) { Some(v) => Some(v), None => None };
     st.app = NexusApp::new_for_web(w, h, local_opt, bot_opt, 10usize);
     st.app.hud_enabled = false;
+    if(seed.len() >= 32usize) { st.app.set_identity_seed(&seed) };
+    if(relay_url.len() > 0usize) { st.app.relay_set_url(relay_url.as_str()) };
     st.app.set_room_slug(room_slug.as_str());
-    st.app.ws_ui_set_offline(true);
+    st.app.ws_ui_set_offline(st.offline_mode);
     st.packed_meshes = Vec::new();
     Vec::truncate(&mut st.pending_gpu_dirty_meshes, 0usize);
     Vec::truncate(&mut st.packed_materials, 0usize);
@@ -445,18 +477,24 @@ pub extern "C" fn nexus_native_init(
     vrm_ptr: usize,
     vrm_len: usize,
     room_ptr: usize,
-    room_len: usize
+    room_len: usize,
+    exe_dir_ptr: usize,
+    exe_dir_len: usize,
+    offline: i32
 ) -> usize {
     let w = if(width < 64u32) { 1440u32 } else { width };
     let h = if(height < 48u32) { 900u32 } else { height };
     let vrm_path = copy_c_utf8(vrm_ptr, vrm_len);
     let room_arg = copy_c_utf8(room_ptr, room_len);
+    let exe_dir = copy_c_utf8(exe_dir_ptr, exe_dir_len);
     let room_slug = if(room_arg.len() > 0usize) { room_arg } else { String::from("sanctuary-01") };
+    let is_offline = offline != 0i32;
 
     let mut local_vrm: Option<Vec<u8>> = None;
     let mut bot_vrm: Option<Vec<u8>> = None;
     let mut avatar_key = String::from("builtin");
     let mut mcp = DesktopMcpServer::disabled();
+    let edir_init = clone(&exe_dir);
 
     console(fn() {
         run_host(fn() {
@@ -470,7 +508,7 @@ pub extern "C" fn nexus_native_init(
                 };
             };
             if(local_vrm.is_none()) {
-                if(try_read_asset("vita.vrm")) {
+                if(try_read_asset(edir_init.as_str(), "vita.vrm")) {
                     bytes => {
                         local_vrm = Some(bytes);
                         avatar_key = String::from("vita.vrm");
@@ -478,7 +516,7 @@ pub extern "C" fn nexus_native_init(
                     }
                 };
             };
-            if(try_read_asset("shino.vrm")) {
+            if(try_read_asset(edir_init.as_str(), "shino.vrm")) {
                 bytes => { bot_vrm = Some(bytes); }
             };
             mcp = DesktopMcpServer::start(DEFAULT_MCP_PORT, room_slug.as_str());
@@ -488,7 +526,7 @@ pub extern "C" fn nexus_native_init(
     let mut app = make_app_with_vrms(w, h, &local_vrm, &bot_vrm);
     app.hud_enabled = false;
     app.set_room_slug(room_slug.as_str());
-    app.ws_ui_set_offline(true);
+    app.ws_ui_set_offline(is_offline);
     app.ws_ui_set_avatar_key(avatar_key.as_str());
 
     let mut st = NativeState {
@@ -515,6 +553,11 @@ pub extern "C" fn nexus_native_init(
         lines_buf: Vec::with_capacity(LINE_VERTEX_STRIDE * 256),
         line_vertex_count: 0u32,
         out_buf: Vec::with_capacity(4096),
+        audio_buf: Vec::with_capacity(4096),
+        exe_dir: exe_dir,
+        offline_mode: is_offline,
+        last_shader_mat_id: -1i32,
+        last_shader_has_alpha: false,
         saved_local_vrm: local_vrm,
         saved_bot_vrm: bot_vrm
     };
@@ -1117,6 +1160,711 @@ pub extern "C" fn nexus_native_redo(ctx: usize) -> i32 {
 #[export_name = "nexus_native_mcp_poll"]
 pub extern "C" fn nexus_native_mcp_poll(ctx: usize) {
     if(state_mut(ctx)) { st => st.mcp.poll(&mut st.app) };
+}
+
+// =========================================================================
+// Live Multiplayer over Public n0 Iroh Relays & PKARR Discovery
+// =========================================================================
+
+#[export_name = "nexus_native_ws_ui_set_offline"]
+pub extern "C" fn nexus_native_ws_ui_set_offline(ctx: usize, off: i32) {
+    if(state_mut(ctx)) {
+        st => {
+            st.offline_mode = off != 0i32;
+            st.app.ws_ui_set_offline(st.offline_mode)
+        }
+    };
+}
+
+#[export_name = "nexus_native_set_identity_seed"]
+pub extern "C" fn nexus_native_set_identity_seed(ctx: usize, ptr: usize, len: usize) {
+    if(ptr == 0usize or { len < 32usize }) { return((), @nexus_native_set_identity_seed) };
+    if(state_mut(ctx)) {
+        st => {
+            let seed = copy_c_bytes(ptr, len);
+            st.app.set_identity_seed(&seed)
+        }
+    };
+}
+
+#[export_name = "nexus_native_set_room"]
+pub extern "C" fn nexus_native_set_room(ctx: usize, ptr: usize, len: usize) {
+    if(state_mut(ctx)) {
+        st => {
+            let slug = copy_c_utf8(ptr, len);
+            if(slug.len() > 0usize) { st.app.set_room_slug(slug.as_str()) };
+        }
+    };
+}
+
+#[export_name = "nexus_native_room_slug"]
+pub extern "C" fn nexus_native_room_slug(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let s = clone(&st.app.room.slug);
+            write_str_into(&mut st.out_buf, s.as_str());
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_set_status_msg"]
+pub extern "C" fn nexus_native_set_status_msg(ctx: usize, ptr: usize, len: usize) {
+    if(state_mut(ctx)) {
+        st => {
+            let msg = copy_c_utf8(ptr, len);
+            st.app.status_msg = msg
+        }
+    };
+}
+
+#[export_name = "nexus_native_relay_set_url"]
+pub extern "C" fn nexus_native_relay_set_url(ctx: usize, ptr: usize, len: usize) {
+    if(state_mut(ctx)) {
+        st => {
+            let url = copy_c_utf8(ptr, len);
+            st.app.relay_set_url(url.as_str())
+        }
+    };
+}
+
+#[export_name = "nexus_native_relay_set_protocol"]
+pub extern "C" fn nexus_native_relay_set_protocol(ctx: usize, ptr: usize, len: usize) {
+    if(state_mut(ctx)) {
+        st => {
+            let proto = copy_c_utf8(ptr, len);
+            st.app.relay_set_protocol(proto.as_str())
+        }
+    };
+}
+
+#[export_name = "nexus_native_relay_on_ws_frame"]
+pub extern "C" fn nexus_native_relay_on_ws_frame(ctx: usize, ptr: usize, len: usize) -> i32 {
+    if(ptr == 0usize or { len == 0usize }) { return(0i32, @nexus_native_relay_on_ws_frame) };
+    if(state_mut(ctx)) {
+        st => {
+            let frame = copy_c_bytes(ptr, len);
+            if(st.app.relay_on_ws_frame(&frame)) { 1i32 } else { 0i32 }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_relay_poll_tx_ptr"]
+pub extern "C" fn nexus_native_relay_poll_tx_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) {
+        st =>
+            if(st.app.relay_tx_queue.len() > 0usize) { vec_u8_addr(&st.app.relay_tx_queue[0]) }
+            else { 0usize }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_relay_poll_tx_len"]
+pub extern "C" fn nexus_native_relay_poll_tx_len(ctx: usize) -> usize {
+    if(state_ref(ctx)) {
+        st =>
+            if(st.app.relay_tx_queue.len() > 0usize) { st.app.relay_tx_queue[0].len() }
+            else { 0usize }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_relay_poll_tx_pop"]
+pub extern "C" fn nexus_native_relay_poll_tx_pop(ctx: usize) {
+    if(state_mut(ctx)) {
+        st => {
+            if(st.app.relay_tx_queue.len() > 0usize) {
+                let _ = Vec::remove(&mut st.app.relay_tx_queue, 0usize);
+            };
+        }
+    };
+}
+
+#[export_name = "nexus_native_relay_keepalive"]
+pub extern "C" fn nexus_native_relay_keepalive(ctx: usize) {
+    if(state_mut(ctx)) { st => st.app.relay_keepalive() };
+}
+
+#[export_name = "nexus_native_relay_send_pose"]
+pub extern "C" fn nexus_native_relay_send_pose(ctx: usize) {
+    if(state_mut(ctx)) { st => st.app.relay_broadcast_pose_now() };
+}
+
+#[export_name = "nexus_native_relay_poll_gone"]
+pub extern "C" fn nexus_native_relay_poll_gone(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            if(st.app.pending_gone_nodes.len() == 0usize) {
+                return(0usize, @nexus_native_relay_poll_gone)
+            };
+            let gid = Vec::remove(&mut st.app.pending_gone_nodes, 0usize) else {
+                return(0usize, @nexus_native_relay_poll_gone)
+            };
+            let hx = bytes_to_hex(&gid);
+            write_str_into(&mut st.out_buf, hx.as_str());
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_relay_dial_host"]
+pub extern "C" fn nexus_native_relay_dial_host(ctx: usize, ptr: usize, len: usize) -> i32 {
+    if(ptr == 0usize or { len == 0usize }) { return(0i32, @nexus_native_relay_dial_host) };
+    if(state_mut(ctx)) {
+        st => {
+            let s = copy_c_utf8(ptr, len);
+            match(parse_node_id_hex(s.as_str())) {
+                Some(hid) => { st.app.relay_dial_host(&hid); 1i32 },
+                None => 0i32
+            }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_relay_connected"]
+pub extern "C" fn nexus_native_relay_connected(ctx: usize) -> i32 {
+    if(state_ref(ctx)) { st => if(st.app.relay_connected) { 1i32 } else { 0i32 } } else { 0i32 }
+}
+
+#[export_name = "nexus_native_relay_my_node_id"]
+pub extern "C" fn nexus_native_relay_my_node_id(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let hx = bytes_to_hex(&st.app.public_relay.node_id);
+            write_str_into(&mut st.out_buf, hx.as_str());
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_relay_gossip_peer_count"]
+pub extern "C" fn nexus_native_relay_gossip_peer_count(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.app.gossip.peer_count() as u32 } else { 0u32 }
+}
+
+#[export_name = "nexus_native_relay_gossip_peers_csv"]
+pub extern "C" fn nexus_native_relay_gossip_peers_csv(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let gpeers = st.app.gossip.peers();
+            let gmax = if(gpeers.len() > 16usize) { 16usize } else { gpeers.len() };
+            let mut csv = String::with_capacity(gmax * 65usize);
+            for(0usize..gmax) {
+                i => {
+                    if(i > 0usize) { csv.push(',') };
+                    csv.push_str(bytes_to_hex(&gpeers[i].node_id).as_str())
+                }
+            };
+            write_str_into(&mut st.out_buf, csv.as_str());
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_relay_status_json"]
+pub extern "C" fn nexus_native_relay_status_json(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let mut active_lp = 0usize;
+            for(0usize..st.app.live_peers.len()) {
+                lpi =>
+                    if(st.app.sim_time - st.app.live_peers[lpi].last_seen_s < LIVE_PEER_TIMEOUT_S) {
+                        active_lp = active_lp + 1usize
+                    };
+            };
+            let mut j = String::with_capacity(256);
+            j.push_str("{\"relayConnected\":");
+            j.push_str(if(st.app.relay_connected) { "true" } else { "false" });
+            j.push_str(",\"offline\":");
+            j.push_str(if(st.offline_mode) { "true" } else { "false" });
+            j.push_str(",\"myNodeId\":\"");
+            j.push_str(bytes_to_hex(&st.app.public_relay.node_id).as_str());
+            j.push_str("\",\"gossipPeers\":");
+            j.push_str((st.app.gossip.peer_count() as i64).to_string().as_str());
+            j.push_str(",\"livePeers\":");
+            j.push_str((active_lp as i64).to_string().as_str());
+            j.push_str(",\"room\":\"");
+            j.push_str(st.app.room.slug.as_str());
+            j.push_str("\"}");
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_room_pkarr_url"]
+pub extern "C" fn nexus_native_room_pkarr_url(ctx: usize, ptr: usize, len: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let slug = copy_c_utf8(ptr, len);
+            let u = room_pkarr_url(slug.as_str());
+            write_str_into(&mut st.out_buf, u.as_str());
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_encode_pkarr_payload"]
+pub extern "C" fn nexus_native_encode_pkarr_payload(
+    ctx: usize,
+    ts_us: u64,
+    ttl: u32,
+    peers_ptr: usize,
+    peers_len: usize
+) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let ttl_u = if(ttl == 0u32) { 60u32 } else { ttl };
+            let mut extra: Vec<Vec<u8>> = Vec::with_capacity(3);
+            if(peers_ptr != 0usize and { peers_len > 0usize }) {
+                let csv = copy_c_utf8(peers_ptr, peers_len);
+                let bs = csv.as_bytes();
+                let mut pos: usize = 0usize;
+                while({ pos < bs.len() and { extra.len() < 3usize } }) {
+                    let mut comma = bs.len();
+                    for(pos..bs.len()) {
+                        ci => if(comma == bs.len() and { bs[ci] == 44u8 }) { comma = ci };
+                    };
+                    if(comma > pos) {
+                        let mut part: Vec<u8> = Vec::with_capacity(comma - pos);
+                        for(pos..comma) { k => Vec::push(&mut part, bs[k]) };
+                        let pstr = String::from_utf8(part) else { _ => String::new() };
+                        if(parse_node_id_hex(pstr.as_str())) { pid => Vec::push(&mut extra, pid) };
+                    };
+                    pos = if(comma < bs.len()) { comma + 1usize } else { bs.len() }
+                };
+            };
+            Vec::truncate(&mut st.out_buf, 0usize);
+            let res = if(extra.len() > 0usize) {
+                st.app.encode_pkarr_for_room_with_peers(&extra, ts_us, ttl_u)
+            } else {
+                st.app.encode_pkarr_for_room(ts_us, ttl_u)
+            };
+            match(res) {
+                Some(bytes) => {
+                    for(0usize..bytes.len()) { i => Vec::push(&mut st.out_buf, bytes[i]) };
+                    st.out_buf.len()
+                },
+                None => 0usize
+            }
+        }
+    } else { 0usize }
+}
+
+// Verifies a BEP-44 PKARR payload for the active room and writes newline-delimited fields:
+//   line 0: timestamp_us (decimal)
+//   line 1: relay_url
+//   line 2: host_node_id (64-char hex)
+//   line 3+: extra peer node_ids (64-char hex each)
+#[export_name = "nexus_native_verify_pkarr_payload"]
+pub extern "C" fn nexus_native_verify_pkarr_payload(ctx: usize, ptr: usize, len: usize) -> i32 {
+    if(ptr == 0usize or { len == 0usize }) { return(0i32, @nexus_native_verify_pkarr_payload) };
+    if(state_mut(ctx)) {
+        st => {
+            let bytes = copy_c_bytes(ptr, len);
+            match(st.app.verify_pkarr_for_room(&bytes)) {
+                Some(rec) => {
+                    let mut out = String::with_capacity(320);
+                    out.push_str((rec.timestamp_us as i64).to_string().as_str());
+                    out.push('\n');
+                    out.push_str(rec.relay_url.as_str());
+                    out.push('\n');
+                    out.push_str(bytes_to_hex(&rec.host_node_id).as_str());
+                    for(0usize..rec.peers.len()) {
+                        pi => {
+                            out.push('\n');
+                            out.push_str(bytes_to_hex(&rec.peers[pi]).as_str())
+                        }
+                    };
+                    write_str_into(&mut st.out_buf, out.as_str());
+                    1i32
+                },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
+            }
+        }
+    } else { 0i32 }
+}
+
+// =========================================================================
+// NexusDb Disk Persistence (`<data_dir>/worlds/<room>.nxdb`)
+// =========================================================================
+
+#[export_name = "nexus_native_db_export_snapshot"]
+pub extern "C" fn nexus_native_db_export_snapshot(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let blob = st.app.db_export_snapshot();
+            Vec::truncate(&mut st.out_buf, 0usize);
+            for(0usize..blob.len()) { i => Vec::push(&mut st.out_buf, blob[i]) };
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_db_import_snapshot"]
+pub extern "C" fn nexus_native_db_import_snapshot(ctx: usize, ptr: usize, len: usize) -> usize {
+    if(ptr == 0usize or { len == 0usize }) { return(0usize, @nexus_native_db_import_snapshot) };
+    if(state_mut(ctx)) {
+        st => {
+            let blob = copy_c_bytes(ptr, len);
+            st.app.db_import_snapshot(&blob)
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_db_merkle_u64"]
+pub extern "C" fn nexus_native_db_merkle_u64(ctx: usize) -> u64 {
+    if(state_mut(ctx)) {
+        st => {
+            let _ = st.app.nexus_db_stats_json();
+            let root = st.app.nexus_db.db.world_merkle_root();
+            let mut acc = 0u64;
+            for(0usize..8usize) {
+                i => acc = (acc << 8u64) | (root[i] as u64)
+            };
+            acc
+        }
+    } else { 0u64 }
+}
+
+#[export_name = "nexus_native_db_stats_json"]
+pub extern "C" fn nexus_native_db_stats_json(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let j = st.app.nexus_db_stats_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+// =========================================================================
+// File Drag-and-Drop (`SDL_DROPFILE`) & Peer-Streamed Asset Ingestion
+// =========================================================================
+
+#[export_name = "nexus_native_load_vrm_bytes"]
+pub extern "C" fn nexus_native_load_vrm_bytes(
+    ctx: usize,
+    ptr: usize,
+    len: usize,
+    name_ptr: usize,
+    name_len: usize
+) -> i32 {
+    if(ptr == 0usize or { len == 0usize }) { return(0i32, @nexus_native_load_vrm_bytes) };
+    if(state_mut(ctx)) {
+        st => {
+            let bytes = copy_c_bytes(ptr, len);
+            let name = copy_c_utf8(name_ptr, name_len);
+            let label = if(name.len() > 0usize) { name } else { String::from("dropped.vrm") };
+            match(st.app.load_vrm_bytes(&bytes)) {
+                Ok(_) => {
+                    let adv = clone_u8_vec(&bytes);
+                    let _ = st.app.social.advertise_asset(1i32, adv, label.as_str());
+                    st.saved_local_vrm = Some(bytes);
+                    st.app.ws_ui_set_avatar_key(label.as_str());
+                    sync_static_assets(st);
+                    1i32
+                },
+                Err(e) => {
+                    st.app.status_msg = String::from("VRM err: ") + e.as_str();
+                    0i32
+                }
+            }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_load_glb_prop"]
+pub extern "C" fn nexus_native_load_glb_prop(
+    ctx: usize,
+    ptr: usize,
+    len: usize,
+    name_ptr: usize,
+    name_len: usize
+) -> i32 {
+    if(ptr == 0usize or { len == 0usize }) { return(0i32, @nexus_native_load_glb_prop) };
+    if(state_mut(ctx)) {
+        st => {
+            let bytes = copy_c_bytes(ptr, len);
+            let name = copy_c_utf8(name_ptr, name_len);
+            let label = if(name.len() > 0usize) { name } else { String::from("GLB_Prop") };
+            match(st.app.load_glb_prop_bytes(&bytes, label.as_str())) {
+                Ok(_) => {
+                    let _ = st.app.social.advertise_asset(2i32, bytes, label.as_str());
+                    sync_static_assets(st);
+                    1i32
+                },
+                Err(e) => {
+                    st.app.status_msg = String::from("GLB err: ") + e.as_str();
+                    0i32
+                }
+            }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_import_world_bytes"]
+pub extern "C" fn nexus_native_import_world_bytes(ctx: usize, ptr: usize, len: usize) -> i32 {
+    if(ptr == 0usize or { len == 0usize }) { return(0i32, @nexus_native_import_world_bytes) };
+    if(state_mut(ctx)) {
+        st => {
+            let bytes = copy_c_bytes(ptr, len);
+            let now_ms = (st.app.sim_time * 1000.0f32) as u64 + 1u64;
+            match(st.app.archipelago.import_world_bytes(&bytes, now_ms)) {
+                Some(pair) => {
+                    let wid = pair.0;
+                    let ttl = pair.1;
+                    st.app.status_msg = String::from("Imported world: ") + ttl.as_str();
+                    write_str_into(&mut st.out_buf, wid.as_str());
+                    1i32
+                },
+                None => {
+                    st.app.status_msg = String::from("Invalid .nxworld file");
+                    0i32
+                }
+            }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_import_slot_bytes"]
+pub extern "C" fn nexus_native_import_slot_bytes(ctx: usize, ptr: usize, len: usize) -> i32 {
+    if(ptr == 0usize or { len == 0usize }) { return(0i32, @nexus_native_import_slot_bytes) };
+    if(state_mut(ctx)) {
+        st => {
+            let bytes = copy_c_bytes(ptr, len);
+            match(st.app.import_inventory_packet(&bytes)) {
+                Some(hx) => {
+                    let _ = st.app.spawn_from_inventory_hex(hx.as_str());
+                    sync_static_assets(st);
+                    st.app.status_msg = String::from("Imported .nxslot: ") + hx.as_str();
+                    write_str_into(&mut st.out_buf, hx.as_str());
+                    1i32
+                },
+                None => {
+                    st.app.status_msg = String::from("Invalid .nxslot file");
+                    0i32
+                }
+            }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_poll_incoming_asset"]
+pub extern "C" fn nexus_native_poll_incoming_asset(ctx: usize) -> i32 {
+    if(state_mut(ctx)) {
+        st => {
+            if(st.app.social.completed_assets.len() == 0usize) {
+                return(0i32, @nexus_native_poll_incoming_asset)
+            };
+            let info = Vec::remove(&mut st.app.social.completed_assets, 0usize) else {
+                return(0i32, @nexus_native_poll_incoming_asset)
+            };
+            let bytes = st.app.social.asset_stream.store.get(&info.hash) else {
+                return(0i32, @nexus_native_poll_incoming_asset)
+            };
+            if(bytes.len() == 0usize) { return(0i32, @nexus_native_poll_incoming_asset) };
+            if(info.kind_code == 1u8) {
+                match(st.app.load_bot_vrm_bytes(&bytes)) {
+                    Ok(_) => {
+                        st.saved_bot_vrm = Some(bytes);
+                        sync_static_assets(st);
+                        return(1i32, @nexus_native_poll_incoming_asset)
+                    },
+                    Err(_) => ()
+                }
+            } else if(info.kind_code == 2u8) {
+                match(st.app.load_glb_prop_bytes(&bytes, info.name.as_str())) {
+                    Ok(_) => {
+                        sync_static_assets(st);
+                        return(1i32, @nexus_native_poll_incoming_asset)
+                    },
+                    Err(_) => ()
+                }
+            } else {};
+            0i32
+        }
+    } else { 0i32 }
+}
+
+// =========================================================================
+// Live `#[gpu]` Shader Hot-Recompilation (OpenGL 3.3 Core Parity)
+// =========================================================================
+
+#[export_name = "nexus_native_shader_preset_source"]
+pub extern "C" fn nexus_native_shader_preset_source(ctx: usize, ptr: usize, len: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let name = copy_c_utf8(ptr, len);
+            match(shader_preset_by_name(name.as_str())) {
+                Some(p) => {
+                    write_str_into(&mut st.out_buf, p.source.as_str());
+                    st.out_buf.len()
+                },
+                None => { Vec::truncate(&mut st.out_buf, 0usize); 0usize }
+            }
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_compile_live_shader"]
+pub extern "C" fn nexus_native_compile_live_shader(ctx: usize, ptr: usize, len: usize) -> i32 {
+    if(state_mut(ctx)) {
+        st => {
+            let src = copy_c_utf8(ptr, len);
+            match(st.app.compile_live_shader_for_selected(src.as_str())) {
+                Ok((mat_id, comp)) => {
+                    sync_static_assets(st);
+                    st.last_shader_mat_id = mat_id as i32;
+                    st.last_shader_has_alpha = comp.has_alpha;
+                    write_str_into(&mut st.out_buf, comp.glsl_body.as_str());
+                    1i32
+                },
+                Err(diag) => {
+                    st.last_shader_mat_id = -1i32;
+                    st.last_shader_has_alpha = false;
+                    write_str_into(&mut st.out_buf, diag.message.as_str());
+                    0i32
+                }
+            }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_poll_remote_shader"]
+pub extern "C" fn nexus_native_poll_remote_shader(ctx: usize) -> i32 {
+    if(state_mut(ctx)) {
+        st => {
+            if(st.app.pending_remote_shaders.len() == 0usize) {
+                return(0i32, @nexus_native_poll_remote_shader)
+            };
+            let sh_idx = Vec::remove(&mut st.app.pending_remote_shaders, 0usize) else {
+                return(0i32, @nexus_native_poll_remote_shader)
+            };
+            if(sh_idx >= st.app.live_shaders.len()) {
+                return(0i32, @nexus_native_poll_remote_shader)
+            };
+            sync_static_assets(st);
+            let mat_id = st.app.live_shaders[sh_idx].material_id as i32;
+            let has_alpha = st.app.live_shaders[sh_idx].has_alpha;
+            let glsl = clone(&st.app.live_shaders[sh_idx].glsl_body);
+            st.last_shader_mat_id = mat_id;
+            st.last_shader_has_alpha = has_alpha;
+            write_str_into(&mut st.out_buf, glsl.as_str());
+            1i32
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_last_shader_mat_id"]
+pub extern "C" fn nexus_native_last_shader_mat_id(ctx: usize) -> i32 {
+    if(state_ref(ctx)) { st => st.last_shader_mat_id } else { -1i32 }
+}
+
+#[export_name = "nexus_native_last_shader_has_alpha"]
+pub extern "C" fn nexus_native_last_shader_has_alpha(ctx: usize) -> i32 {
+    if(state_ref(ctx)) { st => if(st.last_shader_has_alpha) { 1i32 } else { 0i32 } } else { 0i32 }
+}
+
+// =========================================================================
+// Procedural Ambient & Spatial Audio Hooks (`nexus_creative::ambient`)
+// =========================================================================
+
+fn ground_material_from_u32(id: u32) -> GroundMaterial {
+    if(id == 1u32) { GroundMaterial::Wood }
+    else if(id == 2u32) { GroundMaterial::Grass }
+    else if(id == 3u32) { GroundMaterial::Sand }
+    else if(id == 4u32) { GroundMaterial::ShallowWater }
+    else { GroundMaterial::Stone }
+}
+
+#[export_name = "nexus_native_audio_ambient"]
+pub extern "C" fn nexus_native_audio_ambient(ctx: usize, field: u32) -> f32 {
+    if(state_ref(ctx)) {
+        st => {
+            let amb = st.app.last_ambient;
+            if(field == 0u32) { amb.ocean_surf }
+            else if(field == 1u32) { amb.hilltop_wind }
+            else if(field == 2u32) { amb.hearth_crackle }
+            else if(field == 3u32) { if(amb.footstep_trigger) { 1.0f32 } else { 0.0f32 } }
+            else if(field == 4u32) { ground_material_id(amb.footstep_mat) as f32 }
+            else if(field == 5u32) { amb.footstep_gain }
+            else { 0.0f32 }
+        }
+    } else { 0.0f32 }
+}
+
+#[export_name = "nexus_native_audio_tone_count"]
+pub extern "C" fn nexus_native_audio_tone_count(ctx: usize) -> u32 {
+    if(state_ref(ctx)) { st => st.app.pending_tones.len() as u32 } else { 0u32 }
+}
+
+#[export_name = "nexus_native_audio_tone_field"]
+pub extern "C" fn nexus_native_audio_tone_field(ctx: usize, idx: u32, field: u32) -> f32 {
+    if(state_ref(ctx)) {
+        st => {
+            let i = idx as usize;
+            if(i >= st.app.pending_tones.len()) { return(0.0f32, @nexus_native_audio_tone_field) };
+            let tn = st.app.pending_tones[i];
+            if(field == 0u32) { tn.freq }
+            else if(field == 1u32) { tn.duration }
+            else if(field == 2u32) {
+                let d = (tn.position - st.app.camera_pose.eye).length();
+                let att = if(d < 1.5f32) { 1.0f32 } else { 1.5f32 / d };
+                clamp_f32(tn.volume * att, 0.0f32, 1.0f32)
+            } else if(field == 3u32) {
+                let delta = tn.position - st.app.camera_pose.eye;
+                let dlen = delta.length();
+                if(dlen < 0.05f32) {
+                    0.0f32
+                } else {
+                    let right = st.app.camera_pose.forward.cross(Vec3::UP).normalize();
+                    clamp_f32(delta.dot(right) / dlen, -1.0f32, 1.0f32)
+                }
+            } else { 0.0f32 }
+        }
+    } else { 0.0f32 }
+}
+
+#[export_name = "nexus_native_audio_clear_tones"]
+pub extern "C" fn nexus_native_audio_clear_tones(ctx: usize) {
+    if(state_mut(ctx)) {
+        st => {
+            Vec::truncate(&mut st.app.pending_tones, 0usize);
+            st.app.last_ambient.footstep_trigger = false
+        }
+    };
+}
+
+#[export_name = "nexus_native_synth_footstep_pcm"]
+pub extern "C" fn nexus_native_synth_footstep_pcm(
+    ctx: usize,
+    mat_id: u32,
+    sample_rate: u32
+) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            st.audio_buf = synth_footstep_pcm(ground_material_from_u32(mat_id), sample_rate);
+            st.audio_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_synth_chime_pcm"]
+pub extern "C" fn nexus_native_synth_chime_pcm(
+    ctx: usize,
+    freq_hz: f32,
+    sample_rate: u32
+) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            st.audio_buf = synth_chime_pcm(freq_hz, sample_rate);
+            st.audio_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_audio_buf_ptr"]
+pub extern "C" fn nexus_native_audio_buf_ptr(ctx: usize) -> usize {
+    if(state_ref(ctx)) { st => vec_f32_addr(&st.audio_buf) } else { 0usize }
 }
 
 extern "C" {
