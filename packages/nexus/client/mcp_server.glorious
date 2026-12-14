@@ -4,18 +4,30 @@
 //   - Listens non-blocking on loopback `127.0.0.1:7331/mcp` (falls back to ephemeral port if busy)
 //   - Writes discovery manifest `~/.cache/nexus/mcp.json` (`url`, `transport`, `room`, `merkle`)
 //   - Serves MCP Streamable HTTP JSON-RPC 2.0 (`POST /mcp`, `GET /health`) directly against
-//     the live `NexusApp` + `NexusDb` + `GbcVm` with zero frame blocking (< 1us when idle).
+//     the live `NexusApp` + `NexusDb` + `GbcVm` + `ArchipelagoBridge` + `WorldspaceUi` with
+//     zero frame blocking (< 1us when idle).
 // Pure Glorious, zero `unsafe`, Desktop Linux only.
 
 use std::vec::{Vec};
 use std::time::{Duration};
+use std::intrinsics::{int_and, int_shr, f32_bits, f32_of};
 use std::net::{Net, TcpListener, TcpStream, SocketAddr, run_net};
 use std::reactor::{set_nonblocking};
 use std::host::{FileWrite, ProcessEnvironment, Console, write_file, env, println};
-use covey_math::{Vec3};
-use nexus_homeworld::{TimeOfDay};
-use nexus_script::{GbcModule, GbcVm, GbcStatus, GBC_DEFAULT_FUEL};
+use covey_math::{Vec3, Quat, Color};
+use nexus_homeworld::{TimeOfDay, time_of_day_label};
+use nexus_datamodel::{SlotId};
+use nexus_creative::{compile_live_material_shader_str, shader_preset_by_name};
+use nexus_db::{RefId, TableId, LamportStamp, ColPolicy, TablePolicy, FieldVal, FT_BOOL, FT_I64,
+    FT_F32, FT_VEC3, FT_QUAT, FT_COLOR, FT_STRING, FT_REF_ID, FT_ASSET_HASH, FT_BYTES,
+    table_id_from_name};
+use nexus_script::{GbcModule, GbcVm, GbcStatus, GBC_DEFAULT_FUEL, ScriptContext, ScriptConsole,
+    ConsoleLine};
+use nexus_script::gbc_vm::{TY_VOID, TY_I1, TY_F32, TY_PTR, u64_of_i64, i64_of_u64};
+use nexus_worlds::{template_from_tag, template_name};
+use nexus_social::{role_rank};
 use nexus_client::{NexusApp};
+use nexus_client::world::{tool_mode_id, extra_tool_label, emote_kind_label};
 
 pub const DEFAULT_MCP_PORT: u16 = 7331u16;
 
@@ -24,6 +36,10 @@ pub struct DesktopMcpServer {
     pub port: u16,
     pub requests_served: u64
 }
+
+// =========================================================================
+// Formatting & Hex Helpers
+// =========================================================================
 
 fn json_esc(s: &str) -> String {
     let b = s.as_bytes();
@@ -44,6 +60,9 @@ fn json_esc(s: &str) -> String {
 }
 
 fn fmt_f2(v: f32) -> String {
+    if(v != v or { v > 10000000.0f32 } or { v < -10000000.0f32 }) {
+        return(String::from("0.00"), @fmt_f2)
+    };
     let neg = v < 0.0f32;
     let a = if(neg) { 0.0f32 - v } else { v };
     let cents = (a * 100.0f32 + 0.5f32) as i64;
@@ -58,7 +77,86 @@ fn fmt_f2(v: f32) -> String {
     s
 }
 
-// Minimal JSON field extractors (zero dependencies, safe bounds-checked).
+fn fmt_f3(v: f32) -> String {
+    if(v != v or { v > 10000000.0f32 } or { v < -10000000.0f32 }) {
+        return(String::from("0.000"), @fmt_f3)
+    };
+    let neg = v < 0.0f32;
+    let a = if(neg) { 0.0f32 - v } else { v };
+    let scaled = (a * 1000.0f32 + 0.5f32) as i64;
+    let whole = scaled / 1000i64;
+    let frac = scaled - whole * 1000i64;
+    let mut s = String::with_capacity(18);
+    if(neg and { scaled > 0i64 }) { s.push('-'); };
+    s.push_str(whole.to_string().as_str());
+    s.push('.');
+    if(frac < 100i64) { s.push('0'); };
+    if(frac < 10i64) { s.push('0'); };
+    s.push_str(frac.to_string().as_str());
+    s
+}
+
+fn hex_nibble(n: u8) -> char {
+    if(n < 10u8) { (48u8 + n) as char } else { (87u8 + n) as char }
+}
+
+fn hash32_hex(h: &[u8; 32], bytes: usize) -> String {
+    let n = if(bytes > 32usize) { 32usize } else { bytes };
+    let mut s = String::with_capacity(n * 2usize);
+    for(0usize..n) {
+        i => {
+            let b = h[i];
+            s.push(hex_nibble(int_shr(b as u64, 4u64) as u8));
+            s.push(hex_nibble(int_and(b as u64, 15u64) as u8));
+        }
+    };
+    s
+}
+
+fn bytes_hex(src: &Vec<u8>) -> String {
+    let mut s = String::with_capacity(src.len() * 2usize);
+    for(0usize..src.len()) {
+        i => {
+            let b = src[i];
+            s.push(hex_nibble(int_shr(b as u64, 4u64) as u8));
+            s.push(hex_nibble(int_and(b as u64, 15u64) as u8));
+        }
+    };
+    s
+}
+
+fn decode_hex_bytes(hex: &str) -> Vec<u8> {
+    let b = hex.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len() / 2usize);
+    let mut i = 0usize;
+    while({ i + 1usize < b.len() }) {
+        let hi = hex_val(b[i]);
+        let lo = hex_val(b[i + 1usize]);
+        if(hi < 16u8 and { lo < 16u8 }) { Vec::push(&mut out, hi * 16u8 + lo); };
+        i = i + 2usize;
+    };
+    out
+}
+
+fn hex_val(c: u8) -> u8 {
+    if(c >= 48u8 and { c <= 57u8 }) { c - 48u8 }
+    else if(c >= 97u8 and { c <= 102u8 }) { 10u8 + (c - 97u8) }
+    else if(c >= 65u8 and { c <= 70u8 }) { 10u8 + (c - 65u8) }
+    else { 255u8 }
+}
+
+fn u64_from_f32_val(v: f32) -> u64 { int_and(f32_bits(v) as u64, 4294967295u64) }
+
+fn f32_from_u64_bits(u: u64) -> f32 {
+    let bits = int_and(u, 4294967295u64) as u32;
+    let signed = if(bits >= 2147483648u32) { (bits as i64) - 4294967296i64 } else { bits as i64 };
+    f32_of(signed)
+}
+
+// =========================================================================
+// Structured Zero-Dependency JSON Parser (Object-Scoped, Bounds-Checked)
+// =========================================================================
+
 fn find_sub(hay: &[u8], needle: &[u8], start: usize) -> Option<usize> {
     if(needle.len() == 0usize or { start + needle.len() > hay.len() }) {
         return(None, @find_sub)
@@ -85,14 +183,56 @@ fn skip_ws(b: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn json_get_string(body: &str, key: &str) -> Option<String> {
-    let pat = String::from("\"") + key + "\"";
-    let b = body.as_bytes();
-    let idx = find_sub(b, pat.as_bytes(), 0usize) else { return(None, @json_get_string) };
-    let mut i = skip_ws(b, idx + pat.len());
-    if(i >= b.len() or { b[i] != 58u8 }) { return(None, @json_get_string) };
-    i = skip_ws(b, i + 1usize);
-    if(i >= b.len() or { b[i] != 34u8 }) { return(None, @json_get_string) };
+fn json_skip_string(b: &[u8], start: usize) -> usize {
+    if(start >= b.len() or { b[start] != 34u8 }) { return(start, @json_skip_string) };
+    let mut i = start + 1usize;
+    while({ i < b.len() }) {
+        let c = b[i];
+        if(c == 34u8) { return(i + 1usize, @json_skip_string) };
+        if(c == 92u8 and { i + 1usize < b.len() }) { i = i + 2usize; }
+        else { i = i + 1usize; };
+    };
+    b.len()
+}
+
+fn json_skip_value(b: &[u8], start: usize) -> usize {
+    let mut i = skip_ws(b, start);
+    if(i >= b.len()) { return(i, @json_skip_value) };
+    let c = b[i];
+    if(c == 34u8) { return(json_skip_string(b, i), @json_skip_value) };
+    if(c == 123u8 or { c == 91u8 }) {
+        let mut depth = 0usize;
+        while({ i < b.len() }) {
+            let ch = b[i];
+            if(ch == 34u8) {
+                i = json_skip_string(b, i);
+            } else if(ch == 123u8 or { ch == 91u8 }) {
+                depth = depth + 1usize;
+                i = i + 1usize;
+            } else if(ch == 125u8 or { ch == 93u8 }) {
+                if(depth > 0usize) { depth = depth - 1usize; };
+                i = i + 1usize;
+                if(depth == 0usize) { return(i, @json_skip_value) };
+            } else {
+                i = i + 1usize;
+            };
+        };
+        return(b.len(), @json_skip_value)
+    };
+    while({ i < b.len() }) {
+        let ch = b[i];
+        if(ch == 44u8 or { ch == 125u8 } or { ch == 93u8 } or { ch == 32u8 } or { ch == 9u8 }
+            or { ch == 10u8 } or { ch == 13u8 }) {
+            break(())
+        };
+        i = i + 1usize;
+    };
+    i
+}
+
+fn json_parse_string_at(b: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut i = skip_ws(b, start);
+    if(i >= b.len() or { b[i] != 34u8 }) { return(None, @json_parse_string_at) };
     i = i + 1usize;
     let mut out = String::new();
     let mut found = false;
@@ -100,64 +240,84 @@ fn json_get_string(body: &str, key: &str) -> Option<String> {
         let c = b[i];
         if(c == 34u8) {
             found = true;
+            i = i + 1usize;
             break(())
         };
         if(c == 92u8 and { i + 1usize < b.len() }) {
             let nx = b[i + 1usize];
-            if(nx == 110u8) { out.push('\n'); }
-            else if(nx == 116u8) { out.push('\t'); }
-            else if(nx == 114u8) { out.push('\r'); }
-            else { out.push(nx as char); };
-            i = i + 2usize;
+            if(nx == 110u8) { out.push('\n'); i = i + 2usize; }
+            else if(nx == 116u8) { out.push('\t'); i = i + 2usize; }
+            else if(nx == 114u8) { out.push('\r'); i = i + 2usize; }
+            else if(nx == 117u8 and { i + 5usize < b.len() }) {
+                let d0 = hex_val(b[i + 2usize]);
+                let d1 = hex_val(b[i + 3usize]);
+                let d2 = hex_val(b[i + 4usize]);
+                let d3 = hex_val(b[i + 5usize]);
+                if(d0 < 16u8 and { d1 < 16u8 } and { d2 < 16u8 } and { d3 < 16u8 }) {
+                    let cp = ((d0 as u32) << 12u32) | ((d1 as u32) << 8u32) | ((d2 as u32) << 4u32)
+                        | (d3 as u32);
+                    if(cp >= 32u32 and { cp < 127u32 }) { out.push((cp as u8) as char); }
+                    else if(cp == 10u32) { out.push('\n'); }
+                    else if(cp == 9u32) { out.push('\t'); }
+                    else if(cp == 13u32) { out.push('\r'); }
+                    else { out.push(' '); };
+                };
+                i = i + 6usize;
+            } else {
+                out.push(nx as char);
+                i = i + 2usize;
+            };
         } else {
             out.push(c as char);
             i = i + 1usize;
         };
     };
-    if(found) { Some(out) } else { None }
+    if(found) { Some((out, i)) } else { None }
 }
 
-fn json_get_raw_id(body: &str) -> String {
-    let b = body.as_bytes();
-    let idx = find_sub(b, "\"id\"".as_bytes(), 0usize) else {
-        return(String::from("null"), @json_get_raw_id)
-    };
-    let mut i = skip_ws(b, idx + 4usize);
-    if(i >= b.len() or { b[i] != 58u8 }) { return(String::from("null"), @json_get_raw_id) };
-    i = skip_ws(b, i + 1usize);
-    if(i >= b.len()) { return(String::from("null"), @json_get_raw_id) };
-    if(b[i] == 34u8) {
-        let mut out = String::from("\"");
-        i = i + 1usize;
-        while({ i < b.len() and { b[i] != 34u8 } }) {
-            out.push(b[i] as char);
-            i = i + 1usize;
-        };
-        out.push('"');
-        return(out, @json_get_raw_id)
-    };
-    let mut out = String::new();
+// Find the value start offset of a direct key inside a JSON object `{ ... }`.
+fn json_find_field_pos(obj: &str, key: &str) -> Option<usize> {
+    let b = obj.as_bytes();
+    let mut i = skip_ws(b, 0usize);
+    if(i >= b.len() or { b[i] != 123u8 }) { return(None, @json_find_field_pos) };
+    i = i + 1usize;
     while({ i < b.len() }) {
-        let c = b[i];
-        if((c >= 48u8 and { c <= 57u8 }) or { c == 45u8 }) {
-            out.push(c as char);
-            i = i + 1usize;
-        } else {
-            break(())
-        };
+        i = skip_ws(b, i);
+        if(i >= b.len() or { b[i] == 125u8 }) { return(None, @json_find_field_pos) };
+        let (k, after_k) = json_parse_string_at(b, i) else { return(None, @json_find_field_pos) };
+        i = skip_ws(b, after_k);
+        if(i >= b.len() or { b[i] != 58u8 }) { return(None, @json_find_field_pos) };
+        let val_pos = skip_ws(b, i + 1usize);
+        if(String::as_str(&k) == key) { return(Some(val_pos), @json_find_field_pos) };
+        i = skip_ws(b, json_skip_value(b, val_pos));
+        if(i < b.len() and { b[i] == 44u8 }) { i = i + 1usize; }
+        else { break(()) };
     };
-    if(out.len() == 0usize) { String::from("null") } else { out }
+    None
 }
 
-fn json_get_i64(body: &str, key: &str, fallback: i64) -> i64 {
-    let pat = String::from("\"") + key + "\"";
-    let b = body.as_bytes();
-    let idx = find_sub(b, pat.as_bytes(), 0usize) else { return(fallback, @json_get_i64) };
-    let mut i = skip_ws(b, idx + pat.len());
-    if(i >= b.len() or { b[i] != 58u8 }) { return(fallback, @json_get_i64) };
-    i = skip_ws(b, i + 1usize);
+fn json_extract_object_slice(obj: &str, key: &str) -> Option<String> {
+    let vp = json_find_field_pos(obj, key) else { return(None, @json_extract_object_slice) };
+    let b = obj.as_bytes();
+    if(vp >= b.len() or { b[vp] != 123u8 }) { return(None, @json_extract_object_slice) };
+    let end = json_skip_value(b, vp);
+    if(end <= vp or { end > b.len() }) { return(None, @json_extract_object_slice) };
+    Some(String::from(obj.slice(vp, end)))
+}
+
+fn json_get_string(obj: &str, key: &str) -> Option<String> {
+    let vp = json_find_field_pos(obj, key) else { return(None, @json_get_string) };
+    match(json_parse_string_at(obj.as_bytes(), vp)) {
+        Some((s, _)) => Some(s),
+        None => None
+    }
+}
+
+fn json_parse_i64_at(b: &[u8], start: usize) -> Option<(i64, usize)> {
+    let mut i = skip_ws(b, start);
+    if(i >= b.len()) { return(None, @json_parse_i64_at) };
     let mut neg = false;
-    if(i < b.len() and { b[i] == 45u8 }) { neg = true; i = i + 1usize; };
+    if(b[i] == 45u8) { neg = true; i = i + 1usize; };
     let mut acc = 0i64;
     let mut any = false;
     while({ i < b.len() }) {
@@ -170,18 +330,16 @@ fn json_get_i64(body: &str, key: &str, fallback: i64) -> i64 {
             break(())
         };
     };
-    if(not(any)) { fallback } else if(neg) { 0i64 - acc } else { acc }
+    if(not(any)) { None }
+    else if(i < b.len() and { b[i] == 46u8 }) { None }
+    else { Some((if(neg) { 0i64 - acc } else { acc }, i)) }
 }
 
-fn json_get_f32(body: &str, key: &str, fallback: f32) -> f32 {
-    let pat = String::from("\"") + key + "\"";
-    let b = body.as_bytes();
-    let idx = find_sub(b, pat.as_bytes(), 0usize) else { return(fallback, @json_get_f32) };
-    let mut i = skip_ws(b, idx + pat.len());
-    if(i >= b.len() or { b[i] != 58u8 }) { return(fallback, @json_get_f32) };
-    i = skip_ws(b, i + 1usize);
+fn json_parse_f32_at(b: &[u8], start: usize) -> Option<(f32, usize)> {
+    let mut i = skip_ws(b, start);
+    if(i >= b.len()) { return(None, @json_parse_f32_at) };
     let mut neg = false;
-    if(i < b.len() and { b[i] == 45u8 }) { neg = true; i = i + 1usize; };
+    if(b[i] == 45u8) { neg = true; i = i + 1usize; };
     let mut whole = 0.0f32;
     let mut any = false;
     while({ i < b.len() }) {
@@ -210,48 +368,302 @@ fn json_get_f32(body: &str, key: &str, fallback: f32) -> f32 {
             };
         };
     };
-    if(not(any)) { fallback } else {
-        let v = whole + frac / div;
-        if(neg) { 0.0f32 - v } else { v }
+    if(not(any)) { return(None, @json_parse_f32_at) };
+    let mut v = whole + frac / div;
+    if(i < b.len() and { b[i] == 101u8 or { b[i] == 69u8 } }) {
+        i = i + 1usize;
+        let mut eneg = false;
+        if(i < b.len() and { b[i] == 45u8 }) { eneg = true; i = i + 1usize; }
+        else if(i < b.len() and { b[i] == 43u8 }) { i = i + 1usize; }
+        else {};
+        let mut exp = 0i64;
+        while({ i < b.len() and { b[i] >= 48u8 and { b[i] <= 57u8 } } }) {
+            exp = exp * 10i64 + ((b[i] - 48u8) as i64);
+            i = i + 1usize;
+        };
+        let steps = if(exp > 30i64) { 30usize } else { exp as usize };
+        for(0usize..steps) { _ => if(eneg) { v = v / 10.0f32; } else { v = v * 10.0f32; }; };
+    };
+    Some((if(neg) { 0.0f32 - v } else { v }, i))
+}
+
+fn json_parse_bool_at(b: &[u8], start: usize) -> Option<(Bool, usize)> {
+    let i = skip_ws(b, start);
+    if(i + 4usize <= b.len() and { b[i] == 116u8 } and { b[i + 1usize] == 114u8 }
+        and { b[i + 2usize] == 117u8 } and { b[i + 3usize] == 101u8 }) {
+        return(Some((true, i + 4usize)), @json_parse_bool_at)
+    };
+    if(i + 5usize <= b.len() and { b[i] == 102u8 } and { b[i + 1usize] == 97u8 }
+        and { b[i + 2usize] == 108u8 } and { b[i + 3usize] == 115u8 }
+        and { b[i + 4usize] == 101u8 }) {
+        return(Some((false, i + 5usize)), @json_parse_bool_at)
+    };
+    None
+}
+
+fn json_get_i64_opt(obj: &str, key: &str) -> Option<i64> {
+    let vp = json_find_field_pos(obj, key) else { return(None, @json_get_i64_opt) };
+    match(json_parse_i64_at(obj.as_bytes(), vp)) {
+        Some((v, _)) => Some(v),
+        None => None
     }
 }
 
-fn decode_hex_bytes(hex: &str) -> Vec<u8> {
-    let b = hex.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(b.len() / 2usize);
-    let mut i = 0usize;
-    while({ i + 1usize < b.len() }) {
-        let hi = hex_val(b[i]);
-        let lo = hex_val(b[i + 1usize]);
-        if(hi < 16u8 and { lo < 16u8 }) { Vec::push(&mut out, hi * 16u8 + lo); };
-        i = i + 2usize;
-    };
-    out
+fn json_get_i64(obj: &str, key: &str, fallback: i64) -> i64 {
+    json_get_i64_opt(obj, key) else { fallback }
 }
 
-fn hex_val(c: u8) -> u8 {
-    if(c >= 48u8 and { c <= 57u8 }) { c - 48u8 }
-    else if(c >= 97u8 and { c <= 102u8 }) { 10u8 + (c - 97u8) }
-    else if(c >= 65u8 and { c <= 70u8 }) { 10u8 + (c - 65u8) }
-    else { 255u8 }
+fn json_get_f32(obj: &str, key: &str, fallback: f32) -> f32 {
+    let vp = json_find_field_pos(obj, key) else { return(fallback, @json_get_f32) };
+    match(json_parse_f32_at(obj.as_bytes(), vp)) {
+        Some((v, _)) => v,
+        None => fallback
+    }
 }
+
+fn json_get_bool(obj: &str, key: &str, fallback: Bool) -> Bool {
+    let vp = json_find_field_pos(obj, key) else { return(fallback, @json_get_bool) };
+    match(json_parse_bool_at(obj.as_bytes(), vp)) {
+        Some((v, _)) => v,
+        None => fallback
+    }
+}
+
+fn json_parse_f32_array_at(b: &[u8], start: usize) -> Option<Vec<f32>> {
+    let mut i = skip_ws(b, start);
+    if(i >= b.len() or { b[i] != 91u8 }) { return(None, @json_parse_f32_array_at) };
+    i = i + 1usize;
+    let mut out: Vec<f32> = Vec::new();
+    while({ i < b.len() }) {
+        i = skip_ws(b, i);
+        if(i >= b.len()) { return(None, @json_parse_f32_array_at) };
+        if(b[i] == 93u8) { return(Some(out), @json_parse_f32_array_at) };
+        let (v, ni) = json_parse_f32_at(b, i) else { return(None, @json_parse_f32_array_at) };
+        Vec::push(&mut out, v);
+        i = skip_ws(b, ni);
+        if(i < b.len() and { b[i] == 44u8 }) { i = i + 1usize; }
+        else if(i < b.len() and { b[i] == 93u8 }) { return(Some(out), @json_parse_f32_array_at) }
+        else { return(None, @json_parse_f32_array_at) };
+    };
+    None
+}
+
+fn json_parse_vec3_at(obj: &str, start: usize) -> Option<Vec3> {
+    let b = obj.as_bytes();
+    let i = skip_ws(b, start);
+    if(i >= b.len()) { return(None, @json_parse_vec3_at) };
+    if(b[i] == 91u8) {
+        let arr = json_parse_f32_array_at(b, i) else { return(None, @json_parse_vec3_at) };
+        if(arr.len() != 3usize) { return(None, @json_parse_vec3_at) };
+        return(Some(Vec3::new(arr[0], arr[1], arr[2])), @json_parse_vec3_at)
+    };
+    if(b[i] == 123u8) {
+        let end = json_skip_value(b, i);
+        if(end <= i or { end > b.len() }) { return(None, @json_parse_vec3_at) };
+        let sub = obj.slice(i, end);
+        if(json_find_field_pos(sub, "x").is_none() or { json_find_field_pos(sub, "y").is_none() }
+            or { json_find_field_pos(sub, "z").is_none() }) {
+            return(None, @json_parse_vec3_at)
+        };
+        let x = json_get_f32(sub, "x", 0.0f32);
+        let y = json_get_f32(sub, "y", 0.0f32);
+        let z = json_get_f32(sub, "z", 0.0f32);
+        return(Some(Vec3::new(x, y, z)), @json_parse_vec3_at)
+    };
+    None
+}
+
+fn json_parse_quat_at(obj: &str, start: usize) -> Option<Quat> {
+    let b = obj.as_bytes();
+    let i = skip_ws(b, start);
+    if(i >= b.len()) { return(None, @json_parse_quat_at) };
+    if(b[i] == 91u8) {
+        let arr = json_parse_f32_array_at(b, i) else { return(None, @json_parse_quat_at) };
+        if(arr.len() != 4usize) { return(None, @json_parse_quat_at) };
+        return(
+            Some(Quat::from_xyzw(arr[0], arr[1], arr[2], arr[3]).normalize()),
+            @json_parse_quat_at
+        )
+    };
+    if(b[i] == 123u8) {
+        let end = json_skip_value(b, i);
+        if(end <= i or { end > b.len() }) { return(None, @json_parse_quat_at) };
+        let sub = obj.slice(i, end);
+        let x = json_get_f32(sub, "x", 0.0f32);
+        let y = json_get_f32(sub, "y", 0.0f32);
+        let z = json_get_f32(sub, "z", 0.0f32);
+        let w = json_get_f32(sub, "w", 1.0f32);
+        return(Some(Quat::from_xyzw(x, y, z, w).normalize()), @json_parse_quat_at)
+    };
+    None
+}
+
+fn json_parse_color_at(obj: &str, start: usize) -> Option<Color> {
+    let b = obj.as_bytes();
+    let i = skip_ws(b, start);
+    if(i >= b.len()) { return(None, @json_parse_color_at) };
+    if(b[i] == 91u8) {
+        let arr = json_parse_f32_array_at(b, i) else { return(None, @json_parse_color_at) };
+        if(arr.len() == 3usize) {
+            return(Some(Color::rgba(arr[0], arr[1], arr[2], 1.0f32)), @json_parse_color_at)
+        };
+        if(arr.len() == 4usize) {
+            return(Some(Color::rgba(arr[0], arr[1], arr[2], arr[3])), @json_parse_color_at)
+        };
+        return(None, @json_parse_color_at)
+    };
+    if(b[i] == 123u8) {
+        let end = json_skip_value(b, i);
+        if(end <= i or { end > b.len() }) { return(None, @json_parse_color_at) };
+        let sub = obj.slice(i, end);
+        let r = json_get_f32(sub, "r", 1.0f32);
+        let g = json_get_f32(sub, "g", 1.0f32);
+        let bl = json_get_f32(sub, "b", 1.0f32);
+        let a = json_get_f32(sub, "a", 1.0f32);
+        return(Some(Color::rgba(r, g, bl, a)), @json_parse_color_at)
+    };
+    None
+}
+
+fn json_get_raw_id(body: &str) -> String {
+    let vp = json_find_field_pos(body, "id") else {
+        return(String::from("null"), @json_get_raw_id)
+    };
+    let b = body.as_bytes();
+    if(vp >= b.len()) { return(String::from("null"), @json_get_raw_id) };
+    let end = json_skip_value(b, vp);
+    if(end <= vp or { end > b.len() }) { return(String::from("null"), @json_get_raw_id) };
+    String::from(body.slice(vp, end))
+}
+
+// =========================================================================
+// Discovery Manifest & Tool Schema Registry
+// =========================================================================
 
 fn write_discovery_manifest(port: u16, room: &str) / FileWrite + ProcessEnvironment {
     let home_opt = env(String::from("HOME")) else { _ => return((), @write_discovery_manifest) };
     let home = home_opt else { return((), @write_discovery_manifest) };
     let path = home + "/.cache/nexus/mcp.json";
+    let p_str = (port as i64).to_string();
     let body = String::from(
         "{\"name\":\"nexus-desktop\",\"transport\":\"streamable-http\",\"protocolVersion\":\"2024-11-05\",\"url\":\"http://127.0.0.1:"
-    ) + (port as i64).to_string().as_str() + "/mcp\",\"health\":\"http://127.0.0.1:"
-        + (port as i64).to_string().as_str() + "/health\",\"room\":\"" + json_esc(room).as_str()
-        + "\"}\n";
+    ) + p_str.as_str() + "/mcp\",\"health\":\"http://127.0.0.1:" + p_str.as_str()
+        + "/health\",\"room\":\"" + json_esc(room).as_str() + "\"}\n";
     let _ = write_file(path, String::into_bytes(body));
 }
 
 fn mcp_tools_list_json() -> String {
-    String::from(
-        "{\"tools\":[{\"name\":\"nexus_db_stats\",\"description\":\"Inspect live NexusDb tables, row counts, MoveTree nodes, 64-bucket BLAKE3 Merkle root, and Predicted physics reconciliation metrics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"nexus_list_slots\",\"description\":\"List all live world Slots with id, name, parent, and propagated world position.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"nexus_spawn_prop\",\"description\":\"Spawn a live physics prop into the world and NexusDb (shape: 0=cube,1=sphere,2=crate,3=light,4=hovercraft).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"shape\":{\"type\":\"integer\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"}}}},{\"name\":\"nexus_reparent_slot\",\"description\":\"Apply a cycle-free Kleppmann MoveTree reparent replicated to peers.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"child_id\":{\"type\":\"integer\"},\"parent_id\":{\"type\":\"integer\"}},\"required\":[\"child_id\"]}},{\"name\":\"nexus_set_time_of_day\",\"description\":\"Switch live world lighting/sky (dawn, noon, sunset, night).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"time\":{\"type\":\"string\"}},\"required\":[\"time\"]}},{\"name\":\"nexus_set_script\",\"description\":\"Hot-reload a live script onto a slot.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":\"integer\"},\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}},{\"name\":\"nexus_run_gbc\",\"description\":\"Execute a hex-encoded ABI-3 GBC1 Glorious bytecode module directly against the live NexusDb with fuel metering.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"gbc_hex\":{\"type\":\"string\"},\"export_sym\":{\"type\":\"string\"},\"fuel\":{\"type\":\"integer\"}},\"required\":[\"gbc_hex\",\"export_sym\"]}}]}"
-    )
+    let mut s = String::with_capacity(4096);
+    s.push_str("{\"tools\":[");
+    // 1. nexus_db_stats
+    s.push_str("{\"name\":\"nexus_db_stats\",\"description\":");
+    s.push_str("\"Inspect live NexusDb tables, row counts, MoveTree nodes, 64-bucket BLAKE3 ");
+    s.push_str("Merkle root, and Predicted physics reconciliation metrics.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}");
+    // 2. nexus_list_slots
+    s.push_str(",{\"name\":\"nexus_list_slots\",\"description\":");
+    s.push_str("\"List all live world Slots with id, name, parent, and propagated world pos.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}");
+    // 3. nexus_spawn_prop
+    s.push_str(",{\"name\":\"nexus_spawn_prop\",\"description\":");
+    s.push_str("\"Spawn a live physics prop into the world and NexusDb ");
+    s.push_str("(shape: 0=cube,1=sphere,2=crate,3=light,4=hovercraft).\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"shape\":{\"type\":");
+    s.push_str("\"integer\"},\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},");
+    s.push_str("\"z\":{\"type\":\"number\"}}}}");
+    // 4. nexus_reparent_slot
+    s.push_str(",{\"name\":\"nexus_reparent_slot\",\"description\":");
+    s.push_str("\"Apply a cycle-free Kleppmann MoveTree reparent replicated to peers.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"child_id\":{\"type\":");
+    s.push_str("\"integer\"},\"parent_id\":{\"type\":\"integer\"}},\"required\":[\"child_id\"]}}");
+    // 5. nexus_set_time_of_day
+    s.push_str(",{\"name\":\"nexus_set_time_of_day\",\"description\":");
+    s.push_str("\"Switch live world lighting/sky (dawn, noon, sunset, night).\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"time\":{\"type\":");
+    s.push_str("\"string\"}},\"required\":[\"time\"]}}");
+    // 6. nexus_set_script
+    s.push_str(",{\"name\":\"nexus_set_script\",\"description\":");
+    s.push_str("\"Hot-reload a live script onto a slot.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":");
+    s.push_str("\"integer\"},\"source\":{\"type\":\"string\"}},\"required\":[\"source\"]}}");
+    // 7. nexus_run_gbc
+    s.push_str(",{\"name\":\"nexus_run_gbc\",\"description\":");
+    s.push_str("\"Execute a hex-encoded ABI-3 GBC1 Glorious bytecode module directly against ");
+    s.push_str("the live NexusDb with fuel metering.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"gbc_hex\":{\"type\":");
+    s.push_str("\"string\"},\"export_sym\":{\"type\":\"string\"},\"fuel\":{\"type\":");
+    s.push_str("\"integer\"}},\"required\":[\"gbc_hex\",\"export_sym\"]}}");
+    // 8. nexus_load_gbc_slot
+    s.push_str(",{\"name\":\"nexus_load_gbc_slot\",\"description\":");
+    s.push_str("\"Load a hex-encoded ABI-3 GBC1 bytecode module onto a live world slot.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":");
+    s.push_str("\"integer\"},\"bytecode_hex\":{\"type\":\"string\"}},");
+    s.push_str("\"required\":[\"bytecode_hex\"]}}");
+    // 9. nexus_get_component
+    s.push_str(",{\"name\":\"nexus_get_component\",\"description\":");
+    s.push_str("\"Read all columns (or a specific column) of any NexusDb table/row, ");
+    s.push_str("returning typed JSON values, Lamport stamp, and sync policy.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"table\":{\"type\":");
+    s.push_str("\"string\"},\"ref_id\":{\"type\":\"integer\"},\"slot_id\":{\"type\":");
+    s.push_str("\"integer\"},\"col\":{\"type\":[\"string\",\"integer\"]}},");
+    s.push_str("\"required\":[\"table\"]}}");
+    // 10. nexus_set_component_field
+    s.push_str(",{\"name\":\"nexus_set_component_field\",\"description\":");
+    s.push_str("\"Mutate a cell in NexusDb (f32/i64/bool/string/vec3/quat/color/ref_id), ");
+    s.push_str("enforcing WorldAuthDag permissions, updating the Merkle root, and mirroring ");
+    s.push_str("into the live scene.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"table\":{\"type\":");
+    s.push_str("\"string\"},\"ref_id\":{\"type\":\"integer\"},\"slot_id\":{\"type\":");
+    s.push_str("\"integer\"},\"col\":{\"type\":[\"string\",\"integer\"]},");
+    s.push_str("\"value\":{},\"upsert\":{\"type\":\"boolean\"}},");
+    s.push_str("\"required\":[\"table\",\"col\",\"value\"]}}");
+    // 11. nexus_compile_shader
+    s.push_str(",{\"name\":\"nexus_compile_shader\",\"description\":");
+    s.push_str("\"Compile live Glorious #[gpu] shader source or preset via nexus_creative, ");
+    s.push_str("returning line/col diagnostics on error and applying to a slot/material.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"source\":{\"type\":");
+    s.push_str("\"string\"},\"preset\":{\"type\":\"string\"},\"slot_id\":{\"type\":");
+    s.push_str("\"integer\"}}}}");
+    // 12. nexus_list_worlds
+    s.push_str(",{\"name\":\"nexus_list_worlds\",\"description\":");
+    s.push_str("\"Return the live Archipelago world directory and nearby mounted islands ");
+    s.push_str("(with LOD level, distance, room slug, and active status).\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"filter\":{\"type\":");
+    s.push_str("\"string\"}}}}");
+    // 13. nexus_create_world
+    s.push_str(",{\"name\":\"nexus_create_world\",\"description\":");
+    s.push_str("\"Create a new world from a template via app.archipelago and return its ");
+    s.push_str("world_id and room_slug.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"name\":{\"type\":");
+    s.push_str("\"string\"},\"template\":{\"type\":[\"string\",\"integer\"]},");
+    s.push_str("\"visibility\":{\"type\":[\"string\",\"integer\"]}},\"required\":[\"name\"]}}");
+    // 14. nexus_switch_world
+    s.push_str(",{\"name\":\"nexus_switch_world\",\"description\":");
+    s.push_str("\"Switch the active Nexus room/world slug cleanly.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"room_slug\":{\"type\":");
+    s.push_str("\"string\"}},\"required\":[\"room_slug\"]}}");
+    // 15. nexus_get_scene_summary
+    s.push_str(",{\"name\":\"nexus_get_scene_summary\",\"description\":");
+    s.push_str("\"Return a concise structured snapshot of the live world: local avatar pose ");
+    s.push_str("& VRM name, camera mode/pose, active tool, open 3D Worldspace UI panels, ");
+    s.push_str("slot/script counts, Merkle root, and nearby avatars.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}");
+    // 16. nexus_eval_script_fn
+    s.push_str(",{\"name\":\"nexus_eval_script_fn\",\"description\":");
+    s.push_str("\"Invoke a named function on a slot's live GbcVm script and return typed ");
+    s.push_str("output, fuel used, and console lines.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":");
+    s.push_str("\"integer\"},\"fn_name\":{\"type\":\"string\"},\"args\":{\"type\":\"array\"},");
+    s.push_str("\"fuel\":{\"type\":\"integer\"}},\"required\":[\"fn_name\"]}}");
+    // 17. nexus_script_console
+    s.push_str(",{\"name\":\"nexus_script_console\",\"description\":");
+    s.push_str("\"List all active loaded slot scripts, their functions, fuel usage, errors, ");
+    s.push_str("and recent script console log lines.\",");
+    s.push_str("\"inputSchema\":{\"type\":\"object\",\"properties\":{\"slot_id\":{\"type\":");
+    s.push_str("\"integer\"},\"limit\":{\"type\":\"integer\"},\"clear\":{\"type\":");
+    s.push_str("\"boolean\"}}}}");
+    s.push_str("]}");
+    s
 }
 
 fn mcp_text_result(id_raw: &str, text: &str, is_err: Bool) -> String {
@@ -266,10 +678,1439 @@ fn mcp_text_result(id_raw: &str, text: &str, is_err: Bool) -> String {
     s
 }
 
+// =========================================================================
+// NexusDb Helpers (Sync, Serialization, Parsing, Scene Mirroring)
+// =========================================================================
+
+fn sync_missing_slots_to_db(app: &mut NexusApp) {
+    let _ = app.nexus_db_stats_json();
+    let slots_tid = app.nexus_db.slots_tid;
+    let ti = app.nexus_db.db.table_index(slots_tid) else { return((), @sync_missing_slots_to_db) };
+    let n = app.datamodel.slots.len();
+    for(0usize..n) {
+        i => {
+            let sid = app.datamodel.slots[i].id.raw;
+            if(app.nexus_db.db.tables[ti].row_of(RefId::new(sid)).is_none()) {
+                let sl = &app.datamodel.slots[i];
+                let p_opt = match(sl.parent) { Some(pid) => Some(pid.raw), None => None };
+                let nm = String::from(sl.name.as_str());
+                let lp = sl.local_pos;
+                let lr = sl.local_rot;
+                let ls = sl.local_scale;
+                let act = sl.active;
+                app.nexus_db.register_slot(sid, p_opt, nm.as_str(), lp, lr, ls, act);
+            };
+        }
+    };
+}
+
+fn field_type_name(ty: u8) -> &'static str {
+    if(ty == FT_BOOL) { "bool" }
+    else if(ty == FT_I64) { "i64" }
+    else if(ty == FT_F32) { "f32" }
+    else if(ty == FT_VEC3) { "vec3" }
+    else if(ty == FT_QUAT) { "quat" }
+    else if(ty == FT_COLOR) { "color" }
+    else if(ty == FT_STRING) { "string" }
+    else if(ty == FT_REF_ID) { "ref_id" }
+    else if(ty == FT_ASSET_HASH) { "asset_hash" }
+    else { "bytes" }
+}
+
+fn col_policy_name(pol: ColPolicy) -> String {
+    match(pol) {
+        ColPolicy::CrdtLww => String::from("CrdtLww"),
+        ColPolicy::Interpolated(ms) => {
+            String::from("Interpolated(") + (ms as i64).to_string().as_str() + "ms)"
+        },
+        ColPolicy::Volatile => String::from("Volatile")
+    }
+}
+
+fn table_policy_name(pol: TablePolicy) -> &'static str {
+    match(pol) {
+        TablePolicy::Standard => "Standard",
+        TablePolicy::Predicted(_, _, _, _, _) => "Predicted"
+    }
+}
+
+fn format_field_val_json(v: &FieldVal) -> String {
+    match(v) {
+        FieldVal::Bool(b) => if(*b) { String::from("true") } else { String::from("false") },
+        FieldVal::I64(n) => (*n).to_string(),
+        FieldVal::F32(f) => fmt_f3(*f),
+        FieldVal::Vec3(p) => {
+            String::from("[") + fmt_f3(p.x).as_str() + "," + fmt_f3(p.y).as_str() + ","
+                + fmt_f3(p.z).as_str() + "]"
+        },
+        FieldVal::Quat(q) => {
+            String::from("[") + fmt_f3(q.x).as_str() + "," + fmt_f3(q.y).as_str() + ","
+                + fmt_f3(q.z).as_str() + "," + fmt_f3(q.w).as_str() + "]"
+        },
+        FieldVal::Color(c) => {
+            String::from("[") + fmt_f3(c.r).as_str() + "," + fmt_f3(c.g).as_str() + ","
+                + fmt_f3(c.b).as_str() + "," + fmt_f3(c.a).as_str() + "]"
+        },
+        FieldVal::String(s) => String::from("\"") + json_esc(String::as_str(s)).as_str() + "\"",
+        FieldVal::RefId(r) => (r.raw as i64).to_string(),
+        FieldVal::AssetHash(h) => String::from("\"") + hash32_hex(h, 32usize).as_str() + "\"",
+        FieldVal::Bytes(b) => String::from("\"") + bytes_hex(b).as_str() + "\""
+    }
+}
+
+fn format_stamp_json(st: LamportStamp) -> String {
+    String::from("{\"clock\":") + (st.clock as i64).to_string().as_str() + ",\"peer_tag\":"
+        + (st.peer_tag as i64).to_string().as_str() + "}"
+}
+
+fn format_col_entry_json(
+    tbl: &nexus_db::Table,
+    row_idx: usize,
+    ci: usize
+) -> String {
+    let cdef = &tbl.schema.columns[ci];
+    let col = &tbl.cols[ci];
+    let val = col.get_val(row_idx);
+    let stamp = match(col.policy) {
+        ColPolicy::CrdtLww => if(row_idx < col.stamps.len()) { col.stamps[row_idx] }
+        else { tbl.row_stamps[row_idx] },
+        _ => tbl.row_stamps[row_idx]
+    };
+    let dtick = if(row_idx < col.dirty_tick.len()) { col.dirty_tick[row_idx] } else { 0u64 };
+    let mut s = String::with_capacity(128);
+    s.push_str("{\"index\":");
+    s.push_str((ci as i64).to_string().as_str());
+    s.push_str(",\"name\":\"");
+    s.push_str(json_esc(cdef.name.as_str()).as_str());
+    s.push_str("\",\"type\":\"");
+    s.push_str(field_type_name(cdef.ty));
+    s.push_str("\",\"value\":");
+    s.push_str(format_field_val_json(&val).as_str());
+    s.push_str(",\"policy\":\"");
+    s.push_str(col_policy_name(col.policy).as_str());
+    s.push_str("\",\"stamp\":");
+    s.push_str(format_stamp_json(stamp).as_str());
+    s.push_str(",\"dirty_tick\":");
+    s.push_str((dtick as i64).to_string().as_str());
+    s.push('}');
+    s
+}
+
+fn resolve_table_row_ref(app: &NexusApp, ti: usize, args: &str) -> Option<RefId> {
+    let ref_opt = json_get_i64_opt(args, "ref_id");
+    let slot_opt = json_get_i64_opt(args, "slot_id");
+    let raw_id = match(ref_opt) {
+        Some(v) => if(v > 0i64) { v as u64 } else {
+            match(slot_opt) { Some(sv) => if(sv > 0i64) { sv as u64 } else { 0u64 }, None => 0u64 }
+        },
+        None => match(slot_opt) {
+            Some(sv) => if(sv > 0i64) { sv as u64 } else { 0u64 },
+            None => 0u64
+        }
+    };
+    if(raw_id == 0u64) { return(None, @resolve_table_row_ref) };
+    let rref = RefId::new(raw_id);
+    if(app.nexus_db.db.tables[ti].row_of(rref).is_some()) {
+        return(Some(rref), @resolve_table_row_ref)
+    };
+    // If caller passed a `slot_id` for `DynamicBody`, map slot -> prop_id automatically.
+    if(app.nexus_db.db.tables[ti].schema.id.raw == app.nexus_db.bodies_tid.raw) {
+        if(app.nexus_db.find_prop_idx_by_slot(raw_id)) {
+            pi => if(pi < app.props.len()) {
+                let pref = RefId::new(app.props[pi].prop_id);
+                if(app.nexus_db.db.tables[ti].row_of(pref).is_some()) {
+                    return(Some(pref), @resolve_table_row_ref)
+                };
+            };
+        };
+    };
+    Some(rref)
+}
+
+fn resolve_col_idx(tbl: &nexus_db::Table, args: &str) -> Result<Option<u16>, String> {
+    let vp = json_find_field_pos(args, "col") else { return(Ok(None), @resolve_col_idx) };
+    let b = args.as_bytes();
+    if(vp < b.len() and { b[vp] == 34u8 }) {
+        let (cname, _) = json_parse_string_at(b, vp) else {
+            return(Err(String::from("invalid col string")), @resolve_col_idx)
+        };
+        match(tbl.schema.find_col(String::as_str(&cname))) {
+            Some(ci) => return(Ok(Some(ci)), @resolve_col_idx),
+            None => return(Err(String::from("unknown column: ") + cname.as_str()), @resolve_col_idx)
+        };
+    };
+    match(json_parse_i64_at(b, vp)) {
+        Some((idx, _)) => {
+            if(idx >= 0i64 and { (idx as usize) < tbl.cols.len() }) {
+                Ok(Some(idx as u16))
+            } else {
+                Err(String::from("column index out of range"))
+            }
+        },
+        None => Err(String::from("invalid col parameter"))
+    }
+}
+
+fn parse_field_val_for_type(args: &str, vp: usize, ty: u8) -> Result<FieldVal, String> {
+    let b = args.as_bytes();
+    if(ty == FT_BOOL) {
+        match(json_parse_bool_at(b, vp)) {
+            Some((bv, _)) => Ok(FieldVal::Bool(bv)),
+            None => Err(String::from("expected boolean value for bool column"))
+        }
+    } else if(ty == FT_I64) {
+        match(json_parse_i64_at(b, vp)) {
+            Some((iv, _)) => Ok(FieldVal::I64(iv)),
+            None => Err(String::from("expected integer value for i64 column"))
+        }
+    } else if(ty == FT_F32) {
+        match(json_parse_f32_at(b, vp)) {
+            Some((fv, _)) => Ok(FieldVal::F32(fv)),
+            None => Err(String::from("expected numeric value for f32 column"))
+        }
+    } else if(ty == FT_VEC3) {
+        match(json_parse_vec3_at(args, vp)) {
+            Some(v) => Ok(FieldVal::Vec3(v)),
+            None => Err(String::from("expected [x,y,z] or {x,y,z} value for vec3 column"))
+        }
+    } else if(ty == FT_QUAT) {
+        match(json_parse_quat_at(args, vp)) {
+            Some(q) => Ok(FieldVal::Quat(q)),
+            None => Err(String::from("expected [x,y,z,w] or {x,y,z,w} value for quat column"))
+        }
+    } else if(ty == FT_COLOR) {
+        match(json_parse_color_at(args, vp)) {
+            Some(c) => Ok(FieldVal::Color(c)),
+            None => Err(String::from("expected [r,g,b(,a)] or {r,g,b,a} value for color column"))
+        }
+    } else if(ty == FT_STRING) {
+        match(json_parse_string_at(b, vp)) {
+            Some((sv, _)) => Ok(FieldVal::String(sv)),
+            None => Err(String::from("expected string value for string column"))
+        }
+    } else if(ty == FT_REF_ID) {
+        match(json_parse_i64_at(b, vp)) {
+            Some((rv, _)) => if(rv >= 0i64) { Ok(FieldVal::RefId(RefId::new(rv as u64))) }
+            else { Err(String::from("ref_id must be non-negative")) },
+            None => Err(String::from("expected integer value for ref_id column"))
+        }
+    } else if(ty == FT_BYTES) {
+        match(json_parse_string_at(b, vp)) {
+            Some((hx, _)) => Ok(FieldVal::Bytes(decode_hex_bytes(hx.as_str()))),
+            None => Err(String::from("expected hex string for bytes column"))
+        }
+    } else {
+        Err(String::from("unsupported column type for mutation"))
+    }
+}
+
+fn mirror_db_mutation_to_scene(
+    app: &mut NexusApp,
+    tid: TableId,
+    rref: RefId,
+    col_idx: u16,
+    val: &FieldVal
+) -> Bool {
+    if(tid.raw == app.nexus_db.slots_tid.raw) {
+        let mut mirrored = false;
+        for(0usize..app.datamodel.slots.len()) {
+            i => if(app.datamodel.slots[i].id.raw == rref.raw) {
+                if(col_idx == 0u16) {
+                    match(val) {
+                        FieldVal::String(ns) => {
+                            app.datamodel.slots[i].name = String::from(ns.as_str());
+                            let lp = app.datamodel.slots[i].local_pos;
+                            let _ = app.script_engine.register_world_slot(
+                                rref.raw,
+                                ns.as_str(),
+                                lp
+                            );
+                            for(0usize..app.props.len()) {
+                                pi => if(app.props[pi].slot_id.raw == rref.raw) {
+                                    app.props[pi].name = String::from(ns.as_str());
+                                };
+                            };
+                            mirrored = true;
+                        },
+                        _ => {}
+                    };
+                } else if(col_idx == 1u16) {
+                    match(val) {
+                        FieldVal::Bool(act) => {
+                            app.datamodel.slots[i].active = *act;
+                            app.nexus_db.db.tree.set_local_active(rref, *act);
+                            mirrored = true;
+                        },
+                        _ => {}
+                    };
+                } else if(col_idx == 2u16) {
+                    match(val) {
+                        FieldVal::Bool(pers) => {
+                            app.datamodel.slots[i].persistent = *pers;
+                            mirrored = true;
+                        },
+                        _ => {}
+                    };
+                } else {};
+            };
+        };
+        return(mirrored, @mirror_db_mutation_to_scene)
+    };
+
+    if(tid.raw == app.nexus_db.bodies_tid.raw) {
+        let pi = app.nexus_db.find_prop_idx(rref.raw) else {
+            return(false, @mirror_db_mutation_to_scene)
+        };
+        if(pi >= app.props.len()) { return(false, @mirror_db_mutation_to_scene) };
+        let bidx = app.props[pi].body_idx;
+        let slot_raw = app.props[pi].slot_id.raw;
+        if(bidx >= app.phys.bodies.len()) { return(false, @mirror_db_mutation_to_scene) };
+        if(col_idx == 0u16) {
+            match(val) {
+                FieldVal::Vec3(p) => {
+                    app.phys.bodies[bidx].transform.translation = *p;
+                    app.phys.bodies[bidx].sleeping = false;
+                    let rot = app.phys.bodies[bidx].transform.rotation;
+                    for(0usize..app.datamodel.slots.len()) {
+                        si => if(app.datamodel.slots[si].id.raw == slot_raw) {
+                            app.datamodel.slots[si].local_pos = *p;
+                            let sc = app.datamodel.slots[si].local_scale;
+                            app.nexus_db.db.tree.set_local_transform(
+                                RefId::new(slot_raw),
+                                *p,
+                                rot,
+                                sc
+                            );
+                        };
+                    };
+                    if(app.nexus_db.db.table_index(tid)) {
+                        ti => {
+                            let tbl = &mut app.nexus_db.db.tables[ti];
+                            if(tbl.row_of(rref)) {
+                                r => if(r < tbl.predict.len()) {
+                                    tbl.predict[r].confirmed_pos = *p;
+                                };
+                            };
+                        }
+                    };
+                    return(true, @mirror_db_mutation_to_scene)
+                },
+                _ => return(false, @mirror_db_mutation_to_scene)
+            };
+        };
+        if(col_idx == 1u16) {
+            match(val) {
+                FieldVal::Quat(q) => {
+                    app.phys.bodies[bidx].transform.rotation = *q;
+                    let pos = app.phys.bodies[bidx].transform.translation;
+                    for(0usize..app.datamodel.slots.len()) {
+                        si => if(app.datamodel.slots[si].id.raw == slot_raw) {
+                            app.datamodel.slots[si].local_rot = *q;
+                            let sc = app.datamodel.slots[si].local_scale;
+                            app.nexus_db.db.tree.set_local_transform(
+                                RefId::new(slot_raw),
+                                pos,
+                                *q,
+                                sc
+                            );
+                        };
+                    };
+                    if(app.nexus_db.db.table_index(tid)) {
+                        ti => {
+                            let tbl = &mut app.nexus_db.db.tables[ti];
+                            if(tbl.row_of(rref)) {
+                                r => if(r < tbl.predict.len()) {
+                                    tbl.predict[r].confirmed_rot = *q;
+                                };
+                            };
+                        }
+                    };
+                    return(true, @mirror_db_mutation_to_scene)
+                },
+                _ => return(false, @mirror_db_mutation_to_scene)
+            };
+        };
+        if(col_idx == 2u16) {
+            match(val) {
+                FieldVal::Vec3(v) => {
+                    app.phys.bodies[bidx].linear_velocity = *v;
+                    app.phys.bodies[bidx].sleeping = false;
+                    if(app.nexus_db.db.table_index(tid)) {
+                        ti => {
+                            let tbl = &mut app.nexus_db.db.tables[ti];
+                            if(tbl.row_of(rref)) {
+                                r => if(r < tbl.predict.len()) {
+                                    tbl.predict[r].confirmed_vel = *v;
+                                };
+                            };
+                        }
+                    };
+                    return(true, @mirror_db_mutation_to_scene)
+                },
+                _ => return(false, @mirror_db_mutation_to_scene)
+            };
+        };
+        return(false, @mirror_db_mutation_to_scene)
+    };
+
+    if(tid.raw == app.nexus_db.lights_tid.raw) {
+        let mut mirrored = false;
+        for(0usize..app.props.len()) {
+            pi => if(app.props[pi].slot_id.raw == rref.raw
+                or { app.props[pi].prop_id == rref.raw }) {
+                app.props[pi].has_light = true;
+                if(col_idx == 0u16) {
+                    match(val) { FieldVal::Color(c) => app.props[pi].light_color = *c, _ => {} };
+                } else if(col_idx == 1u16) {
+                    match(val) { FieldVal::F32(f) => app.props[pi].light_intensity = *f, _ => {} };
+                } else if(col_idx == 2u16) {
+                    match(val) { FieldVal::F32(f) => app.props[pi].light_range = *f, _ => {} };
+                } else {};
+                mirrored = true;
+            };
+        };
+        for(0usize..app.script_bindings.len()) {
+            bi => if(app.script_bindings[bi].slot_id == rref.raw) {
+                app.script_bindings[bi].has_light = true;
+                if(col_idx == 0u16) {
+                    match(val) {
+                        FieldVal::Color(c) => app.script_bindings[bi].light_color = *c,
+                        _ => {}
+                    };
+                } else if(col_idx == 1u16) {
+                    match(val) {
+                        FieldVal::F32(f) => app.script_bindings[bi].light_intensity = *f,
+                        _ => {}
+                    };
+                } else if(col_idx == 2u16) {
+                    match(val) {
+                        FieldVal::F32(f) => app.script_bindings[bi].light_range = *f,
+                        _ => {}
+                    };
+                } else {};
+                mirrored = true;
+            };
+        };
+        return(mirrored, @mirror_db_mutation_to_scene)
+    };
+
+    false
+}
+
+// =========================================================================
+// New MCP Tool Handlers (9..17)
+// =========================================================================
+
+fn handle_get_component(app: &mut NexusApp, id_raw: &str, args: &str) -> String {
+    let table_s = json_get_string(args, "table") else {
+        return(mcp_text_result(id_raw, "missing `table`", true), @handle_get_component)
+    };
+    sync_missing_slots_to_db(app);
+    let tid = table_id_from_name(&table_s);
+    let ti = app.nexus_db.db.table_index(tid) else {
+        let msg = String::from("{\"ok\":false,\"error\":\"unknown table: ")
+            + json_esc(table_s.as_str()).as_str() + "\"}";
+        return(mcp_text_result(id_raw, msg.as_str(), true), @handle_get_component)
+    };
+    let rref = resolve_table_row_ref(app, ti, args) else {
+        return(
+            mcp_text_result(id_raw, "{\"ok\":false,\"error\":\"missing ref_id or slot_id\"}", true),
+            @handle_get_component
+        )
+    };
+    let tbl = &app.nexus_db.db.tables[ti];
+    let row_idx = tbl.row_of(rref) else {
+        let msg = String::from("{\"ok\":false,\"error\":\"row not found in table ")
+            + json_esc(table_s.as_str()).as_str() + "\",\"ref_id\":"
+            + (rref.raw as i64).to_string().as_str() + "}";
+        return(mcp_text_result(id_raw, msg.as_str(), true), @handle_get_component)
+    };
+    let col_opt = resolve_col_idx(tbl, args) else {
+        e => {
+            let msg = String::from("{\"ok\":false,\"error\":\"") + json_esc(e.as_str()).as_str()
+                + "\"}";
+            return(mcp_text_result(id_raw, msg.as_str(), true), @handle_get_component)
+        }
+    };
+    let mut s = String::with_capacity(512);
+    s.push_str("{\"ok\":true,\"table\":\"");
+    s.push_str(json_esc(tbl.schema.name.as_str()).as_str());
+    s.push_str("\",\"table_policy\":\"");
+    s.push_str(table_policy_name(tbl.schema.policy));
+    s.push_str("\",\"ref_id\":");
+    s.push_str((rref.raw as i64).to_string().as_str());
+    s.push_str(",\"row_stamp\":");
+    s.push_str(format_stamp_json(tbl.row_stamps[row_idx]).as_str());
+    match(col_opt) {
+        Some(ci_u16) => {
+            let ci = ci_u16 as usize;
+            let cdef = &tbl.schema.columns[ci];
+            let col = &tbl.cols[ci];
+            let val = col.get_val(row_idx);
+            let stamp = match(col.policy) {
+                ColPolicy::CrdtLww => if(row_idx < col.stamps.len()) { col.stamps[row_idx] }
+                else { tbl.row_stamps[row_idx] },
+                _ => tbl.row_stamps[row_idx]
+            };
+            let entry = format_col_entry_json(tbl, row_idx, ci);
+            s.push_str(",\"col\":\"");
+            s.push_str(json_esc(cdef.name.as_str()).as_str());
+            s.push_str("\",\"col_index\":");
+            s.push_str((ci as i64).to_string().as_str());
+            s.push_str(",\"type\":\"");
+            s.push_str(field_type_name(cdef.ty));
+            s.push_str("\",\"value\":");
+            s.push_str(format_field_val_json(&val).as_str());
+            s.push_str(",\"policy\":\"");
+            s.push_str(col_policy_name(col.policy).as_str());
+            s.push_str("\",\"stamp\":");
+            s.push_str(format_stamp_json(stamp).as_str());
+            s.push_str(",\"columns\":[");
+            s.push_str(entry.as_str());
+            s.push_str("]}");
+        },
+        None => {
+            s.push_str(",\"columns\":[");
+            for(0usize..tbl.cols.len()) {
+                ci => {
+                    if(ci > 0usize) { s.push(','); };
+                    s.push_str(format_col_entry_json(tbl, row_idx, ci).as_str());
+                }
+            };
+            s.push_str("]}");
+        }
+    };
+    mcp_text_result(id_raw, s.as_str(), false)
+}
+
+fn handle_set_component_field(app: &mut NexusApp, id_raw: &str, args: &str) -> String {
+    let table_s = json_get_string(args, "table") else {
+        return(mcp_text_result(id_raw, "missing `table`", true), @handle_set_component_field)
+    };
+    let val_pos = json_find_field_pos(args, "value") else {
+        return(mcp_text_result(id_raw, "missing `value`", true), @handle_set_component_field)
+    };
+    sync_missing_slots_to_db(app);
+    let tid = table_id_from_name(&table_s);
+    let ti = app.nexus_db.db.table_index(tid) else {
+        let msg = String::from("{\"ok\":false,\"error\":\"unknown table: ")
+            + json_esc(table_s.as_str()).as_str() + "\"}";
+        return(mcp_text_result(id_raw, msg.as_str(), true), @handle_set_component_field)
+    };
+    let rref = resolve_table_row_ref(app, ti, args) else {
+        return(
+            mcp_text_result(
+                id_raw,
+                "{\"ok\":false,\"error\":\"missing ref_id or slot_id\"}",
+                true
+            ),
+            @handle_set_component_field
+        )
+    };
+    let col_opt = resolve_col_idx(&app.nexus_db.db.tables[ti], args) else {
+        e => {
+            let msg = String::from("{\"ok\":false,\"error\":\"") + json_esc(e.as_str()).as_str()
+                + "\"}";
+            return(mcp_text_result(id_raw, msg.as_str(), true), @handle_set_component_field)
+        }
+    };
+    let col_idx = col_opt else {
+        return(mcp_text_result(id_raw, "missing `col`", true), @handle_set_component_field)
+    };
+
+    // Enforce WorldAuthDag + WorldPermissions write authorization.
+    let pk = app.nexus_db.db.local_pubkey;
+    let local_role = role_rank(
+        app.social.permissions.effective_role(app.social.profile.root_pubkey, SlotId::new(rref.raw))
+    );
+    if(not(app.nexus_db.check_write_auth(&pk, local_role))) {
+        return(
+            mcp_text_result(
+                id_raw,
+                "{\"ok\":false,\"error\":\"permission denied by WorldAuthDag\"}",
+                true
+            ),
+            @handle_set_component_field
+        )
+    };
+    if(app.nexus_db.db.auth.state.has_owner
+        and { not(app.nexus_db.db.auth.state.can_edit_slot(&pk, rref)) }) {
+        app.nexus_db.auth_rejected = app.nexus_db.auth_rejected + 1u64;
+        return(
+            mcp_text_result(
+                id_raw,
+                "{\"ok\":false,\"error\":\"permission denied by WorldAuthDag\"}",
+                true
+            ),
+            @handle_set_component_field
+        )
+    };
+
+    let upsert = json_get_bool(args, "upsert", false);
+    if(app.nexus_db.db.tables[ti].row_of(rref).is_none()) {
+        if(upsert) {
+            let _ = app.nexus_db.db.insert_row(tid, rref);
+        } else {
+            let msg = String::from("{\"ok\":false,\"error\":\"row not found in table ")
+                + json_esc(table_s.as_str()).as_str() + "\",\"ref_id\":"
+                + (rref.raw as i64).to_string().as_str() + "}";
+            return(mcp_text_result(id_raw, msg.as_str(), true), @handle_set_component_field)
+        };
+    };
+
+    let col_ty = app.nexus_db.db.tables[ti].schema.columns[col_idx as usize].ty;
+    let col_name = String::from(
+        app.nexus_db.db.tables[ti].schema.columns[col_idx as usize].name.as_str()
+    );
+    let parsed_val = parse_field_val_for_type(args, val_pos, col_ty) else {
+        e => {
+            let msg = String::from("{\"ok\":false,\"error\":\"") + json_esc(e.as_str()).as_str()
+                + "\"}";
+            return(mcp_text_result(id_raw, msg.as_str(), true), @handle_set_component_field)
+        }
+    };
+    let val_json = format_field_val_json(&parsed_val);
+    let delta = app.nexus_db.db.set_cell_local(tid, rref, col_idx, parsed_val) else {
+        return(
+            mcp_text_result(
+                id_raw,
+                "{\"ok\":false,\"error\":\"cell mutation rejected (auth or stale stamp)\"}",
+                true
+            ),
+            @handle_set_component_field
+        )
+    };
+    let mirrored = mirror_db_mutation_to_scene(app, tid, rref, col_idx, &delta.val);
+    let _ = app.nexus_db.db.tree.propagate_transforms();
+    app.archipelago.mark_world_mutated();
+    let root = app.nexus_db.db.world_merkle_root();
+    let merkle_hex = hash32_hex(&root, 8usize);
+    let mut s = String::with_capacity(256);
+    s.push_str("{\"ok\":true,\"table\":\"");
+    s.push_str(json_esc(table_s.as_str()).as_str());
+    s.push_str("\",\"ref_id\":");
+    s.push_str((rref.raw as i64).to_string().as_str());
+    s.push_str(",\"col\":\"");
+    s.push_str(json_esc(col_name.as_str()).as_str());
+    s.push_str("\",\"col_index\":");
+    s.push_str((col_idx as i64).to_string().as_str());
+    s.push_str(",\"value\":");
+    s.push_str(val_json.as_str());
+    s.push_str(",\"stamp\":");
+    s.push_str(format_stamp_json(delta.stamp).as_str());
+    s.push_str(",\"merkle\":\"");
+    s.push_str(merkle_hex.as_str());
+    s.push_str("\",\"mirrored\":");
+    s.push_str(if(mirrored) { "true" } else { "false" });
+    s.push('}');
+    mcp_text_result(id_raw, s.as_str(), false)
+}
+
+fn resolve_shader_preset_name(raw: &str) -> Option<(String, String)> {
+    if(shader_preset_by_name(raw)) {
+        p => return(Some((p.id, p.source)), @resolve_shader_preset_name)
+    };
+    let alias = if(raw == "portal_vortex" or { raw == "Portal Vortex" } or { raw == "portal" }) {
+        "PortalVortex"
+    } else if(raw == "hologram_grid" or { raw == "Hologram Grid" } or { raw == "hologram" }) {
+        "HologramGrid"
+    } else if(raw == "lava_crystal" or { raw == "Lava Crystal" } or { raw == "lava" }) {
+        "LavaCrystal"
+    } else if(raw == "aurora_glow" or { raw == "Aurora Glow" } or { raw == "aurora" }) {
+        "AuroraGlow"
+    } else if(raw == "iridescent_glass" or { raw == "Iridescent Glass" }
+        or { raw == "iridescent" }) {
+        "IridescentGlass"
+    } else {
+        ""
+    };
+    if(alias.len() > 0usize) {
+        if(shader_preset_by_name(alias)) {
+            p => return(Some((p.id, p.source)), @resolve_shader_preset_name)
+        };
+    };
+    None
+}
+
+fn handle_compile_shader(app: &mut NexusApp, id_raw: &str, args: &str) -> String {
+    let preset_opt = json_get_string(args, "preset");
+    let source_opt = json_get_string(args, "source");
+    let mut preset_used = String::new();
+    let shader_src = source_opt else {
+        match(preset_opt) {
+            Some(pname) => match(resolve_shader_preset_name(pname.as_str())) {
+                Some((pid, psrc)) => {
+                    preset_used = pid;
+                    psrc
+                },
+                None => {
+                    let msg = String::from("{\"ok\":false,\"error\":\"unknown shader preset: ")
+                        + json_esc(pname.as_str()).as_str() + "\"}";
+                    return(mcp_text_result(id_raw, msg.as_str(), true), @handle_compile_shader)
+                }
+            },
+            None => return(
+                mcp_text_result(
+                    id_raw,
+                    "{\"ok\":false,\"error\":\"missing `source` or `preset`\"}",
+                    true
+                ),
+                @handle_compile_shader
+            )
+        }
+    };
+
+    // Validate first via `nexus_creative::compile_live_material_shader_str` so invalid/unsafe/`@`
+    // syntax never mutates target slot selection and always reports exact line/col diagnostics!
+    let _precheck = compile_live_material_shader_str(shader_src.as_str()) else {
+        d => {
+            let msg = String::from("{\"ok\":false,\"line\":") + (d.line as i64).to_string().as_str()
+                + ",\"col\":" + (d.col as i64).to_string().as_str() + ",\"error\":\""
+                + json_esc(d.message.as_str()).as_str() + "\"}";
+            return(mcp_text_result(id_raw, msg.as_str(), true), @handle_compile_shader)
+        }
+    };
+
+    let sid = json_get_i64(args, "slot_id", 0i64);
+    if(sid > 0i64) { app.selected_slot_id = sid as u64; };
+
+    match(app.compile_live_shader_for_selected(shader_src.as_str())) {
+        Ok((mat_id, compiled)) => {
+            let mut s = String::with_capacity(512);
+            s.push_str("{\"ok\":true,\"slot_id\":");
+            s.push_str((app.selected_slot_id as i64).to_string().as_str());
+            s.push_str(",\"material_id\":");
+            s.push_str((mat_id as i64).to_string().as_str());
+            if(preset_used.len() > 0usize) {
+                s.push_str(",\"preset\":\"");
+                s.push_str(json_esc(preset_used.as_str()).as_str());
+                s.push('"');
+            };
+            s.push_str(",\"statement_count\":");
+            s.push_str((compiled.statement_count as i64).to_string().as_str());
+            s.push_str(",\"uses_time\":");
+            s.push_str(if(compiled.uses_time) { "true" } else { "false" });
+            s.push_str(",\"uses_world_pos\":");
+            s.push_str(if(compiled.uses_world_pos) { "true" } else { "false" });
+            s.push_str(",\"uses_view_dir\":");
+            s.push_str(if(compiled.uses_view_dir) { "true" } else { "false" });
+            s.push_str(",\"has_emissive\":");
+            s.push_str(if(compiled.has_emissive) { "true" } else { "false" });
+            s.push_str(",\"has_alpha\":");
+            s.push_str(if(compiled.has_alpha) { "true" } else { "false" });
+            s.push_str(",\"wgsl_body\":\"");
+            s.push_str(json_esc(compiled.wgsl_body.as_str()).as_str());
+            s.push_str("\",\"glsl_body\":\"");
+            s.push_str(json_esc(compiled.glsl_body.as_str()).as_str());
+            s.push_str("\"}");
+            mcp_text_result(id_raw, s.as_str(), false)
+        },
+        Err(d) => {
+            let msg = String::from("{\"ok\":false,\"line\":") + (d.line as i64).to_string().as_str()
+                + ",\"col\":" + (d.col as i64).to_string().as_str() + ",\"error\":\""
+                + json_esc(d.message.as_str()).as_str() + "\"}";
+            mcp_text_result(id_raw, msg.as_str(), true)
+        }
+    }
+}
+
+fn handle_list_worlds(app: &mut NexusApp, id_raw: &str, args: &str) -> String {
+    let filter = json_get_string(args, "filter") else { String::new() };
+    let ppos = app.character.position;
+    let dir_j = app.archipelago.directory_json(filter.as_str(), ppos);
+    let saved_j = app.archipelago.saved_json(&app.social.profile.root_pubkey);
+    let active_room = String::from(app.room.slug.as_str());
+    let active_world = String::from(app.archipelago.active_world_id.as_str());
+
+    let mut s = String::with_capacity(1024);
+    s.push_str("{\"ok\":true,\"active_room\":\"");
+    s.push_str(json_esc(active_room.as_str()).as_str());
+    s.push_str("\",\"active_world\":\"");
+    s.push_str(json_esc(active_world.as_str()).as_str());
+    s.push_str("\",\"current_title\":\"");
+    s.push_str(json_esc(app.archipelago.current_manifest.title.as_str()).as_str());
+    s.push_str("\",\"directory\":");
+    s.push_str(dir_j.as_str());
+    s.push_str(",\"mounted_islands\":[");
+    let mlen = app.archipelago.mounted_dbs.len();
+    for(0usize..mlen) {
+        mi => {
+            if(mi > 0usize) { s.push(','); };
+            let root = app.archipelago.mounted_dbs[mi].db.world_merkle_root();
+            let mut rows = 0usize;
+            for(0usize..app.archipelago.mounted_dbs[mi].db.tables.len()) {
+                ti => rows = rows + app.archipelago.mounted_dbs[mi].db.tables[ti].len();
+            };
+            let wid = String::from(app.archipelago.mounted_dbs[mi].world_id.as_str());
+            let ttl = String::from(app.archipelago.mounted_dbs[mi].title.as_str());
+            let anc = app.archipelago.mounted_dbs[mi].anchor;
+            let lod = app.archipelago.mounted_dbs[mi].lod;
+            let dist = (ppos - anc).length();
+            let is_active = wid.as_str() == active_world.as_str()
+                or { wid.as_str() == active_room.as_str() };
+            s.push_str("{\"world_id\":\"");
+            s.push_str(json_esc(wid.as_str()).as_str());
+            s.push_str("\",\"room_slug\":\"");
+            s.push_str(json_esc(wid.as_str()).as_str());
+            s.push_str("\",\"title\":\"");
+            s.push_str(json_esc(ttl.as_str()).as_str());
+            s.push_str("\",\"lod\":");
+            s.push_str((lod as i64).to_string().as_str());
+            s.push_str(",\"distance\":");
+            s.push_str(fmt_f2(dist).as_str());
+            s.push_str(",\"active\":");
+            s.push_str(if(is_active) { "true" } else { "false" });
+            s.push_str(",\"pos\":[");
+            s.push_str(fmt_f2(anc.x).as_str());
+            s.push(',');
+            s.push_str(fmt_f2(anc.y).as_str());
+            s.push(',');
+            s.push_str(fmt_f2(anc.z).as_str());
+            s.push_str("],\"rows\":");
+            s.push_str((rows as i64).to_string().as_str());
+            s.push_str(",\"merkle\":\"");
+            s.push_str(hash32_hex(&root, 6usize).as_str());
+            s.push_str("\"}");
+        }
+    };
+    s.push_str("],\"saved_worlds\":");
+    s.push_str(saved_j.as_str());
+    s.push('}');
+    mcp_text_result(id_raw, s.as_str(), false)
+}
+
+fn parse_template_id(args: &str) -> Result<i32, String> {
+    let vp = json_find_field_pos(args, "template") else { return(Ok(0i32), @parse_template_id) };
+    let b = args.as_bytes();
+    if(vp < b.len() and { b[vp] == 34u8 }) {
+        let (ts, _) = json_parse_string_at(b, vp) else {
+            return(Err(String::from("invalid template string")), @parse_template_id)
+        };
+        let t = ts.as_str();
+        if(t == "SanctuaryValley" or { t == "Sanctuary Valley" } or { t == "sanctuary" }
+            or { t == "sanctuary_valley" } or { t == "0" }) {
+            return(Ok(0i32), @parse_template_id)
+        };
+        if(t == "BlankInfiniteMeadow" or { t == "Blank Infinite Meadow" } or { t == "meadow" }
+            or { t == "blank_meadow" } or { t == "1" }) {
+            return(Ok(1i32), @parse_template_id)
+        };
+        if(t == "StudioBuildGrid" or { t == "Studio Build Grid" } or { t == "studio" }
+            or { t == "studio_grid" } or { t == "2" }) {
+            return(Ok(2i32), @parse_template_id)
+        };
+        if(t == "FloatingSkyIslands" or { t == "Floating Sky Islands" } or { t == "sky_islands" }
+            or { t == "sky" } or { t == "3" }) {
+            return(Ok(3i32), @parse_template_id)
+        };
+        if(t == "TwilightAlpineLake" or { t == "Twilight Alpine Lake" } or { t == "alpine" }
+            or { t == "twilight" } or { t == "twilight_alpine" } or { t == "4" }) {
+            return(Ok(4i32), @parse_template_id)
+        };
+        return(Err(String::from("unknown world template: ") + t), @parse_template_id)
+    };
+    match(json_parse_i64_at(b, vp)) {
+        Some((tid, _)) => if(tid >= 0i64 and { tid <= 4i64 }) { Ok(tid as i32) }
+        else { Err(String::from("template id must be 0..4")) },
+        None => Err(String::from("invalid template parameter"))
+    }
+}
+
+fn parse_visibility_id(args: &str) -> i32 {
+    let vp = json_find_field_pos(args, "visibility") else { return(0i32, @parse_visibility_id) };
+    let b = args.as_bytes();
+    if(vp < b.len() and { b[vp] == 34u8 }) {
+        if(json_parse_string_at(b, vp)) {
+            (vs, _) => {
+                let v = vs.as_str();
+                if(v == "unlisted" or { v == "Unlisted" }) { return(1i32, @parse_visibility_id) };
+                if(v == "private" or { v == "Private" }) { return(2i32, @parse_visibility_id) };
+                return(0i32, @parse_visibility_id)
+            }
+        };
+    };
+    let vi = json_get_i64(args, "visibility", 0i64);
+    if(vi >= 0i64 and { vi <= 2i64 }) { vi as i32 } else { 0i32 }
+}
+
+fn handle_create_world(app: &mut NexusApp, id_raw: &str, args: &str) -> String {
+    let name_opt = match(json_get_string(args, "name")) {
+        Some(n) => Some(n),
+        None => json_get_string(args, "title")
+    };
+    let name = name_opt else {
+        return(
+            mcp_text_result(id_raw, "{\"ok\":false,\"error\":\"missing `name`\"}", true),
+            @handle_create_world
+        )
+    };
+    if(name.len() == 0usize) {
+        return(
+            mcp_text_result(id_raw, "{\"ok\":false,\"error\":\"`name` cannot be empty\"}", true),
+            @handle_create_world
+        )
+    };
+    let tmpl_id = parse_template_id(args) else {
+        e => {
+            let msg = String::from("{\"ok\":false,\"error\":\"") + json_esc(e.as_str()).as_str()
+                + "\"}";
+            return(mcp_text_result(id_raw, msg.as_str(), true), @handle_create_world)
+        }
+    };
+    let vis_id = parse_visibility_id(args);
+    let saved_n = app.archipelago.saved_library.saved.len() as u64;
+    let now_ms = (app.sim_time * 1000.0f32) as u64 + 1u64 + app.frame_count + saved_n * 17u64;
+    let rseed = app.social.profile.root_seed;
+    let rpk = app.social.profile.root_pubkey;
+    let rurl = String::from(app.public_relay_url.as_str());
+    let created = app.archipelago.create_world(
+        name.as_str(),
+        tmpl_id,
+        vis_id,
+        1i32,
+        &rseed,
+        rpk,
+        now_ms,
+        rurl.as_str()
+    );
+    match(created) {
+        Some((wid, ttl)) => {
+            let tlabel = match(template_from_tag(tmpl_id as u8)) {
+                Some(t) => template_name(t),
+                None => "Sanctuary Valley"
+            };
+            let msg = String::from("{\"ok\":true,\"world_id\":\"") + json_esc(wid.as_str()).as_str()
+                + "\",\"room_slug\":\"" + json_esc(wid.as_str()).as_str() + "\",\"title\":\""
+                + json_esc(ttl.as_str()).as_str() + "\",\"template\":\"" + json_esc(tlabel).as_str()
+                + "\"}";
+            mcp_text_result(id_raw, msg.as_str(), false)
+        },
+        None => mcp_text_result(
+            id_raw,
+            "{\"ok\":false,\"error\":\"failed to create world snapshot\"}",
+            true
+        )
+    }
+}
+
+fn handle_switch_world(app: &mut NexusApp, id_raw: &str, args: &str) -> String {
+    let slug_opt = match(json_get_string(args, "room_slug")) {
+        Some(s) => Some(s),
+        None => json_get_string(args, "world_id")
+    };
+    let slug = slug_opt else {
+        return(
+            mcp_text_result(id_raw, "{\"ok\":false,\"error\":\"missing `room_slug`\"}", true),
+            @handle_switch_world
+        )
+    };
+    if(slug.len() == 0usize) {
+        return(
+            mcp_text_result(
+                id_raw,
+                "{\"ok\":false,\"error\":\"`room_slug` cannot be empty\"}",
+                true
+            ),
+            @handle_switch_world
+        )
+    };
+    let prev = String::from(app.room.slug.as_str());
+    app.set_room_slug(slug.as_str());
+    app.archipelago.active_world_id = String::from(app.room.slug.as_str());
+    let msg = String::from("{\"ok\":true,\"previous_room\":\"") + json_esc(prev.as_str()).as_str()
+        + "\",\"room_slug\":\"" + json_esc(app.room.slug.as_str()).as_str()
+        + "\",\"active_world\":\"" + json_esc(app.archipelago.active_world_id.as_str()).as_str()
+        + "\",\"title\":\"" + json_esc(app.archipelago.current_manifest.title.as_str()).as_str()
+        + "\"}";
+    mcp_text_result(id_raw, msg.as_str(), false)
+}
+
+fn handle_get_scene_summary(app: &mut NexusApp, id_raw: &str) -> String {
+    let cp = app.character.position;
+    let eye = app.camera_pose.eye;
+    let fwd = app.camera_pose.forward.normalize_or(Vec3::FORWARD);
+    let active_tool_u = if(app.extra_tool_mode == 4u32) { 4u32 }
+    else if(app.extra_tool_mode == 5u32) { 5u32 }
+    else { tool_mode_id(app.active_tool) };
+    let mut active_panel_count = 0usize;
+    for(0usize..app.ws_ui.panels.len()) {
+        i => if(app.ws_ui.panels[i].active) { active_panel_count = active_panel_count + 1usize; };
+    };
+    let root = app.nexus_db.db.world_merkle_root();
+    let merkle_full = hash32_hex(&root, 32usize);
+
+    let mut s = String::with_capacity(1024);
+    s.push_str("{\"ok\":true,\"room_slug\":\"");
+    s.push_str(json_esc(app.room.slug.as_str()).as_str());
+    s.push_str("\",\"active_world\":\"");
+    s.push_str(json_esc(app.archipelago.active_world_id.as_str()).as_str());
+    s.push_str("\",\"time_of_day\":\"");
+    s.push_str(json_esc(time_of_day_label(app.homeworld.time_of_day)).as_str());
+    s.push_str("\",\"local_avatar\":{\"name\":\"");
+    s.push_str(json_esc(app.local_avatar.name.as_str()).as_str());
+    s.push_str("\",\"vrm_version\":\"");
+    s.push_str(json_esc(app.local_avatar.version_tag.as_str()).as_str());
+    s.push_str("\",\"pos\":[");
+    s.push_str(fmt_f3(cp.x).as_str());
+    s.push(',');
+    s.push_str(fmt_f3(cp.y).as_str());
+    s.push(',');
+    s.push_str(fmt_f3(cp.z).as_str());
+    s.push_str("],\"yaw\":");
+    s.push_str(fmt_f3(app.avatar_yaw).as_str());
+    s.push_str(",\"crouching\":");
+    s.push_str(if(app.character.crouching) { "true" } else { "false" });
+    s.push_str(",\"emote\":\"");
+    s.push_str(emote_kind_label(app.local_avatar.emote.active));
+    s.push_str("\"},\"camera\":{\"mode\":\"");
+    s.push_str(if(app.camera_pose.is_first_person) { "first_person" } else { "third_person" });
+    s.push_str("\",\"first_person\":");
+    s.push_str(if(app.camera_pose.is_first_person) { "true" } else { "false" });
+    s.push_str(",\"eye\":[");
+    s.push_str(fmt_f3(eye.x).as_str());
+    s.push(',');
+    s.push_str(fmt_f3(eye.y).as_str());
+    s.push(',');
+    s.push_str(fmt_f3(eye.z).as_str());
+    s.push_str("],\"forward\":[");
+    s.push_str(fmt_f3(fwd.x).as_str());
+    s.push(',');
+    s.push_str(fmt_f3(fwd.y).as_str());
+    s.push(',');
+    s.push_str(fmt_f3(fwd.z).as_str());
+    s.push_str("],\"yaw\":");
+    s.push_str(fmt_f3(app.camera.yaw).as_str());
+    s.push_str(",\"pitch\":");
+    s.push_str(fmt_f3(app.camera.pitch).as_str());
+    s.push_str(",\"distance\":");
+    s.push_str(fmt_f3(app.camera.distance).as_str());
+    s.push_str("},\"active_tool\":{\"id\":");
+    s.push_str((active_tool_u as i64).to_string().as_str());
+    s.push_str(",\"name\":\"");
+    s.push_str(extra_tool_label(active_tool_u));
+    s.push_str("\"},\"ui_panels\":{\"dash_open\":");
+    s.push_str(if(app.ws_ui.dash_open) { "true" } else { "false" });
+    s.push_str(",\"dash_tab\":\"");
+    s.push_str(json_esc(app.ws_ui.dash_tab.as_str()).as_str());
+    s.push_str("\",\"radial_open\":");
+    s.push_str(if(app.ws_ui.radial_open) { "true" } else { "false" });
+    s.push_str(",\"radial_menu\":\"");
+    s.push_str(json_esc(app.ws_ui.radial_menu.as_str()).as_str());
+    s.push_str("\",\"script_graph_open\":");
+    s.push_str(if(app.ws_ui.graph_open) { "true" } else { "false" });
+    s.push_str(",\"chat_open\":");
+    s.push_str(if(app.ws_ui.chat_open) { "true" } else { "false" });
+    s.push_str(",\"text_focused\":");
+    s.push_str(if(app.ws_ui.is_text_focused()) { "true" } else { "false" });
+    s.push_str(",\"active_panel_count\":");
+    s.push_str((active_panel_count as i64).to_string().as_str());
+    s.push_str("},\"slot_count\":");
+    s.push_str((app.datamodel.slots.len() as i64).to_string().as_str());
+    s.push_str(",\"prop_count\":");
+    s.push_str((app.props.len() as i64).to_string().as_str());
+    s.push_str(",\"script_count\":");
+    s.push_str((app.script_engine.slots.len() as i64).to_string().as_str());
+    s.push_str(",\"live_shader_count\":");
+    s.push_str((app.live_shaders.len() as i64).to_string().as_str());
+    s.push_str(",\"selected_slot_id\":");
+    s.push_str((app.selected_slot_id as i64).to_string().as_str());
+    s.push_str(",\"merkle_root\":\"");
+    s.push_str(merkle_full.as_str());
+    s.push_str("\",\"nearby_avatars\":[");
+    let mut emitted_av = 0usize;
+    if(app.bot_enabled) {
+        let bp = app.bot_pos;
+        let bdist = (bp - cp).length();
+        s.push_str("{\"kind\":\"bot\",\"name\":\"");
+        s.push_str(json_esc(app.bot_avatar.name.as_str()).as_str());
+        s.push_str("\",\"pos\":[");
+        s.push_str(fmt_f3(bp.x).as_str());
+        s.push(',');
+        s.push_str(fmt_f3(bp.y).as_str());
+        s.push(',');
+        s.push_str(fmt_f3(bp.z).as_str());
+        s.push_str("],\"yaw\":");
+        s.push_str(fmt_f3(app.bot_yaw).as_str());
+        s.push_str(",\"distance\":");
+        s.push_str(fmt_f2(bdist).as_str());
+        s.push('}');
+        emitted_av = emitted_av + 1usize;
+    };
+    for(0usize..app.live_peers.len()) {
+        pi => {
+            if(emitted_av > 0usize) { s.push(','); };
+            let p = &app.live_peers[pi];
+            let pdist = (p.pos - cp).length();
+            s.push_str("{\"kind\":\"peer\",\"node_id\":\"");
+            s.push_str(bytes_hex(&p.node_id).as_str());
+            s.push_str("\",\"pos\":[");
+            s.push_str(fmt_f3(p.pos.x).as_str());
+            s.push(',');
+            s.push_str(fmt_f3(p.pos.y).as_str());
+            s.push(',');
+            s.push_str(fmt_f3(p.pos.z).as_str());
+            s.push_str("],\"yaw\":");
+            s.push_str(fmt_f3(p.yaw).as_str());
+            s.push_str(",\"distance\":");
+            s.push_str(fmt_f2(pdist).as_str());
+            s.push_str(",\"emote_id\":");
+            s.push_str((p.emote_id as i64).to_string().as_str());
+            s.push('}');
+            emitted_av = emitted_av + 1usize;
+        }
+    };
+    s.push_str("]}");
+    mcp_text_result(id_raw, s.as_str(), false)
+}
+
+fn find_script_slot_idx(app: &NexusApp, req_slot_id: i64) -> Option<usize> {
+    if(req_slot_id > 0i64) {
+        let target = req_slot_id as u64;
+        for(0usize..app.script_engine.slots.len()) {
+            i => if(app.script_engine.slots[i].slot_id == target) {
+                return(Some(i), @find_script_slot_idx)
+            };
+        };
+        return(None, @find_script_slot_idx)
+    };
+    if(app.selected_slot_id > 0u64) {
+        for(0usize..app.script_engine.slots.len()) {
+            i => if(app.script_engine.slots[i].slot_id == app.selected_slot_id) {
+                return(Some(i), @find_script_slot_idx)
+            };
+        };
+    };
+    if(app.script_engine.slots.len() > 0usize) { Some(0usize) } else { None }
+}
+
+fn parse_eval_arg_elem(
+    b: &[u8],
+    start: usize,
+    vm: &mut GbcVm,
+    expected_ty: u8
+) -> (u64, usize) {
+    let i = skip_ws(b, start);
+    if(i >= b.len()) { return((0u64, i), @parse_eval_arg_elem) };
+    if(expected_ty == TY_PTR) {
+        if(json_parse_string_at(b, i)) {
+            (sv, ni) => return((vm.intern_str(sv), ni), @parse_eval_arg_elem)
+        };
+        let end = json_skip_value(b, i);
+        return((vm.intern_str(String::new()), end), @parse_eval_arg_elem)
+    };
+    if(expected_ty == TY_F32) {
+        if(json_parse_f32_at(b, i)) {
+            (fv, ni) => return((u64_from_f32_val(fv), ni), @parse_eval_arg_elem)
+        };
+        let end = json_skip_value(b, i);
+        return((u64_from_f32_val(0.0f32), end), @parse_eval_arg_elem)
+    };
+    if(expected_ty == TY_I1) {
+        if(json_parse_bool_at(b, i)) {
+            (bv, ni) => return((if(bv) { 1u64 } else { 0u64 }, ni), @parse_eval_arg_elem)
+        };
+        if(json_parse_i64_at(b, i)) {
+            (iv, ni) => return((if(iv != 0i64) { 1u64 } else { 0u64 }, ni), @parse_eval_arg_elem)
+        };
+        let end = json_skip_value(b, i);
+        return((0u64, end), @parse_eval_arg_elem)
+    };
+    if(json_parse_i64_at(b, i)) {
+        (iv, ni) => return((u64_of_i64(iv), ni), @parse_eval_arg_elem)
+    };
+    if(json_parse_f32_at(b, i)) {
+        (fv, ni) => return((u64_of_i64(fv as i64), ni), @parse_eval_arg_elem)
+    };
+    if(json_parse_bool_at(b, i)) {
+        (bv, ni) => return((if(bv) { 1u64 } else { 0u64 }, ni), @parse_eval_arg_elem)
+    };
+    let end = json_skip_value(b, i);
+    (0u64, end)
+}
+
+fn handle_eval_script_fn(app: &mut NexusApp, id_raw: &str, args: &str) -> String {
+    let fn_opt = match(json_get_string(args, "fn_name")) {
+        Some(f) => Some(f),
+        None => match(json_get_string(args, "fn")) {
+            Some(f) => Some(f),
+            None => json_get_string(args, "export_sym")
+        }
+    };
+    let fn_name = fn_opt else {
+        return(
+            mcp_text_result(id_raw, "{\"ok\":false,\"error\":\"missing `fn_name`\"}", true),
+            @handle_eval_script_fn
+        )
+    };
+    let req_sid = json_get_i64(args, "slot_id", 0i64);
+    let idx = find_script_slot_idx(app, req_sid) else {
+        return(
+            mcp_text_result(
+                id_raw,
+                "{\"ok\":false,\"error\":\"no loaded script found for slot\"}",
+                true
+            ),
+            @handle_eval_script_fn
+        )
+    };
+    let fuel_i = json_get_i64(args, "fuel", app.script_engine.fuel_limit as i64);
+    let fuel = if(fuel_i <= 0i64) { GBC_DEFAULT_FUEL } else { fuel_i as u64 };
+
+    // Resolve function id by export symbol or compiled function name.
+    let sid = app.script_engine.slots[idx].slot_id;
+    let mut fid_opt = app.script_engine.slots[idx].compiled.module.find_export(fn_name.as_str());
+    if(fid_opt.is_none()) {
+        for(0usize..app.script_engine.slots[idx].compiled.fns.len()) {
+            fi => if(app.script_engine.slots[idx].compiled.fns[fi].name.as_str()
+                == fn_name.as_str()) {
+                fid_opt = Some(app.script_engine.slots[idx].compiled.fns[fi].fn_id);
+                break(())
+            };
+        };
+    };
+    if(fid_opt.is_none()) {
+        for(0usize..app.script_engine.slots[idx].compiled.module.fns.len()) {
+            fi => if(app.script_engine.slots[idx].compiled.module.fns[fi].name.as_str()
+                == fn_name.as_str()) {
+                fid_opt = Some(fi);
+                break(())
+            };
+        };
+    };
+    let fid = fid_opt else {
+        let msg = String::from("{\"ok\":false,\"error\":\"function not found: ")
+            + json_esc(fn_name.as_str()).as_str() + "\",\"slot_id\":"
+            + (sid as i64).to_string().as_str() + "}";
+        return(mcp_text_result(id_raw, msg.as_str(), true), @handle_eval_script_fn)
+    };
+
+    // Build typed VM argument vector from optional JSON `args` array.
+    let pcount = app.script_engine.slots[idx].compiled.module.fns[fid].params.len();
+    let mut param_tys: Vec<u8> = Vec::with_capacity(pcount);
+    for(0usize..pcount) {
+        pi => {
+            let pvid = app.script_engine.slots[idx].compiled.module.fns[fid].params[pi] as usize;
+            let pty = app.script_engine.slots[idx].compiled.module.fns[fid].val_tys[pvid];
+            Vec::push(&mut param_tys, pty);
+        }
+    };
+    let mut gargs: Vec<u64> = Vec::with_capacity(pcount);
+    if(json_find_field_pos(args, "args")) {
+        ap => {
+            let ab = args.as_bytes();
+            let mut cur = skip_ws(ab, ap);
+            if(cur < ab.len() and { ab[cur] == 91u8 }) {
+                cur = cur + 1usize;
+                let mut ai = 0usize;
+                while({ cur < ab.len() and { ai < pcount } }) {
+                    cur = skip_ws(ab, cur);
+                    if(cur >= ab.len() or { ab[cur] == 93u8 }) { break(()) };
+                    let pty = param_tys[ai];
+                    let vm_ref = &mut app.script_engine.slots[idx].vm;
+                    let (v, next_c) = parse_eval_arg_elem(ab, cur, vm_ref, pty);
+                    Vec::push(&mut gargs, v);
+                    ai = ai + 1usize;
+                    cur = skip_ws(ab, next_c);
+                    if(cur < ab.len() and { ab[cur] == 44u8 }) { cur = cur + 1usize; }
+                    else { break(()) };
+                };
+            };
+        }
+    };
+    while({ gargs.len() < pcount }) { Vec::push(&mut gargs, 0u64); };
+
+    // Build ScriptContext for this slot.
+    let mut slot_pos = Vec3::ZERO;
+    for(0usize..app.datamodel.slots.len()) {
+        si => if(app.datamodel.slots[si].id.raw == sid) {
+            slot_pos = app.datamodel.slots[si].local_pos;
+            break(())
+        };
+    };
+    let pdist = (slot_pos - app.character.position).length();
+    let ctx = ScriptContext::new(
+        app.sim_time,
+        0.016666668f32,
+        slot_pos,
+        pdist,
+        fn_name.as_str() == "on_interact",
+        app.local_peer_id()
+    );
+
+    let ret_ty = app.script_engine.slots[idx].compiled.module.fns[fid].ret_ty;
+    let eng = &mut app.script_engine;
+    let db_ref = &mut app.nexus_db.db;
+    let slot = &mut eng.slots[idx];
+    let res = slot.vm.call_script_fn(
+        &slot.compiled.module,
+        fid,
+        &gargs,
+        sid,
+        &ctx,
+        &mut eng.world,
+        &mut eng.console,
+        db_ref,
+        fuel
+    );
+    slot.last_fuel_used = res.fuel_used as u32;
+    let cmd_cnt = slot.vm.commands.len();
+
+    let st_s = match(res.status) {
+        GbcStatus::Success => "OK",
+        GbcStatus::FuelExhausted => "FUEL_EXHAUSTED",
+        GbcStatus::StackOverflow => "STACK_OVERFLOW",
+        GbcStatus::CommandLimitExceeded => "COMMAND_LIMIT_EXCEEDED",
+        GbcStatus::RuntimeError => "RUNTIME_ERROR"
+    };
+    let ok = match(res.status) { GbcStatus::Success => true, _ => false };
+
+    let (ret_type_name, val_json) = if(ret_ty == TY_VOID) {
+        ("void", String::from("null"))
+    } else if(ret_ty == TY_I1) {
+        ("bool", if(res.value != 0u64) { String::from("true") } else { String::from("false") })
+    } else if(ret_ty == TY_F32) {
+        ("f32", fmt_f3(f32_from_u64_bits(res.value)))
+    } else if(ret_ty == TY_PTR) {
+        let resolved = app.script_engine.slots[idx].vm.resolve_str(res.value);
+        ("string", String::from("\"") + json_esc(resolved.as_str()).as_str() + "\"")
+    } else {
+        ("i64", i64_of_u64(res.value).to_string())
+    };
+
+    let mut s = String::with_capacity(512);
+    s.push_str("{\"ok\":");
+    s.push_str(if(ok) { "true" } else { "false" });
+    s.push_str(",\"status\":\"");
+    s.push_str(st_s);
+    s.push_str("\",\"slot_id\":");
+    s.push_str((sid as i64).to_string().as_str());
+    s.push_str(",\"fn\":\"");
+    s.push_str(json_esc(fn_name.as_str()).as_str());
+    s.push_str("\",\"ret_type\":\"");
+    s.push_str(ret_type_name);
+    s.push_str("\",\"value\":");
+    s.push_str(val_json.as_str());
+    s.push_str(",\"fuel_used\":");
+    s.push_str((res.fuel_used as i64).to_string().as_str());
+    s.push_str(",\"commands_emitted\":");
+    s.push_str((cmd_cnt as i64).to_string().as_str());
+    s.push_str(",\"error\":\"");
+    s.push_str(json_esc(res.error.as_str()).as_str());
+    s.push_str("\",\"console\":[");
+    for(0usize..res.logs.len()) {
+        li => {
+            if(li > 0usize) { s.push(','); };
+            s.push('"');
+            s.push_str(json_esc(res.logs[li].as_str()).as_str());
+            s.push('"');
+        }
+    };
+    s.push_str("]}");
+    mcp_text_result(id_raw, s.as_str(), not(ok))
+}
+
+fn handle_script_console(app: &mut NexusApp, id_raw: &str, args: &str) -> String {
+    let filter_sid = json_get_i64(args, "slot_id", 0i64);
+    let limit_i = json_get_i64(args, "limit", 64i64);
+    let limit = if(limit_i <= 0i64) { 64usize } else { limit_i as usize };
+    let do_clear = json_get_bool(args, "clear", false);
+
+    let mut s = String::with_capacity(1024);
+    s.push_str("{\"ok\":true,\"script_count\":");
+    s.push_str((app.script_engine.slots.len() as i64).to_string().as_str());
+    s.push_str(",\"fuel_limit\":");
+    s.push_str((app.script_engine.fuel_limit as i64).to_string().as_str());
+    s.push_str(",\"total_logged\":");
+    s.push_str((app.script_engine.console.total_logged as i64).to_string().as_str());
+    s.push_str(",\"scripts\":[");
+    for(0usize..app.script_engine.slots.len()) {
+        i => {
+            if(i > 0usize) { s.push(','); };
+            let sl = &app.script_engine.slots[i];
+            let mut sname = String::new();
+            for(0usize..app.datamodel.slots.len()) {
+                di => if(app.datamodel.slots[di].id.raw == sl.slot_id) {
+                    sname = String::from(app.datamodel.slots[di].name.as_str());
+                    break(())
+                };
+            };
+            let err_s = match(&sl.last_error) {
+                Some(d) => String::from(d.message.as_str()),
+                None => String::new()
+            };
+            s.push_str("{\"slot_id\":");
+            s.push_str((sl.slot_id as i64).to_string().as_str());
+            s.push_str(",\"name\":\"");
+            s.push_str(json_esc(sname.as_str()).as_str());
+            s.push_str("\",\"started\":");
+            s.push_str(if(sl.started) { "true" } else { "false" });
+            s.push_str(",\"last_fuel_used\":");
+            s.push_str((sl.last_fuel_used as i64).to_string().as_str());
+            s.push_str(",\"last_error\":\"");
+            s.push_str(json_esc(err_s.as_str()).as_str());
+            s.push_str("\",\"functions\":[");
+            for(0usize..sl.compiled.fns.len()) {
+                fi => {
+                    if(fi > 0usize) { s.push(','); };
+                    s.push('"');
+                    s.push_str(json_esc(sl.compiled.fns[fi].name.as_str()).as_str());
+                    s.push('"');
+                }
+            };
+            s.push_str("]}");
+        }
+    };
+    s.push_str("],\"console\":[");
+
+    let mut collected: Vec<ConsoleLine> = if(filter_sid > 0i64) {
+        ScriptConsole::lines_for_slot(&app.script_engine.console, filter_sid as u64)
+    } else {
+        let n = ScriptConsole::len(&app.script_engine.console);
+        let mut all: Vec<ConsoleLine> = Vec::with_capacity(n);
+        for(0usize..n) {
+            i => if(ScriptConsole::line(&app.script_engine.console, i)) {
+                ln => Vec::push(&mut all, ln);
+            };
+        };
+        all
+    };
+    let start_i = if(collected.len() > limit) { collected.len() - limit } else { 0usize };
+    for(start_i..collected.len()) {
+        ci => {
+            if(ci > start_i) { s.push(','); };
+            let ln = &collected[ci];
+            s.push_str("{\"slot_id\":");
+            s.push_str((ln.slot_id as i64).to_string().as_str());
+            s.push_str(",\"level\":\"");
+            s.push_str(ConsoleLine::level_tag(ln.level));
+            s.push_str("\",\"time_s\":");
+            s.push_str(fmt_f3(ln.time_s).as_str());
+            s.push_str(",\"text\":\"");
+            s.push_str(json_esc(ln.text.as_str()).as_str());
+            s.push_str("\",\"formatted\":\"");
+            s.push_str(json_esc(ConsoleLine::format(ln).as_str()).as_str());
+            s.push_str("\"}");
+        }
+    };
+    let _ = &mut collected;
+    if(do_clear) { ScriptConsole::clear(&mut app.script_engine.console); };
+    s.push_str("]}");
+    mcp_text_result(id_raw, s.as_str(), false)
+}
+
+// =========================================================================
+// Main MCP Tool Dispatch (All 7 Legacy + 10 Extended Tools)
+// =========================================================================
+
 fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
-    let tool = json_get_string(body, "name") else {
+    let params_str = json_extract_object_slice(body, "params") else { String::from(body) };
+    let tool = json_get_string(params_str.as_str(), "name") else {
         return(mcp_text_result(id_raw, "missing tool name", true), @handle_tool_call)
     };
+    let args_str = json_extract_object_slice(params_str.as_str(), "arguments") else {
+        String::from(params_str.as_str())
+    };
+    let args = args_str.as_str();
     let tname = String::as_str(&tool);
 
     if(tname == "nexus_db_stats") {
@@ -310,16 +2151,17 @@ fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
     };
 
     if(tname == "nexus_spawn_prop") {
-        let shape = json_get_i64(body, "shape", 0i64);
-        let x = json_get_f32(body, "x", 0.0f32);
-        let y = json_get_f32(body, "y", 2.0f32);
-        let z = json_get_f32(body, "z", 2.0f32);
+        let shape = json_get_i64(args, "shape", 0i64);
+        let x = json_get_f32(args, "x", 0.0f32);
+        let y = json_get_f32(args, "y", 2.0f32);
+        let z = json_get_f32(args, "z", 2.0f32);
         let ok = if(shape == 4i64) {
             app.spawn_hovercraft_at(Vec3::new(x, y, z))
         } else {
             let sid = if(shape < 0i64) { 0u32 } else { shape as u32 };
             app.spawn_prop_at(Vec3::new(x, y, z), sid, false)
         };
+        if(ok) { sync_missing_slots_to_db(app); };
         let msg = if(ok) {
             String::from("{\"ok\":true,\"db\":") + app.nexus_db_stats_json().as_str() + "}"
         } else {
@@ -329,8 +2171,8 @@ fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
     };
 
     if(tname == "nexus_reparent_slot") {
-        let cid = json_get_i64(body, "child_id", 0i64);
-        let pid = json_get_i64(body, "parent_id", 0i64);
+        let cid = json_get_i64(args, "child_id", 0i64);
+        let pid = json_get_i64(args, "parent_id", 0i64);
         if(cid <= 0i64) {
             return(mcp_text_result(id_raw, "invalid child_id", true), @handle_tool_call)
         };
@@ -346,7 +2188,7 @@ fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
     };
 
     if(tname == "nexus_set_time_of_day") {
-        let ts = json_get_string(body, "time") else {
+        let ts = json_get_string(args, "time") else {
             return(mcp_text_result(id_raw, "missing time", true), @handle_tool_call)
         };
         let tv = String::as_str(&ts);
@@ -363,10 +2205,10 @@ fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
     };
 
     if(tname == "nexus_set_script") {
-        let src = json_get_string(body, "source") else {
+        let src = json_get_string(args, "source") else {
             return(mcp_text_result(id_raw, "missing source", true), @handle_tool_call)
         };
-        let sid = json_get_i64(body, "slot_id", 0i64);
+        let sid = json_get_i64(args, "slot_id", 0i64);
         if(sid > 0i64) { app.selected_slot_id = sid as u64; };
         let (ok, msg) = match(app.reload_selected_script(String::as_str(&src))) {
             Ok(ops) => (
@@ -383,13 +2225,13 @@ fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
     };
 
     if(tname == "nexus_run_gbc") {
-        let hex = json_get_string(body, "gbc_hex") else {
+        let hex = json_get_string(args, "gbc_hex") else {
             return(mcp_text_result(id_raw, "missing gbc_hex", true), @handle_tool_call)
         };
-        let sym = json_get_string(body, "export_sym") else {
+        let sym = json_get_string(args, "export_sym") else {
             return(mcp_text_result(id_raw, "missing export_sym", true), @handle_tool_call)
         };
-        let fuel_i = json_get_i64(body, "fuel", GBC_DEFAULT_FUEL as i64);
+        let fuel_i = json_get_i64(args, "fuel", GBC_DEFAULT_FUEL as i64);
         let fuel = if(fuel_i <= 0i64) { GBC_DEFAULT_FUEL } else { fuel_i as u64 };
         let bytes = decode_hex_bytes(String::as_str(&hex));
         let module = GbcModule::decode(&bytes) else {
@@ -422,8 +2264,8 @@ fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
     };
 
     if(tname == "nexus_load_gbc_slot") {
-        let sid = json_get_i64(body, "slot_id", app.selected_slot_id as i64);
-        let hex = json_get_string(body, "bytecode_hex") else {
+        let sid = json_get_i64(args, "slot_id", app.selected_slot_id as i64);
+        let hex = json_get_string(args, "bytecode_hex") else {
             return(mcp_text_result(id_raw, "missing `bytecode_hex`", true), @handle_tool_call)
         };
         let bytes = decode_hex_bytes(String::as_str(&hex));
@@ -450,8 +2292,41 @@ fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
         };
     };
 
+    // Extended deep inspection & live world manipulation tools
+    if(tname == "nexus_get_component") {
+        return(handle_get_component(app, id_raw, args), @handle_tool_call)
+    };
+    if(tname == "nexus_set_component_field") {
+        return(handle_set_component_field(app, id_raw, args), @handle_tool_call)
+    };
+    if(tname == "nexus_compile_shader") {
+        return(handle_compile_shader(app, id_raw, args), @handle_tool_call)
+    };
+    if(tname == "nexus_list_worlds") {
+        return(handle_list_worlds(app, id_raw, args), @handle_tool_call)
+    };
+    if(tname == "nexus_create_world") {
+        return(handle_create_world(app, id_raw, args), @handle_tool_call)
+    };
+    if(tname == "nexus_switch_world") {
+        return(handle_switch_world(app, id_raw, args), @handle_tool_call)
+    };
+    if(tname == "nexus_get_scene_summary") {
+        return(handle_get_scene_summary(app, id_raw), @handle_tool_call)
+    };
+    if(tname == "nexus_eval_script_fn") {
+        return(handle_eval_script_fn(app, id_raw, args), @handle_tool_call)
+    };
+    if(tname == "nexus_script_console") {
+        return(handle_script_console(app, id_raw, args), @handle_tool_call)
+    };
+
     mcp_text_result(id_raw, ("unknown tool: " + tname).as_str(), true)
 }
+
+// =========================================================================
+// JSON-RPC 2.0 & Non-Blocking Streamable HTTP Transport
+// =========================================================================
 
 fn dispatch_mcp_jsonrpc(app: &mut NexusApp, body: &str) -> (u16, String) {
     let id_raw = json_get_raw_id(body);
