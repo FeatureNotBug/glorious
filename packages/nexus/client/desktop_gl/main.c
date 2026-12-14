@@ -101,6 +101,7 @@ extern void      nexus_native_cycle_avatar(uintptr_t ctx, int32_t dir);
 extern void      nexus_native_toggle_sit(uintptr_t ctx);
 extern void      nexus_native_toggle_mirror(uintptr_t ctx);
 extern float     nexus_native_fps(uintptr_t ctx);
+extern uint32_t  nexus_native_mcp_port(uintptr_t ctx);
 
 // =========================================================================
 // Constants (matching `native_gl_api.glorious` and `worldspace_ui.glorious`)
@@ -1578,15 +1579,310 @@ static uint32_t poll_movement_keys(int ui_open) {
     return m;
 }
 
-static void set_pointer_lock(SDL_Window *win, int *locked, int want) {
+static void set_pointer_lock(SDL_Window *win, int *locked, int want, int is_hidden) {
     if (*locked == want) return;
     *locked = want;
+    if (is_hidden) return;
     SDL_SetRelativeMouseMode(want ? SDL_TRUE : SDL_FALSE);
     SDL_SetWindowGrab(win, want ? SDL_TRUE : SDL_FALSE);
     if (want) {
         int dummy_x = 0, dummy_y = 0;
         SDL_GetRelativeMouseState(&dummy_x, &dummy_y);
     }
+}
+
+// =========================================================================
+// Optional Automated Verification Driver (`NEXUS_DRIVE_DIR=<dir>`)
+// =========================================================================
+
+static int drive_save_ppm(const char *dir, const char *name, int w, int h) {
+    if (!dir || !dir[0] || w < 2 || h < 2) return 0;
+    glFinish();
+    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    glReadBuffer(GL_BACK);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    size_t row_bytes = (size_t)w * 3u;
+    uint8_t *buf = (uint8_t *)malloc(row_bytes * (size_t)h);
+    if (!buf) return 0;
+    glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, buf);
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s.ppm", dir, name);
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        free(buf);
+        return 0;
+    }
+    fprintf(fp, "P6\n%d %d\n255\n", w, h);
+    for (int y = h - 1; y >= 0; y--) {
+        fwrite(buf + (size_t)y * row_bytes, 1, row_bytes, fp);
+    }
+    fclose(fp);
+    free(buf);
+    return 1;
+}
+
+static void drive_log_telemetry(FILE *logf, uintptr_t ctx, const char *tag,
+                                int pointer_locked, int draw_w, int draw_h) {
+    GLenum err = glGetError();
+    float fps = nexus_native_fps(ctx);
+    int ui_open = nexus_native_ws_ui_has_any_open(ctx);
+    int text_foc = nexus_native_ws_ui_is_text_focused(ctx);
+    uint32_t mcp_port = nexus_native_mcp_port(ctx);
+    uint32_t pkts = nexus_native_packet_count(ctx);
+    uint32_t meshes = nexus_native_mesh_count(ctx);
+    uint32_t texs = nexus_native_texture_count(ctx);
+    char line[512];
+    snprintf(line, sizeof(line),
+             "[DRIVE] shot=%s size=%dx%d fps=%.1f pointer_locked=%d ui_open=%d "
+             "text_focused=%d mcp_port=%u draw_packets=%u meshes=%u textures=%u gl_error=0x%x\n",
+             tag, draw_w, draw_h, fps, pointer_locked, ui_open, text_foc,
+             mcp_port, pkts, meshes, texs, (unsigned)err);
+    fputs(line, stdout);
+    fflush(stdout);
+    if (logf) {
+        fputs(line, logf);
+        fflush(logf);
+    }
+}
+
+typedef struct {
+    SDL_Window *win;
+    uintptr_t ctx;
+    int is_hidden;
+    int *running;
+    int *pointer_locked;
+    int *rmb_down;
+    int *lmb_world_held;
+    float *rmb_start_x;
+    float *rmb_start_y;
+    float *rmb_moved;
+    int *win_w;
+    int *win_h;
+    int *draw_w;
+    int *draw_h;
+    float *mouse_dx;
+    float *mouse_dy;
+    float *wheel_delta;
+    uint32_t *actions;
+} EventCtx;
+
+static void handle_sdl_event(const SDL_Event *ev, EventCtx *ec) {
+    if (ev->type == SDL_QUIT) {
+        *ec->running = 0;
+    } else if (ev->type == SDL_WINDOWEVENT) {
+        if (ev->window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
+            ev->window.event == SDL_WINDOWEVENT_RESIZED) {
+            SDL_GL_GetDrawableSize(ec->win, ec->draw_w, ec->draw_h);
+            if (*ec->draw_w >= 64 && *ec->draw_h >= 48) {
+                nexus_native_resize(ec->ctx, (uint32_t)*ec->draw_w, (uint32_t)*ec->draw_h);
+            }
+        } else if (ev->window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+            set_pointer_lock(ec->win, ec->pointer_locked, 0, ec->is_hidden);
+            *ec->rmb_down = 0;
+            *ec->lmb_world_held = 0;
+        }
+    } else if (ev->type == SDL_MOUSEMOTION) {
+        if (*ec->pointer_locked) {
+            *ec->mouse_dx += (float)ev->motion.xrel;
+            *ec->mouse_dy += (float)ev->motion.yrel;
+            nexus_native_ws_ui_pointer_move(ec->ctx, 0.5f, 0.5f);
+        } else {
+            float nx = (float)ev->motion.x / (float)*ec->win_w;
+            float ny = (float)ev->motion.y / (float)*ec->win_h;
+            nexus_native_ws_ui_pointer_move(ec->ctx, nx, ny);
+            if (*ec->rmb_down) {
+                *ec->mouse_dx += (float)ev->motion.xrel;
+                *ec->mouse_dy += (float)ev->motion.yrel;
+                float ddx = (float)ev->motion.x - *ec->rmb_start_x;
+                float ddy = (float)ev->motion.y - *ec->rmb_start_y;
+                float dist = sqrtf(ddx * ddx + ddy * ddy);
+                if (dist > *ec->rmb_moved) *ec->rmb_moved = dist;
+            }
+        }
+    } else if (ev->type == SDL_MOUSEBUTTONDOWN) {
+        float nx = *ec->pointer_locked ? 0.5f : ((float)ev->button.x / (float)*ec->win_w);
+        float ny = *ec->pointer_locked ? 0.5f : ((float)ev->button.y / (float)*ec->win_h);
+        if (ev->button.button == SDL_BUTTON_RIGHT) {
+            *ec->rmb_down = 1;
+            *ec->rmb_start_x = (float)ev->button.x;
+            *ec->rmb_start_y = (float)ev->button.y;
+            *ec->rmb_moved = 0.0f;
+        } else if (ev->button.button == SDL_BUTTON_LEFT) {
+            int hit = nexus_native_ws_ui_pointer_down(ec->ctx, nx, ny, 0u);
+            if (!hit && !nexus_native_ws_ui_has_any_open(ec->ctx)) {
+                if (!*ec->pointer_locked) {
+                    set_pointer_lock(ec->win, ec->pointer_locked, 1, ec->is_hidden);
+                } else {
+                    *ec->actions |= ACT_THROW;
+                    *ec->lmb_world_held = 1;
+                }
+            }
+        }
+    } else if (ev->type == SDL_MOUSEBUTTONUP) {
+        if (ev->button.button == SDL_BUTTON_RIGHT) {
+            *ec->rmb_down = 0;
+            if (*ec->rmb_moved < 7.0f) {
+                nexus_native_ws_ui_key_down(ec->ctx, WS_KEY_GRAVE, 0u, 0);
+                if (nexus_native_ws_ui_has_any_open(ec->ctx)) {
+                    set_pointer_lock(ec->win, ec->pointer_locked, 0, ec->is_hidden);
+                }
+            }
+        } else if (ev->button.button == SDL_BUTTON_LEFT) {
+            *ec->lmb_world_held = 0;
+            nexus_native_ws_ui_pointer_up(ec->ctx);
+        }
+    } else if (ev->type == SDL_MOUSEWHEEL) {
+        float wy = (float)ev->wheel.y;
+        if (!nexus_native_ws_ui_wheel(ec->ctx, -wy * 120.0f)) {
+            *ec->wheel_delta += wy;
+        }
+    } else if (ev->type == SDL_TEXTINPUT) {
+        if (nexus_native_ws_ui_is_text_focused(ec->ctx)) {
+            size_t n = strlen(ev->text.text);
+            if (n > 0) {
+                nexus_native_ws_ui_insert_text(ec->ctx, (uintptr_t)ev->text.text, n);
+            }
+        }
+    } else if (ev->type == SDL_KEYDOWN) {
+        SDL_Keycode sym = ev->key.keysym.sym;
+        int ctrl = (ev->key.keysym.mod & KMOD_CTRL) != 0;
+        int repeat = ev->key.repeat != 0;
+
+        if (sym == SDLK_ESCAPE && !repeat && *ec->pointer_locked) {
+            set_pointer_lock(ec->win, ec->pointer_locked, 0, ec->is_hidden);
+            *ec->lmb_world_held = 0;
+            if (nexus_native_ws_ui_has_any_open(ec->ctx)) {
+                nexus_native_ws_ui_key_down(ec->ctx, WS_KEY_ESCAPE, 0u, 0);
+            }
+            return;
+        }
+
+        if (ctrl && sym == SDLK_v && nexus_native_ws_ui_is_text_focused(ec->ctx)) {
+            char *clip = SDL_GetClipboardText();
+            if (clip) {
+                size_t n = strlen(clip);
+                if (n > 0) nexus_native_ws_ui_insert_text(ec->ctx, (uintptr_t)clip, n);
+                SDL_free(clip);
+            }
+            return;
+        }
+
+        uint32_t wscode = sdl_key_to_ws_code(sym);
+        int handled = 0;
+        if (wscode != 0u && (!repeat || nexus_native_ws_ui_is_text_focused(ec->ctx))) {
+            // Do not send raw printable ASCII via key_down when text is focused;
+            // `SDL_TEXTINPUT` delivers exact shifted UTF-8 text cleanly!
+            handled = nexus_native_ws_ui_key_down(ec->ctx, wscode, 0u, ctrl ? 1 : 0);
+        }
+        if (nexus_native_ws_ui_has_any_open(ec->ctx) && *ec->pointer_locked) {
+            set_pointer_lock(ec->win, ec->pointer_locked, 0, ec->is_hidden);
+        }
+
+        if (!handled && !repeat && !nexus_native_ws_ui_has_any_open(ec->ctx)) {
+            if (sym == SDLK_e) *ec->actions |= ACT_INTERACT;
+            else if (sym == SDLK_p) *ec->actions |= ACT_SPAWN_PROP;
+            else if (sym == SDLK_v) *ec->actions |= ACT_CYCLE_DEBUG;
+            else if (sym == SDLK_t) *ec->actions |= ACT_TOGGLE_BOT;
+            else if (sym == SDLK_f) nexus_native_toggle_sit(ec->ctx);
+            else if (sym == SDLK_l) nexus_native_toggle_mirror(ec->ctx);
+            else if (sym == SDLK_1) nexus_native_set_tool(ec->ctx, 0u);
+            else if (sym == SDLK_2) nexus_native_set_tool(ec->ctx, 1u);
+            else if (sym == SDLK_3) nexus_native_set_tool(ec->ctx, 2u);
+            else if (sym == SDLK_4) nexus_native_set_tool(ec->ctx, 3u);
+            else if (sym == SDLK_5 || sym == SDLK_b) nexus_native_set_tool(ec->ctx, 4u);
+            else if (sym == SDLK_6) nexus_native_set_tool(ec->ctx, 5u);
+            else if (sym == SDLK_7) nexus_native_set_emote(ec->ctx, 1u);
+            else if (sym == SDLK_8) nexus_native_set_emote(ec->ctx, 2u);
+            else if (sym == SDLK_9) nexus_native_set_emote(ec->ctx, 3u);
+            else if (sym == SDLK_0) nexus_native_set_emote(ec->ctx, 0u);
+            else if (sym == SDLK_g) nexus_native_set_gizmo(ec->ctx, 0);
+            else if (sym == SDLK_r) nexus_native_set_gizmo(ec->ctx, 1);
+            else if (sym == SDLK_x) nexus_native_set_gizmo(ec->ctx, 2);
+            else if (sym == SDLK_LEFTBRACKET) nexus_native_cycle_avatar(ec->ctx, -1);
+            else if (sym == SDLK_RIGHTBRACKET) nexus_native_cycle_avatar(ec->ctx, 1);
+        }
+    }
+}
+
+static void drive_emit_key(EventCtx *ec, SDL_Keycode sym, uint16_t mod) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_KEYDOWN;
+    ev.key.state = SDL_PRESSED;
+    ev.key.repeat = 0;
+    ev.key.keysym.sym = sym;
+    ev.key.keysym.mod = mod;
+    handle_sdl_event(&ev, ec);
+}
+
+static void drive_emit_text(EventCtx *ec, const char *txt) {
+    if (!txt || !txt[0]) return;
+    size_t len = strlen(txt);
+    size_t off = 0;
+    while (off < len) {
+        SDL_Event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.type = SDL_TEXTINPUT;
+        size_t chunk = len - off;
+        if (chunk > sizeof(ev.text.text) - 1u) chunk = sizeof(ev.text.text) - 1u;
+        memcpy(ev.text.text, txt + off, chunk);
+        ev.text.text[chunk] = '\0';
+        handle_sdl_event(&ev, ec);
+        off += chunk;
+    }
+}
+
+static void drive_emit_mouse_move(EventCtx *ec, int x, int y, int xrel, int yrel) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_MOUSEMOTION;
+    ev.motion.x = x;
+    ev.motion.y = y;
+    ev.motion.xrel = xrel;
+    ev.motion.yrel = yrel;
+    handle_sdl_event(&ev, ec);
+}
+
+static void drive_emit_mouse_click(EventCtx *ec, Uint8 btn, int x, int y) {
+    drive_emit_mouse_move(ec, x, y, 0, 0);
+    SDL_Event down;
+    memset(&down, 0, sizeof(down));
+    down.type = SDL_MOUSEBUTTONDOWN;
+    down.button.button = btn;
+    down.button.state = SDL_PRESSED;
+    down.button.clicks = 1;
+    down.button.x = x;
+    down.button.y = y;
+    handle_sdl_event(&down, ec);
+
+    SDL_Event up;
+    memset(&up, 0, sizeof(up));
+    up.type = SDL_MOUSEBUTTONUP;
+    up.button.button = btn;
+    up.button.state = SDL_RELEASED;
+    up.button.clicks = 1;
+    up.button.x = x;
+    up.button.y = y;
+    handle_sdl_event(&up, ec);
+}
+
+static void drive_emit_wheel(EventCtx *ec, int wy) {
+    SDL_Event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.type = SDL_MOUSEWHEEL;
+    ev.wheel.y = wy;
+    handle_sdl_event(&ev, ec);
+}
+
+static int drive_file_exists(const char *dir, const char *fname) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s", dir, fname);
+    FILE *fp = fopen(path, "rb");
+    if (fp) {
+        fclose(fp);
+        return 1;
+    }
+    return 0;
 }
 
 int nexus_gl_host_main(void) {
@@ -1596,11 +1892,15 @@ int nexus_gl_host_main(void) {
     const char *w_env = getenv("NEXUS_WIDTH");
     const char *h_env = getenv("NEXUS_HEIGHT");
     const char *f_env = getenv("NEXUS_FRAMES");
+    const char *hidden_env = getenv("NEXUS_HIDDEN");
+    const char *drive_dir = getenv("NEXUS_DRIVE_DIR");
     if (!vrm_path) vrm_path = "";
     if (!room_slug || !room_slug[0]) room_slug = "sanctuary-01";
     if (w_env) init_w = (uint32_t)atoi(w_env);
     if (h_env) init_h = (uint32_t)atoi(h_env);
     int max_frames = f_env ? atoi(f_env) : 0;
+    int is_hidden = (hidden_env && atoi(hidden_env) != 0) ? 1 : 0;
+    int drive_mode = (drive_dir && drive_dir[0]) ? 1 : 0;
     if (init_w < 320) init_w = 1440;
     if (init_h < 240) init_h = 900;
 
@@ -1616,11 +1916,13 @@ int nexus_gl_host_main(void) {
     SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
     SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, 24);
 
+    Uint32 win_flags = SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE |
+                       (is_hidden ? SDL_WINDOW_HIDDEN : SDL_WINDOW_SHOWN);
     SDL_Window *win = SDL_CreateWindow(
         "Nexus — All-Worldspace 3D Metaverse",
         SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
         (int)init_w, (int)init_h,
-        SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE | SDL_WINDOW_SHOWN
+        win_flags
     );
     if (!win) {
         fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
@@ -1636,12 +1938,13 @@ int nexus_gl_host_main(void) {
         return 1;
     }
     SDL_GL_MakeCurrent(win, gl_ctx);
-    SDL_GL_SetSwapInterval(1);
+    SDL_GL_SetSwapInterval((is_hidden || drive_mode) ? 0 : 1);
 
-    printf("Nexus Native Desktop GL | Driver: %s | GPU: %s | OpenGL: %s\n",
+    printf("Nexus Native Desktop GL | Driver: %s | GPU: %s | OpenGL: %s | Hidden: %d\n",
            SDL_GetCurrentVideoDriver(),
            (const char *)glGetString(GL_RENDERER),
-           (const char *)glGetString(GL_VERSION));
+           (const char *)glGetString(GL_VERSION),
+           is_hidden);
     fflush(stdout);
 
     if (!load_gl_procs()) {
@@ -1662,6 +1965,10 @@ int nexus_gl_host_main(void) {
 
     int draw_w = (int)init_w, draw_h = (int)init_h;
     SDL_GL_GetDrawableSize(win, &draw_w, &draw_h);
+    if (draw_w < 64 || draw_h < 48) {
+        draw_w = (int)init_w;
+        draw_h = (int)init_h;
+    }
     uintptr_t ctx = nexus_native_init((uint32_t)draw_w, (uint32_t)draw_h,
                                       (uintptr_t)vrm_path, strlen(vrm_path),
                                       (uintptr_t)room_slug, strlen(room_slug));
@@ -1672,6 +1979,14 @@ int nexus_gl_host_main(void) {
 
     SDL_StartTextInput();
 
+    FILE *drive_log = NULL;
+    if (drive_mode) {
+        char log_path[1024];
+        snprintf(log_path, sizeof(log_path), "%s/telemetry.log", drive_dir);
+        drive_log = fopen(log_path, "w");
+        while (glGetError() != GL_NO_ERROR) {}
+    }
+
     int running = 1;
     int pointer_locked = 0;
     int rmb_down = 0, lmb_world_held = 0;
@@ -1681,165 +1996,121 @@ int nexus_gl_host_main(void) {
     double title_timer = 0.0;
     int frame_count = 0;
     int win_w = (int)init_w, win_h = (int)init_h;
+    int drive_failures = 0;
+    int drive_mcp_wait_started = 0;
+    Uint64 drive_mcp_wait_start = 0;
+    uint32_t pre_swap_meshes = 0, pre_swap_textures = 0;
 
     while (running) {
         Uint64 now = SDL_GetPerformanceCounter();
-        float dt = (float)((double)(now - last_tick) / (double)perf_freq);
+        float dt = drive_mode ? (1.0f / 60.0f)
+                              : (float)((double)(now - last_tick) / (double)perf_freq);
         last_tick = now;
         if (dt < 0.0005f || dt > 0.1f) dt = 1.0f / 60.0f;
 
         float mouse_dx = 0.0f, mouse_dy = 0.0f, wheel_delta = 0.0f;
         uint32_t actions = 0u;
+        uint32_t drive_keys = 0u;
 
         SDL_GetWindowSize(win, &win_w, &win_h);
         SDL_GL_GetDrawableSize(win, &draw_w, &draw_h);
-        if (win_w < 1) win_w = 1;
-        if (win_h < 1) win_h = 1;
+        if (win_w < 64) win_w = (int)init_w;
+        if (win_h < 48) win_h = (int)init_h;
+        if (draw_w < 64) draw_w = (int)init_w;
+        if (draw_h < 48) draw_h = (int)init_h;
+
+        EventCtx ec = {
+            win, ctx, is_hidden, &running, &pointer_locked, &rmb_down, &lmb_world_held,
+            &rmb_start_x, &rmb_start_y, &rmb_moved, &win_w, &win_h, &draw_w, &draw_h,
+            &mouse_dx, &mouse_dy, &wheel_delta, &actions
+        };
 
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) {
-                running = 0;
-            } else if (ev.type == SDL_WINDOWEVENT) {
-                if (ev.window.event == SDL_WINDOWEVENT_SIZE_CHANGED ||
-                    ev.window.event == SDL_WINDOWEVENT_RESIZED) {
-                    SDL_GL_GetDrawableSize(win, &draw_w, &draw_h);
-                    if (draw_w >= 64 && draw_h >= 48) {
-                        nexus_native_resize(ctx, (uint32_t)draw_w, (uint32_t)draw_h);
-                    }
-                } else if (ev.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
-                    set_pointer_lock(win, &pointer_locked, 0);
-                    rmb_down = 0;
-                    lmb_world_held = 0;
-                }
-            } else if (ev.type == SDL_MOUSEMOTION) {
-                if (pointer_locked) {
-                    mouse_dx += (float)ev.motion.xrel;
-                    mouse_dy += (float)ev.motion.yrel;
-                    nexus_native_ws_ui_pointer_move(ctx, 0.5f, 0.5f);
-                } else {
-                    float nx = (float)ev.motion.x / (float)win_w;
-                    float ny = (float)ev.motion.y / (float)win_h;
-                    nexus_native_ws_ui_pointer_move(ctx, nx, ny);
-                    if (rmb_down) {
-                        mouse_dx += (float)ev.motion.xrel;
-                        mouse_dy += (float)ev.motion.yrel;
-                        float ddx = (float)ev.motion.x - rmb_start_x;
-                        float ddy = (float)ev.motion.y - rmb_start_y;
-                        float dist = sqrtf(ddx * ddx + ddy * ddy);
-                        if (dist > rmb_moved) rmb_moved = dist;
-                    }
-                }
-            } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
-                float nx = pointer_locked ? 0.5f : ((float)ev.button.x / (float)win_w);
-                float ny = pointer_locked ? 0.5f : ((float)ev.button.y / (float)win_h);
-                if (ev.button.button == SDL_BUTTON_RIGHT) {
-                    rmb_down = 1;
-                    rmb_start_x = (float)ev.button.x;
-                    rmb_start_y = (float)ev.button.y;
-                    rmb_moved = 0.0f;
-                } else if (ev.button.button == SDL_BUTTON_LEFT) {
-                    int hit = nexus_native_ws_ui_pointer_down(ctx, nx, ny, 0u);
-                    if (!hit && !nexus_native_ws_ui_has_any_open(ctx)) {
-                        if (!pointer_locked) {
-                            set_pointer_lock(win, &pointer_locked, 1);
-                        } else {
-                            actions |= ACT_THROW;
-                            lmb_world_held = 1;
-                        }
-                    }
-                }
-            } else if (ev.type == SDL_MOUSEBUTTONUP) {
-                if (ev.button.button == SDL_BUTTON_RIGHT) {
-                    rmb_down = 0;
-                    if (rmb_moved < 7.0f) {
-                        nexus_native_ws_ui_key_down(ctx, WS_KEY_GRAVE, 0u, 0);
-                        if (nexus_native_ws_ui_has_any_open(ctx)) {
-                            set_pointer_lock(win, &pointer_locked, 0);
-                        }
-                    }
-                } else if (ev.button.button == SDL_BUTTON_LEFT) {
-                    lmb_world_held = 0;
-                    nexus_native_ws_ui_pointer_up(ctx);
-                }
-            } else if (ev.type == SDL_MOUSEWHEEL) {
-                float wy = (float)ev.wheel.y;
-                if (!nexus_native_ws_ui_wheel(ctx, -wy * 120.0f)) {
-                    wheel_delta += wy;
-                }
-            } else if (ev.type == SDL_TEXTINPUT) {
-                if (nexus_native_ws_ui_is_text_focused(ctx)) {
-                    size_t n = strlen(ev.text.text);
-                    if (n > 0) {
-                        nexus_native_ws_ui_insert_text(ctx, (uintptr_t)ev.text.text, n);
-                    }
-                }
-            } else if (ev.type == SDL_KEYDOWN) {
-                SDL_Keycode sym = ev.key.keysym.sym;
-                int ctrl = (ev.key.keysym.mod & KMOD_CTRL) != 0;
-                int repeat = ev.key.repeat != 0;
+            handle_sdl_event(&ev, &ec);
+        }
 
-                if (sym == SDLK_ESCAPE && !repeat && pointer_locked) {
-                    set_pointer_lock(win, &pointer_locked, 0);
-                    lmb_world_held = 0;
-                    if (nexus_native_ws_ui_has_any_open(ctx)) {
-                        nexus_native_ws_ui_key_down(ctx, WS_KEY_ESCAPE, 0u, 0);
-                    }
-                    continue;
+        // Scripted drive events routed directly through `handle_sdl_event` (exact same
+        // production SDL event logic, avoiding sdl2-compat SDL_PushEvent(SDL_TEXTINPUT) quirk).
+        if (drive_mode) {
+            if (frame_count == 20) {
+                // Synthetic LMB click on empty viewport -> capture cursor
+                drive_emit_mouse_click(&ec, SDL_BUTTON_LEFT, win_w / 2, win_h / 2);
+            } else if (frame_count >= 22 && frame_count <= 27) {
+                // Synthetic mouse-look deltas totaling (+120, -25)
+                int dy = (frame_count == 27) ? -5 : -4;
+                drive_emit_mouse_move(&ec, win_w / 2, win_h / 2, 20, dy);
+            } else if (frame_count >= 28 && frame_count <= 52) {
+                // Synthetic WASD walk (W + slight D)
+                drive_keys = KEY_W | ((frame_count >= 40) ? KEY_D : 0u);
+            } else if (frame_count == 55) {
+                // Release cursor via Escape
+                drive_emit_key(&ec, SDLK_ESCAPE, 0);
+            } else if (frame_count == 58) {
+                // Re-capture cursor so we verify Tab auto-releases cursor!
+                drive_emit_mouse_click(&ec, SDL_BUTTON_LEFT, win_w / 2, win_h / 2);
+            } else if (frame_count == 60) {
+                // Press Tab -> open 3D Worldspace Curved Dash (Worlds tab)
+                drive_emit_key(&ec, SDLK_TAB, 0);
+            } else if (frame_count == 72) {
+                // Click Avatar tab on Dash (calibrated to 3D Dash tab bar)
+                pre_swap_meshes = nexus_native_mesh_count(ctx);
+                pre_swap_textures = nexus_native_texture_count(ctx);
+                drive_emit_mouse_click(&ec, SDL_BUTTON_LEFT, (int)(win_w * 0.522f), (int)(win_h * 0.228f));
+            } else if (frame_count == 78) {
+                // Click Kai VRM card (col 0, row 1 on Avatar tab -> live desktop VRM swap!)
+                drive_emit_mouse_click(&ec, SDL_BUTTON_LEFT, (int)(win_w * 0.365f), (int)(win_h * 0.390f));
+            } else if (frame_count == 98) {
+                // Close Dash via Esc
+                drive_emit_key(&ec, SDLK_ESCAPE, 0);
+            } else if (frame_count == 104) {
+                // Press ~ (backquote) -> open 3D Circular Radial Menu
+                drive_emit_key(&ec, SDLK_BACKQUOTE, 0);
+            } else if (frame_count == 113) {
+                // Hover & click top wedge ("Tools >" at 12 o'clock) to open submenu
+                drive_emit_mouse_move(&ec, (int)(win_w * 0.50f), (int)(win_h * 0.30f), 0, 0);
+            } else if (frame_count == 115) {
+                drive_emit_mouse_click(&ec, SDL_BUTTON_LEFT, (int)(win_w * 0.50f), (int)(win_h * 0.30f));
+            } else if (frame_count == 125) {
+                // Close Radial Menu via Esc
+                drive_emit_key(&ec, SDLK_ESCAPE, 0);
+            } else if (frame_count == 130) {
+                // Press K -> open 3D Niri-Tiled Script-Graph
+                drive_emit_key(&ec, SDLK_k, 0);
+            } else if (frame_count == 145 || frame_count == 147 || frame_count == 149) {
+                // Mouse wheel glides the Niri script rail
+                drive_emit_wheel(&ec, -2);
+            } else if (frame_count == 162) {
+                // Click center code tile to focus text editing
+                drive_emit_mouse_click(&ec, SDL_BUTTON_LEFT, (int)(win_w * 0.58f), (int)(win_h * 0.48f));
+            } else if (frame_count == 165) {
+                // Type text into focused code tile
+                drive_emit_text(&ec, " // RTX3080");
+            } else if (frame_count == 175) {
+                // First Esc clears tile text focus (if focused)
+                drive_emit_key(&ec, SDLK_ESCAPE, 0);
+            } else if (frame_count == 178) {
+                // Second Esc closes Script-Graph
+                if (nexus_native_ws_ui_has_any_open(ctx)) {
+                    drive_emit_key(&ec, SDLK_ESCAPE, 0);
                 }
-
-                if (ctrl && sym == SDLK_v && nexus_native_ws_ui_is_text_focused(ctx)) {
-                    char *clip = SDL_GetClipboardText();
-                    if (clip) {
-                        size_t n = strlen(clip);
-                        if (n > 0) nexus_native_ws_ui_insert_text(ctx, (uintptr_t)clip, n);
-                        SDL_free(clip);
-                    }
-                    continue;
-                }
-
-                uint32_t wscode = sdl_key_to_ws_code(sym);
-                int handled = 0;
-                if (wscode != 0u && (!repeat || nexus_native_ws_ui_is_text_focused(ctx))) {
-                    // Do not send raw printable ASCII via key_down when text is focused;
-                    // `SDL_TEXTINPUT` delivers exact shifted UTF-8 text cleanly!
-                    handled = nexus_native_ws_ui_key_down(ctx, wscode, 0u, ctrl ? 1 : 0);
-                }
-                if (nexus_native_ws_ui_has_any_open(ctx) && pointer_locked) {
-                    set_pointer_lock(win, &pointer_locked, 0);
-                }
-
-                if (!handled && !repeat && !nexus_native_ws_ui_has_any_open(ctx)) {
-                    if (sym == SDLK_e) actions |= ACT_INTERACT;
-                    else if (sym == SDLK_p) actions |= ACT_SPAWN_PROP;
-                    else if (sym == SDLK_v) actions |= ACT_CYCLE_DEBUG;
-                    else if (sym == SDLK_t) actions |= ACT_TOGGLE_BOT;
-                    else if (sym == SDLK_f) nexus_native_toggle_sit(ctx);
-                    else if (sym == SDLK_l) nexus_native_toggle_mirror(ctx);
-                    else if (sym == SDLK_1) nexus_native_set_tool(ctx, 0u);
-                    else if (sym == SDLK_2) nexus_native_set_tool(ctx, 1u);
-                    else if (sym == SDLK_3) nexus_native_set_tool(ctx, 2u);
-                    else if (sym == SDLK_4) nexus_native_set_tool(ctx, 3u);
-                    else if (sym == SDLK_5 || sym == SDLK_b) nexus_native_set_tool(ctx, 4u);
-                    else if (sym == SDLK_6) nexus_native_set_tool(ctx, 5u);
-                    else if (sym == SDLK_7) nexus_native_set_emote(ctx, 1u);
-                    else if (sym == SDLK_8) nexus_native_set_emote(ctx, 2u);
-                    else if (sym == SDLK_9) nexus_native_set_emote(ctx, 3u);
-                    else if (sym == SDLK_0) nexus_native_set_emote(ctx, 0u);
-                    else if (sym == SDLK_g) nexus_native_set_gizmo(ctx, 0);
-                    else if (sym == SDLK_r) nexus_native_set_gizmo(ctx, 1);
-                    else if (sym == SDLK_x) nexus_native_set_gizmo(ctx, 2);
-                    else if (sym == SDLK_LEFTBRACKET) nexus_native_cycle_avatar(ctx, -1);
-                    else if (sym == SDLK_RIGHTBRACKET) nexus_native_cycle_avatar(ctx, 1);
-                }
+            } else if (frame_count == 184) {
+                // Press Enter -> open 3D Floating Quick-Chat Pill
+                drive_emit_key(&ec, SDLK_RETURN, 0);
+            } else if (frame_count == 188) {
+                // Insert chat message via SDL_TEXTINPUT
+                drive_emit_text(&ec, "Hello from Native RTX 3080 Desktop!");
+            } else if (frame_count == 196) {
+                // Press Enter to send chat message & close pill
+                drive_emit_key(&ec, SDLK_RETURN, 0);
             }
         }
 
         int ui_open = nexus_native_ws_ui_has_any_open(ctx);
         if (ui_open && pointer_locked) {
-            set_pointer_lock(win, &pointer_locked, 0);
+            set_pointer_lock(win, &pointer_locked, 0, is_hidden);
         }
-        uint32_t keys = poll_movement_keys(ui_open);
+        uint32_t keys = drive_mode ? (ui_open ? 0u : drive_keys) : poll_movement_keys(ui_open);
         if (lmb_world_held && !ui_open) keys |= KEY_PRIMARY_HELD;
 
         uint32_t epoch = nexus_native_step(ctx, dt, keys, mouse_dx, mouse_dy, wheel_delta, actions);
@@ -1857,11 +2128,126 @@ int nexus_gl_host_main(void) {
         }
 
         gl_renderer_render(&renderer, ctx, epoch, draw_w, draw_h);
+
+        // Drive assertions & screenshot captures BEFORE SDL_GL_SwapWindow so GL_BACK
+        // holds the exact finished composite frame even on hidden windows.
+        if (drive_mode) {
+            if (frame_count == 15) {
+                drive_save_ppm(drive_dir, "01_spawn", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "01_spawn", pointer_locked, draw_w, draw_h);
+            } else if (frame_count == 21) {
+                if (pointer_locked != 1) {
+                    fprintf(stderr, "[DRIVE FAIL] Expected pointer_locked==1 after LMB on empty viewport, got %d\n", pointer_locked);
+                    drive_failures++;
+                } else {
+                    printf("[DRIVE PASS] Cursor captured via LMB on empty viewport (pointer_locked=1)\n");
+                }
+            } else if (frame_count == 54) {
+                drive_save_ppm(drive_dir, "02_walk_orbit", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "02_walk_orbit", pointer_locked, draw_w, draw_h);
+            } else if (frame_count == 56) {
+                if (pointer_locked != 0) {
+                    fprintf(stderr, "[DRIVE FAIL] Expected pointer_locked==0 after Esc, got %d\n", pointer_locked);
+                    drive_failures++;
+                } else {
+                    printf("[DRIVE PASS] Cursor released via Esc (pointer_locked=0)\n");
+                }
+            } else if (frame_count == 59) {
+                if (pointer_locked != 1) {
+                    fprintf(stderr, "[DRIVE FAIL] Expected pointer_locked==1 before Tab test, got %d\n", pointer_locked);
+                    drive_failures++;
+                }
+            } else if (frame_count == 70) {
+                int uo = nexus_native_ws_ui_has_any_open(ctx);
+                if (pointer_locked != 0 || uo != 1) {
+                    fprintf(stderr, "[DRIVE FAIL] Tab Dash expected pointer_locked==0 && ui_open==1, got locked=%d ui_open=%d\n",
+                            pointer_locked, uo);
+                    drive_failures++;
+                } else {
+                    printf("[DRIVE PASS] Tab Dash auto-released cursor (pointer_locked=0, ui_open=1)\n");
+                }
+                drive_save_ppm(drive_dir, "03_dash_worlds", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "03_dash_worlds", pointer_locked, draw_w, draw_h);
+            } else if (frame_count == 95) {
+                uint32_t post_m = nexus_native_mesh_count(ctx);
+                uint32_t post_t = nexus_native_texture_count(ctx);
+                if (post_m <= pre_swap_meshes && post_t <= pre_swap_textures) {
+                    fprintf(stderr, "[DRIVE WARN] Avatar swap did not increase mesh/texture count (%u->%u, %u->%u)\n",
+                            pre_swap_meshes, post_m, pre_swap_textures, post_t);
+                } else {
+                    printf("[DRIVE PASS] Live desktop VRM swap succeeded (meshes %u->%u, textures %u->%u)\n",
+                           pre_swap_meshes, post_m, pre_swap_textures, post_t);
+                }
+                drive_save_ppm(drive_dir, "04_dash_avatar_swap", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "04_dash_avatar_swap", pointer_locked, draw_w, draw_h);
+            } else if (frame_count == 112) {
+                drive_save_ppm(drive_dir, "05a_radial_root", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "05a_radial_root", pointer_locked, draw_w, draw_h);
+            } else if (frame_count == 123) {
+                drive_save_ppm(drive_dir, "05b_radial_submenu", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "05b_radial_submenu", pointer_locked, draw_w, draw_h);
+            } else if (frame_count == 142) {
+                drive_save_ppm(drive_dir, "06a_script_graph", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "06a_script_graph", pointer_locked, draw_w, draw_h);
+            } else if (frame_count == 172) {
+                int tf = nexus_native_ws_ui_is_text_focused(ctx);
+                printf("[DRIVE INFO] Script-Graph tile edit text_focused=%d\n", tf);
+                drive_save_ppm(drive_dir, "06b_script_graph_edit", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "06b_script_graph_edit", pointer_locked, draw_w, draw_h);
+            } else if (frame_count == 194) {
+                int tf = nexus_native_ws_ui_is_text_focused(ctx);
+                if (tf != 1) {
+                    fprintf(stderr, "[DRIVE FAIL] Quick-Chat expected text_focused==1, got %d\n", tf);
+                    drive_failures++;
+                } else {
+                    printf("[DRIVE PASS] Quick-Chat pill opened & focused (text_focused=1)\n");
+                }
+                drive_save_ppm(drive_dir, "07_quick_chat", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "07_quick_chat", pointer_locked, draw_w, draw_h);
+            } else if (frame_count == 202) {
+                int uo = nexus_native_ws_ui_has_any_open(ctx);
+                int tf = nexus_native_ws_ui_is_text_focused(ctx);
+                if (uo != 0 || tf != 0) {
+                    fprintf(stderr, "[DRIVE FAIL] Quick-Chat Enter send expected ui_open==0 && text_focused==0, got %d/%d\n", uo, tf);
+                    drive_failures++;
+                } else {
+                    printf("[DRIVE PASS] Quick-Chat sent & closed cleanly\n");
+                }
+                drive_save_ppm(drive_dir, "08_post_chat", draw_w, draw_h);
+                drive_log_telemetry(drive_log, ctx, "08_post_chat", pointer_locked, draw_w, draw_h);
+
+                // Signal external harness that MCP server is ready for live testing
+                char ready_path[1024];
+                snprintf(ready_path, sizeof(ready_path), "%s/ready.json", drive_dir);
+                FILE *rf = fopen(ready_path, "w");
+                if (rf) {
+                    fprintf(rf, "{\"mcp_port\":%u,\"failures\":%d}\n",
+                            nexus_native_mcp_port(ctx), drive_failures);
+                    fclose(rf);
+                }
+                drive_mcp_wait_started = 1;
+                drive_mcp_wait_start = SDL_GetPerformanceCounter();
+                printf("[DRIVE] Waiting for MCP harness (<dir>/mcp_done) on port %u...\n",
+                       nexus_native_mcp_port(ctx));
+                fflush(stdout);
+            } else if (drive_mcp_wait_started) {
+                double elapsed = (double)(SDL_GetPerformanceCounter() - drive_mcp_wait_start) /
+                                 (double)perf_freq;
+                if (drive_file_exists(drive_dir, "mcp_done") || elapsed > 12.0) {
+                    printf("[DRIVE] Done (elapsed=%.2fs, failures=%d)\n", elapsed, drive_failures);
+                    fflush(stdout);
+                    running = 0;
+                } else {
+                    SDL_Delay(5);
+                }
+            }
+        }
+
         SDL_GL_SwapWindow(win);
 
         frame_count++;
         title_timer += (double)dt;
-        if (title_timer >= 0.5) {
+        if (!is_hidden && title_timer >= 0.5) {
             title_timer = 0.0;
             float fps = nexus_native_fps(ctx);
             char title[256];
@@ -1874,11 +2260,12 @@ int nexus_gl_host_main(void) {
         if (max_frames > 0 && frame_count >= max_frames) running = 0;
     }
 
-    set_pointer_lock(win, &pointer_locked, 0);
+    if (drive_log) fclose(drive_log);
+    set_pointer_lock(win, &pointer_locked, 0, is_hidden);
 
     nexus_native_destroy(ctx);
     SDL_GL_DeleteContext(gl_ctx);
     SDL_DestroyWindow(win);
     SDL_Quit();
-    return 0;
+    return drive_failures == 0 ? 0 : 2;
 }

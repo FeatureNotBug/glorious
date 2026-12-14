@@ -918,7 +918,7 @@ export class NexusWasmHost {
   wsUiTakeHostAction() {
     if (typeof this.ex.nexus_ws_ui_take_host_action !== "function") return "";
     const n = this.ex.nexus_ws_ui_take_host_action();
-    return n > 0 ? this.readOutString() : "";
+    return n > 0 ? this.readOutText() : "";
   }
 
   cameraPoseJson() {
