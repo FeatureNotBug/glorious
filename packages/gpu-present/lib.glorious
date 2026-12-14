@@ -1,0 +1,639 @@
+// Zero-Copy Vulkan <-> CUDA Swapchain Presenter + CUDA Green Contexts + GLFW Input.
+//
+// Idiomatic Glorious wrapper over `native/gpu_present.c`:
+// - Linear `Use<[1, 1]>` `Presenter` guarantees deterministic Vulkan/CUDA/GLFW shutdown.
+// - Linear `Use<[1, 1]>` `FrameToken` guarantees every `begin_frame` is paired with `present`.
+// - Linear `Use<[1, 1]>` `CudaModule`, `CudaEvent`, and `DeviceBuf` prevent GPU resource leaks.
+// - Supports both interactive windowed mode (X11/XWayland/Wayland, live resize, fullscreen,
+//   VSync switching, tool cursors, keyboard/mouse edge & hold masks) and headless VRAM mode.
+
+use std::vec::{Vec};
+use std::c::{c_string, free};
+use std::intrinsics::{ptr_address, ptr_const};
+
+// ---- Primary Key Bitmasks (`InputState.key_edges` / `InputState.key_held`) ----
+
+pub const KEY_SPACE: u32 = 1u32 << 0u32;
+pub const KEY_UP: u32 = 1u32 << 1u32;
+pub const KEY_DOWN: u32 = 1u32 << 2u32;
+pub const KEY_LEFT: u32 = 1u32 << 3u32;
+pub const KEY_RIGHT: u32 = 1u32 << 4u32;
+pub const KEY_V: u32 = 1u32 << 5u32;
+pub const KEY_M: u32 = 1u32 << 6u32;
+pub const KEY_T: u32 = 1u32 << 7u32;
+pub const KEY_R: u32 = 1u32 << 8u32;
+pub const KEY_PRTSCR: u32 = 1u32 << 9u32;
+pub const KEY_ESC: u32 = 1u32 << 10u32;
+pub const KEY_H: u32 = 1u32 << 11u32;
+pub const KEY_P: u32 = 1u32 << 12u32;
+pub const KEY_F5: u32 = 1u32 << 13u32;
+pub const KEY_F9: u32 = 1u32 << 14u32;
+pub const KEY_F10: u32 = 1u32 << 15u32;
+pub const KEY_LBRACKET: u32 = 1u32 << 16u32;
+pub const KEY_RBRACKET: u32 = 1u32 << 17u32;
+pub const KEY_HOME: u32 = 1u32 << 18u32;
+pub const KEY_I: u32 = 1u32 << 19u32;
+pub const KEY_1: u32 = 1u32 << 20u32;
+pub const KEY_2: u32 = 1u32 << 21u32;
+pub const KEY_3: u32 = 1u32 << 22u32;
+pub const KEY_4: u32 = 1u32 << 23u32;
+pub const KEY_5: u32 = 1u32 << 24u32;
+pub const KEY_F: u32 = 1u32 << 25u32;
+pub const KEY_G: u32 = 1u32 << 26u32;
+pub const KEY_TAB: u32 = 1u32 << 27u32;
+pub const KEY_F11: u32 = 1u32 << 28u32;
+pub const KEY_L: u32 = 1u32 << 29u32;
+pub const KEY_Y: u32 = 1u32 << 30u32;
+
+// ---- Extended Key Bitmasks (`InputState.key_edges_ext` / `InputState.key_held_ext`) ----
+
+pub const KEY_EXT_W: u32 = 1u32 << 0u32;
+pub const KEY_EXT_A: u32 = 1u32 << 1u32;
+pub const KEY_EXT_S: u32 = 1u32 << 2u32;
+pub const KEY_EXT_D: u32 = 1u32 << 3u32;
+pub const KEY_EXT_6: u32 = 1u32 << 4u32;
+pub const KEY_EXT_7: u32 = 1u32 << 5u32;
+pub const KEY_EXT_8: u32 = 1u32 << 6u32;
+pub const KEY_EXT_B: u32 = 1u32 << 7u32;
+pub const KEY_EXT_O: u32 = 1u32 << 8u32;
+pub const KEY_EXT_N: u32 = 1u32 << 9u32;
+pub const KEY_EXT_F12: u32 = 1u32 << 10u32;
+pub const KEY_EXT_Q: u32 = 1u32 << 11u32;
+pub const KEY_EXT_E: u32 = 1u32 << 12u32;
+
+// ---- Mouse Button Bitmasks ----
+
+pub const MOUSE_LEFT: u32 = 1u32 << 0u32;
+pub const MOUSE_RIGHT: u32 = 1u32 << 1u32;
+pub const MOUSE_MIDDLE: u32 = 1u32 << 2u32;
+
+// ---- Raw C FFI Bindings (`native/gpu_present.c`) ----
+
+extern "C" {
+    fn gpupres_init(width: u32, height: u32, headless: i32, title: usize) -> i32;
+    fn gpupres_init_ex(
+        width: u32,
+        height: u32,
+        headless: i32,
+        title: usize,
+        render_sms: u32
+    ) -> i32;
+    fn gpupres_shutdown();
+    fn gpupres_fb_dptr() -> u64;
+    fn gpupres_fb_width() -> u32;
+    fn gpupres_fb_height() -> u32;
+    fn gpupres_fb_is_bgra() -> i32;
+    fn gpupres_compute_stream() -> u64;
+    fn gpupres_render_stream() -> u64;
+    fn gpupres_green_ctx_active() -> i32;
+    fn gpupres_compute_sms() -> u32;
+    fn gpupres_render_sms() -> u32;
+    fn gpupres_begin_render() -> i32;
+    fn gpupres_end_and_present() -> i32;
+    fn gpupres_dump_ppm(path: usize) -> i32;
+    fn gpupres_cu_alloc(bytes: u64) -> u64;
+    fn gpupres_cu_free(dptr: u64);
+    fn gpupres_cu_load_ptx(ptx: usize, len: usize) -> u64;
+    fn gpupres_cu_get_func(mod_h: u64, name: usize) -> u64;
+    fn gpupres_cu_unload_module(mod_h: u64);
+    fn gpupres_cu_launch(
+        stream_h: u64,
+        func_h: u64,
+        gx: u32,
+        gy: u32,
+        gz: u32,
+        bx: u32,
+        by: u32,
+        bz: u32,
+        smem_bytes: u32,
+        params: usize,
+        nparams: u32
+    ) -> i32;
+    fn gpupres_cu_stream_query(stream_h: u64) -> i32;
+    fn gpupres_cu_stream_sync(stream_h: u64) -> i32;
+    fn gpupres_cu_upload_async(dst_dptr: u64, src_host: u64, bytes: u64, stream_h: u64) -> i32;
+    fn gpupres_cu_copy_d2d_async(dst_dptr: u64, src_dptr: u64, bytes: u64, stream_h: u64) -> i32;
+    fn gpupres_cu_download_async(dst_host: u64, src_dptr: u64, bytes: u64, stream_h: u64) -> i32;
+    fn gpupres_cu_event_create() -> u64;
+    fn gpupres_cu_event_destroy(ev_h: u64);
+    fn gpupres_cu_event_record(ev_h: u64, stream_h: u64) -> i32;
+    fn gpupres_cu_event_query(ev_h: u64) -> i32;
+    fn gpupres_cu_stream_wait_event(stream_h: u64, ev_h: u64) -> i32;
+    fn gpupres_set_vsync(mode: i32);
+    fn gpupres_get_vsync() -> i32;
+    fn gpupres_is_fullscreen() -> i32;
+    fn gpupres_did_resize() -> i32;
+    fn gpupres_toggle_fullscreen();
+    fn gpupres_set_cursor_mode(mode: i32);
+    fn gpupres_set_title(title: usize);
+    fn gpupres_poll_events() -> u32;
+    fn gpupres_should_close() -> i32;
+    fn gpupres_key_held() -> u32;
+    fn gpupres_key_edges_ext() -> u32;
+    fn gpupres_key_held_ext() -> u32;
+    fn gpupres_mouse_x() -> f32;
+    fn gpupres_mouse_y() -> f32;
+    fn gpupres_mouse_dx() -> f32;
+    fn gpupres_mouse_dy() -> f32;
+    fn gpupres_scroll_dy() -> f32;
+    fn gpupres_mouse_buttons() -> u32;
+    fn gpupres_mouse_click_edges() -> u32;
+    fn gpupres_mouse_release_edges() -> u32;
+}
+
+// ---- Enums & Value Types ----
+
+pub enum VsyncMode {
+    Fifo,
+    Mailbox,
+    Immediate
+}
+impl Use<[0, *]> for VsyncMode {}
+impl Eq for VsyncMode {}
+
+impl VsyncMode {
+    pub fn to_raw(m: VsyncMode) -> i32 {
+        match(m) {
+            VsyncMode::Fifo => 0i32,
+            VsyncMode::Mailbox => 1i32,
+            VsyncMode::Immediate => 2i32
+        }
+    }
+
+    pub fn from_raw(v: i32) -> VsyncMode {
+        if(v == 1i32) { VsyncMode::Mailbox }
+        else if(v == 2i32) { VsyncMode::Immediate }
+        else { VsyncMode::Fifo }
+    }
+}
+
+pub enum CursorMode {
+    Arrow,
+    Hand,
+    Crosshair,
+    HResize
+}
+impl Use<[0, *]> for CursorMode {}
+impl Eq for CursorMode {}
+
+impl CursorMode {
+    pub fn to_raw(m: CursorMode) -> i32 {
+        match(m) {
+            CursorMode::Arrow => 0i32,
+            CursorMode::Hand => 1i32,
+            CursorMode::Crosshair => 2i32,
+            CursorMode::HResize => 3i32
+        }
+    }
+}
+
+pub struct InputState {
+    pub key_edges: u32,
+    pub key_held: u32,
+    pub key_edges_ext: u32,
+    pub key_held_ext: u32,
+    pub mouse_x: f32,
+    pub mouse_y: f32,
+    pub mouse_dx: f32,
+    pub mouse_dy: f32,
+    pub scroll_dy: f32,
+    pub mouse_buttons: u32,
+    pub mouse_click_edges: u32,
+    pub mouse_release_edges: u32
+}
+impl Use<[0, *]> for InputState {}
+
+impl InputState {
+    pub fn key_pressed(s: InputState, mask: u32) -> Bool { (s.key_edges & mask) != 0u32 }
+    pub fn key_down(s: InputState, mask: u32) -> Bool { (s.key_held & mask) != 0u32 }
+    pub fn key_ext_pressed(s: InputState, mask: u32) -> Bool { (s.key_edges_ext & mask) != 0u32 }
+    pub fn key_ext_down(s: InputState, mask: u32) -> Bool { (s.key_held_ext & mask) != 0u32 }
+    pub fn mouse_down(s: InputState, mask: u32) -> Bool { (s.mouse_buttons & mask) != 0u32 }
+    pub fn mouse_clicked(s: InputState, mask: u32) -> Bool {
+        (s.mouse_click_edges & mask) != 0u32
+    }
+    pub fn mouse_released(s: InputState, mask: u32) -> Bool {
+        (s.mouse_release_edges & mask) != 0u32
+    }
+}
+
+pub struct Grid3 {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32
+}
+impl Use<[0, *]> for Grid3 {}
+
+impl Grid3 {
+    pub fn d1(x: u32) -> Grid3 { Grid3 { x: x, y: 1u32, z: 1u32 } }
+    pub fn d2(x: u32, y: u32) -> Grid3 { Grid3 { x: x, y: y, z: 1u32 } }
+    pub fn d3(x: u32, y: u32, z: u32) -> Grid3 { Grid3 { x: x, y: y, z: z } }
+}
+
+// ---- CUDA Handles (`CudaStream`, `CudaFunc`, linear `CudaModule`, `CudaEvent`, `DeviceBuf`) ----
+
+pub struct CudaFunc {
+    pub raw: u64
+}
+impl Use<[0, *]> for CudaFunc {}
+
+pub struct CudaStream {
+    pub raw: u64
+}
+impl Use<[0, *]> for CudaStream {}
+
+pub struct CudaEvent {
+    pub raw: u64
+}
+impl Use<[1, 1]> for CudaEvent {}
+
+pub struct CudaModule {
+    pub raw: u64
+}
+impl Use<[1, 1]> for CudaModule {}
+
+pub struct DeviceBuf {
+    pub dptr: u64,
+    pub bytes: u64
+}
+impl Use<[1, 1]> for DeviceBuf {}
+
+impl CudaEvent {
+    pub fn create() -> Result<CudaEvent, i32> {
+        // SAFETY: `gpupres_cu_event_create` requires an active CUDA context from `Presenter::init`.
+        let h = unsafe { gpupres_cu_event_create() };
+        if(h != 0u64) { Ok(CudaEvent { raw: h }) } else { Err(-1i32) }
+    }
+
+    pub fn record(ev: &Self, stream: CudaStream) -> Result<(), i32> {
+        // SAFETY: `ev.raw` and `stream.raw` are live CUDA handles.
+        let rc = unsafe { gpupres_cu_event_record(ev.raw, stream.raw) };
+        if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+
+    // Returns `Ok(true)` if signaled/complete, `Ok(false)` if still pending, or `Err(code)`.
+    pub fn is_ready(ev: &Self) -> Result<Bool, i32> {
+        // SAFETY: `ev.raw` is a live `CUevent`.
+        let rc = unsafe { gpupres_cu_event_query(ev.raw) };
+        if(rc == 1i32) { Ok(true) }
+        else if(rc == 0i32) { Ok(false) }
+        else { Err(rc) }
+    }
+
+    pub fn destroy(ev: Self) {
+        match(ev) {
+            CudaEvent { raw } =>
+                // SAFETY: `CudaEvent` is linear so `raw` is destroyed exactly once.
+                unsafe { gpupres_cu_event_destroy(raw) }
+        }
+    }
+}
+
+impl CudaStream {
+    // Returns `Ok(true)` if all queued work completed, `Ok(false)` if still busy.
+    pub fn is_ready(s: CudaStream) -> Result<Bool, i32> {
+        // SAFETY: `s.raw` is a live `CUstream` owned by the active `Presenter`.
+        let rc = unsafe { gpupres_cu_stream_query(s.raw) };
+        if(rc == 1i32) { Ok(true) }
+        else if(rc == 0i32) { Ok(false) }
+        else { Err(rc) }
+    }
+
+    pub fn sync(s: CudaStream) -> Result<(), i32> {
+        // SAFETY: `s.raw` is a live `CUstream`.
+        let rc = unsafe { gpupres_cu_stream_sync(s.raw) };
+        if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn wait_event(s: CudaStream, ev: &CudaEvent) -> Result<(), i32> {
+        // SAFETY: `s.raw` and `ev.raw` are live CUDA handles.
+        let rc = unsafe { gpupres_cu_stream_wait_event(s.raw, ev.raw) };
+        if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn upload_async(
+        s: CudaStream,
+        dst_dptr: u64,
+        src_host: u64,
+        bytes: u64
+    ) -> Result<(), i32> {
+        // SAFETY: Caller supplies valid device destination and host source pointers for `bytes`.
+        let rc = unsafe { gpupres_cu_upload_async(dst_dptr, src_host, bytes, s.raw) };
+        if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn copy_d2d_async(
+        s: CudaStream,
+        dst_dptr: u64,
+        src_dptr: u64,
+        bytes: u64
+    ) -> Result<(), i32> {
+        // SAFETY: Caller supplies valid device pointers for `bytes`.
+        let rc = unsafe { gpupres_cu_copy_d2d_async(dst_dptr, src_dptr, bytes, s.raw) };
+        if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn download_async(
+        s: CudaStream,
+        dst_host: u64,
+        src_dptr: u64,
+        bytes: u64
+    ) -> Result<(), i32> {
+        // SAFETY: Caller supplies valid host destination and device source pointers for `bytes`.
+        let rc = unsafe { gpupres_cu_download_async(dst_host, src_dptr, bytes, s.raw) };
+        if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+
+    pub fn launch(
+        s: CudaStream,
+        func: CudaFunc,
+        grid: Grid3,
+        block: Grid3,
+        smem_bytes: u32,
+        params: &Vec<u64>
+    ) -> Result<(), i32> {
+        let n = Vec::len(params) as u32;
+        // SAFETY: `params` stays alive for the duration of `cuLaunchKernel` which copies arg values.
+        let rc = unsafe {
+            let p = if(n == 0u32) {
+                0usize
+            } else {
+                ptr_address(ptr_const(Vec::as_mut_ptr(params)))
+            };
+            gpupres_cu_launch(
+                s.raw, func.raw, grid.x, grid.y, grid.z, block.x, block.y, block.z, smem_bytes, p, n
+            )
+        };
+        if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+}
+
+impl CudaModule {
+    pub fn load_ptx(ptx: &str) -> Result<CudaModule, i32> {
+        // SAFETY: `c_string` allocates a NUL-terminated copy of `ptx` which is freed before return.
+        let h = unsafe {
+            let cptx = c_string(ptx);
+            let m = gpupres_cu_load_ptx(cptx, ptx.len());
+            free(cptx);
+            m
+        };
+        if(h != 0u64) { Ok(CudaModule { raw: h }) } else { Err(-1i32) }
+    }
+
+    pub fn get_func(m: &Self, name: &str) -> Result<CudaFunc, i32> {
+        // SAFETY: `m.raw` is a live `CUmodule`; `cname` is NUL-terminated and freed before return.
+        let f = unsafe {
+            let cname = c_string(name);
+            let h = gpupres_cu_get_func(m.raw, cname);
+            free(cname);
+            h
+        };
+        if(f != 0u64) { Ok(CudaFunc { raw: f }) } else { Err(-1i32) }
+    }
+
+    pub fn unload(m: Self) {
+        match(m) {
+            CudaModule { raw } =>
+                // SAFETY: `CudaModule` is linear so `raw` is unloaded exactly once.
+                unsafe { gpupres_cu_unload_module(raw) }
+        }
+    }
+}
+
+impl DeviceBuf {
+    pub fn alloc(bytes: u64) -> Result<DeviceBuf, i32> {
+        // SAFETY: `gpupres_cu_alloc` allocates `bytes` of CUDA device memory.
+        let dptr = unsafe { gpupres_cu_alloc(bytes) };
+        if(dptr != 0u64) { Ok(DeviceBuf { dptr: dptr, bytes: bytes }) } else { Err(-1i32) }
+    }
+
+    pub fn free_buf(buf: Self) {
+        match(buf) {
+            DeviceBuf { dptr, bytes } =>
+                let _ = bytes;
+                // SAFETY: `DeviceBuf` is linear so `dptr` is freed exactly once.
+                unsafe { gpupres_cu_free(dptr) }
+        }
+    }
+}
+
+// ---- Linear Frame Token & Presenter (`Use<[1, 1]>`) ----
+
+pub struct FrameToken {
+    fb_dptr: u64,
+    width: u32,
+    height: u32
+}
+impl Use<[1, 1]> for FrameToken {}
+
+impl FrameToken {
+    pub fn fb_dptr(tok: &Self) -> u64 { tok.fb_dptr }
+    pub fn width(tok: &Self) -> u32 { tok.width }
+    pub fn height(tok: &Self) -> u32 { tok.height }
+}
+
+pub struct Presenter {
+    headless: Bool
+}
+impl Use<[1, 1]> for Presenter {}
+
+impl Presenter {
+    // Open an interactive Vulkan <-> CUDA zero-copy window with automatic Green Context SM split.
+    pub fn init(width: u32, height: u32, title: &str) -> Result<Presenter, i32> {
+        Presenter::init_ex(width, height, false, title, 0u32)
+    }
+
+    // Initialize headless pure-CUDA VRAM mode (for benchmarks, CI, and PPM dumps).
+    pub fn init_headless(width: u32, height: u32) -> Result<Presenter, i32> {
+        Presenter::init_ex(width, height, true, "", 0u32)
+    }
+
+    // Full initializer with explicit `headless` mode and `render_sms` (0 = auto SM partition).
+    pub fn init_ex(
+        width: u32,
+        height: u32,
+        headless: Bool,
+        title: &str,
+        render_sms: u32
+    ) -> Result<Presenter, i32> {
+        // SAFETY: `ctitle` is NUL-terminated and freed before return.
+        let rc = unsafe {
+            let ctitle = c_string(title);
+            let h_flag = if(headless) { 1i32 } else { 0i32 };
+            let r = if(render_sms == 0u32) {
+                gpupres_init(width, height, h_flag, ctitle)
+            } else {
+                gpupres_init_ex(width, height, h_flag, ctitle, render_sms)
+            };
+            free(ctitle);
+            r
+        };
+        if(rc == 0i32) { Ok(Presenter { headless: headless }) } else { Err(rc) }
+    }
+
+    pub fn is_headless(p: &Self) -> Bool { p.headless }
+
+    pub fn fb_dptr(_p: &Self) -> u64 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_fb_dptr() }
+    }
+
+    pub fn width(_p: &Self) -> u32 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_fb_width() }
+    }
+
+    pub fn height(_p: &Self) -> u32 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_fb_height() }
+    }
+
+    pub fn is_bgra(_p: &Self) -> Bool {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_fb_is_bgra() != 0i32 }
+    }
+
+    pub fn compute_stream(_p: &Self) -> CudaStream {
+        // SAFETY: `Presenter` owns the initialized CUDA stream.
+        CudaStream { raw: unsafe { gpupres_compute_stream() } }
+    }
+
+    pub fn render_stream(_p: &Self) -> CudaStream {
+        // SAFETY: `Presenter` owns the initialized CUDA stream.
+        CudaStream { raw: unsafe { gpupres_render_stream() } }
+    }
+
+    pub fn green_ctx_active(_p: &Self) -> Bool {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_green_ctx_active() != 0i32 }
+    }
+
+    pub fn compute_sms(_p: &Self) -> u32 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_compute_sms() }
+    }
+
+    pub fn render_sms(_p: &Self) -> u32 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_render_sms() }
+    }
+
+    // Begin a zero-copy GPU render frame: waits on Vulkan copy completion on `render_stream`.
+    // Returns a linear `FrameToken` that MUST be passed to `Presenter::present`.
+    pub fn begin_frame(_p: &mut Self) -> Result<FrameToken, i32> {
+        // SAFETY: `Presenter` is initialized and exclusively borrowed.
+        let rc = unsafe { gpupres_begin_render() };
+        if(rc == 0i32) {
+            // SAFETY: Query active framebuffer address and dimensions after `begin_render`.
+            unsafe {
+                Ok(
+                    FrameToken {
+                        fb_dptr: gpupres_fb_dptr(),
+                        width: gpupres_fb_width(),
+                        height: gpupres_fb_height()
+                    }
+                )
+            }
+        } else { Err(rc) }
+    }
+
+    // Finish rendering and present the shared VRAM framebuffer to the Vulkan swapchain.
+    pub fn present(_p: &mut Self, tok: FrameToken) -> Result<(), i32> {
+        match(tok) {
+            FrameToken { fb_dptr, width, height } =>
+                let _ = fb_dptr;
+                let _ = width;
+                let _ = height;
+                // SAFETY: `Presenter` is initialized and `tok` enforces begin/present pairing.
+                let rc = unsafe { gpupres_end_and_present() };
+                if(rc == 0i32) { Ok(()) } else { Err(rc) }
+        }
+    }
+
+    // Poll window events, handle live swapchain resize, and return a snapshot of input state.
+    pub fn poll_events(_p: &mut Self) -> InputState {
+        // SAFETY: `Presenter` owns the initialized GLFW window and input state.
+        unsafe {
+            let key_edges = gpupres_poll_events();
+            InputState {
+                key_edges: key_edges,
+                key_held: gpupres_key_held(),
+                key_edges_ext: gpupres_key_edges_ext(),
+                key_held_ext: gpupres_key_held_ext(),
+                mouse_x: gpupres_mouse_x(),
+                mouse_y: gpupres_mouse_y(),
+                mouse_dx: gpupres_mouse_dx(),
+                mouse_dy: gpupres_mouse_dy(),
+                scroll_dy: gpupres_scroll_dy(),
+                mouse_buttons: gpupres_mouse_buttons(),
+                mouse_click_edges: gpupres_mouse_click_edges(),
+                mouse_release_edges: gpupres_mouse_release_edges()
+            }
+        }
+    }
+
+    pub fn should_close(_p: &Self) -> Bool {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_should_close() != 0i32 }
+    }
+
+    pub fn did_resize(_p: &mut Self) -> Bool {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_did_resize() != 0i32 }
+    }
+
+    pub fn set_vsync(_p: &mut Self, mode: VsyncMode) {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_set_vsync(VsyncMode::to_raw(mode)) }
+    }
+
+    pub fn vsync(_p: &Self) -> VsyncMode {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        VsyncMode::from_raw(unsafe { gpupres_get_vsync() })
+    }
+
+    pub fn is_fullscreen(_p: &Self) -> Bool {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_is_fullscreen() != 0i32 }
+    }
+
+    pub fn toggle_fullscreen(_p: &mut Self) {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_toggle_fullscreen() }
+    }
+
+    pub fn set_cursor_mode(_p: &mut Self, mode: CursorMode) {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_set_cursor_mode(CursorMode::to_raw(mode)) }
+    }
+
+    pub fn set_title(_p: &mut Self, title: &str) {
+        // SAFETY: `ctitle` is NUL-terminated and freed immediately after `glfwSetWindowTitle`.
+        unsafe {
+            let ctitle = c_string(title);
+            gpupres_set_title(ctitle);
+            free(ctitle);
+        }
+    }
+
+    pub fn dump_ppm(_p: &Self, path: &str) -> Result<(), i32> {
+        // SAFETY: `cpath` is NUL-terminated and freed before return.
+        let rc = unsafe {
+            let cpath = c_string(path);
+            let r = gpupres_dump_ppm(cpath);
+            free(cpath);
+            r
+        };
+        if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+
+    // Synchronize streams, tear down swapchain/Vulkan/GLFW, release CUDA Green Contexts.
+    pub fn shutdown(p: Self) {
+        match(p) {
+            Presenter { headless } =>
+                let _ = headless;
+                // SAFETY: `Presenter` is linear so shutdown runs exactly once.
+                unsafe { gpupres_shutdown() }
+        }
+    }
+}

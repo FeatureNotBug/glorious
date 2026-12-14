@@ -1,0 +1,723 @@
+// Pure-Glorious Anti-Aliased 2D Vector & Curve Drawing Primitives for `covey_ui::raster::Canvas`!
+//
+// Features:
+// - Exact SDF anti-aliased line segment & thick rounded capsule (`draw_line`, `draw_capsule`)
+//   plus tapered uneven capsule (`draw_capsule_tapered`) for articulated bodies, sliders & pills.
+// - Exact SDF anti-aliased circle / disc (`draw_circle`), stroked ring (`draw_ring`),
+//   and rounded-endcap circular arc (`draw_arc`) with zero trig in the pixel inner loop.
+// - Adaptive De Casteljau cubic Bézier curve (`draw_cubic_bezier` + `eval_cubic_bezier`)
+//   composited via a clipped union coverage buffer (zero double-blending at joints!).
+// - Anti-aliased connected polyline (`draw_polyline`) and filled area chart (`draw_area_chart`)
+//   with subpixel seam-free segment integration for telemetry & live evolution charts.
+// - Respects `Canvas`'s linear `ClipGuard` scissor stack automatically via `Canvas::span`.
+
+use std::vec::{Vec};
+use super::layout::{Rect, Color, Vec2};
+use super::raster::{Canvas, Span, blend_argb};
+
+pub const PI: f32 = 3.14159265f32;
+pub const TAU: f32 = 6.28318531f32;
+pub const HALF_PI: f32 = 1.57079633f32;
+
+const HALF_PI_64: f64 = 1.57079632679489661923;
+
+#[inline(always)]
+fn fmax(a: f32, b: f32) -> f32 { if(a > b) { a } else { b } }
+#[inline(always)]
+fn fmin(a: f32, b: f32) -> f32 { if(a < b) { a } else { b } }
+#[inline(always)]
+fn fclamp(x: f32, lo: f32, hi: f32) -> f32 { fmin(fmax(x, lo), hi) }
+#[inline(always)]
+fn fabs(x: f32) -> f32 { if(x < 0.0f32) { 0.0f32 - x } else { x } }
+#[inline(always)]
+fn fsqrt(x: f32) -> f32 { sqrt(x) }
+#[inline(always)]
+fn ffloor(x: f32) -> f32 { floor(x) }
+#[inline(always)]
+fn fceil(x: f32) -> f32 { ceil(x) }
+
+#[inline(always)]
+fn overlap_1d(p: f32, a: f32, b: f32) -> f32 {
+    fclamp(fmin(p + 1.0f32, b) - fmax(p, a), 0.0f32, 1.0f32)
+}
+
+// Deterministic pure-Glorious `(sin(rad), cos(rad))` (no libm dependency).
+fn sin_poly_64(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut p = 1.0 / 39916800.0;
+    p = -1.0 / 362880.0 + x2 * p;
+    p = 1.0 / 5040.0 + x2 * p;
+    p = -1.0 / 120.0 + x2 * p;
+    p = 1.0 / 6.0 + x2 * p;
+    x - x * x2 * p
+}
+
+fn cos_poly_64(x: f64) -> f64 {
+    let x2 = x * x;
+    let mut p = -1.0 / 3628800.0;
+    p = 1.0 / 40320.0 + x2 * p;
+    p = -1.0 / 720.0 + x2 * p;
+    p = 1.0 / 24.0 + x2 * p;
+    p = -0.5 + x2 * p;
+    1.0 + x2 * p
+}
+
+fn sin_cos(rad: f32) -> (f32, f32) {
+    let x = rad as f64;
+    let q_f = f64::floor(x / HALF_PI_64 + 0.5);
+    let r = x - q_f * HALF_PI_64;
+    let s = sin_poly_64(r);
+    let c = cos_poly_64(r);
+    let q_mod = (q_f - 4.0 * f64::floor(q_f * 0.25)) as i64;
+    if(q_mod == 0) { (s as f32, c as f32) }
+    else if(q_mod == 1) { (c as f32, (0.0 - s) as f32) }
+    else if(q_mod == 2) { ((0.0 - s) as f32, (0.0 - c) as f32) }
+    else { ((0.0 - c) as f32, s as f32) }
+}
+
+// ---------------------------------------------------------------- SDF Helpers
+
+// Signed distance from point `(px, py)` to line segment `p0..p1`.
+#[inline(always)]
+fn seg_dist(px: f32, py: f32, p0: Vec2, p1: Vec2) -> f32 {
+    let ax = p1.x - p0.x;
+    let ay = p1.y - p0.y;
+    let bx = px - p0.x;
+    let by = py - p0.y;
+    let denom = ax * ax + ay * ay;
+    if(denom <= 0.0000001f32) {
+        fsqrt(bx * bx + by * by)
+    } else {
+        let t = fclamp((bx * ax + by * ay) / denom, 0.0f32, 1.0f32);
+        let dx = bx - ax * t;
+        let dy = by - ay * t;
+        fsqrt(dx * dx + dy * dy)
+    }
+}
+
+// Exact SDF for an uneven (tapered) capsule from `(p0, r0)` to `(p1, r1)` (Inigo Quilez).
+#[inline(always)]
+fn uneven_capsule_sdf(px: f32, py: f32, p0: Vec2, r0: f32, p1: Vec2, r1: f32) -> f32 {
+    let abx = p1.x - p0.x;
+    let aby = p1.y - p0.y;
+    let l2 = abx * abx + aby * aby;
+    let apx = px - p0.x;
+    let apy = py - p0.y;
+    if(l2 <= 0.0000001f32) {
+        fsqrt(apx * apx + apy * apy) - fmax(r0, r1)
+    } else {
+        let l = fsqrt(l2);
+        let inv_l = 1.0f32 / l;
+        // Project onto local frame where segment lies along +Y from 0 to l
+        let ux = abx * inv_l;
+        let uy = aby * inv_l;
+        let ly = apx * ux + apy * uy;
+        let lx = fabs(apx * uy - apy * ux);
+
+        let b = (r0 - r1) * inv_l;
+        let a2 = 1.0f32 - b * b;
+        if(a2 <= 0.000001f32) {
+            // One circle completely encloses the other
+            let d0 = fsqrt(apx * apx + apy * apy) - r0;
+            let dx1 = px - p1.x;
+            let dy1 = py - p1.y;
+            let d1 = fsqrt(dx1 * dx1 + dy1 * dy1) - r1;
+            fmin(d0, d1)
+        } else {
+            let a = fsqrt(a2);
+            let k = (0.0f32 - b) * lx + a * ly;
+            if(k < 0.0f32) {
+                fsqrt(lx * lx + ly * ly) - r0
+            } else if(k > a * l) {
+                let dy = ly - l;
+                fsqrt(lx * lx + dy * dy) - r1
+            } else {
+                a * lx + b * ly - r0
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn cov_from_sdf(sdf: f32) -> f32 {
+    fclamp(0.5f32 - sdf, 0.0f32, 1.0f32)
+}
+
+#[inline(always)]
+fn blend_cov_pixel(c: &mut Canvas, row: usize, x: usize, color: Color, cov: f32) {
+    if(cov > 0.0f32) {
+        let a = (cov * (color.a as f32) + 0.5f32) as u32;
+        if(a > 0u32) {
+            let p = *Vec::index(&c.pixels, row + x);
+            *Vec::index_mut(&mut c.pixels, row + x) = blend_argb(p, color, a);
+        };
+    };
+}
+
+// ---------------------------------------------------------------- Lines & Capsules
+
+// Draw an anti-aliased thick rounded capsule from `p0` to `p1` with cap `radius`.
+// When `p0 == p1`, draws an anti-aliased disc of `radius`.
+pub fn draw_capsule(
+    c: &mut Canvas,
+    p0: Vec2,
+    p1: Vec2,
+    radius: f32,
+    color: Color,
+    clip: Rect
+) {
+    if(color.a == 0u8 or { radius <= 0.0f32 }) { () } else {
+        let pad = radius + 1.0f32;
+        let min_x = fmin(p0.x, p1.x) - pad;
+        let min_y = fmin(p0.y, p1.y) - pad;
+        let max_x = fmax(p0.x, p1.x) + pad;
+        let max_y = fmax(p0.y, p1.y) + pad;
+        let bounds = Rect::new(min_x, min_y, max_x - min_x, max_y - min_y);
+        let sp = Canvas::span(c, bounds, clip);
+        if(Span::is_empty(sp)) { () } else {
+            let mut y = sp.y0;
+            while({ y < sp.y1 }) {
+                let row = y * c.stride;
+                let py = (y as f32) + 0.5f32;
+                let mut x = sp.x0;
+                while({ x < sp.x1 }) {
+                    let px = (x as f32) + 0.5f32;
+                    let d = seg_dist(px, py, p0, p1) - radius;
+                    let cov = cov_from_sdf(d);
+                    blend_cov_pixel(c, row, x, color, cov);
+                    x = x + 1
+                };
+                y = y + 1
+            };
+            c.touched = c.touched + ((sp.x1 - sp.x0) * (sp.y1 - sp.y0)) as u64;
+        }
+    }
+}
+
+// Draw an anti-aliased tapered capsule from `(p0, r0)` to `(p1, r1)` (great for articulated limbs/bodies).
+pub fn draw_capsule_tapered(
+    c: &mut Canvas,
+    p0: Vec2,
+    r0: f32,
+    p1: Vec2,
+    r1: f32,
+    color: Color,
+    clip: Rect
+) {
+    let max_r = fmax(r0, r1);
+    if(color.a == 0u8 or { max_r <= 0.0f32 }) { () } else {
+        let ra = fmax(0.0f32, r0);
+        let rb = fmax(0.0f32, r1);
+        let min_x = fmin(p0.x - ra, p1.x - rb) - 1.0f32;
+        let min_y = fmin(p0.y - ra, p1.y - rb) - 1.0f32;
+        let max_x = fmax(p0.x + ra, p1.x + rb) + 1.0f32;
+        let max_y = fmax(p0.y + ra, p1.y + rb) + 1.0f32;
+        let bounds = Rect::new(min_x, min_y, max_x - min_x, max_y - min_y);
+        let sp = Canvas::span(c, bounds, clip);
+        if(Span::is_empty(sp)) { () } else {
+            let mut y = sp.y0;
+            while({ y < sp.y1 }) {
+                let row = y * c.stride;
+                let py = (y as f32) + 0.5f32;
+                let mut x = sp.x0;
+                while({ x < sp.x1 }) {
+                    let px = (x as f32) + 0.5f32;
+                    let d = uneven_capsule_sdf(px, py, p0, ra, p1, rb);
+                    let cov = cov_from_sdf(d);
+                    blend_cov_pixel(c, row, x, color, cov);
+                    x = x + 1
+                };
+                y = y + 1
+            };
+            c.touched = c.touched + ((sp.x1 - sp.x0) * (sp.y1 - sp.y0)) as u64;
+        }
+    }
+}
+
+// Draw an anti-aliased line segment with stroke `thickness` and rounded endpoints.
+pub fn draw_line(
+    c: &mut Canvas,
+    p0: Vec2,
+    p1: Vec2,
+    thickness: f32,
+    color: Color,
+    clip: Rect
+) {
+    if(thickness > 0.0f32) {
+        draw_capsule(c, p0, p1, thickness * 0.5f32, color, clip);
+    };
+}
+
+// ---------------------------------------------------------------- Circle, Ring & Arc
+
+// Draw an anti-aliased filled circle (disc) centered at `center` with `radius`.
+pub fn draw_circle(
+    c: &mut Canvas,
+    center: Vec2,
+    radius: f32,
+    color: Color,
+    clip: Rect
+) {
+    if(color.a == 0u8 or { radius <= 0.0f32 }) { () } else {
+        let pad = radius + 1.0f32;
+        let bounds = Rect::new(center.x - pad, center.y - pad, pad * 2.0f32, pad * 2.0f32);
+        let sp = Canvas::span(c, bounds, clip);
+        if(Span::is_empty(sp)) { () } else {
+            let outer_r2 = (radius + 0.75f32) * (radius + 0.75f32);
+            let mut y = sp.y0;
+            while({ y < sp.y1 }) {
+                let row = y * c.stride;
+                let dy = (y as f32) + 0.5f32 - center.y;
+                let dy2 = dy * dy;
+                let mut x = sp.x0;
+                while({ x < sp.x1 }) {
+                    let dx = (x as f32) + 0.5f32 - center.x;
+                    let d2 = dx * dx + dy2;
+                    if(d2 <= outer_r2) {
+                        let cov = cov_from_sdf(fsqrt(d2) - radius);
+                        blend_cov_pixel(c, row, x, color, cov);
+                    };
+                    x = x + 1
+                };
+                y = y + 1
+            };
+            c.touched = c.touched + ((sp.x1 - sp.x0) * (sp.y1 - sp.y0)) as u64;
+        }
+    }
+}
+
+// Draw an anti-aliased circular ring centered at `center` with midline `radius` and stroke `thickness`.
+pub fn draw_ring(
+    c: &mut Canvas,
+    center: Vec2,
+    radius: f32,
+    thickness: f32,
+    color: Color,
+    clip: Rect
+) {
+    if(color.a == 0u8 or { thickness <= 0.0f32 } or { radius < 0.0f32 }) { () } else {
+        let half = thickness * 0.5f32;
+        if(radius <= half) {
+            draw_circle(c, center, radius + half, color, clip);
+        } else {
+            let outer = radius + half;
+            let inner = radius - half;
+            let pad = outer + 1.0f32;
+            let bounds = Rect::new(center.x - pad, center.y - pad, pad * 2.0f32, pad * 2.0f32);
+            let sp = Canvas::span(c, bounds, clip);
+            if(Span::is_empty(sp)) { () } else {
+                let outer_r2 = (outer + 0.75f32) * (outer + 0.75f32);
+                let inner_cut = fmax(0.0f32, inner - 0.75f32);
+                let inner_r2 = inner_cut * inner_cut;
+                let mut y = sp.y0;
+                while({ y < sp.y1 }) {
+                    let row = y * c.stride;
+                    let dy = (y as f32) + 0.5f32 - center.y;
+                    let dy2 = dy * dy;
+                    let mut x = sp.x0;
+                    while({ x < sp.x1 }) {
+                        let dx = (x as f32) + 0.5f32 - center.x;
+                        let d2 = dx * dx + dy2;
+                        if(d2 <= outer_r2 and { d2 >= inner_r2 }) {
+                            let sdf = fabs(fsqrt(d2) - radius) - half;
+                            let cov = cov_from_sdf(sdf);
+                            blend_cov_pixel(c, row, x, color, cov);
+                        };
+                        x = x + 1
+                    };
+                    y = y + 1
+                };
+                c.touched = c.touched + ((sp.x1 - sp.x0) * (sp.y1 - sp.y0)) as u64;
+            }
+        }
+    }
+}
+
+// Draw an anti-aliased circular arc with rounded endcaps from `start_angle` to `end_angle` (radians,
+// 0 = +X, PI/2 = +Y in screen coordinates). Full sweeps (`|end - start| >= TAU`) draw a complete ring.
+pub fn draw_arc(
+    c: &mut Canvas,
+    center: Vec2,
+    radius: f32,
+    start_angle: f32,
+    end_angle: f32,
+    thickness: f32,
+    color: Color,
+    clip: Rect
+) {
+    if(color.a == 0u8 or { thickness <= 0.0f32 } or { radius < 0.0f32 }) { () } else {
+        let half = thickness * 0.5f32;
+        let a0 = if(start_angle <= end_angle) { start_angle } else { end_angle };
+        let a1 = if(start_angle <= end_angle) { end_angle } else { start_angle };
+        let sweep = a1 - a0;
+        if(sweep >= TAU - 0.0001f32) {
+            draw_ring(c, center, radius, thickness, color, clip);
+        } else if(sweep <= 0.0001f32) {
+            let (s, cs) = sin_cos(a0);
+            draw_circle(
+                c,
+                Vec2::new(center.x + radius * cs, center.y + radius * s),
+                half,
+                color,
+                clip
+            );
+        } else {
+            let mid = a0 + sweep * 0.5f32;
+            let half_sweep = sweep * 0.5f32;
+            let (sin_m, cos_m) = sin_cos(mid);
+            let (sin_h, cos_h) = sin_cos(half_sweep);
+            let ex = radius * cos_h;
+            let ey = radius * sin_h;
+
+            let outer = radius + half;
+            let pad = outer + 1.0f32;
+            let bounds = Rect::new(center.x - pad, center.y - pad, pad * 2.0f32, pad * 2.0f32);
+            let sp = Canvas::span(c, bounds, clip);
+            if(Span::is_empty(sp)) { () } else {
+                let outer_r2 = (outer + 0.75f32) * (outer + 0.75f32);
+                let inner_cut = fmax(0.0f32, radius - half - 0.75f32);
+                let inner_r2 = inner_cut * inner_cut;
+                let mut y = sp.y0;
+                while({ y < sp.y1 }) {
+                    let row = y * c.stride;
+                    let dy = (y as f32) + 0.5f32 - center.y;
+                    let dy2 = dy * dy;
+                    let mut x = sp.x0;
+                    while({ x < sp.x1 }) {
+                        let dx = (x as f32) + 0.5f32 - center.x;
+                        let d2 = dx * dx + dy2;
+                        if(d2 <= outer_r2 and { d2 >= inner_r2 }) {
+                            // Rotate by -mid so arc is symmetric about +X axis
+                            let rx = dx * cos_m + dy * sin_m;
+                            let ay = fabs((0.0f32 - dx) * sin_m + dy * cos_m);
+                            // Exact IQ arc SDF: inside angular wedge vs distance to nearest endpoint
+                            let dist_cl = if(ey * rx - ex * ay >= 0.0f32) {
+                                fabs(fsqrt(d2) - radius)
+                            } else {
+                                let dpx = rx - ex;
+                                let dpy = ay - ey;
+                                fsqrt(dpx * dpx + dpy * dpy)
+                            };
+                            let cov = cov_from_sdf(dist_cl - half);
+                            blend_cov_pixel(c, row, x, color, cov);
+                        };
+                        x = x + 1
+                    };
+                    y = y + 1
+                };
+                c.touched = c.touched + ((sp.x1 - sp.x0) * (sp.y1 - sp.y0)) as u64;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Polyline & Union Coverage
+
+// Rasterize a capsule segment into a local 8-bit max-coverage buffer covering `sp`.
+fn accum_capsule_cov(
+    cov_buf: &mut Vec<u8>,
+    sp: Span,
+    bw: usize,
+    p0: Vec2,
+    p1: Vec2,
+    radius: f32
+) {
+    let pad = radius + 1.0f32;
+    let sx0f = fmax(sp.x0 as f32, ffloor(fmin(p0.x, p1.x) - pad));
+    let sy0f = fmax(sp.y0 as f32, ffloor(fmin(p0.y, p1.y) - pad));
+    let sx1f = fmin(sp.x1 as f32, fceil(fmax(p0.x, p1.x) + pad));
+    let sy1f = fmin(sp.y1 as f32, fceil(fmax(p0.y, p1.y) + pad));
+    if(sx1f <= sx0f or { sy1f <= sy0f }) { () } else {
+        let x0 = sx0f as usize;
+        let y0 = sy0f as usize;
+        let x1 = sx1f as usize;
+        let y1 = sy1f as usize;
+        let mut y = y0;
+        while({ y < y1 }) {
+            let py = (y as f32) + 0.5f32;
+            let local_row = (y - sp.y0) * bw;
+            let mut x = x0;
+            while({ x < x1 }) {
+                let px = (x as f32) + 0.5f32;
+                let cov = cov_from_sdf(seg_dist(px, py, p0, p1) - radius);
+                if(cov > 0.0f32) {
+                    let q = (cov * 255.0f32 + 0.5f32) as u8;
+                    let idx = local_row + (x - sp.x0);
+                    let cur = *Vec::index(cov_buf, idx);
+                    if(q > cur) {
+                        *Vec::index_mut(cov_buf, idx) = q;
+                    };
+                };
+                x = x + 1
+            };
+            y = y + 1
+        }
+    }
+}
+
+fn composite_cov_buf(c: &mut Canvas, cov_buf: &Vec<u8>, sp: Span, color: Color) {
+    let bw = sp.x1 - sp.x0;
+    let ca = color.a as u32;
+    let mut y = sp.y0;
+    while({ y < sp.y1 }) {
+        let dst_row = y * c.stride;
+        let src_row = (y - sp.y0) * bw;
+        let mut x = sp.x0;
+        while({ x < sp.x1 }) {
+            let cv = (*Vec::index(cov_buf, src_row + (x - sp.x0))) as u32;
+            if(cv != 0u32) {
+                let alpha = (cv * ca + 127u32) / 255u32;
+                let dst = *Vec::index(&c.pixels, dst_row + x);
+                *Vec::index_mut(&mut c.pixels, dst_row + x) = blend_argb(dst, color, alpha);
+            };
+            x = x + 1
+        };
+        y = y + 1
+    };
+    c.touched = c.touched + ((sp.x1 - sp.x0) * (sp.y1 - sp.y0)) as u64;
+}
+
+// Draw an anti-aliased connected polyline with smooth rounded joins and zero double-blending
+// at joints (even for translucent colors!).
+pub fn draw_polyline(
+    c: &mut Canvas,
+    points: &Vec<Vec2>,
+    thickness: f32,
+    color: Color,
+    clip: Rect
+) {
+    let n = Vec::len(points);
+    if(n == 0 or { color.a == 0u8 } or { thickness <= 0.0f32 }) { () } else {
+        let radius = thickness * 0.5f32;
+        if(n == 1) {
+            draw_circle(c, *Vec::index(points, 0), radius, color, clip);
+        } else if(n == 2) {
+            draw_capsule(c, *Vec::index(points, 0), *Vec::index(points, 1), radius, color, clip);
+        } else {
+            let p_first = *Vec::index(points, 0);
+            let mut min_x = p_first.x;
+            let mut max_x = p_first.x;
+            let mut min_y = p_first.y;
+            let mut max_y = p_first.y;
+            let mut i = 1usize;
+            while({ i < n }) {
+                let pt = *Vec::index(points, i);
+                min_x = fmin(min_x, pt.x);
+                max_x = fmax(max_x, pt.x);
+                min_y = fmin(min_y, pt.y);
+                max_y = fmax(max_y, pt.y);
+                i = i + 1
+            };
+            let pad = radius + 1.0f32;
+            let bounds = Rect::new(
+                min_x - pad,
+                min_y - pad,
+                (max_x - min_x) + pad * 2.0f32,
+                (max_y - min_y) + pad * 2.0f32
+            );
+            let sp = Canvas::span(c, bounds, clip);
+            if(Span::is_empty(sp)) { () } else {
+                let bw = sp.x1 - sp.x0;
+                let bh = sp.y1 - sp.y0;
+                if(bw * bh <= 4194304usize) {
+                    let mut cov_buf = Vec::filled(bw * bh, 0u8);
+                    let mut s = 0usize;
+                    while({ s + 1usize < n }) {
+                        let a = *Vec::index(points, s);
+                        let b = *Vec::index(points, s + 1usize);
+                        accum_capsule_cov(&mut cov_buf, sp, bw, a, b, radius);
+                        s = s + 1usize
+                    };
+                    composite_cov_buf(c, &cov_buf, sp, color);
+                } else {
+                    let mut s = 0usize;
+                    while({ s + 1usize < n }) {
+                        draw_capsule(
+                            c,
+                            *Vec::index(points, s),
+                            *Vec::index(points, s + 1usize),
+                            radius,
+                            color,
+                            clip
+                        );
+                        s = s + 1usize
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Cubic Bézier Curve
+
+// Evaluate a cubic Bézier curve at parameter `t` in `[0, 1]`.
+pub fn eval_cubic_bezier(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f32) -> Vec2 {
+    let u = 1.0f32 - t;
+    let uu = u * u;
+    let tt = t * t;
+    let uuu = uu * u;
+    let ttt = tt * t;
+    let x = uuu * p0.x + 3.0f32 * uu * t * p1.x + 3.0f32 * u * tt * p2.x + ttt * p3.x;
+    let y = uuu * p0.y + 3.0f32 * uu * t * p1.y + 3.0f32 * u * tt * p2.y + ttt * p3.y;
+    Vec2::new(x, y)
+}
+
+fn flatten_cubic_rec(
+    out: &mut Vec<Vec2>,
+    p0: Vec2,
+    p1: Vec2,
+    p2: Vec2,
+    p3: Vec2,
+    tol_sq: f32,
+    depth: u32
+) {
+    // Wang/Hain cubic flatness bound: max deviation of control points from chord `p0..p3`.
+    let dx1 = 3.0f32 * p1.x - 2.0f32 * p0.x - p3.x;
+    let dy1 = 3.0f32 * p1.y - 2.0f32 * p0.y - p3.y;
+    let dx2 = 3.0f32 * p2.x - p0.x - 2.0f32 * p3.x;
+    let dy2 = 3.0f32 * p2.y - p0.y - 2.0f32 * p3.y;
+    let d1 = dx1 * dx1 + dy1 * dy1;
+    let d2 = dx2 * dx2 + dy2 * dy2;
+    let err = fmax(d1, d2);
+    if(err <= 16.0f32 * tol_sq or { depth >= 10u32 }) {
+        Vec::push(out, p3);
+    } else {
+        // De Casteljau midpoint subdivision
+        let m01 = Vec2::new((p0.x + p1.x) * 0.5f32, (p0.y + p1.y) * 0.5f32);
+        let m12 = Vec2::new((p1.x + p2.x) * 0.5f32, (p1.y + p2.y) * 0.5f32);
+        let m23 = Vec2::new((p2.x + p3.x) * 0.5f32, (p2.y + p3.y) * 0.5f32);
+        let m012 = Vec2::new((m01.x + m12.x) * 0.5f32, (m01.y + m12.y) * 0.5f32);
+        let m123 = Vec2::new((m12.x + m23.x) * 0.5f32, (m12.y + m23.y) * 0.5f32);
+        let mid = Vec2::new((m012.x + m123.x) * 0.5f32, (m012.y + m123.y) * 0.5f32);
+        flatten_cubic_rec(out, p0, m01, m012, mid, tol_sq, depth + 1u32);
+        flatten_cubic_rec(out, mid, m123, m23, p3, tol_sq, depth + 1u32);
+    }
+}
+
+// Draw a smooth anti-aliased cubic Bézier curve using adaptive De Casteljau subdivision
+// and union-composited rounded capsules (ideal for cladograms, node graphs & splines!).
+pub fn draw_cubic_bezier(
+    c: &mut Canvas,
+    p0: Vec2,
+    p1: Vec2,
+    p2: Vec2,
+    p3: Vec2,
+    thickness: f32,
+    color: Color,
+    clip: Rect
+) {
+    if(color.a == 0u8 or { thickness <= 0.0f32 }) { () } else {
+        let mut pts: Vec<Vec2> = Vec::with_capacity(32);
+        Vec::push(&mut pts, p0);
+        // 0.35px flatness tolerance -> visually indistinguishable from exact analytic curve
+        flatten_cubic_rec(&mut pts, p0, p1, p2, p3, 0.1225f32, 0u32);
+        draw_polyline(c, &pts, thickness, color, clip);
+    }
+}
+
+// ---------------------------------------------------------------- Filled Area Curve / Chart
+
+// Draw an anti-aliased filled area curve between `points` and horizontal `baseline_y`,
+// optionally stroked along the curve with `stroke_color` and `stroke_thickness`.
+// Seam-free across fractional X segment boundaries via additive clipped column coverage.
+pub fn draw_area_chart(
+    c: &mut Canvas,
+    points: &Vec<Vec2>,
+    baseline_y: f32,
+    fill_color: Color,
+    stroke_color: Color,
+    stroke_thickness: f32,
+    clip: Rect
+) {
+    let n = Vec::len(points);
+    if(n >= 2 and { fill_color.a > 0u8 }) {
+        let p0 = *Vec::index(points, 0);
+        let mut min_x = p0.x;
+        let mut max_x = p0.x;
+        let mut min_y = fmin(p0.y, baseline_y);
+        let mut max_y = fmax(p0.y, baseline_y);
+        let mut i = 1usize;
+        while({ i < n }) {
+            let pt = *Vec::index(points, i);
+            min_x = fmin(min_x, pt.x);
+            max_x = fmax(max_x, pt.x);
+            min_y = fmin(min_y, pt.y);
+            max_y = fmax(max_y, pt.y);
+            i = i + 1
+        };
+        let bounds = Rect::new(
+            min_x - 1.0f32,
+            min_y - 1.0f32,
+            (max_x - min_x) + 2.0f32,
+            (max_y - min_y) + 2.0f32
+        );
+        let sp = Canvas::span(c, bounds, clip);
+        if(not(Span::is_empty(sp))) {
+            let bw = sp.x1 - sp.x0;
+            let bh = sp.y1 - sp.y0;
+            let mut cov_buf = Vec::filled(bw * bh, 0u8);
+            let mut s = 0usize;
+            while({ s + 1usize < n }) {
+                let a = *Vec::index(points, s);
+                let b = *Vec::index(points, s + 1usize);
+                let lx = fmin(a.x, b.x);
+                let rx = fmax(a.x, b.x);
+                let span_x = rx - lx;
+                if(span_x > 0.0001f32) {
+                    let y_lo_seg = fmin(fmin(a.y, b.y), baseline_y);
+                    let y_hi_seg = fmax(fmax(a.y, b.y), baseline_y);
+                    let x0f = fmax(sp.x0 as f32, ffloor(lx));
+                    let x1f = fmin(sp.x1 as f32, fceil(rx));
+                    let y0f = fmax(sp.y0 as f32, ffloor(y_lo_seg));
+                    let y1f = fmin(sp.y1 as f32, fceil(y_hi_seg));
+                    if(x1f > x0f and { y1f > y0f }) {
+                        let x0 = x0f as usize;
+                        let x1 = x1f as usize;
+                        let y0 = y0f as usize;
+                        let y1 = y1f as usize;
+                        let left_y = if(a.x <= b.x) { a.y } else { b.y };
+                        let right_y = if(a.x <= b.x) { b.y } else { a.y };
+                        let mut x = x0;
+                        while({ x < x1 }) {
+                            let fx = x as f32;
+                            let cov_x = overlap_1d(fx, lx, rx);
+                            if(cov_x > 0.0f32) {
+                                // Midpoint of the overlapped horizontal slice of this pixel
+                                let s_lo = fmax(fx, lx);
+                                let s_hi = fmin(fx + 1.0f32, rx);
+                                let mid_x = (s_lo + s_hi) * 0.5f32;
+                                let t = fclamp((mid_x - lx) / span_x, 0.0f32, 1.0f32);
+                                let y_curve = left_y + (right_y - left_y) * t;
+                                let y_top = fmin(y_curve, baseline_y);
+                                let y_bot = fmax(y_curve, baseline_y);
+                                let col_off = x - sp.x0;
+                                let mut y = y0;
+                                while({ y < y1 }) {
+                                    let cov_y = overlap_1d(y as f32, y_top, y_bot);
+                                    if(cov_y > 0.0f32) {
+                                        let add_q = (cov_x * cov_y * 255.0f32 + 0.5f32) as u32;
+                                        let idx = (y - sp.y0) * bw + col_off;
+                                        let cur = (*Vec::index(&cov_buf, idx)) as u32;
+                                        let sum = cur + add_q;
+                                        *Vec::index_mut(&mut cov_buf, idx) = if(sum > 255u32) {
+                                            255u8
+                                        } else {
+                                            sum as u8
+                                        };
+                                    };
+                                    y = y + 1
+                                }
+                            };
+                            x = x + 1
+                        }
+                    }
+                };
+                s = s + 1usize
+            };
+            composite_cov_buf(c, &cov_buf, sp, fill_color);
+        }
+    };
+    if(n >= 1 and { stroke_color.a > 0u8 } and { stroke_thickness > 0.0f32 }) {
+        draw_polyline(c, points, stroke_thickness, stroke_color, clip);
+    };
+}
