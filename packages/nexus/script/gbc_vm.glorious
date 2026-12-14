@@ -16,7 +16,8 @@ use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr, int_wrapping_a
     f64_lt, f64_eq, f64_of_int, f64_to_int, f64_narrow, f64_widen, f64_sqrt};
 use std::vec::{Vec};
 use covey_math::{Vec3, Quat, Color, sin, cos, tan, abs_f32, sqrt_f32, min_f32, max_f32, clamp_f32};
-use nexus_db::{NexusDb, RefId, FieldDrive, FieldVal, MoveOp, table_id_from_name};
+use nexus_db::{NexusDb, RefId, FieldDrive, FieldVal, MoveOp, FT_BOOL, FT_I64, FT_F32, FT_VEC3,
+    FT_STRING, table_id_from_name};
 use super::api::{ScriptContext, ScriptCommand, ScriptConsole, ScriptWorld, SlotCommand,
     PendingSignal, MAX_COMMANDS_PER_TICK, MAX_SLOT_OUTBOX, MAX_PENDING_SIGNALS, LOG_INFO};
 
@@ -52,6 +53,32 @@ pub const TY_F16: u8 = 6u8;
 pub const TY_F32: u8 = 7u8;
 pub const TY_F64: u8 = 8u8;
 pub const TY_PTR: u8 = 9u8;
+
+// Internal fused superinstruction opcodes emitted by `GbcModule::optimize()`.
+// Disjoint from ABI-3 `GBC1` wire opcodes (0..=38) so binary format stays 100% compatible.
+pub const OP_ADD_IMM_I64: u8 = 64u8;
+pub const OP_SUB_IMM_I64: u8 = 65u8;
+pub const OP_MUL_IMM_I64: u8 = 66u8;
+pub const OP_ADD_I64: u8 = 67u8;
+pub const OP_SUB_I64: u8 = 68u8;
+pub const OP_ADD_F32: u8 = 69u8;
+pub const OP_SUB_F32: u8 = 70u8;
+pub const OP_MUL_F32: u8 = 71u8;
+pub const OP_LOAD_FIELD: u8 = 72u8;
+pub const OP_STORE_FIELD: u8 = 73u8;
+pub const OP_SLOT_ADD_IMM_I64: u8 = 74u8;
+pub const OP_LOAD_INDEXED: u8 = 75u8;
+pub const OP_STORE_INDEXED: u8 = 76u8;
+pub const OP_SREM_IMM_I64: u8 = 77u8;
+pub const OP_ADD_IMM_F32: u8 = 78u8;
+
+// Internal fused compare-and-branch terminators emitted by `GbcModule::optimize()`.
+// Disjoint from ABI-3 `GBC1` wire terminator tags (0..=4).
+pub const TERM_CMP_BR_LT_I64: u8 = 10u8;
+pub const TERM_CMP_BR_LE_I64: u8 = 11u8;
+pub const TERM_CMP_BR_EQ_I64: u8 = 12u8;
+pub const TERM_CMP_BR_NE_I64: u8 = 13u8;
+pub const TERM_CMP_BR_ULT_I64: u8 = 14u8;
 
 fn ty_byte_width(ty: u8) -> usize {
     if(ty == TY_I1 or { ty == TY_I8 }) { 1usize }
@@ -182,13 +209,37 @@ pub struct GbcFn {
     pub blocks: Vec<GbcBlock>
 }
 
+pub struct GbcFieldLayout {
+    pub name: String,
+    pub offset: u32,
+    pub ty: u8
+}
+
+pub struct GbcStructLayout {
+    pub name: String,
+    pub size: u32,
+    pub fields: Vec<GbcFieldLayout>
+}
+
+pub struct GbcOptStats {
+    pub const_folded: usize,
+    pub copies_propagated: usize,
+    pub hoisted_invariant: usize,
+    pub fused_superinsts: usize,
+    pub fused_branches: usize,
+    pub dead_eliminated: usize
+}
+impl Use<[0, *]> for GbcOptStats {}
+
 pub struct GbcModule {
     pub has_main: Bool,
     pub main_fn: u32,
     pub statics: Vec<Vec<u8>>,
     pub ext_names: Vec<String>,
     pub global_sizes: Vec<u32>,
-    pub fns: Vec<GbcFn>
+    pub fns: Vec<GbcFn>,
+    pub struct_layouts: Vec<GbcStructLayout>,
+    pub optimized: Bool
 }
 
 // =========================================================================
@@ -569,8 +620,126 @@ impl GbcModule {
             statics: statics,
             ext_names: ext_names,
             global_sizes: global_sizes,
-            fns: fns
+            fns: fns,
+            struct_layouts: Vec::new(),
+            optimized: false
         })
+    }
+
+    pub fn register_struct_layout(self: &mut Self, layout: GbcStructLayout) -> usize {
+        let id = self.struct_layouts.len();
+        Vec::push(&mut self.struct_layouts, layout);
+        id
+    }
+
+    // Encode an ABI-3 `GBC1` module into portable binary bytes (byte-compatible with
+    // `compiler/stage2/bytecode/bytecode.glorious`).
+    pub fn encode(self: &Self) -> Vec<u8> {
+        let mut out: Vec<u8> = Vec::with_capacity(1024);
+        Vec::push(&mut out, GBC_MAGIC_0);
+        Vec::push(&mut out, GBC_MAGIC_1);
+        Vec::push(&mut out, GBC_MAGIC_2);
+        Vec::push(&mut out, GBC_MAGIC_3);
+        wr_u16(&mut out, 1u16);
+        Vec::push(&mut out, if(self.has_main) { 1u8 } else { 0u8 });
+        wr_u32(&mut out, self.main_fn);
+
+        wr_u32(&mut out, self.statics.len() as u32);
+        for(0usize..self.statics.len()) {
+            i => {
+                wr_u32(&mut out, self.statics[i].len() as u32);
+                for(0usize..self.statics[i].len()) {
+                    j => Vec::push(&mut out, self.statics[i][j]);
+                };
+            }
+        };
+
+        wr_u32(&mut out, self.ext_names.len() as u32);
+        for(0usize..self.ext_names.len()) { i => wr_str(&mut out, &self.ext_names[i]); };
+
+        wr_u32(&mut out, self.global_sizes.len() as u32);
+        for(0usize..self.global_sizes.len()) {
+            i => {
+                wr_u32(&mut out, self.global_sizes[i]);
+                Vec::push(&mut out, 1u8);
+            }
+        };
+
+        wr_u32(&mut out, self.fns.len() as u32);
+        for(0usize..self.fns.len()) {
+            fi => {
+                let f = &self.fns[fi];
+                wr_str(&mut out, &f.name);
+                wr_str(&mut out, &f.export_sym);
+                Vec::push(&mut out, f.ret_ty);
+                wr_u32(&mut out, f.params.len() as u32);
+                for(0usize..f.params.len()) { i => wr_u32(&mut out, f.params[i]); };
+                wr_u32(&mut out, f.val_tys.len() as u32);
+                for(0usize..f.val_tys.len()) { i => Vec::push(&mut out, f.val_tys[i]); };
+                wr_u32(&mut out, f.slot_tys.len() as u32);
+                for(0usize..f.slot_tys.len()) {
+                    i => {
+                        Vec::push(&mut out, f.slot_tys[i]);
+                        Vec::push(&mut out, if(f.slot_init_zero[i]) { 1u8 } else { 0u8 });
+                    }
+                };
+                wr_u32(&mut out, f.frame_sizes.len() as u32);
+                for(0usize..f.frame_sizes.len()) {
+                    i => {
+                        wr_u32(&mut out, f.frame_sizes[i]);
+                        wr_u32(&mut out, 8u32);
+                    }
+                };
+                wr_u32(&mut out, f.args.len() as u32);
+                for(0usize..f.args.len()) { i => wr_u32(&mut out, f.args[i]); };
+                wr_u32(&mut out, f.sw_vals.len() as u32);
+                for(0usize..f.sw_vals.len()) {
+                    i => {
+                        wr_u64(&mut out, f.sw_vals[i]);
+                        wr_u32(&mut out, f.sw_blks[i]);
+                    }
+                };
+                wr_u32(&mut out, f.insts.len() as u32);
+                for(0usize..f.insts.len()) { i => encode_gbc_inst(&mut out, &f.insts[i]); };
+                wr_u32(&mut out, f.blocks.len() as u32);
+                for(0usize..f.blocks.len()) {
+                    bi => {
+                        let b = &f.blocks[bi];
+                        wr_u32(&mut out, b.params.len() as u32);
+                        for(0usize..b.params.len()) { j => wr_u32(&mut out, b.params[j]); };
+                        wr_u32(&mut out, b.insts.len() as u32);
+                        for(0usize..b.insts.len()) { j => wr_u32(&mut out, b.insts[j]); };
+                        encode_gbc_term(&mut out, &b.term);
+                    }
+                };
+            }
+        };
+        out
+    }
+
+    // Multi-pass GBC1 bytecode optimizer:
+    //   1. Intra-block redundant SlotLoad forwarding & entry-block single-store slot promotion
+    //   2. Copy propagation + constant folding + algebraic simplification + constant CondBr folding
+    //   3. Loop-invariant code motion (LICM) of constants & pure invariant ops to block 0
+    //   4. Fused superinstructions (`AddImmI64`, `SubImmI64`, `MulImmI64`, `AddI64`, `SubI64`,
+    //      `AddF32`, `SubF32`, `MulF32`, `LoadField`, `StoreField`, `SlotAddImmI64`)
+    //      + fused compare-and-branch terminators (`CmpBranchLtI64`, `CmpBranchULtI64`, ...)
+    //   5. Iterative Dead Code Elimination (DCE) & block compaction
+    pub fn optimize(self: &mut Self) -> GbcOptStats {
+        let mut stats = GbcOptStats {
+            const_folded: 0usize,
+            copies_propagated: 0usize,
+            hoisted_invariant: 0usize,
+            fused_superinsts: 0usize,
+            fused_branches: 0usize,
+            dead_eliminated: 0usize
+        };
+        if(self.optimized) { return(stats, @optimize) };
+        for(0usize..self.fns.len()) {
+            fi => opt_gbc_fn(&mut self.fns[fi], &mut stats);
+        };
+        self.optimized = true;
+        stats
     }
 
     pub fn find_export(self: &Self, sym: &str) -> Option<usize> {
@@ -582,6 +751,951 @@ impl GbcModule {
         };
         None
     }
+}
+
+// =========================================================================
+// Binary `GBC1` Encoder Helpers
+// =========================================================================
+
+fn wr_u16(out: &mut Vec<u8>, v: u16) {
+    let x = v as u64;
+    Vec::push(out, int_and(x, 255u64) as u8);
+    Vec::push(out, int_and(int_shr(x, 8u64), 255u64) as u8);
+}
+
+fn wr_u32(out: &mut Vec<u8>, v: u32) {
+    let x = v as u64;
+    Vec::push(out, int_and(x, 255u64) as u8);
+    Vec::push(out, int_and(int_shr(x, 8u64), 255u64) as u8);
+    Vec::push(out, int_and(int_shr(x, 16u64), 255u64) as u8);
+    Vec::push(out, int_and(int_shr(x, 24u64), 255u64) as u8);
+}
+
+fn wr_u64(out: &mut Vec<u8>, x: u64) {
+    for(0usize..8usize) {
+        i => Vec::push(out, int_and(int_shr(x, (i * 8usize) as u64), 255u64) as u8);
+    };
+}
+
+fn wr_str(out: &mut Vec<u8>, s: &String) {
+    let bs = String::as_bytes(s);
+    wr_u32(out, bs.len() as u32);
+    for(0usize..bs.len()) { i => Vec::push(out, bs[i]); };
+}
+
+fn encode_gbc_inst(out: &mut Vec<u8>, inst: &GbcInst) {
+    wr_u32(out, inst.res);
+    Vec::push(out, inst.ty);
+    Vec::push(out, if(inst.dead) { 1u8 } else { 0u8 });
+    let op = inst.op;
+    Vec::push(out, op);
+    if(op == 0u8 or { op == 32u8 }) {}
+    else if(op == 1u8 or { op == 11u8 } or { op == 13u8 } or { op == 19u8 } or { op == 22u8 }
+        or { op == 23u8 } or { op == 24u8 } or { op == 25u8 } or { op == 26u8 } or { op == 27u8 }) {
+        wr_u32(out, inst.a);
+    } else if(op == 2u8 or { op == 4u8 }) {
+        wr_u64(out, inst.imm);
+    } else if(op == 3u8) {
+        wr_u32(out, inst.imm as u32);
+    } else if(op == 5u8 or { op == 6u8 } or { op == 7u8 }) {
+        Vec::push(out, inst.sub as u8);
+        wr_u32(out, inst.a);
+        wr_u32(out, inst.b);
+    } else if(op == 8u8) {
+        Vec::push(out, inst.sub as u8);
+        wr_u32(out, inst.a);
+    } else if(op == 9u8 or { op == 10u8 } or { op == 16u8 } or { op == 17u8 } or { op == 20u8 }
+        or { op == 21u8 } or { op == 29u8 } or { op == 33u8 } or { op == 34u8 } or { op == 35u8 }
+        or { op == 36u8 } or { op == 37u8 }) {
+        wr_u32(out, inst.a);
+        wr_u32(out, inst.b);
+        wr_u32(out, inst.c);
+    } else if(op == 12u8 or { op == 14u8 } or { op == 15u8 } or { op == 18u8 } or { op == 28u8 }
+        or { op == 38u8 }) {
+        wr_u32(out, inst.a);
+        wr_u32(out, inst.b);
+    } else if(op == 30u8 or { op == 31u8 }) {
+        wr_u32(out, inst.sub);
+        wr_u32(out, inst.a);
+        wr_u32(out, inst.b);
+        wr_u32(out, inst.c);
+    } else {};
+}
+
+fn encode_gbc_term(out: &mut Vec<u8>, t: &GbcTerm) {
+    Vec::push(out, t.tag);
+    if(t.tag == 0u8) {}
+    else if(t.tag == 1u8) { wr_u32(out, t.a); }
+    else if(t.tag == 2u8) {
+        wr_u32(out, t.a);
+        wr_u32(out, t.b);
+        wr_u32(out, t.c);
+    } else if(t.tag == 3u8) {
+        wr_u32(out, t.a);
+        wr_u32(out, t.b);
+        wr_u32(out, t.c);
+        wr_u32(out, t.d);
+        wr_u32(out, t.e);
+        wr_u32(out, t.f);
+        wr_u32(out, t.g);
+    } else if(t.tag == 4u8) {
+        wr_u32(out, t.a);
+        wr_u32(out, t.b);
+        wr_u32(out, t.c);
+        wr_u32(out, t.d);
+        wr_u32(out, t.e);
+        wr_u32(out, t.f);
+    } else {};
+}
+
+// =========================================================================
+// Bytecode Optimizer (`GbcModule::optimize()`)
+// =========================================================================
+
+fn inst_is_pure(inst: &GbcInst) -> Bool {
+    let op = inst.op;
+    if(op == 0u8 or { op == 1u8 } or { op == 2u8 } or { op == 3u8 } or { op == 4u8 }
+        or { op == 7u8 } or { op == 8u8 } or { op == 9u8 } or { op == 10u8 } or { op == 11u8 }
+        or { op == 13u8 } or { op == 14u8 } or { op == 22u8 } or { op == 23u8 } or { op == 24u8 }
+        or { op == 25u8 } or { op == 26u8 } or { op == 27u8 } or { op == OP_ADD_IMM_I64 }
+        or { op == OP_SUB_IMM_I64 } or { op == OP_MUL_IMM_I64 } or { op == OP_ADD_I64 }
+        or { op == OP_SUB_I64 } or { op == OP_ADD_F32 } or { op == OP_SUB_F32 }
+        or { op == OP_MUL_F32 } or { op == OP_ADD_IMM_F32 }) {
+        return(true, @inst_is_pure)
+    };
+    if(op == 5u8) {
+        // Pure except integer div/rem which can trap on zero.
+        return(inst.sub < 3u32 or { inst.sub > 6u32 }, @inst_is_pure)
+    };
+    false
+}
+
+fn resolve_alias(alias: &Vec<u32>, mut r: u32) -> u32 {
+    let mut steps = 0usize;
+    while({ (r as usize) < alias.len() and { alias[r as usize] != r } and { steps < 16usize } }) {
+        r = alias[r as usize];
+        steps = steps + 1usize;
+    };
+    r
+}
+
+fn rewrite_reg(alias: &Vec<u32>, r: u32, cnt: &mut usize) -> u32 {
+    if(r == GBC_NONE_U32) { return(r, @rewrite_reg) };
+    let nr = resolve_alias(alias, r);
+    if(nr != r) { *cnt = *cnt + 1usize; };
+    nr
+}
+
+fn rewrite_inst_uses(f: &mut GbcFn, iid: usize, alias: &Vec<u32>, cnt: &mut usize) {
+    let op = f.insts[iid].op;
+    if(op == 1u8 or { op == 8u8 } or { op == 15u8 } or { op == 18u8 } or { op == 19u8 }
+        or { op == 22u8 } or { op == 23u8 } or { op == 28u8 } or { op == OP_ADD_IMM_I64 }
+        or { op == OP_SUB_IMM_I64 } or { op == OP_MUL_IMM_I64 } or { op == OP_LOAD_FIELD }
+        or { op == OP_SREM_IMM_I64 } or { op == OP_ADD_IMM_F32 }) {
+        f.insts[iid].a = rewrite_reg(alias, f.insts[iid].a, cnt);
+    } else if(op == 5u8 or { op == 6u8 } or { op == 7u8 } or { op == 14u8 } or { op == 16u8 }
+        or { op == 29u8 } or { op == 31u8 } or { op == OP_ADD_I64 } or { op == OP_SUB_I64 }
+        or { op == OP_ADD_F32 } or { op == OP_SUB_F32 } or { op == OP_MUL_F32 }
+        or { op == OP_STORE_FIELD } or { op == OP_LOAD_INDEXED }) {
+        f.insts[iid].a = rewrite_reg(alias, f.insts[iid].a, cnt);
+        f.insts[iid].b = rewrite_reg(alias, f.insts[iid].b, cnt);
+    } else if(op == 9u8 or { op == 10u8 } or { op == 17u8 } or { op == 20u8 } or { op == 21u8 }
+        or { op == 30u8 } or { op == OP_STORE_INDEXED }) {
+        f.insts[iid].a = rewrite_reg(alias, f.insts[iid].a, cnt);
+        f.insts[iid].b = rewrite_reg(alias, f.insts[iid].b, cnt);
+        f.insts[iid].c = rewrite_reg(alias, f.insts[iid].c, cnt);
+    } else if(op == 12u8 or { op == 38u8 }) {
+        f.insts[iid].b = rewrite_reg(alias, f.insts[iid].b, cnt);
+    } else if(op == 33u8 or { op == 34u8 } or { op == 36u8 } or { op == 37u8 }) {
+        let st = f.insts[iid].b as usize;
+        let ln = f.insts[iid].c as usize;
+        for(0usize..ln) {
+            k => if(st + k < f.args.len()) {
+                f.args[st + k] = rewrite_reg(alias, f.args[st + k], cnt);
+            };
+        };
+    } else if(op == 35u8) {
+        f.insts[iid].a = rewrite_reg(alias, f.insts[iid].a, cnt);
+        let st = f.insts[iid].b as usize;
+        let ln = f.insts[iid].c as usize;
+        for(0usize..ln) {
+            k => if(st + k < f.args.len()) {
+                f.args[st + k] = rewrite_reg(alias, f.args[st + k], cnt);
+            };
+        };
+    } else {};
+}
+
+fn rewrite_term_uses(f: &mut GbcFn, bi: usize, alias: &Vec<u32>, cnt: &mut usize) {
+    let tag = f.blocks[bi].term.tag;
+    if(tag == 1u8) {
+        f.blocks[bi].term.a = rewrite_reg(alias, f.blocks[bi].term.a, cnt);
+    } else if(tag == 2u8) {
+        let st = f.blocks[bi].term.b as usize;
+        let ln = f.blocks[bi].term.c as usize;
+        for(0usize..ln) {
+            k => if(st + k < f.args.len()) {
+                f.args[st + k] = rewrite_reg(alias, f.args[st + k], cnt);
+            };
+        };
+    } else if(tag == 3u8) {
+        f.blocks[bi].term.a = rewrite_reg(alias, f.blocks[bi].term.a, cnt);
+        let st1 = f.blocks[bi].term.c as usize;
+        let ln1 = f.blocks[bi].term.d as usize;
+        for(0usize..ln1) {
+            k => if(st1 + k < f.args.len()) {
+                f.args[st1 + k] = rewrite_reg(alias, f.args[st1 + k], cnt);
+            };
+        };
+        let st2 = f.blocks[bi].term.f as usize;
+        let ln2 = f.blocks[bi].term.g as usize;
+        for(0usize..ln2) {
+            k => if(st2 + k < f.args.len()) {
+                f.args[st2 + k] = rewrite_reg(alias, f.args[st2 + k], cnt);
+            };
+        };
+    } else if(tag == 4u8) {
+        f.blocks[bi].term.a = rewrite_reg(alias, f.blocks[bi].term.a, cnt);
+        let st = f.blocks[bi].term.c as usize;
+        let ln = f.blocks[bi].term.d as usize;
+        for(0usize..ln) {
+            k => if(st + k < f.args.len()) {
+                f.args[st + k] = rewrite_reg(alias, f.args[st + k], cnt);
+            };
+        };
+    } else if(tag >= TERM_CMP_BR_LT_I64 and { tag <= TERM_CMP_BR_ULT_I64 }) {
+        f.blocks[bi].term.a = rewrite_reg(alias, f.blocks[bi].term.a, cnt);
+        f.blocks[bi].term.d = rewrite_reg(alias, f.blocks[bi].term.d, cnt);
+    } else {};
+}
+
+fn bump_use(uses: &mut Vec<u32>, r: u32) {
+    if(r != GBC_NONE_U32 and { (r as usize) < uses.len() }) {
+        uses[r as usize] = uses[r as usize] + 1u32;
+    };
+}
+
+fn count_all_uses(f: &GbcFn) -> Vec<u32> {
+    let nregs = f.val_tys.len();
+    let mut uses: Vec<u32> = Vec::with_capacity(nregs);
+    for(0usize..nregs) { _ => Vec::push(&mut uses, 0u32); };
+    for(0usize..f.blocks.len()) {
+        bi => {
+            let blk = &f.blocks[bi];
+            for(0usize..blk.insts.len()) {
+                ii => {
+                    let inst = &f.insts[blk.insts[ii] as usize];
+                    if(inst.dead) { continue() };
+                    let op = inst.op;
+                    if(op == 1u8 or { op == 8u8 } or { op == 15u8 } or { op == 18u8 }
+                        or { op == 19u8 } or { op == 22u8 } or { op == 23u8 } or { op == 28u8 }
+                        or { op == OP_ADD_IMM_I64 } or { op == OP_SUB_IMM_I64 }
+                        or { op == OP_MUL_IMM_I64 } or { op == OP_LOAD_FIELD }
+                        or { op == OP_SREM_IMM_I64 } or { op == OP_ADD_IMM_F32 }) {
+                        bump_use(&mut uses, inst.a);
+                    } else if(op == 5u8 or { op == 6u8 } or { op == 7u8 } or { op == 14u8 }
+                        or { op == 16u8 } or { op == 29u8 } or { op == 31u8 }
+                        or { op == OP_ADD_I64 } or { op == OP_SUB_I64 } or { op == OP_ADD_F32 }
+                        or { op == OP_SUB_F32 } or { op == OP_MUL_F32 } or { op == OP_STORE_FIELD }
+                        or { op == OP_LOAD_INDEXED }) {
+                        bump_use(&mut uses, inst.a);
+                        bump_use(&mut uses, inst.b);
+                    } else if(op == 9u8 or { op == 10u8 } or { op == 17u8 } or { op == 20u8 }
+                        or { op == 21u8 } or { op == 30u8 } or { op == OP_STORE_INDEXED }) {
+                        bump_use(&mut uses, inst.a);
+                        bump_use(&mut uses, inst.b);
+                        bump_use(&mut uses, inst.c);
+                    } else if(op == 12u8 or { op == 38u8 }) {
+                        bump_use(&mut uses, inst.b);
+                    } else if(op == 33u8 or { op == 34u8 } or { op == 36u8 } or { op == 37u8 }) {
+                        let st = inst.b as usize;
+                        let ln = inst.c as usize;
+                        for(0usize..ln) {
+                            k => if(st + k < f.args.len()) { bump_use(&mut uses, f.args[st + k]); };
+                        };
+                    } else if(op == 35u8) {
+                        bump_use(&mut uses, inst.a);
+                        let st = inst.b as usize;
+                        let ln = inst.c as usize;
+                        for(0usize..ln) {
+                            k => if(st + k < f.args.len()) { bump_use(&mut uses, f.args[st + k]); };
+                        };
+                    } else {};
+                }
+            };
+            let t = &blk.term;
+            if(t.tag == 1u8) { bump_use(&mut uses, t.a); }
+            else if(t.tag == 2u8) {
+                let st = t.b as usize;
+                let ln = t.c as usize;
+                for(0usize..ln) {
+                    k => if(st + k < f.args.len()) { bump_use(&mut uses, f.args[st + k]); };
+                };
+            } else if(t.tag == 3u8) {
+                bump_use(&mut uses, t.a);
+                let st1 = t.c as usize;
+                let ln1 = t.d as usize;
+                for(0usize..ln1) {
+                    k => if(st1 + k < f.args.len()) { bump_use(&mut uses, f.args[st1 + k]); };
+                };
+                let st2 = t.f as usize;
+                let ln2 = t.g as usize;
+                for(0usize..ln2) {
+                    k => if(st2 + k < f.args.len()) { bump_use(&mut uses, f.args[st2 + k]); };
+                };
+            } else if(t.tag == 4u8) {
+                bump_use(&mut uses, t.a);
+                let st = t.c as usize;
+                let ln = t.d as usize;
+                for(0usize..ln) {
+                    k => if(st + k < f.args.len()) { bump_use(&mut uses, f.args[st + k]); };
+                };
+            } else if(t.tag >= TERM_CMP_BR_LT_I64 and { t.tag <= TERM_CMP_BR_ULT_I64 }) {
+                bump_use(&mut uses, t.a);
+                bump_use(&mut uses, t.d);
+            } else {};
+        }
+    };
+    uses
+}
+
+fn opt_gbc_fn(f: &mut GbcFn, stats: &mut GbcOptStats) {
+    let nregs = f.val_tys.len();
+    let nblks = f.blocks.len();
+    let nslots = f.slot_tys.len();
+    if(nblks == 0usize) { return((), @opt_gbc_fn) };
+
+    // 1. Def-count, def-block, and def-inst analysis for SSA soundness.
+    let mut def_cnt: Vec<u32> = Vec::with_capacity(nregs);
+    let mut def_blk: Vec<u32> = Vec::with_capacity(nregs);
+    let mut def_inst: Vec<u32> = Vec::with_capacity(nregs);
+    let mut alias: Vec<u32> = Vec::with_capacity(nregs);
+    let mut const_ok: Vec<Bool> = Vec::with_capacity(nregs);
+    let mut const_val: Vec<u64> = Vec::with_capacity(nregs);
+    for(0usize..nregs) {
+        r => {
+            Vec::push(&mut def_cnt, 0u32);
+            Vec::push(&mut def_blk, GBC_NONE_U32);
+            Vec::push(&mut def_inst, GBC_NONE_U32);
+            Vec::push(&mut alias, r as u32);
+            Vec::push(&mut const_ok, false);
+            Vec::push(&mut const_val, 0u64);
+        }
+    };
+    for(0usize..f.params.len()) {
+        i => {
+            let r = f.params[i] as usize;
+            if(r < nregs) {
+                def_cnt[r] = 2u32;
+                def_blk[r] = 0u32;
+            };
+        }
+    };
+    for(0usize..nblks) {
+        bi => {
+            for(0usize..f.blocks[bi].params.len()) {
+                k => {
+                    let r = f.blocks[bi].params[k] as usize;
+                    if(r < nregs) { def_cnt[r] = 2u32; };
+                }
+            };
+            for(0usize..f.blocks[bi].insts.len()) {
+                ii => {
+                    let iid = f.blocks[bi].insts[ii] as usize;
+                    let inst = &f.insts[iid];
+                    if(not(inst.dead) and { inst.res != GBC_NONE_U32 }
+                        and { (inst.res as usize) < nregs }) {
+                        let r = inst.res as usize;
+                        def_cnt[r] = def_cnt[r] + 1u32;
+                        def_blk[r] = bi as u32;
+                        def_inst[r] = iid as u32;
+                    };
+                }
+            };
+        }
+    };
+
+    // 2. Entry-block single-store slot promotion & intra-block redundant SlotLoad forwarding.
+    if(nslots > 0usize) {
+        let mut s_stores: Vec<u32> = Vec::with_capacity(nslots);
+        let mut s_store_blk: Vec<u32> = Vec::with_capacity(nslots);
+        let mut s_store_val: Vec<u32> = Vec::with_capacity(nslots);
+        for(0usize..nslots) {
+            _ => {
+                Vec::push(&mut s_stores, 0u32);
+                Vec::push(&mut s_store_blk, GBC_NONE_U32);
+                Vec::push(&mut s_store_val, GBC_NONE_U32);
+            }
+        };
+        for(0usize..nblks) {
+            bi => for(0usize..f.blocks[bi].insts.len()) {
+                ii => {
+                    let iid = f.blocks[bi].insts[ii] as usize;
+                    let inst = &f.insts[iid];
+                    if(not(inst.dead) and { inst.op == 12u8 } and { (inst.a as usize) < nslots }) {
+                        let si = inst.a as usize;
+                        s_stores[si] = s_stores[si] + 1u32;
+                        s_store_blk[si] = bi as u32;
+                        s_store_val[si] = inst.b;
+                    };
+                }
+            };
+        };
+        // Promote slots stored once in block 0 with a block-0 dominating SSA value (or fn param).
+        for(0usize..nblks) {
+            bi => {
+                let mut cur_val: Vec<u32> = Vec::with_capacity(nslots);
+                let mut cur_store_iid: Vec<u32> = Vec::with_capacity(nslots);
+                for(0usize..nslots) {
+                    si => {
+                        let dom_v = if(s_stores[si] == 1u32 and { s_store_blk[si] == 0u32 }
+                            and { s_store_val[si] != GBC_NONE_U32 }
+                            and { (s_store_val[si] as usize) < nregs }
+                            and { def_blk[s_store_val[si] as usize] == 0u32 } and { bi > 0usize }) {
+                            s_store_val[si]
+                        } else {
+                            GBC_NONE_U32
+                        };
+                        Vec::push(&mut cur_val, dom_v);
+                        Vec::push(&mut cur_store_iid, GBC_NONE_U32);
+                    }
+                };
+                for(0usize..f.blocks[bi].insts.len()) {
+                    ii => {
+                        let iid = f.blocks[bi].insts[ii] as usize;
+                        if(f.insts[iid].dead) { continue() };
+                        let op = f.insts[iid].op;
+                        if(op == 12u8 and { (f.insts[iid].a as usize) < nslots }) {
+                            let si = f.insts[iid].a as usize;
+                            // Overwriting an unread store in the same block kills the previous store.
+                            if(cur_store_iid[si] != GBC_NONE_U32) {
+                                f.insts[cur_store_iid[si] as usize].dead = true;
+                                stats.dead_eliminated = stats.dead_eliminated + 1usize;
+                            };
+                            cur_val[si] = f.insts[iid].b;
+                            cur_store_iid[si] = iid as u32;
+                        } else if(op == 11u8 and { (f.insts[iid].a as usize) < nslots }) {
+                            let si = f.insts[iid].a as usize;
+                            if(cur_val[si] != GBC_NONE_U32) {
+                                let v = cur_val[si];
+                                let r = f.insts[iid].res;
+                                if(r != GBC_NONE_U32 and { (r as usize) < nregs }
+                                    and { def_cnt[r as usize] == 1u32 }
+                                    and { f.val_tys[r as usize] == f.val_tys[v as usize] }) {
+                                    f.insts[iid].op = 1u8; // Copy
+                                    f.insts[iid].a = v;
+                                    alias[r as usize] = v;
+                                    stats.copies_propagated = stats.copies_propagated + 1usize;
+                                };
+                            };
+                            cur_store_iid[si] = GBC_NONE_U32;
+                        } else {};
+                    }
+                };
+            }
+        };
+    };
+
+    // 3. Copy propagation + Constant Folding + Algebraic identities (2 passes for cascading folds).
+    for(0usize..2usize) {
+        _ => {
+            for(0usize..nblks) {
+                bi => {
+                    for(0usize..f.blocks[bi].insts.len()) {
+                        ii => {
+                            let iid = f.blocks[bi].insts[ii] as usize;
+                            if(f.insts[iid].dead) { continue() };
+                            rewrite_inst_uses(f, iid, &alias, &mut stats.copies_propagated);
+                            let inst = f.insts[iid];
+                            let r = inst.res;
+                            let ssa_ok = r != GBC_NONE_U32 and { (r as usize) < nregs }
+                                and { def_cnt[r as usize] == 1u32 };
+                            if(inst.op == 1u8 and { ssa_ok }) {
+                                let src = resolve_alias(&alias, inst.a);
+                                alias[r as usize] = src;
+                                if((src as usize) < nregs and { const_ok[src as usize] }) {
+                                    const_ok[r as usize] = true;
+                                    const_val[r as usize] = const_val[src as usize];
+                                };
+                            } else if((inst.op == 2u8 or { inst.op == 3u8 } or { inst.op == 4u8 })
+                                and { ssa_ok }) {
+                                const_ok[r as usize] = true;
+                                const_val[r as usize] = inst.imm;
+                            } else if(inst.op == 5u8 and { ssa_ok }) {
+                                let ca = (inst.a as usize) < nregs
+                                    and { const_ok[inst.a as usize] };
+                                let cb = (inst.b as usize) < nregs
+                                    and { const_ok[inst.b as usize] };
+                                if(ca and { cb }) {
+                                    let va = const_val[inst.a as usize];
+                                    let vb = const_val[inst.b as usize];
+                                    match(eval_bin(inst.sub as u8, inst.ty, va, vb)) {
+                                        Ok(folded) => {
+                                            f.insts[iid].op = if(inst.ty == TY_F32) { 3u8 }
+                                            else if(inst.ty == TY_F64) { 4u8 }
+                                            else { 2u8 };
+                                            f.insts[iid].sub = 0u32;
+                                            f.insts[iid].a = 0u32;
+                                            f.insts[iid].b = 0u32;
+                                            f.insts[iid].imm = folded;
+                                            const_ok[r as usize] = true;
+                                            const_val[r as usize] = folded;
+                                            stats.const_folded = stats.const_folded + 1usize;
+                                        },
+                                        Err(_) => {}
+                                    };
+                                } else if(inst.ty == TY_I64 and { cb }) {
+                                    let vb = const_val[inst.b as usize];
+                                    if((inst.sub == 0u32 or { inst.sub == 1u32 })
+                                        and { vb == 0u64 }) {
+                                        f.insts[iid].op = 1u8;
+                                        f.insts[iid].b = 0u32;
+                                        alias[r as usize] = resolve_alias(&alias, inst.a);
+                                        stats.const_folded = stats.const_folded + 1usize;
+                                    } else if(inst.sub == 2u32 and { vb == 1u64 }) {
+                                        f.insts[iid].op = 1u8;
+                                        f.insts[iid].b = 0u32;
+                                        alias[r as usize] = resolve_alias(&alias, inst.a);
+                                        stats.const_folded = stats.const_folded + 1usize;
+                                    } else if(inst.sub == 2u32 and { vb == 0u64 }) {
+                                        f.insts[iid].op = 2u8;
+                                        f.insts[iid].a = 0u32;
+                                        f.insts[iid].b = 0u32;
+                                        f.insts[iid].imm = 0u64;
+                                        const_ok[r as usize] = true;
+                                        const_val[r as usize] = 0u64;
+                                        stats.const_folded = stats.const_folded + 1usize;
+                                    } else {};
+                                } else {};
+                            } else if(inst.op == 7u8 and { ssa_ok }) {
+                                let ca = (inst.a as usize) < nregs
+                                    and { const_ok[inst.a as usize] };
+                                let cb = (inst.b as usize) < nregs
+                                    and { const_ok[inst.b as usize] };
+                                if(ca and { cb }) {
+                                    let aty = f.val_tys[inst.a as usize];
+                                    let cv = if(eval_cmp(
+                                        inst.sub as u8,
+                                        aty,
+                                        const_val[inst.a as usize],
+                                        const_val[inst.b as usize]
+                                    )) { 1u64 } else { 0u64 };
+                                    f.insts[iid].op = 2u8;
+                                    f.insts[iid].sub = 0u32;
+                                    f.insts[iid].a = 0u32;
+                                    f.insts[iid].b = 0u32;
+                                    f.insts[iid].imm = cv;
+                                    const_ok[r as usize] = true;
+                                    const_val[r as usize] = cv;
+                                    stats.const_folded = stats.const_folded + 1usize;
+                                };
+                            } else if(inst.op == 8u8 and { ssa_ok }) {
+                                if((inst.a as usize) < nregs and { const_ok[inst.a as usize] }) {
+                                    let sty = f.val_tys[inst.a as usize];
+                                    let cv = eval_cast(
+                                        inst.sub as u8, sty, inst.ty, const_val[inst.a as usize]
+                                    );
+                                    f.insts[iid].op = if(inst.ty == TY_F32) { 3u8 }
+                                    else if(inst.ty == TY_F64) { 4u8 }
+                                    else { 2u8 };
+                                    f.insts[iid].sub = 0u32;
+                                    f.insts[iid].a = 0u32;
+                                    f.insts[iid].imm = cv;
+                                    const_ok[r as usize] = true;
+                                    const_val[r as usize] = cv;
+                                    stats.const_folded = stats.const_folded + 1usize;
+                                };
+                            } else if(inst.op == 9u8 and { ssa_ok }) {
+                                if((inst.a as usize) < nregs and { const_ok[inst.a as usize] }) {
+                                    let pick = if(int_and(const_val[inst.a as usize], 1u64)
+                                        != 0u64) {
+                                        inst.b
+                                    } else {
+                                        inst.c
+                                    };
+                                    f.insts[iid].op = 1u8;
+                                    f.insts[iid].a = pick;
+                                    f.insts[iid].b = 0u32;
+                                    f.insts[iid].c = 0u32;
+                                    alias[r as usize] = resolve_alias(&alias, pick);
+                                    stats.const_folded = stats.const_folded + 1usize;
+                                };
+                            } else {};
+                        }
+                    };
+                    rewrite_term_uses(f, bi, &alias, &mut stats.copies_propagated);
+                    // Fold CondBr with known constant condition into unconditional Br.
+                    if(f.blocks[bi].term.tag == 3u8) {
+                        let cr = f.blocks[bi].term.a as usize;
+                        if(cr < nregs and { const_ok[cr] }) {
+                            let take_t = int_and(const_val[cr], 1u64) != 0u64;
+                            let t = f.blocks[bi].term;
+                            if(take_t) {
+                                f.blocks[bi].term = GbcTerm {
+                                    tag: 2u8, a: t.b, b: t.c, c: t.d,
+                                    d: 0u32, e: 0u32, f: 0u32, g: 0u32
+                                };
+                            } else {
+                                f.blocks[bi].term = GbcTerm {
+                                    tag: 2u8, a: t.e, b: t.f, c: t.g,
+                                    d: 0u32, e: 0u32, f: 0u32, g: 0u32
+                                };
+                            };
+                            stats.const_folded = stats.const_folded + 1usize;
+                        };
+                    };
+                }
+            };
+        }
+    };
+
+    // 4. Loop-Invariant Code Motion (LICM): detect loop blocks via back-edges and hoist
+    //    pure invariant constants / address ops / entry-operand ops to entry block 0.
+    let mut in_loop: Vec<Bool> = Vec::with_capacity(nblks);
+    for(0usize..nblks) { _ => Vec::push(&mut in_loop, false); };
+    for(0usize..nblks) {
+        bi => {
+            let t = f.blocks[bi].term;
+            if(t.tag == 2u8 and { (t.a as usize) <= bi }) {
+                for((t.a as usize)..(bi + 1usize)) { k => in_loop[k] = true; };
+            } else if(t.tag == 3u8) {
+                if((t.b as usize) <= bi) {
+                    for((t.b as usize)..(bi + 1usize)) { k => in_loop[k] = true; };
+                };
+                if((t.e as usize) <= bi) {
+                    for((t.e as usize)..(bi + 1usize)) { k => in_loop[k] = true; };
+                };
+            } else {};
+        }
+    };
+    for(1usize..nblks) {
+        bi => {
+            if(not(in_loop[bi])) { continue() };
+            let mut kept: Vec<u32> = Vec::with_capacity(f.blocks[bi].insts.len());
+            for(0usize..f.blocks[bi].insts.len()) {
+                ii => {
+                    let iid_u32 = f.blocks[bi].insts[ii];
+                    let inst = &f.insts[iid_u32 as usize];
+                    let r = inst.res;
+                    let can_hoist_const = not(inst.dead) and { r != GBC_NONE_U32 }
+                        and { (r as usize) < nregs } and { def_cnt[r as usize] == 1u32 }
+                        and {
+                            inst.op == 2u8 or { inst.op == 3u8 } or { inst.op == 4u8 }
+                                or { inst.op == 24u8 } or { inst.op == 25u8 } or { inst.op == 26u8 }
+                        };
+                    let can_hoist_pure = not(can_hoist_const) and { not(inst.dead) }
+                        and { r != GBC_NONE_U32 } and { (r as usize) < nregs }
+                        and { def_cnt[r as usize] == 1u32 } and { inst_is_pure(inst) }
+                        and { inst.op == 5u8 or { inst.op == 7u8 } or { inst.op == 8u8 } }
+                        and { (inst.a as usize) < nregs and { def_blk[inst.a as usize] == 0u32 } }
+                        and {
+                            inst.op == 8u8
+                                or {
+                                    (inst.b as usize) < nregs
+                                        and { def_blk[inst.b as usize] == 0u32 }
+                                }
+                        };
+                    if(can_hoist_const or { can_hoist_pure }) {
+                        Vec::push(&mut f.blocks[0].insts, iid_u32);
+                        def_blk[r as usize] = 0u32;
+                        stats.hoisted_invariant = stats.hoisted_invariant + 1usize;
+                    } else {
+                        Vec::push(&mut kept, iid_u32);
+                    };
+                }
+            };
+            Vec::clear(&mut f.blocks[bi].insts);
+            for(0usize..kept.len()) { k => Vec::push(&mut f.blocks[bi].insts, kept[k]); };
+        }
+    };
+
+    // 5. Fused Superinstructions (`LoadField`, `StoreField`, `AddImmI64`, `SubImmI64`,
+    //    `MulImmI64`, `AddI64`, `SubI64`, `AddF32`, `SubF32`, `MulF32`, `SlotAddImmI64`)
+    //    and Fused Compare-and-Branch Terminators (`TERM_CMP_BR_*`).
+    for(0usize..nblks) {
+        bi => {
+            for(0usize..f.blocks[bi].insts.len()) {
+                ii => {
+                    let iid = f.blocks[bi].insts[ii] as usize;
+                    if(f.insts[iid].dead) { continue() };
+                    let inst = f.insts[iid];
+                    if(inst.op == 5u8 and { inst.ty == TY_I64 }) {
+                        let ca = (inst.a as usize) < nregs and { const_ok[inst.a as usize] };
+                        let cb = (inst.b as usize) < nregs and { const_ok[inst.b as usize] };
+                        if(inst.sub == 0u32 and { cb }) {
+                            f.insts[iid].op = OP_ADD_IMM_I64;
+                            f.insts[iid].imm = const_val[inst.b as usize];
+                            f.insts[iid].b = 0u32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 0u32 and { ca }) {
+                            f.insts[iid].op = OP_ADD_IMM_I64;
+                            f.insts[iid].a = inst.b;
+                            f.insts[iid].imm = const_val[inst.a as usize];
+                            f.insts[iid].b = 0u32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 1u32 and { cb }) {
+                            f.insts[iid].op = OP_SUB_IMM_I64;
+                            f.insts[iid].imm = const_val[inst.b as usize];
+                            f.insts[iid].b = 0u32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 2u32 and { cb }) {
+                            f.insts[iid].op = OP_MUL_IMM_I64;
+                            f.insts[iid].imm = const_val[inst.b as usize];
+                            f.insts[iid].b = 0u32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 2u32 and { ca }) {
+                            f.insts[iid].op = OP_MUL_IMM_I64;
+                            f.insts[iid].a = inst.b;
+                            f.insts[iid].imm = const_val[inst.a as usize];
+                            f.insts[iid].b = 0u32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 5u32 and { cb }
+                            and { const_val[inst.b as usize] != 0u64 }) {
+                            f.insts[iid].op = OP_SREM_IMM_I64;
+                            f.insts[iid].imm = const_val[inst.b as usize];
+                            f.insts[iid].b = 0u32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 0u32) {
+                            f.insts[iid].op = OP_ADD_I64;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 1u32) {
+                            f.insts[iid].op = OP_SUB_I64;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else {};
+                    } else if(inst.op == 5u8 and { inst.ty == TY_F32 }) {
+                        let ca = (inst.a as usize) < nregs and { const_ok[inst.a as usize] };
+                        let cb = (inst.b as usize) < nregs and { const_ok[inst.b as usize] };
+                        if(inst.sub == 13u32 and { cb }) {
+                            f.insts[iid].op = OP_ADD_IMM_F32;
+                            f.insts[iid].imm = const_val[inst.b as usize];
+                            f.insts[iid].b = 0u32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 13u32 and { ca }) {
+                            f.insts[iid].op = OP_ADD_IMM_F32;
+                            f.insts[iid].a = inst.b;
+                            f.insts[iid].imm = const_val[inst.a as usize];
+                            f.insts[iid].b = 0u32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 13u32) {
+                            f.insts[iid].op = OP_ADD_F32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 14u32) {
+                            f.insts[iid].op = OP_SUB_F32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else if(inst.sub == 15u32) {
+                            f.insts[iid].op = OP_MUL_F32;
+                            stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        } else {};
+                    } else if(inst.op == 15u8) {
+                        // Fuse `PtrAdd(base, const_off)` + `Load` -> `OP_LOAD_FIELD`, or
+                        // `PtrAdd(base, dyn_off)` + `Load` -> `OP_LOAD_INDEXED`.
+                        let w = ty_byte_width(inst.ty) as u32;
+                        let mut base = inst.a;
+                        let mut off = 0u64;
+                        let mut is_indexed = false;
+                        let mut off_reg = 0u32;
+                        let pa = inst.a as usize;
+                        if(pa < nregs and { def_cnt[pa] == 1u32 }
+                            and { def_blk[pa] == (bi as u32) }) {
+                            let piid = def_inst[pa] as usize;
+                            let pinst = f.insts[piid];
+                            if(not(pinst.dead) and { pinst.op == 14u8 }
+                                and { (pinst.b as usize) < nregs }) {
+                                if(const_ok[pinst.b as usize]) {
+                                    let delta = sign_extend_u64(
+                                        const_val[pinst.b as usize], f.val_tys[pinst.b as usize]
+                                    );
+                                    if(delta >= 0i64 and { delta <= 4294967295i64 }) {
+                                        base = pinst.a;
+                                        off = delta as u64;
+                                    };
+                                } else if(f.val_tys[pinst.b as usize] == TY_I64) {
+                                    base = pinst.a;
+                                    off_reg = pinst.b;
+                                    is_indexed = true;
+                                } else {};
+                            };
+                        };
+                        if(is_indexed) {
+                            f.insts[iid].op = OP_LOAD_INDEXED;
+                            f.insts[iid].a = base;
+                            f.insts[iid].b = off_reg;
+                            f.insts[iid].sub = w;
+                        } else {
+                            f.insts[iid].op = OP_LOAD_FIELD;
+                            f.insts[iid].a = base;
+                            f.insts[iid].sub = w;
+                            f.insts[iid].imm = off;
+                        };
+                        stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                    } else if(inst.op == 16u8) {
+                        // Fuse `PtrAdd(base, const_off)` + `Store` -> `OP_STORE_FIELD`, or
+                        // `PtrAdd(base, dyn_off)` + `Store` -> `OP_STORE_INDEXED`.
+                        let w = ty_byte_width(f.val_tys[inst.b as usize]) as u32;
+                        let mut base = inst.a;
+                        let mut off = 0u64;
+                        let mut is_indexed = false;
+                        let mut off_reg = 0u32;
+                        let pa = inst.a as usize;
+                        if(pa < nregs and { def_cnt[pa] == 1u32 }
+                            and { def_blk[pa] == (bi as u32) }) {
+                            let piid = def_inst[pa] as usize;
+                            let pinst = f.insts[piid];
+                            if(not(pinst.dead) and { pinst.op == 14u8 }
+                                and { (pinst.b as usize) < nregs }) {
+                                if(const_ok[pinst.b as usize]) {
+                                    let delta = sign_extend_u64(
+                                        const_val[pinst.b as usize], f.val_tys[pinst.b as usize]
+                                    );
+                                    if(delta >= 0i64 and { delta <= 4294967295i64 }) {
+                                        base = pinst.a;
+                                        off = delta as u64;
+                                    };
+                                } else if(f.val_tys[pinst.b as usize] == TY_I64) {
+                                    base = pinst.a;
+                                    off_reg = pinst.b;
+                                    is_indexed = true;
+                                } else {};
+                            };
+                        };
+                        if(is_indexed) {
+                            f.insts[iid].op = OP_STORE_INDEXED;
+                            f.insts[iid].c = inst.b;
+                            f.insts[iid].a = base;
+                            f.insts[iid].b = off_reg;
+                            f.insts[iid].sub = w;
+                        } else {
+                            f.insts[iid].op = OP_STORE_FIELD;
+                            f.insts[iid].a = base;
+                            f.insts[iid].sub = w;
+                            f.insts[iid].imm = off;
+                        };
+                        stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                    } else {};
+                }
+            };
+        }
+    };
+
+    // Fuse `SlotLoad(s) -> r1; OP_ADD_IMM_I64(r1, k) -> r2; SlotStore(s, r2)` into `OP_SLOT_ADD_IMM_I64`
+    // and fuse `Cmp(I64) + CondBr` into `TERM_CMP_BR_*`.
+    let uses_pre = count_all_uses(f);
+    for(0usize..nblks) {
+        bi => {
+            let blen = f.blocks[bi].insts.len();
+            if(blen >= 3usize) {
+                let mut ii = 0usize;
+                while({ ii + 2usize < blen }) {
+                    let i0 = f.blocks[bi].insts[ii] as usize;
+                    let i1 = f.blocks[bi].insts[ii + 1usize] as usize;
+                    let i2 = f.blocks[bi].insts[ii + 2usize] as usize;
+                    let a0 = f.insts[i0];
+                    let a1 = f.insts[i1];
+                    let a2 = f.insts[i2];
+                    if(not(a0.dead) and { not(a1.dead) } and { not(a2.dead) } and { a0.op == 11u8 }
+                        and { a1.op == OP_ADD_IMM_I64 } and { a2.op == 12u8 } and { a0.a == a2.a }
+                        and { (a0.a as usize) < nslots } and { f.slot_tys[a0.a as usize] == TY_I64 }
+                        and { a1.a == a0.res } and { a2.b == a1.res }
+                        and { (a0.res as usize) < nregs and { uses_pre[a0.res as usize] == 1u32 } }
+                        and {
+                            (a1.res as usize) < nregs and { uses_pre[a1.res as usize] == 1u32 }
+                        }) {
+                        f.insts[i0].dead = true;
+                        f.insts[i1].dead = true;
+                        f.insts[i2].op = OP_SLOT_ADD_IMM_I64;
+                        f.insts[i2].a = a0.a;
+                        f.insts[i2].b = 0u32;
+                        f.insts[i2].imm = a1.imm;
+                        stats.fused_superinsts = stats.fused_superinsts + 1usize;
+                        ii = ii + 3usize;
+                    } else {
+                        ii = ii + 1usize;
+                    };
+                };
+            };
+            // Fuse trailing `Cmp(I64)` + `CondBr` (when no block args).
+            let term = f.blocks[bi].term;
+            if(term.tag == 3u8 and { term.d == 0u32 } and { term.g == 0u32 }
+                and { blen > 0usize }) {
+                let cr = term.a as usize;
+                let last_iid = f.blocks[bi].insts[blen - 1usize] as usize;
+                let cinst = f.insts[last_iid];
+                if(not(cinst.dead) and { cinst.op == 7u8 } and { cinst.res == term.a }
+                    and { cr < nregs } and { uses_pre[cr] == 1u32 }
+                    and { (cinst.a as usize) < nregs }
+                    and { f.val_tys[cinst.a as usize] == TY_I64 }) {
+                    let mut ftag = 0u8;
+                    let mut lhs = cinst.a;
+                    let mut rhs = cinst.b;
+                    if(cinst.sub == 2u32) { ftag = TERM_CMP_BR_LT_I64; }
+                    else if(cinst.sub == 3u32) { ftag = TERM_CMP_BR_LE_I64; }
+                    else if(cinst.sub == 0u32) { ftag = TERM_CMP_BR_EQ_I64; }
+                    else if(cinst.sub == 1u32) { ftag = TERM_CMP_BR_NE_I64; }
+                    else if(cinst.sub == 6u32) { ftag = TERM_CMP_BR_ULT_I64; }
+                    else if(cinst.sub == 4u32) {
+                        ftag = TERM_CMP_BR_LT_I64;
+                        lhs = cinst.b;
+                        rhs = cinst.a;
+                    } else if(cinst.sub == 5u32) {
+                        ftag = TERM_CMP_BR_LE_I64;
+                        lhs = cinst.b;
+                        rhs = cinst.a;
+                    } else {};
+                    if(ftag != 0u8) {
+                        f.insts[last_iid].dead = true;
+                        f.blocks[bi].term = GbcTerm {
+                            tag: ftag,
+                            a: lhs,
+                            b: term.b,
+                            c: 0u32,
+                            d: rhs,
+                            e: term.e,
+                            f: 0u32,
+                            g: 0u32
+                        };
+                        stats.fused_branches = stats.fused_branches + 1usize;
+                    };
+                };
+            };
+        }
+    };
+
+    // 6. Iterative Dead Code Elimination (DCE) & block instruction compaction.
+    for(0usize..3usize) {
+        _ => {
+            let uses = count_all_uses(f);
+            let mut killed = false;
+            for(0usize..nblks) {
+                bi => for(0usize..f.blocks[bi].insts.len()) {
+                    ii => {
+                        let iid = f.blocks[bi].insts[ii] as usize;
+                        let inst = &f.insts[iid];
+                        if(not(inst.dead) and { inst.res != GBC_NONE_U32 }
+                            and { (inst.res as usize) < nregs }
+                            and { uses[inst.res as usize] == 0u32 } and { inst_is_pure(inst) }) {
+                            f.insts[iid].dead = true;
+                            stats.dead_eliminated = stats.dead_eliminated + 1usize;
+                            killed = true;
+                        };
+                    }
+                };
+            };
+            if(not(killed)) { break(()) };
+        }
+    };
+    for(0usize..nblks) {
+        bi => {
+            let mut compact: Vec<u32> = Vec::with_capacity(f.blocks[bi].insts.len());
+            for(0usize..f.blocks[bi].insts.len()) {
+                ii => {
+                    let iid = f.blocks[bi].insts[ii];
+                    if(not(f.insts[iid as usize].dead)) { Vec::push(&mut compact, iid); };
+                }
+            };
+            Vec::clear(&mut f.blocks[bi].insts);
+            for(0usize..compact.len()) { k => Vec::push(&mut f.blocks[bi].insts, compact[k]); };
+        }
+    };
 }
 
 // =========================================================================
@@ -699,35 +1813,227 @@ impl GbcMem {
     pub fn load_word(self: &Self, ptr: u64, width: usize) -> Result<u64, String> {
         let reg = GbcMem::ptr_region(ptr);
         let off = GbcMem::ptr_offset(ptr);
+        self.load_field_raw(reg, off, width)
+    }
+
+    pub fn load_field(
+        self: &Self,
+        base_ptr: u64,
+        byte_off: usize,
+        width: usize
+    ) -> Result<u64, String> {
+        let reg = GbcMem::ptr_region(base_ptr);
+        let off = GbcMem::ptr_offset(base_ptr) + byte_off;
+        self.load_field_raw(reg, off, width)
+    }
+
+    // Zero-Result hot-path field load: returns `(ok, value)` with zero `String` overhead.
+    pub fn try_load_field(self: &Self, base_ptr: u64, byte_off: usize, width: usize) -> (
+        Bool,
+        u64
+    ) {
+        let reg = GbcMem::ptr_region(base_ptr);
         if(reg == 0usize or { reg >= self.regions.len() } or { not(self.regions[reg].alive) }) {
-            return(Err(String::from("sandbox load from dead/null pointer")), @load_word)
+            return((false, 0u64), @try_load_field)
+        };
+        let off = GbcMem::ptr_offset(base_ptr) + byte_off;
+        let bs = &self.regions[reg].bytes;
+        if(off + width > bs.len()) { return((false, 0u64), @try_load_field) };
+        if(width == 8usize) {
+            let lo = int_or(
+                int_or(bs[off] as u64, int_shl(bs[off + 1usize] as u64, 8u64)),
+                int_or(
+                    int_shl(bs[off + 2usize] as u64, 16u64),
+                    int_shl(bs[off + 3usize] as u64, 24u64)
+                )
+            );
+            let hi = int_or(
+                int_or(
+                    int_shl(bs[off + 4usize] as u64, 32u64),
+                    int_shl(bs[off + 5usize] as u64, 40u64)
+                ),
+                int_or(
+                    int_shl(bs[off + 6usize] as u64, 48u64),
+                    int_shl(bs[off + 7usize] as u64, 56u64)
+                )
+            );
+            return((true, int_or(lo, hi)), @try_load_field)
+        };
+        if(width == 4usize) {
+            let v = int_or(
+                int_or(bs[off] as u64, int_shl(bs[off + 1usize] as u64, 8u64)),
+                int_or(
+                    int_shl(bs[off + 2usize] as u64, 16u64),
+                    int_shl(bs[off + 3usize] as u64, 24u64)
+                )
+            );
+            return((true, v), @try_load_field)
+        };
+        if(width == 1usize) { return((true, bs[off] as u64), @try_load_field) };
+        if(width == 2usize) {
+            return(
+                (true, int_or(bs[off] as u64, int_shl(bs[off + 1usize] as u64, 8u64))),
+                @try_load_field
+            )
+        };
+        (true, 0u64)
+    }
+
+    // Zero-Result hot-path field store: returns `ok` with zero `String` overhead.
+    pub fn try_store_field(
+        self: &mut Self,
+        base_ptr: u64,
+        byte_off: usize,
+        val: u64,
+        width: usize
+    ) -> Bool {
+        let reg = GbcMem::ptr_region(base_ptr);
+        if(reg == 0usize or { reg >= self.regions.len() } or { not(self.regions[reg].alive) }
+            or { self.regions[reg].readonly }) {
+            return(false, @try_store_field)
+        };
+        let off = GbcMem::ptr_offset(base_ptr) + byte_off;
+        let bs = &mut self.regions[reg].bytes;
+        if(off + width > bs.len()) { return(false, @try_store_field) };
+        if(width == 8usize) {
+            bs[off] = int_and(val, 255u64) as u8;
+            bs[off + 1usize] = int_and(int_shr(val, 8u64), 255u64) as u8;
+            bs[off + 2usize] = int_and(int_shr(val, 16u64), 255u64) as u8;
+            bs[off + 3usize] = int_and(int_shr(val, 24u64), 255u64) as u8;
+            bs[off + 4usize] = int_and(int_shr(val, 32u64), 255u64) as u8;
+            bs[off + 5usize] = int_and(int_shr(val, 40u64), 255u64) as u8;
+            bs[off + 6usize] = int_and(int_shr(val, 48u64), 255u64) as u8;
+            bs[off + 7usize] = int_and(int_shr(val, 56u64), 255u64) as u8;
+            return(true, @try_store_field)
+        };
+        if(width == 4usize) {
+            bs[off] = int_and(val, 255u64) as u8;
+            bs[off + 1usize] = int_and(int_shr(val, 8u64), 255u64) as u8;
+            bs[off + 2usize] = int_and(int_shr(val, 16u64), 255u64) as u8;
+            bs[off + 3usize] = int_and(int_shr(val, 24u64), 255u64) as u8;
+            return(true, @try_store_field)
+        };
+        if(width == 1usize) {
+            bs[off] = int_and(val, 255u64) as u8;
+            return(true, @try_store_field)
+        };
+        if(width == 2usize) {
+            bs[off] = int_and(val, 255u64) as u8;
+            bs[off + 1usize] = int_and(int_shr(val, 8u64), 255u64) as u8;
+            return(true, @try_store_field)
+        };
+        true
+    }
+
+    fn load_field_raw(self: &Self, reg: usize, off: usize, width: usize) -> Result<u64, String> {
+        if(reg == 0usize or { reg >= self.regions.len() } or { not(self.regions[reg].alive) }) {
+            return(Err(String::from("sandbox load from dead/null pointer")), @load_field_raw)
         };
         let bs = &self.regions[reg].bytes;
         if(off + width > bs.len()) {
-            return(Err(String::from("sandbox load out of bounds")), @load_word)
+            return(Err(String::from("sandbox load out of bounds")), @load_field_raw)
         };
-        let mut acc = 0u64;
-        for(0usize..width) {
-            i => acc = int_or(acc, int_shl(bs[off + i] as u64, (i * 8usize) as u64));
+        if(width == 8usize) {
+            let lo = int_or(
+                int_or(bs[off] as u64, int_shl(bs[off + 1usize] as u64, 8u64)),
+                int_or(
+                    int_shl(bs[off + 2usize] as u64, 16u64),
+                    int_shl(bs[off + 3usize] as u64, 24u64)
+                )
+            );
+            let hi = int_or(
+                int_or(
+                    int_shl(bs[off + 4usize] as u64, 32u64),
+                    int_shl(bs[off + 5usize] as u64, 40u64)
+                ),
+                int_or(
+                    int_shl(bs[off + 6usize] as u64, 48u64),
+                    int_shl(bs[off + 7usize] as u64, 56u64)
+                )
+            );
+            return(Ok(int_or(lo, hi)), @load_field_raw)
         };
-        Ok(acc)
+        if(width == 4usize) {
+            let v = int_or(
+                int_or(bs[off] as u64, int_shl(bs[off + 1usize] as u64, 8u64)),
+                int_or(
+                    int_shl(bs[off + 2usize] as u64, 16u64),
+                    int_shl(bs[off + 3usize] as u64, 24u64)
+                )
+            );
+            return(Ok(v), @load_field_raw)
+        };
+        if(width == 1usize) { return(Ok(bs[off] as u64), @load_field_raw) };
+        if(width == 2usize) {
+            return(
+                Ok(int_or(bs[off] as u64, int_shl(bs[off + 1usize] as u64, 8u64))),
+                @load_field_raw
+            )
+        };
+        Ok(0u64)
     }
 
     pub fn store_word(self: &mut Self, ptr: u64, val: u64, width: usize) -> Result<(), String> {
         let reg = GbcMem::ptr_region(ptr);
         let off = GbcMem::ptr_offset(ptr);
+        self.store_field_raw(reg, off, val, width)
+    }
+
+    pub fn store_field(
+        self: &mut Self,
+        base_ptr: u64,
+        byte_off: usize,
+        val: u64,
+        width: usize
+    ) -> Result<(), String> {
+        let reg = GbcMem::ptr_region(base_ptr);
+        let off = GbcMem::ptr_offset(base_ptr) + byte_off;
+        self.store_field_raw(reg, off, val, width)
+    }
+
+    fn store_field_raw(
+        self: &mut Self,
+        reg: usize,
+        off: usize,
+        val: u64,
+        width: usize
+    ) -> Result<(), String> {
         if(reg == 0usize or { reg >= self.regions.len() } or { not(self.regions[reg].alive) }) {
-            return(Err(String::from("sandbox store to dead/null pointer")), @store_word)
+            return(Err(String::from("sandbox store to dead/null pointer")), @store_field_raw)
         };
         if(self.regions[reg].readonly) {
-            return(Err(String::from("sandbox write to readonly static memory")), @store_word)
+            return(Err(String::from("sandbox write to readonly static memory")), @store_field_raw)
         };
         let bs = &mut self.regions[reg].bytes;
         if(off + width > bs.len()) {
-            return(Err(String::from("sandbox store out of bounds")), @store_word)
+            return(Err(String::from("sandbox store out of bounds")), @store_field_raw)
         };
-        for(0usize..width) {
-            i => bs[off + i] = int_and(int_shr(val, (i * 8usize) as u64), 255u64) as u8;
+        if(width == 8usize) {
+            bs[off] = int_and(val, 255u64) as u8;
+            bs[off + 1usize] = int_and(int_shr(val, 8u64), 255u64) as u8;
+            bs[off + 2usize] = int_and(int_shr(val, 16u64), 255u64) as u8;
+            bs[off + 3usize] = int_and(int_shr(val, 24u64), 255u64) as u8;
+            bs[off + 4usize] = int_and(int_shr(val, 32u64), 255u64) as u8;
+            bs[off + 5usize] = int_and(int_shr(val, 40u64), 255u64) as u8;
+            bs[off + 6usize] = int_and(int_shr(val, 48u64), 255u64) as u8;
+            bs[off + 7usize] = int_and(int_shr(val, 56u64), 255u64) as u8;
+            return(Ok(()), @store_field_raw)
+        };
+        if(width == 4usize) {
+            bs[off] = int_and(val, 255u64) as u8;
+            bs[off + 1usize] = int_and(int_shr(val, 8u64), 255u64) as u8;
+            bs[off + 2usize] = int_and(int_shr(val, 16u64), 255u64) as u8;
+            bs[off + 3usize] = int_and(int_shr(val, 24u64), 255u64) as u8;
+            return(Ok(()), @store_field_raw)
+        };
+        if(width == 1usize) {
+            bs[off] = int_and(val, 255u64) as u8;
+            return(Ok(()), @store_field_raw)
+        };
+        if(width == 2usize) {
+            bs[off] = int_and(val, 255u64) as u8;
+            bs[off + 1usize] = int_and(int_shr(val, 8u64), 255u64) as u8;
+            return(Ok(()), @store_field_raw)
         };
         Ok(())
     }
@@ -1046,14 +2352,18 @@ impl GbcVm {
         };
 
         let mut blk_idx = 0usize;
+        let mut fuel = self.fuel_remaining;
         let mut ret_res: Result<u64, (GbcStatus, String)> = Ok(0u64);
         while({ blk_idx < f.blocks.len() }) {
             let blk = &f.blocks[blk_idx];
-            // Execute block instructions.
+            // Execute block instructions with inlined fast register dispatch.
             let mut failed = false;
-            for(0usize..blk.insts.len()) {
+            let blen = blk.insts.len();
+            for(0usize..blen) {
                 ii => {
-                    if(self.fuel_remaining == 0u64) {
+                    let inst = &f.insts[blk.insts[ii] as usize];
+                    if(inst.dead) { continue() };
+                    if(fuel == 0u64) {
                         ret_res = Err((
                             GbcStatus::FuelExhausted,
                             String::from("fuel exhausted")
@@ -1061,43 +2371,188 @@ impl GbcVm {
                         failed = true;
                         break(())
                     };
-                    self.fuel_remaining = self.fuel_remaining - 1u64;
-                    let inst = f.insts[blk.insts[ii] as usize];
-                    if(inst.dead) { continue() };
-                    match(self.exec_inst(
-                        module, f, &inst, &mut regs, &mut slots, &fbufs, world, console, db
-                    )) {
-                        Ok(val) => {
-                            if(inst.res != GBC_NONE_U32 and { (inst.res as usize) < regs.len() }) {
-                                regs[inst.res as usize] = val;
-                            };
-                        },
-                        Err(e) => {
-                            ret_res = Err(e);
+                    fuel = fuel - 1u64;
+                    let op = inst.op;
+                    if(op == OP_LOAD_FIELD) {
+                        let lr = self.mem.try_load_field(
+                            regs[inst.a as usize], inst.imm as usize, inst.sub as usize
+                        );
+                        if(lr.0) {
+                            regs[inst.res as usize] = if(inst.ty == TY_I1) {
+                                int_and(lr.1, 1u64)
+                            } else { lr.1 };
+                        } else {
+                            ret_res = Err((
+                                GbcStatus::RuntimeError,
+                                String::from("sandbox load out of bounds or null")
+                            ));
                             failed = true;
                             break(())
-                        }
+                        };
+                    } else if(op == OP_STORE_FIELD) {
+                        if(
+                            not(self.mem.try_store_field(
+                                regs[inst.a as usize],
+                                inst.imm as usize,
+                                regs[inst.b as usize],
+                                inst.sub as usize
+                            ))
+                        ) {
+                            ret_res = Err((
+                                GbcStatus::RuntimeError,
+                                String::from("sandbox store out of bounds or readonly")
+                            ));
+                            failed = true;
+                            break(())
+                        };
+                    } else if(op == OP_LOAD_INDEXED) {
+                        let boff = i64_of_u64(regs[inst.b as usize]);
+                        if(boff < 0i64) {
+                            ret_res = Err((
+                                GbcStatus::RuntimeError,
+                                String::from("sandbox indexed load negative offset")
+                            ));
+                            failed = true;
+                            break(())
+                        };
+                        let lr = self.mem.try_load_field(
+                            regs[inst.a as usize], boff as usize, inst.sub as usize
+                        );
+                        if(lr.0) {
+                            regs[inst.res as usize] = if(inst.ty == TY_I1) {
+                                int_and(lr.1, 1u64)
+                            } else { lr.1 };
+                        } else {
+                            ret_res = Err((
+                                GbcStatus::RuntimeError,
+                                String::from("sandbox indexed load out of bounds")
+                            ));
+                            failed = true;
+                            break(())
+                        };
+                    } else if(op == OP_STORE_INDEXED) {
+                        let boff = i64_of_u64(regs[inst.b as usize]);
+                        if(boff < 0i64 or {
+                            not(self.mem.try_store_field(
+                                regs[inst.a as usize],
+                                boff as usize,
+                                regs[inst.c as usize],
+                                inst.sub as usize
+                            ))
+                        }) {
+                            ret_res = Err((
+                                GbcStatus::RuntimeError,
+                                String::from("sandbox indexed store out of bounds")
+                            ));
+                            failed = true;
+                            break(())
+                        };
+                    } else if(op == OP_ADD_IMM_I64) {
+                        regs[inst.res as usize] = int_wrapping_add(regs[inst.a as usize], inst.imm);
+                    } else if(op == OP_SLOT_ADD_IMM_I64) {
+                        slots[inst.a as usize] = int_wrapping_add(slots[inst.a as usize], inst.imm);
+                    } else if(op == 11u8) {
+                        regs[inst.res as usize] = slots[inst.a as usize];
+                    } else if(op == 12u8) {
+                        slots[inst.a as usize] = regs[inst.b as usize];
+                    } else if(op == OP_ADD_I64) {
+                        regs[inst.res as usize] = int_wrapping_add(
+                            regs[inst.a as usize], regs[inst.b as usize]
+                        );
+                    } else if(op == OP_SUB_I64) {
+                        let nb = int_wrapping_add(
+                            int_xor(regs[inst.b as usize], 18446744073709551615u64), 1u64
+                        );
+                        regs[inst.res as usize] = int_wrapping_add(regs[inst.a as usize], nb);
+                    } else if(op == OP_SUB_IMM_I64) {
+                        let nb = int_wrapping_add(
+                            int_xor(inst.imm, 18446744073709551615u64), 1u64
+                        );
+                        regs[inst.res as usize] = int_wrapping_add(regs[inst.a as usize], nb);
+                    } else if(op == OP_MUL_IMM_I64) {
+                        regs[inst.res as usize] = int_wrapping_mul(regs[inst.a as usize], inst.imm);
+                    } else if(op == OP_SREM_IMM_I64) {
+                        let sa = i64_of_u64(regs[inst.a as usize]);
+                        let sb = i64_of_u64(inst.imm);
+                        regs[inst.res as usize] = u64_of_i64(sa % sb);
+                    } else if(op == OP_ADD_IMM_F32) {
+                        let fa = f32_from_u64(regs[inst.a as usize]);
+                        let fb = f32_from_u64(inst.imm);
+                        regs[inst.res as usize] = u64_from_f32(fa + fb);
+                    } else if(op == OP_ADD_F32) {
+                        let fa = f32_from_u64(regs[inst.a as usize]);
+                        let fb = f32_from_u64(regs[inst.b as usize]);
+                        regs[inst.res as usize] = u64_from_f32(fa + fb);
+                    } else if(op == OP_SUB_F32) {
+                        let fa = f32_from_u64(regs[inst.a as usize]);
+                        let fb = f32_from_u64(regs[inst.b as usize]);
+                        regs[inst.res as usize] = u64_from_f32(fa - fb);
+                    } else if(op == OP_MUL_F32) {
+                        let fa = f32_from_u64(regs[inst.a as usize]);
+                        let fb = f32_from_u64(regs[inst.b as usize]);
+                        regs[inst.res as usize] = u64_from_f32(fa * fb);
+                    } else if(op == 2u8 or { op == 3u8 } or { op == 4u8 }) {
+                        regs[inst.res as usize] = inst.imm;
+                    } else if(op == 1u8) {
+                        regs[inst.res as usize] = regs[inst.a as usize];
+                    } else if(op == 0u8) {} else {
+                        self.fuel_remaining = fuel;
+                        match(self.exec_inst(
+                            module, f, inst, &mut regs, &mut slots, &fbufs, world, console, db
+                        )) {
+                            Ok(val) => {
+                                fuel = self.fuel_remaining;
+                                if(inst.res != GBC_NONE_U32
+                                    and { (inst.res as usize) < regs.len() }) {
+                                    regs[inst.res as usize] = val;
+                                };
+                            },
+                            Err(e) => {
+                                fuel = self.fuel_remaining;
+                                ret_res = Err(e);
+                                failed = true;
+                                break(())
+                            }
+                        };
                     };
                 }
             };
             if(failed) { break(()) };
 
-            // Execute block terminator.
+            // Execute block terminator (including fused compare-and-branch superterminators).
             let term = blk.term;
-            if(term.tag == 0u8) {
-                ret_res = Err((GbcStatus::RuntimeError, String::from("executed unreachable")));
-                break(())
-            } else if(term.tag == 1u8) {
-                let rv = if(term.a != GBC_NONE_U32 and { (term.a as usize) < regs.len() }) {
-                    regs[term.a as usize]
-                } else {
-                    0u64
+            if(term.tag >= TERM_CMP_BR_LT_I64 and { term.tag <= TERM_CMP_BR_ULT_I64 }) {
+                if(fuel == 0u64) {
+                    ret_res = Err((GbcStatus::FuelExhausted, String::from("fuel exhausted")));
+                    break(())
                 };
-                ret_res = Ok(rv);
-                break(())
+                fuel = fuel - 1u64;
+                let va = regs[term.a as usize];
+                let vb = regs[term.d as usize];
+                let taken = if(term.tag == TERM_CMP_BR_LT_I64) {
+                    i64_of_u64(va) < i64_of_u64(vb)
+                } else if(term.tag == TERM_CMP_BR_LE_I64) {
+                    i64_of_u64(va) <= i64_of_u64(vb)
+                } else if(term.tag == TERM_CMP_BR_EQ_I64) {
+                    va == vb
+                } else if(term.tag == TERM_CMP_BR_NE_I64) {
+                    va != vb
+                } else {
+                    va < vb
+                };
+                blk_idx = if(taken) { term.b as usize } else { term.e as usize };
             } else if(term.tag == 2u8) {
                 let dst = term.a as usize;
-                apply_block_args(f, dst, term.b as usize, term.c as usize, &mut regs);
+                if(dst <= blk_idx and { blen == 0usize }) {
+                    if(fuel == 0u64) {
+                        ret_res = Err((GbcStatus::FuelExhausted, String::from("fuel exhausted")));
+                        break(())
+                    };
+                    fuel = fuel - 1u64;
+                };
+                if(term.c != 0u32) {
+                    apply_block_args(f, dst, term.b as usize, term.c as usize, &mut regs);
+                };
                 blk_idx = dst;
             } else if(term.tag == 3u8) {
                 let cond = if((term.a as usize) < regs.len()) {
@@ -1107,13 +2562,25 @@ impl GbcVm {
                 };
                 if(cond) {
                     let dst = term.b as usize;
-                    apply_block_args(f, dst, term.c as usize, term.d as usize, &mut regs);
+                    if(term.d != 0u32) {
+                        apply_block_args(f, dst, term.c as usize, term.d as usize, &mut regs);
+                    };
                     blk_idx = dst;
                 } else {
                     let dst = term.e as usize;
-                    apply_block_args(f, dst, term.f as usize, term.g as usize, &mut regs);
+                    if(term.g != 0u32) {
+                        apply_block_args(f, dst, term.f as usize, term.g as usize, &mut regs);
+                    };
                     blk_idx = dst;
                 };
+            } else if(term.tag == 1u8) {
+                let rv = if(term.a != GBC_NONE_U32 and { (term.a as usize) < regs.len() }) {
+                    regs[term.a as usize]
+                } else {
+                    0u64
+                };
+                ret_res = Ok(rv);
+                break(())
             } else if(term.tag == 4u8) {
                 let scrut = if((term.a as usize) < regs.len()) { regs[term.a as usize] }
                 else { 0u64 };
@@ -1132,16 +2599,22 @@ impl GbcVm {
                     Some(dst) => blk_idx = dst,
                     None => {
                         let dst = term.b as usize;
-                        apply_block_args(f, dst, term.c as usize, term.d as usize, &mut regs);
+                        if(term.d != 0u32) {
+                            apply_block_args(f, dst, term.c as usize, term.d as usize, &mut regs);
+                        };
                         blk_idx = dst;
                     }
                 };
+            } else if(term.tag == 0u8) {
+                ret_res = Err((GbcStatus::RuntimeError, String::from("executed unreachable")));
+                break(())
             } else {
                 ret_res = Err((GbcStatus::RuntimeError, String::from("invalid terminator")));
                 break(())
             };
         };
 
+        self.fuel_remaining = fuel;
         // Auto-invalidate stack frame buffers on function return (prevents dangling stack escapes!).
         for(0usize..fbufs.len()) { k => self.mem.free_region(fbufs[k]); };
         self.call_depth = self.call_depth - 1usize;
@@ -1325,7 +2798,7 @@ impl GbcVm {
         if(op == 34u8) {
             let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
             let ename = String::as_str(&module.ext_names[inst.a as usize]);
-            return(self.exec_ext(ename, &cargs, world, console, db), @exec_inst)
+            return(self.exec_ext(module, ename, &cargs, world, console, db), @exec_inst)
         };
         if(op == 35u8) {
             let fptr = regs[inst.a as usize];
@@ -1356,6 +2829,7 @@ impl GbcVm {
     // Zero-marshaling allowlisted host capability dispatch directly into `&mut NexusDb` + World!
     fn exec_ext(
         self: &mut Self,
+        module: &GbcModule,
         ename: &str,
         args: &Vec<u64>,
         world: &mut ScriptWorld,
@@ -1437,6 +2911,306 @@ impl GbcVm {
                 };
             };
             return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "db_get_vec3" and { args.len() >= 3usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let cname = self.resolve_str(args[2]);
+            let tid = table_id_from_name(&tname);
+            let mut v = Vec3::ZERO;
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(cname.as_str())) {
+                    ci => match(db.tables[ti].get_cell(rref, ci)) {
+                        Some(FieldVal::Vec3(vv)) => v = vv,
+                        _ => {}
+                    };
+                };
+            };
+            let ptr = self.mem.alloc_buf(12usize, true) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            self.mem.write_vec3(ptr, v) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            return(Ok(ptr), @exec_ext)
+        };
+        if(ename == "db_set_vec3" and { args.len() >= 4usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let cname = self.resolve_str(args[2]);
+            let v = self.mem.read_vec3(args[3]) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(cname.as_str())) {
+                    ci => {
+                        let ok = db.set_cell_local(tid, rref, ci, FieldVal::Vec3(v)).is_some();
+                        return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+                    }
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "db_set_vec3_xyz" and { args.len() >= 6usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let cname = self.resolve_str(args[2]);
+            let v = Vec3::new(f32_from_u64(args[3]), f32_from_u64(args[4]), f32_from_u64(args[5]));
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(cname.as_str())) {
+                    ci => {
+                        let ok = db.set_cell_local(tid, rref, ci, FieldVal::Vec3(v)).is_some();
+                        return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+                    }
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "db_get_i64" and { args.len() >= 3usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let cname = self.resolve_str(args[2]);
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(cname.as_str())) {
+                    ci => match(db.tables[ti].get_cell(rref, ci)) {
+                        Some(FieldVal::I64(v)) => return(Ok(u64_of_i64(v)), @exec_ext),
+                        Some(FieldVal::RefId(r)) => return(Ok(r.raw), @exec_ext),
+                        _ => {}
+                    };
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "db_set_i64" and { args.len() >= 4usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let cname = self.resolve_str(args[2]);
+            let val = i64_of_u64(args[3]);
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(cname.as_str())) {
+                    ci => {
+                        let ok = db.set_cell_local(tid, rref, ci, FieldVal::I64(val)).is_some();
+                        return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+                    }
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "db_get_bool" and { args.len() >= 3usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let cname = self.resolve_str(args[2]);
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(cname.as_str())) {
+                    ci => match(db.tables[ti].get_cell(rref, ci)) {
+                        Some(FieldVal::Bool(b)) =>
+                            return(Ok(if(b) { 1u64 } else { 0u64 }), @exec_ext),
+                        _ => {}
+                    };
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "db_set_bool" and { args.len() >= 4usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let cname = self.resolve_str(args[2]);
+            let val = int_and(args[3], 1u64) != 0u64;
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(cname.as_str())) {
+                    ci => {
+                        let ok = db.set_cell_local(tid, rref, ci, FieldVal::Bool(val)).is_some();
+                        return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+                    }
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        // Zero-marshaling direct `NexusDb` row <-> `GbcMem` struct field mapping!
+        if(ename == "db_read_struct" and { args.len() >= 4usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let sptr = args[2];
+            let lid = args[3] as usize;
+            if(lid >= module.struct_layouts.len()) { return(Ok(0u64), @exec_ext) };
+            let layout = &module.struct_layouts[lid];
+            let tid = table_id_from_name(&tname);
+            let ti = db.table_index(tid) else { return(Ok(0u64), @exec_ext) };
+            let mut mapped = 0u64;
+            for(0usize..layout.fields.len()) {
+                fi => {
+                    let fld = &layout.fields[fi];
+                    if(db.tables[ti].schema.find_col(String::as_str(&fld.name))) {
+                        ci => match(db.tables[ti].get_cell(rref, ci)) {
+                            Some(FieldVal::F32(v)) => {
+                                if(fld.ty == FT_F32) {
+                                    let _ = self.mem.store_field(
+                                        sptr, fld.offset as usize, u64_from_f32(v), 4usize
+                                    ) else {
+                                        e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                    };
+                                    mapped = mapped + 1u64;
+                                };
+                            },
+                            Some(FieldVal::I64(v)) => {
+                                if(fld.ty == FT_I64) {
+                                    let _ = self.mem.store_field(
+                                        sptr, fld.offset as usize, u64_of_i64(v), 8usize
+                                    ) else {
+                                        e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                    };
+                                    mapped = mapped + 1u64;
+                                };
+                            },
+                            Some(FieldVal::RefId(r)) => {
+                                if(fld.ty == FT_I64) {
+                                    let _ = self.mem.store_field(
+                                        sptr, fld.offset as usize, r.raw, 8usize
+                                    ) else {
+                                        e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                    };
+                                    mapped = mapped + 1u64;
+                                };
+                            },
+                            Some(FieldVal::Bool(b)) => {
+                                if(fld.ty == FT_BOOL) {
+                                    let _ = self.mem.store_field(
+                                        sptr,
+                                        fld.offset as usize,
+                                        if(b) { 1u64 } else { 0u64 },
+                                        1usize
+                                    ) else {
+                                        e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                    };
+                                    mapped = mapped + 1u64;
+                                };
+                            },
+                            Some(FieldVal::Vec3(v)) => {
+                                if(fld.ty == FT_VEC3) {
+                                    let cur_vp = self.mem.load_field(
+                                        sptr, fld.offset as usize, 8usize
+                                    ) else { _ => 0u64 };
+                                    let vptr = if(cur_vp != 0u64) { cur_vp } else {
+                                        let np = self.mem.alloc_buf(12usize, true) else {
+                                            e =>
+                                                return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                        };
+                                        let _ = self.mem.store_field(
+                                            sptr, fld.offset as usize, np, 8usize
+                                        ) else {
+                                            e =>
+                                                return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                        };
+                                        np
+                                    };
+                                    let _ = self.mem.write_vec3(vptr, v) else {
+                                        e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                    };
+                                    mapped = mapped + 1u64;
+                                };
+                            },
+                            Some(FieldVal::String(s)) => {
+                                if(fld.ty == FT_STRING) {
+                                    let sh = self.intern_str(String::from(String::as_str(&s)));
+                                    let _ = self.mem.store_field(
+                                        sptr, fld.offset as usize, sh, 8usize
+                                    ) else {
+                                        e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                    };
+                                    mapped = mapped + 1u64;
+                                };
+                            },
+                            _ => {}
+                        };
+                    };
+                }
+            };
+            return(Ok(mapped), @exec_ext)
+        };
+        if(ename == "db_write_struct" and { args.len() >= 4usize }) {
+            let tname = self.resolve_str(args[0]);
+            let rref = RefId::new(args[1]);
+            let sptr = args[2];
+            let lid = args[3] as usize;
+            if(lid >= module.struct_layouts.len()) { return(Ok(0u64), @exec_ext) };
+            let layout = &module.struct_layouts[lid];
+            let tid = table_id_from_name(&tname);
+            let ti = db.table_index(tid) else { return(Ok(0u64), @exec_ext) };
+            let mut mapped = 0u64;
+            for(0usize..layout.fields.len()) {
+                fi => {
+                    let fld = &layout.fields[fi];
+                    if(db.tables[ti].schema.find_col(String::as_str(&fld.name))) {
+                        ci => {
+                            if(fld.ty == FT_F32) {
+                                let w = self.mem.load_field(
+                                    sptr, fld.offset as usize, 4usize
+                                ) else {
+                                    e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                };
+                                if(db
+                                    .set_cell_local(
+                                        tid, rref, ci, FieldVal::F32(f32_from_u64(w))
+                                    )
+                                    .is_some()) { mapped = mapped + 1u64; };
+                            } else if(fld.ty == FT_I64) {
+                                let w = self.mem.load_field(
+                                    sptr, fld.offset as usize, 8usize
+                                ) else {
+                                    e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                };
+                                if(db
+                                    .set_cell_local(
+                                        tid, rref, ci, FieldVal::I64(i64_of_u64(w))
+                                    )
+                                    .is_some()) { mapped = mapped + 1u64; };
+                            } else if(fld.ty == FT_BOOL) {
+                                let w = self.mem.load_field(
+                                    sptr, fld.offset as usize, 1usize
+                                ) else {
+                                    e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                };
+                                if(db
+                                    .set_cell_local(
+                                        tid, rref, ci, FieldVal::Bool(int_and(w, 1u64) != 0u64)
+                                    )
+                                    .is_some()) { mapped = mapped + 1u64; };
+                            } else if(fld.ty == FT_VEC3) {
+                                let vptr = self.mem.load_field(
+                                    sptr, fld.offset as usize, 8usize
+                                ) else {
+                                    e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                };
+                                let v = self.mem.read_vec3(vptr) else {
+                                    e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                };
+                                if(db.set_cell_local(tid, rref, ci, FieldVal::Vec3(v)).is_some()) {
+                                    mapped = mapped + 1u64;
+                                };
+                            } else if(fld.ty == FT_STRING) {
+                                let sh = self.mem.load_field(
+                                    sptr, fld.offset as usize, 8usize
+                                ) else {
+                                    e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+                                };
+                                let s = self.resolve_str(sh);
+                                if(db
+                                    .set_cell_local(tid, rref, ci, FieldVal::String(s))
+                                    .is_some()) {
+                                    mapped = mapped + 1u64;
+                                };
+                            } else {};
+                        }
+                    };
+                }
+            };
+            return(Ok(mapped), @exec_ext)
         };
         if(ename == "db_reparent" and { args.len() >= 2usize }) {
             let child = RefId::new(args[0]);
@@ -1801,6 +3575,86 @@ impl GbcVm {
                 ti => if(db.tables[ti].schema.find_col(String::as_str(&cname))) {
                     ci => {
                         let ok = db.set_cell_local(tid, rref, ci, FieldVal::Vec3(v)).is_some();
+                        return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+                    }
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_db_get_i64" and { args.len() >= 5usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let rref = RefId::new(args[2]);
+            let cname = self.mem.read_utf8(args[3], args[4] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(String::as_str(&cname))) {
+                    ci => match(db.tables[ti].get_cell(rref, ci)) {
+                        Some(FieldVal::I64(v)) => return(Ok(u64_of_i64(v)), @exec_ext),
+                        Some(FieldVal::RefId(r)) => return(Ok(r.raw), @exec_ext),
+                        _ => {}
+                    };
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_db_set_i64" and { args.len() >= 6usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let rref = RefId::new(args[2]);
+            let cname = self.mem.read_utf8(args[3], args[4] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let val = i64_of_u64(args[5]);
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(String::as_str(&cname))) {
+                    ci => {
+                        let ok = db.set_cell_local(tid, rref, ci, FieldVal::I64(val)).is_some();
+                        return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
+                    }
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_db_get_bool" and { args.len() >= 5usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let rref = RefId::new(args[2]);
+            let cname = self.mem.read_utf8(args[3], args[4] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(String::as_str(&cname))) {
+                    ci => match(db.tables[ti].get_cell(rref, ci)) {
+                        Some(FieldVal::Bool(b)) =>
+                            return(Ok(if(b) { 1u64 } else { 0u64 }), @exec_ext),
+                        _ => {}
+                    };
+                };
+            };
+            return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "nexus_db_set_bool" and { args.len() >= 6usize }) {
+            let tname = self.mem.read_utf8(args[0], args[1] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let rref = RefId::new(args[2]);
+            let cname = self.mem.read_utf8(args[3], args[4] as usize) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            let val = int_and(args[5], 1u64) != 0u64;
+            let tid = table_id_from_name(&tname);
+            if(db.table_index(tid)) {
+                ti => if(db.tables[ti].schema.find_col(String::as_str(&cname))) {
+                    ci => {
+                        let ok = db.set_cell_local(tid, rref, ci, FieldVal::Bool(val)).is_some();
                         return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
                     }
                 };

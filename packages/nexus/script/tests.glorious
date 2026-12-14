@@ -9,15 +9,16 @@
 // - Deterministic execution across repeated runs
 // - Live `#[gpu]` uniform/shader-parameter snippet validator
 
-use std::host::{run_host, println, eprintln, exit, Console, Process};
+use std::host::{run_host, println, eprintln, exit, Console, Process, Clock, monotonic};
 use covey_math::{Vec3, abs_f32};
-use nexus_db::{NexusDb, register_builtin_schemas};
+use nexus_db::{NexusDb, RefId, FieldVal, table_id_from_name, register_builtin_schemas};
 use nexus_script::{DEFAULT_FUEL_LIMIT, ScriptVal, ScriptContext, ScriptCommand, ScriptStatus,
-    ScriptEngine, compile_script, builtin_examples, example_by_name, SCRIPT_SPINNER,
-    SCRIPT_HOVER_BOB, SCRIPT_INTERACTIVE_LAMP, SCRIPT_BOUNCE_PAD, SCRIPT_RAINBOW_BEACON,
-    validate_gpu_shader_snippet, SCRIPT_BASKETBALL_SCOREBOARD, SCRIPT_MUSICAL_SYNTH_PAD,
-    SCRIPT_AUTO_ELEVATOR, MAX_CONSOLE_LINES, LOG_INFO, LOG_ERROR, ScriptConsole, ConsoleLine,
-    SlotCommand, HOOK_COLLISION, parse_script_graph};
+    ScriptEngine, compile_script, compile_script_unoptimized, builtin_examples, example_by_name,
+    SCRIPT_SPINNER, SCRIPT_HOVER_BOB, SCRIPT_INTERACTIVE_LAMP, SCRIPT_BOUNCE_PAD,
+    SCRIPT_RAINBOW_BEACON, validate_gpu_shader_snippet, SCRIPT_BASKETBALL_SCOREBOARD,
+    SCRIPT_MUSICAL_SYNTH_PAD, SCRIPT_AUTO_ELEVATOR, MAX_CONSOLE_LINES, LOG_INFO, LOG_ERROR,
+    ScriptConsole, ConsoleLine, SlotCommand, HOOK_COLLISION, parse_script_graph, GbcModule, GbcVm,
+    GbcStatus};
 
 fn check(cond: Bool, label: &str) / Console + Process {
     if(not(cond)) {
@@ -655,6 +656,418 @@ fn test_unified_gbc_vm_and_nexus_db() / Console + Process {
     check(ScriptVal::as_i64(&rr) == 1i64, "in-world GbcVm spawned row in live NexusDb");
 }
 
+fn test_structs_and_mutation() / Console + Process {
+    let src = "struct Point {\n    x: f32,\n    y: f32\n}\n"
+        + "struct Segment {\n    a: Point,\n    b: Point,\n    tag: i64\n}\n"
+        + "let mut out_x: f32 = 0.0;\nlet mut out_y: f32 = 0.0;\nlet mut out_d2: f32 = 0.0;\n"
+        + "let mut out_tag: i64 = 0;\n" + "fn add_pts(p: Point, q: Point) -> Point {\n"
+        + "    return Point { y: p.y + q.y, x: p.x + q.x };\n}\n"
+        + "fn dist_sq(p: Point) -> f32 {\n    return p.x * p.x + p.y * p.y;\n}\n"
+        + "fn on_start() {\n" + "    let mut p = Point { x: 1.5, y: 2.5 };\n"
+        + "    p.x = 3.0;\n    p.y += 1.5;\n" + "    let q = Point { y: 0.0, x: 1.0 };\n"
+        + "    let mut seg = Segment { a: p, b: q, tag: 42 };\n"
+        + "    seg.a.x += 1.0;\n    seg.tag = seg.tag + 8;\n"
+        + "    let sum = add_pts(seg.a, seg.b);\n" + "    out_x = sum.x;\n    out_y = sum.y;\n"
+        + "    out_d2 = dist_sq(Point { x: 3.0, y: 4.0 });\n" + "    out_tag = seg.tag;\n}\n";
+
+    // Check deterministic ABI-3 struct layouts exported on GbcModule.
+    match(compile_script(src.as_str())) {
+        Ok(cs) => {
+            check(cs.module.struct_layouts.len() == 3usize, "Vec3 + Point + Segment layouts");
+            check(cs.module.struct_layouts[0].size == 12u32, "Vec3 ABI-3 size is 12B");
+            check(cs.module.struct_layouts[1].size == 8u32, "Point ABI-3 size is 8B");
+            check(cs.module.struct_layouts[1].fields[0].offset == 0u32, "Point.x at offset 0");
+            check(cs.module.struct_layouts[1].fields[1].offset == 4u32, "Point.y at offset 4");
+            check(cs.module.struct_layouts[2].size == 24u32, "Segment ABI-3 size is 24B");
+        },
+        Err(_) => check(false, "struct script must compile")
+    };
+
+    let mut eng = ScriptEngine::new();
+    let ctx = ScriptContext::default_ctx();
+    check(eng.load_script(80u64, src.as_str()).is_ok(), "load struct script");
+    let r = eng.trigger_start(80u64, &ctx);
+    check(ScriptStatus::is_ok(&r.status), "struct on_start ok");
+    let ox = eng.get_state_var(80u64, "out_x") else { ScriptVal::Float(0.0f32) };
+    let oy = eng.get_state_var(80u64, "out_y") else { ScriptVal::Float(0.0f32) };
+    let od = eng.get_state_var(80u64, "out_d2") else { ScriptVal::Float(0.0f32) };
+    let ot = eng.get_state_var(80u64, "out_tag") else { ScriptVal::Int(0i64) };
+    check_near(ScriptVal::as_f32(&ox), 5.0f32, 0.001f32, "struct mutated x + q.x == 5.0");
+    check_near(ScriptVal::as_f32(&oy), 4.0f32, 0.001f32, "struct mutated y == 4.0");
+    check_near(ScriptVal::as_f32(&od), 25.0f32, 0.001f32, "dist_sq(3,4) == 25.0");
+    check(ScriptVal::as_i64(&ot) == 50i64, "nested Segment.tag == 50");
+
+    // Immutable struct field mutation & missing/unknown fields must be rejected at compile time.
+    check(
+        compile_script(
+            "struct P { x: f32 }\nfn on_start() { let p = P { x: 1.0 }; p.x = 2.0; }"
+        ).is_err(),
+        "reject mutating field on immutable struct"
+    );
+    check(
+        compile_script(
+            "struct P { x: f32, y: f32 }\nfn on_start() { let p = P { x: 1.0 }; }"
+        ).is_err(),
+        "reject missing field in struct literal"
+    );
+    check(
+        compile_script(
+            "struct P { x: f32 }\nfn on_start() { let p = P { x: 1.0, z: 2.0 }; }"
+        ).is_err(),
+        "reject unknown field in struct literal"
+    );
+}
+
+fn test_enums_and_match() / Console + Process {
+    let src = "enum Action {\n    Idle,\n    Move(f32, f32),\n    Boost(i64, Bool),\n"
+        + "    Label(String)\n}\n"
+        + "let mut score: f32 = 0.0;\nlet mut boosted: i64 = 0;\nlet mut tag_txt: String = \"\";\n"
+        + "let mut idle_eq: Bool = false;\nlet mut num_m: i64 = 0;\n"
+        + "fn eval_action(a: Action) -> f32 {\n" + "    return match(a) {\n"
+        + "        Action::Idle => 1.0,\n"
+        + "        Action::Move(dx, dy) => { let s = dx * 2.0; s + dy },\n"
+        + "        Action::Boost(amt, turbo) => if(turbo) { f32(amt * 3) } else { f32(amt) },\n"
+        + "        _ => -5.0\n" + "    };\n}\n" + "fn on_start() {\n"
+        + "    let a0 = Action::Idle;\n" + "    let a1 = Action::Move(3.0, 4.0);\n"
+        + "    let a2 = Action::Boost(5, true);\n" + "    let a3 = Action::Label(\"rocket\");\n"
+        + "    idle_eq = a0 == Action::Idle;\n"
+        + "    score = eval_action(a0) + eval_action(a1) + eval_action(a2) + eval_action(a3);\n"
+        + "    match(a2) {\n" + "        Action::Boost(v, _) => { boosted = v * 10; },\n"
+        + "        _ => ()\n" + "    };\n" + "    match(a3) {\n"
+        + "        Action::Label(s) => tag_txt = s + \"!\",\n" + "        _ => ()\n" + "    };\n"
+        + "    num_m = match(2) { 1 => 10, 2 => 20, _ => 99 };\n}\n";
+
+    let mut eng = ScriptEngine::new();
+    let ctx = ScriptContext::default_ctx();
+    check(eng.load_script(81u64, src.as_str()).is_ok(), "compile enum+match script");
+    let r = eng.trigger_start(81u64, &ctx);
+    check(ScriptStatus::is_ok(&r.status), "enum+match on_start ok");
+    let sc = eng.get_state_var(81u64, "score") else { ScriptVal::Float(0.0f32) };
+    // 1.0 + (3*2+4=10.0) + (5*3=15.0) + (-5.0) = 21.0
+    check_near(ScriptVal::as_f32(&sc), 21.0f32, 0.001f32, "enum match expression score == 21.0");
+    let bs = eng.get_state_var(81u64, "boosted") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&bs) == 50i64, "enum match statement payload binding == 50");
+    let tt = eng.get_state_var(81u64, "tag_txt") else { ScriptVal::Str(String::new()) };
+    check(
+        ScriptVal::to_display_string(&tt).as_str() == "rocket!",
+        "enum String payload binding == rocket!"
+    );
+    let ie = eng.get_state_var(81u64, "idle_eq") else { ScriptVal::Bool(false) };
+    check(ScriptVal::as_bool(&ie), "unit enum == comparison works");
+    let nm = eng.get_state_var(81u64, "num_m") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&nm) == 20i64, "integer literal match == 20");
+}
+
+fn test_for_range_loops() / Console + Process {
+    let src = "let mut sum1: i64 = 0;\nlet mut sum2: i64 = 0;\nlet mut nested: i64 = 0;\n"
+        + "let mut skipped: i64 = 0;\nlet mut ticks: i64 = 0;\n" + "fn on_start() {\n"
+        + "    for(0..10) { i => sum1 += i; }\n" + "    for(1..=10) { i => { sum2 += i; } }\n"
+        + "    for(0..4) {\n        r => for(0..3) {\n            c => nested += r * 10 + c;\n"
+        + "        }\n    }\n" + "    for(0..10) {\n        i => {\n"
+        + "            if(i == 2) { continue; }\n" + "            if(i == 5) { break; }\n"
+        + "            skipped += i;\n        }\n    }\n"
+        + "    for(0..6) { _ => ticks += 1; }\n}\n";
+
+    let mut eng = ScriptEngine::new();
+    let ctx = ScriptContext::default_ctx();
+    check(eng.load_script(82u64, src.as_str()).is_ok(), "compile for-range script");
+    let r = eng.trigger_start(82u64, &ctx);
+    check(ScriptStatus::is_ok(&r.status), "for-range on_start ok");
+    let s1 = eng.get_state_var(82u64, "sum1") else { ScriptVal::Int(0i64) };
+    let s2 = eng.get_state_var(82u64, "sum2") else { ScriptVal::Int(0i64) };
+    let ns = eng.get_state_var(82u64, "nested") else { ScriptVal::Int(0i64) };
+    let sk = eng.get_state_var(82u64, "skipped") else { ScriptVal::Int(0i64) };
+    let tk = eng.get_state_var(82u64, "ticks") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&s1) == 45i64, "for(0..10) sum == 45");
+    check(ScriptVal::as_i64(&s2) == 55i64, "for(1..=10) sum == 55");
+    // r in 0..4, c in 0..3: 3*(0+10+20+30) + 4*(0+1+2) = 180 + 12 = 192
+    check(ScriptVal::as_i64(&ns) == 192i64, "nested for loop sum == 192");
+    // 0 + 1 + 3 + 4 = 8
+    check(ScriptVal::as_i64(&sk) == 8i64, "for loop continue+break sum == 8");
+    check(ScriptVal::as_i64(&tk) == 6i64, "wildcard for(0..6) ticks == 6");
+}
+
+fn test_vecs_and_bounds_check() / Console + Process {
+    let src = "struct Pt { x: f32, y: f32 }\n"
+        + "let mut sum_i: i64 = 0;\nlet mut dyn_len: i64 = 0;\nlet mut dyn_sum: f32 = 0.0;\n"
+        + "let mut rep_val: f32 = 0.0;\nlet mut pt_y: f32 = 0.0;\n" + "fn on_start() {\n"
+        + "    let mut xs = [10, 20, 30, 40];\n" + "    xs[1] = 25;\n    xs[2] += 5;\n"
+        + "    for(0..xs.len()) { i => sum_i += xs[i]; }\n" + "    let mut ys: Vec<f32> = [];\n"
+        + "    for(0..20) { i => ys.push(f32(i) * 0.5); }\n" + "    dyn_len = ys.len();\n"
+        + "    for(0..ys.len()) { i => dyn_sum += ys[i]; }\n"
+        + "    let mut zs = [2.5; 5];\n    zs[3] = 7.5;\n    rep_val = zs[0] + zs[3];\n"
+        + "    let mut pts: Vec<Pt> = [];\n" + "    pts.push(Pt { x: 1.0, y: 2.0 });\n"
+        + "    pts.push(Pt { x: 3.0, y: 4.0 });\n"
+        + "    pts[1].y = 42.0;\n    pt_y = pts[1].y + pts[0].x;\n}\n";
+
+    let mut eng = ScriptEngine::new();
+    let ctx = ScriptContext::default_ctx();
+    check(eng.load_script(83u64, src.as_str()).is_ok(), "compile vec script");
+    let r = eng.trigger_start(83u64, &ctx);
+    check(ScriptStatus::is_ok(&r.status), "vec on_start ok");
+    let si = eng.get_state_var(83u64, "sum_i") else { ScriptVal::Int(0i64) };
+    let dl = eng.get_state_var(83u64, "dyn_len") else { ScriptVal::Int(0i64) };
+    let ds = eng.get_state_var(83u64, "dyn_sum") else { ScriptVal::Float(0.0f32) };
+    let rv = eng.get_state_var(83u64, "rep_val") else { ScriptVal::Float(0.0f32) };
+    let py = eng.get_state_var(83u64, "pt_y") else { ScriptVal::Float(0.0f32) };
+    // 10 + 25 + 35 + 40 = 110
+    check(ScriptVal::as_i64(&si) == 110i64, "array literal + indexed mutation == 110");
+    check(ScriptVal::as_i64(&dl) == 20i64, "dynamic Vec grew to len 20");
+    // sum(0..20) * 0.5 = 190 * 0.5 = 95.0
+    check_near(ScriptVal::as_f32(&ds), 95.0f32, 0.01f32, "dynamic Vec f32 sum == 95.0");
+    check_near(ScriptVal::as_f32(&rv), 10.0f32, 0.001f32, "repeat array literal sum == 10.0");
+    check_near(ScriptVal::as_f32(&py), 43.0f32, 0.001f32, "Vec<Struct> field mutation == 43.0");
+
+    // Bounds-check traps: OOB high and negative index must cleanly trap with RuntimeError!
+    let oob_hi = "fn on_start() { let xs = [1, 2, 3]; let _ = xs[5]; }";
+    check(eng.load_script(84u64, oob_hi).is_ok(), "compile oob high script");
+    let r_hi = eng.trigger_start(84u64, &ctx);
+    let trapped_hi = match(&r_hi.status) { ScriptStatus::RuntimeError(_) => true, _ => false };
+    check(trapped_hi, "xs[5] bounds check traps with RuntimeError");
+
+    let oob_neg = "fn on_start() { let xs = [1, 2, 3]; let _ = xs[-1]; }";
+    check(eng.load_script(85u64, oob_neg).is_ok(), "compile oob neg script");
+    let r_neg = eng.trigger_start(85u64, &ctx);
+    let trapped_neg = match(&r_neg.status) { ScriptStatus::RuntimeError(_) => true, _ => false };
+    check(trapped_neg, "xs[-1] negative index traps with RuntimeError");
+
+    // Immutable Vec mutation rejected at compile time.
+    check(
+        compile_script("fn on_start() { let xs = [1, 2]; xs.push(3); }").is_err(),
+        "reject .push() on immutable Vec"
+    );
+    check(
+        compile_script("fn on_start() { let xs = [1, 2]; xs[0] = 9; }").is_err(),
+        "reject xs[0] = ... on immutable Vec"
+    );
+}
+
+fn test_sandbox_enforcement_extended() / Console + Process {
+    check(compile_script("@gpu fn on_start() {}").is_err(), "reject @gpu syntax");
+    check(compile_script("fn on_start() { @if(true) {} }").is_err(), "reject @if syntax");
+    check(compile_script("fn on_start(p: *mut f32) {}").is_err(), "reject *mut raw pointer");
+    check(compile_script("fn on_start() { os::exit(0); }").is_err(), "reject os:: namespace");
+    check(compile_script("fn on_start() { net::connect(); }").is_err(), "reject net:: namespace");
+    check(compile_script("fn on_start() { ffi::call(); }").is_err(), "reject ffi:: namespace");
+    check(compile_script("fn on_start() { io::read(); }").is_err(), "reject io:: namespace");
+}
+
+fn test_optimizer_and_vm_benchmark() / Console + Process + Clock {
+    // Compute-heavy kernel exercising loops, constant folding, struct fields, and Vec indexing.
+    let bench_src = "struct Acc {\n    total: i64,\n    weight: f32\n}\n"
+        + "fn run_kernel(n: i64) -> i64 {\n" + "    let k = (2 + 3) * 4 - 17;\n"
+        + "    let mut acc = Acc { total: 0, weight: 1.5 };\n"
+        + "    let mut buf = [1, 2, 3, 4, 5, 6, 7, 8];\n" + "    for(0..n) {\n" + "        i => {\n"
+        + "            let idx = i % 8;\n" + "            let v = buf[idx];\n"
+        + "            acc.total = acc.total + v + k;\n"
+        + "            acc.weight = acc.weight + 0.25;\n" + "        }\n" + "    }\n"
+        + "    return acc.total + i64(acc.weight);\n}\n";
+
+    let unopt = compile_script_unoptimized(bench_src.as_str()) else {
+        _ =>
+            {
+                check(false, "compile bench_src unoptimized");
+                return((), @test_optimizer_and_vm_benchmark)
+            }
+    };
+    // Verify ABI-3 `GBC1` binary encode -> decode -> optimize round-trip compatibility!
+    let gbc_bytes = unopt.module.encode();
+    let mut opt_mod = GbcModule::decode(&gbc_bytes) else {
+        _ =>
+            { check(false, "GBC1 round-trip decode"); return((), @test_optimizer_and_vm_benchmark) }
+    };
+    let stats = opt_mod.optimize();
+    check(stats.const_folded > 0usize, "optimizer folded constants");
+    check(stats.copies_propagated > 0usize, "optimizer propagated copies");
+    check(stats.hoisted_invariant > 0usize, "optimizer hoisted loop invariants");
+    check(stats.fused_superinsts > 0usize, "optimizer fused superinstructions");
+    check(stats.fused_branches > 0usize, "optimizer fused compare-and-branch");
+    check(stats.dead_eliminated > 0usize, "optimizer eliminated dead instructions");
+
+    let mut db = NexusDb::new(1u32, [0u8; 32]);
+    register_builtin_schemas(&mut db);
+    let mut vm_unopt = GbcVm::instantiate(&unopt.module) else {
+        _ => { check(false, "instantiate unopt vm"); return((), @test_optimizer_and_vm_benchmark) }
+    };
+    let mut vm_opt = GbcVm::instantiate(&opt_mod) else {
+        _ => { check(false, "instantiate opt vm"); return((), @test_optimizer_and_vm_benchmark) }
+    };
+
+    let mut args: Vec<u64> = Vec::with_capacity(1);
+    Vec::push(&mut args, 1000u64);
+    let fuel_cap = 10000000u64;
+
+    // Warmup & exact numerical equivalence check
+    let r_u0 = vm_unopt.call_export(&unopt.module, "run_kernel", &args, &mut db, fuel_cap);
+    let r_o0 = vm_opt.call_export(&opt_mod, "run_kernel", &args, &mut db, fuel_cap);
+    check(
+        match(r_u0.status) { GbcStatus::Success => true, _ => false },
+        "unoptimized benchmark kernel ok"
+    );
+    check(
+        match(r_o0.status) { GbcStatus::Success => true, _ => false },
+        "optimized benchmark kernel ok"
+    );
+    check(r_u0.value == r_o0.value, "optimized & unoptimized produce exact same result");
+    check(r_o0.fuel_used < r_u0.fuel_used, "optimized module uses strictly fewer ops/fuel");
+
+    // Determinism check on optimized module
+    let r_o1 = vm_opt.call_export(&opt_mod, "run_kernel", &args, &mut db, fuel_cap);
+    check(
+        r_o0.fuel_used == r_o1.fuel_used and { r_o0.value == r_o1.value },
+        "optimized deterministic"
+    );
+
+    // Measure wall-clock speedup over 40 runs (40,000 loop iterations)
+    let runs = 40usize;
+    let t0 = monotonic();
+    let mut total_unopt_ops = 0u64;
+    for(0usize..runs) {
+        _ => {
+            let r = vm_unopt.call_export(&unopt.module, "run_kernel", &args, &mut db, fuel_cap);
+            total_unopt_ops = total_unopt_ops + r.fuel_used;
+        }
+    };
+    let t1 = monotonic();
+    let mut total_opt_ops = 0u64;
+    for(0usize..runs) {
+        _ => {
+            let r = vm_opt.call_export(&opt_mod, "run_kernel", &args, &mut db, fuel_cap);
+            total_opt_ops = total_opt_ops + r.fuel_used;
+        }
+    };
+    let t2 = monotonic();
+
+    let ns_unopt = if(t1 > t0) { (t1 - t0) as u64 } else { 1u64 };
+    let ns_opt = if(t2 > t1) { (t2 - t1) as u64 } else { 1u64 };
+    let unopt_mops = (total_unopt_ops * 1000u64)
+        / ns_unopt; // Mops/s * 1 (ops / ns * 1000 = Mops/s? ops*1000/ns = Mops/s)
+    // Effective throughput in original-equivalent ops/sec:
+    let eff_opt_mops = (total_unopt_ops * 1000u64) / ns_opt;
+    let speedup_x100 = (ns_unopt * 100u64) / ns_opt;
+    let fuel_saved_pct = ((total_unopt_ops - total_opt_ops) * 100u64) / total_unopt_ops;
+    let sp_whole = speedup_x100 / 100u64;
+    let sp_frac = speedup_x100 % 100u64;
+    let sp_pad = if(sp_frac < 10u64) { "0" } else { "" };
+    let report = String::from("GbcVm bench: unopt=") + (ns_unopt / 1000u64).to_string().as_str()
+        + "us (" + (unopt_mops as i64).to_string().as_str() + " Mops/s, "
+        + (r_u0.fuel_used as i64).to_string().as_str() + " ops/run), opt="
+        + (ns_opt / 1000u64).to_string().as_str() + "us ("
+        + (eff_opt_mops as i64).to_string().as_str() + " equiv Mops/s, "
+        + (r_o0.fuel_used as i64).to_string().as_str() + " ops/run, -"
+        + (fuel_saved_pct as i64).to_string().as_str() + "% ops), speedup="
+        + (sp_whole as i64).to_string().as_str() + "." + sp_pad
+        + (sp_frac as i64).to_string().as_str() + "x";
+    println(report.as_str());
+    check(fuel_saved_pct >= 30u64, "optimizer eliminates >= 30% of dynamic ops");
+    check(ns_opt < ns_unopt, "optimized GbcVm runs strictly faster than unoptimized");
+}
+
+fn test_zero_marshaling_nexus_db_and_structs() / Console + Process {
+    let mut db = NexusDb::new(9u32, [0u8; 32]);
+    register_builtin_schemas(&mut db);
+    let mut eng = ScriptEngine::new();
+    let ctx = ScriptContext::default_ctx();
+
+    let src = "struct LightData {\n    intensity: f32,\n    range: f32\n}\n"
+        + "struct TileData {\n    column: i64,\n    pinned: Bool\n}\n"
+        + "struct BodyData {\n    pos: Vec3,\n    vel: Vec3\n}\n"
+        + "let mut light_ref: i64 = 0;\nlet mut body_ref: i64 = 0;\nlet mut tile_ref: i64 = 0;\n"
+        + "let mut got_pos_x: f32 = 0.0;\nlet mut got_pos_y: f32 = 0.0;\nlet mut got_pos_z: f32 = 0.0;\n"
+        + "let mut got_col: i64 = 0;\nlet mut got_pin: Bool = false;\n"
+        + "let mut got_intensity: f32 = 0.0;\nlet mut got_range: f32 = 0.0;\n"
+        + "let mut light_rows: i64 = 0;\nlet mut mapped_w: i64 = 0;\nlet mut mapped_r: i64 = 0;\n"
+        + "fn on_start() {\n" + "    // 1. Direct typed f32, Vec3, i64, Bool NexusDb intrinsics\n"
+        + "    light_ref = db_spawn_row(\"PointLight\");\n"
+        + "    let _ = db_set_f32(\"PointLight\", light_ref, \"intensity\", 4.5);\n"
+        + "    let _ = db_set_f32(\"PointLight\", light_ref, \"range\", 18.0);\n"
+        + "    light_rows = db_row_count(\"PointLight\");\n"
+        + "    body_ref = db_spawn_row(\"DynamicBody\");\n"
+        + "    let p0 = Vec3 { x: 1.25, y: 2.5, z: -3.75 };\n"
+        + "    let _ = db_set_vec3(\"DynamicBody\", body_ref, \"pos\", p0);\n"
+        + "    let _ = db_set_vec3(\"DynamicBody\", body_ref, \"vel\", 0.5, 1.0, 1.5);\n"
+        + "    let p1 = db_get_vec3(\"DynamicBody\", body_ref, \"pos\");\n"
+        + "    got_pos_x = p1.x;\n    got_pos_y = p1.y;\n    got_pos_z = p1.z;\n"
+        + "    tile_ref = db_spawn_row(\"ScriptTiles\");\n"
+        + "    let _ = db_set_i64(\"ScriptTiles\", tile_ref, \"column\", 3);\n"
+        + "    let _ = db_set_bool(\"ScriptTiles\", tile_ref, \"pinned\", true);\n"
+        + "    got_col = db_get_i64(\"ScriptTiles\", tile_ref, \"column\");\n"
+        + "    got_pin = db_get_bool(\"ScriptTiles\", tile_ref, \"pinned\");\n"
+        + "    // 2. Zero-marshaling db_read_struct & db_write_struct (allocating & in-place)\n"
+        + "    let mut ld = db_read_struct(\"PointLight\", light_ref, LightData);\n"
+        + "    ld.intensity = ld.intensity * 2.0;\n" + "    ld.range = ld.range + 6.0;\n"
+        + "    mapped_w = db_write_struct(\"PointLight\", light_ref, ld);\n"
+        + "    let mut ld2 = LightData { intensity: 0.0, range: 0.0 };\n"
+        + "    mapped_r = db_read_struct(\"PointLight\", light_ref, ld2);\n"
+        + "    got_intensity = ld2.intensity;\n    got_range = ld2.range;\n"
+        + "    // 3. Struct with nested ABI-3 Vec3 fields mapped straight to DynamicBody!\n"
+        + "    let mut bd = db_read_struct(\"DynamicBody\", body_ref, BodyData);\n"
+        + "    bd.pos.x += bd.vel.x;\n    bd.pos.y += bd.vel.y;\n    bd.pos.z += bd.vel.z;\n"
+        + "    let _ = db_write_struct(\"DynamicBody\", body_ref, bd);\n"
+        + "    let mut td = db_read_struct(\"ScriptTiles\", tile_ref, TileData);\n"
+        + "    td.column += 1;\n    td.pinned = false;\n"
+        + "    let _ = db_write_struct(\"ScriptTiles\", tile_ref, td);\n}\n";
+
+    check(eng.load_script(88u64, src.as_str()).is_ok(), "compile zero-marshaling db struct script");
+    let r = eng.tick_slot_db(88u64, &ctx, &mut db);
+    check(ScriptStatus::is_ok(&r.status), "zero-marshaling db script ran ok");
+
+    let gx = eng.get_state_var(88u64, "got_pos_x") else { ScriptVal::Float(0.0f32) };
+    let gy = eng.get_state_var(88u64, "got_pos_y") else { ScriptVal::Float(0.0f32) };
+    let gz = eng.get_state_var(88u64, "got_pos_z") else { ScriptVal::Float(0.0f32) };
+    check_near(ScriptVal::as_f32(&gx), 1.25f32, 0.001f32, "db_get_vec3 x == 1.25");
+    check_near(ScriptVal::as_f32(&gy), 2.5f32, 0.001f32, "db_get_vec3 y == 2.5");
+    check_near(ScriptVal::as_f32(&gz), -3.75f32, 0.001f32, "db_get_vec3 z == -3.75");
+
+    let gc = eng.get_state_var(88u64, "got_col") else { ScriptVal::Int(0i64) };
+    let gp = eng.get_state_var(88u64, "got_pin") else { ScriptVal::Bool(false) };
+    check(ScriptVal::as_i64(&gc) == 3i64, "db_get_i64 == 3");
+    check(ScriptVal::as_bool(&gp), "db_get_bool == true");
+
+    let gi = eng.get_state_var(88u64, "got_intensity") else { ScriptVal::Float(0.0f32) };
+    let gr = eng.get_state_var(88u64, "got_range") else { ScriptVal::Float(0.0f32) };
+    let mw = eng.get_state_var(88u64, "mapped_w") else { ScriptVal::Int(0i64) };
+    let mr = eng.get_state_var(88u64, "mapped_r") else { ScriptVal::Int(0i64) };
+    check_near(ScriptVal::as_f32(&gi), 9.0f32, 0.001f32, "db_write_struct intensity == 9.0");
+    check_near(ScriptVal::as_f32(&gr), 24.0f32, 0.001f32, "db_write_struct range == 24.0");
+    check(ScriptVal::as_i64(&mw) == 2i64, "db_write_struct mapped 2 fields");
+    check(ScriptVal::as_i64(&mr) == 2i64, "db_read_struct in-place mapped 2 fields");
+
+    // Verify directly against host `&NexusDb` tables that `db_write_struct` updated live cells!
+    let b_ref_val = eng.get_state_var(88u64, "body_ref") else { ScriptVal::Int(0i64) };
+    let b_ref = RefId::new(ScriptVal::as_i64(&b_ref_val) as u64);
+    let b_tid = table_id_from_name(&String::from("DynamicBody"));
+    match(db.table_index(b_tid)) {
+        Some(ti) => match(db.tables[ti].get_cell(b_ref, 0u16)) {
+            Some(FieldVal::Vec3(v)) => {
+                check_near(v.x, 1.75f32, 0.001f32, "live NexusDb DynamicBody.pos.x == 1.75");
+                check_near(v.y, 3.5f32, 0.001f32, "live NexusDb DynamicBody.pos.y == 3.5");
+                check_near(v.z, -2.25f32, 0.001f32, "live NexusDb DynamicBody.pos.z == -2.25");
+            },
+            _ => check(false, "DynamicBody.pos cell missing")
+        },
+        None => check(false, "DynamicBody table missing")
+    };
+
+    let t_ref_val = eng.get_state_var(88u64, "tile_ref") else { ScriptVal::Int(0i64) };
+    let t_ref = RefId::new(ScriptVal::as_i64(&t_ref_val) as u64);
+    let t_tid = table_id_from_name(&String::from("ScriptTiles"));
+    match(db.table_index(t_tid)) {
+        Some(ti) => {
+            match(db.tables[ti].get_cell(t_ref, 4u16)) {
+                Some(FieldVal::I64(c)) => check(c == 4i64, "live NexusDb ScriptTiles.column == 4"),
+                _ => check(false, "ScriptTiles.column missing")
+            };
+            match(db.tables[ti].get_cell(t_ref, 5u16)) {
+                Some(FieldVal::Bool(p)) =>
+                    check(not(p), "live NexusDb ScriptTiles.pinned == false"),
+                _ => check(false, "ScriptTiles.pinned missing")
+            };
+        },
+        None => check(false, "ScriptTiles table missing")
+    };
+}
+
 fn main() {
     run_host({
         test_builtin_examples();
@@ -668,6 +1081,13 @@ fn main() {
         test_showcase_gadget_scripts();
         test_script_graph_tiles_and_wires();
         test_unified_gbc_vm_and_nexus_db();
+        test_structs_and_mutation();
+        test_enums_and_match();
+        test_for_range_loops();
+        test_vecs_and_bounds_check();
+        test_sandbox_enforcement_extended();
+        test_optimizer_and_vm_benchmark();
+        test_zero_marshaling_nexus_db_and_structs();
         println("nexus_script tests: ALL PASSED");
         ()
     })
