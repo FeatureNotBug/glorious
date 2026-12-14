@@ -1,0 +1,395 @@
+// `nexus_db::predict` — General-Purpose Per-Row Prediction, Extrapolation,
+// Deterministic Rollback + Replay, Zero-Pop Visual Error Decay & Settle-to-CRDT.
+// Pure Glorious, zero `unsafe`, Native + WASM.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat};
+
+pub const PREDICT_HISTORY_LEN: usize = 64usize;
+
+pub fn exp_decay(rate_dt: f32) -> f32 {
+    let x = if(rate_dt < 0.0f32) { 0.0f32 } else if(rate_dt > 20.0f32) { 20.0f32 } else { rate_dt };
+    1.0f32 / (1.0f32 + x + 0.5f32 * x * x + 0.1666667f32 * x * x * x)
+}
+
+fn abs_f32(x: f32) -> f32 { if(x < 0.0f32) { 0.0f32 - x } else { x } }
+
+// =========================================================================
+// Reusable Per-Tick Prediction Input & State
+// =========================================================================
+
+pub struct PredictInput {
+    pub tick: u64,
+    pub dt: f32,
+    pub move_dir: Vec3,
+    pub look_dir: Vec3,
+    pub buttons: u32,
+    pub custom: [f32; 4]
+}
+impl Use<[0, *]> for PredictInput {}
+
+impl PredictInput {
+    pub fn zero() -> PredictInput {
+        PredictInput {
+            tick: 0u64,
+            dt: 0.0f32,
+            move_dir: Vec3::ZERO,
+            look_dir: Vec3::ZERO,
+            buttons: 0u32,
+            custom: [0.0f32; 4]
+        }
+    }
+
+    pub fn new(
+        tick: u64,
+        dt: f32,
+        move_dir: Vec3,
+        look_dir: Vec3,
+        buttons: u32
+    ) -> PredictInput {
+        PredictInput {
+            tick: tick,
+            dt: dt,
+            move_dir: move_dir,
+            look_dir: look_dir,
+            buttons: buttons,
+            custom: [0.0f32; 4]
+        }
+    }
+
+    pub fn with_custom(
+        tick: u64,
+        dt: f32,
+        move_dir: Vec3,
+        look_dir: Vec3,
+        buttons: u32,
+        custom: [f32; 4]
+    ) -> PredictInput {
+        PredictInput {
+            tick: tick,
+            dt: dt,
+            move_dir: move_dir,
+            look_dir: look_dir,
+            buttons: buttons,
+            custom: custom
+        }
+    }
+}
+
+pub struct PredictState {
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub vel: Vec3,
+    pub ang_vel: Vec3,
+    pub custom: [f32; 4]
+}
+impl Use<[0, *]> for PredictState {}
+
+impl PredictState {
+    pub fn zero() -> PredictState {
+        PredictState {
+            pos: Vec3::ZERO,
+            rot: Quat::IDENTITY,
+            vel: Vec3::ZERO,
+            ang_vel: Vec3::ZERO,
+            custom: [0.0f32; 4]
+        }
+    }
+
+    pub fn new(pos: Vec3, rot: Quat, vel: Vec3) -> PredictState {
+        PredictState {
+            pos: pos,
+            rot: rot,
+            vel: vel,
+            ang_vel: Vec3::ZERO,
+            custom: [0.0f32; 4]
+        }
+    }
+
+    pub fn full(
+        pos: Vec3,
+        rot: Quat,
+        vel: Vec3,
+        ang_vel: Vec3,
+        custom: [f32; 4]
+    ) -> PredictState {
+        PredictState {
+            pos: pos,
+            rot: rot,
+            vel: vel,
+            ang_vel: ang_vel,
+            custom: custom
+        }
+    }
+
+    pub fn approx_eq(self: &Self, other: &PredictState, eps: f32) -> Bool {
+        let eps_sq = eps * eps;
+        if((self.pos - other.pos).length_sq() > eps_sq) { return(false, @approx_eq) };
+        if((self.vel - other.vel).length_sq() > eps_sq) { return(false, @approx_eq) };
+        if((self.ang_vel - other.ang_vel).length_sq() > eps_sq) { return(false, @approx_eq) };
+        let qdot = abs_f32(
+            self.rot.x * other.rot.x + self.rot.y * other.rot.y + self.rot.z * other.rot.z
+                + self.rot.w * other.rot.w
+        );
+        if((1.0f32 - qdot) > eps) { return(false, @approx_eq) };
+        for(0usize..4usize) {
+            i => if(abs_f32(self.custom[i] - other.custom[i]) > eps) {
+                return(false, @approx_eq)
+            };
+        };
+        true
+    }
+}
+
+// Default ballistic kinematic step function (position + angular integration).
+pub fn default_predict_step(state: PredictState, _input: &PredictInput, dt: f32) -> PredictState {
+    let next_pos = state.pos + Vec3::scale(state.vel, dt);
+    let ang_len = state.ang_vel.length();
+    let next_rot = if(ang_len > 0.0001f32) {
+        let axis = Vec3::scale(state.ang_vel, 1.0f32 / ang_len);
+        let dq = Quat::from_axis_angle(axis, ang_len * dt);
+        (dq * state.rot).normalize()
+    } else {
+        state.rot
+    };
+    PredictState {
+        pos: next_pos,
+        rot: next_rot,
+        vel: state.vel,
+        ang_vel: state.ang_vel,
+        custom: state.custom
+    }
+}
+
+// =========================================================================
+// History Snapshot Ring & Per-Row Prediction Slot
+// =========================================================================
+
+pub struct PredictSnap {
+    pub tick: u64,
+    pub dt: f32,
+    pub pos: Vec3,
+    pub rot: Quat,
+    pub vel: Vec3,
+    pub ang_vel: Vec3,
+    pub custom: [f32; 4],
+    pub input: PredictInput,
+    pub has_input: Bool,
+    pub valid: Bool
+}
+impl Use<[0, *]> for PredictSnap {}
+
+impl PredictSnap {
+    pub fn empty() -> PredictSnap {
+        PredictSnap {
+            tick: 0u64,
+            dt: 0.0f32,
+            pos: Vec3::ZERO,
+            rot: Quat::IDENTITY,
+            vel: Vec3::ZERO,
+            ang_vel: Vec3::ZERO,
+            custom: [0.0f32; 4],
+            input: PredictInput::zero(),
+            has_input: false,
+            valid: false
+        }
+    }
+
+    pub fn to_state(self: &Self) -> PredictState {
+        PredictState {
+            pos: self.pos,
+            rot: self.rot,
+            vel: self.vel,
+            ang_vel: self.ang_vel,
+            custom: self.custom
+        }
+    }
+}
+
+pub enum ReconcileOutcome {
+    FastPathMatch,
+    ReconciledSmooth,
+    OwnershipChanged,
+    IgnoredStale
+}
+impl Use<[0, *]> for ReconcileOutcome {}
+
+pub struct PredictSlot {
+    pub owner_peer: u32,
+    pub owner_seq: u32,
+    pub confirmed_tick: u64,
+    pub predicted_tick: u64,
+    pub confirmed_pos: Vec3,
+    pub confirmed_rot: Quat,
+    pub confirmed_vel: Vec3,
+    pub confirmed_ang_vel: Vec3,
+    pub confirmed_custom: [f32; 4],
+    pub cur_vel: Vec3,
+    pub cur_ang_vel: Vec3,
+    pub cur_custom: [f32; 4],
+    pub visual_err_pos: Vec3,
+    pub visual_err_rot: Quat,
+    pub extrap_elapsed_ms: f32,
+    pub settle_accum_ms: f32,
+    pub settled: Bool,
+    pub last_replayed_ticks: usize,
+    pub hist_head: usize,
+    pub history: Vec<PredictSnap>
+}
+
+impl PredictSlot {
+    pub fn new(owner_peer: u32, pos: Vec3, rot: Quat, vel: Vec3) -> PredictSlot {
+        let mut history: Vec<PredictSnap> = Vec::with_capacity(PREDICT_HISTORY_LEN);
+        for(0usize..PREDICT_HISTORY_LEN) { _ => Vec::push(&mut history, PredictSnap::empty()); };
+        PredictSlot {
+            owner_peer: owner_peer,
+            owner_seq: 1u32,
+            confirmed_tick: 0u64,
+            predicted_tick: 0u64,
+            confirmed_pos: pos,
+            confirmed_rot: rot,
+            confirmed_vel: vel,
+            confirmed_ang_vel: Vec3::ZERO,
+            confirmed_custom: [0.0f32; 4],
+            cur_vel: vel,
+            cur_ang_vel: Vec3::ZERO,
+            cur_custom: [0.0f32; 4],
+            visual_err_pos: Vec3::ZERO,
+            visual_err_rot: Quat::IDENTITY,
+            extrap_elapsed_ms: 0.0f32,
+            settle_accum_ms: 0.0f32,
+            settled: false,
+            last_replayed_ticks: 0usize,
+            hist_head: 0usize,
+            history: history
+        }
+    }
+
+    pub fn clone_slot(self: &Self) -> PredictSlot {
+        let mut hcopy: Vec<PredictSnap> = Vec::with_capacity(self.history.len());
+        for(0usize..self.history.len()) { i => Vec::push(&mut hcopy, self.history[i]); };
+        PredictSlot {
+            owner_peer: self.owner_peer,
+            owner_seq: self.owner_seq,
+            confirmed_tick: self.confirmed_tick,
+            predicted_tick: self.predicted_tick,
+            confirmed_pos: self.confirmed_pos,
+            confirmed_rot: self.confirmed_rot,
+            confirmed_vel: self.confirmed_vel,
+            confirmed_ang_vel: self.confirmed_ang_vel,
+            confirmed_custom: self.confirmed_custom,
+            cur_vel: self.cur_vel,
+            cur_ang_vel: self.cur_ang_vel,
+            cur_custom: self.cur_custom,
+            visual_err_pos: self.visual_err_pos,
+            visual_err_rot: self.visual_err_rot,
+            extrap_elapsed_ms: self.extrap_elapsed_ms,
+            settle_accum_ms: self.settle_accum_ms,
+            settled: self.settled,
+            last_replayed_ticks: self.last_replayed_ticks,
+            hist_head: self.hist_head,
+            history: hcopy
+        }
+    }
+
+    pub fn record_history(self: &mut Self, tick: u64, pos: Vec3, rot: Quat, vel: Vec3) {
+        let idx = self.hist_head;
+        self.history[idx] = PredictSnap {
+            tick: tick,
+            dt: 0.0f32,
+            pos: pos,
+            rot: rot,
+            vel: vel,
+            ang_vel: self.cur_ang_vel,
+            custom: self.cur_custom,
+            input: PredictInput::zero(),
+            has_input: false,
+            valid: true
+        };
+        self.hist_head = (idx + 1usize) % PREDICT_HISTORY_LEN;
+    }
+
+    pub fn record_predicted_step(
+        self: &mut Self,
+        tick: u64,
+        dt: f32,
+        input: PredictInput,
+        state: PredictState
+    ) {
+        let mut inp = input;
+        inp.tick = tick;
+        inp.dt = dt;
+        let idx = self.hist_head;
+        self.history[idx] = PredictSnap {
+            tick: tick,
+            dt: dt,
+            pos: state.pos,
+            rot: state.rot,
+            vel: state.vel,
+            ang_vel: state.ang_vel,
+            custom: state.custom,
+            input: inp,
+            has_input: true,
+            valid: true
+        };
+        self.hist_head = (idx + 1usize) % PREDICT_HISTORY_LEN;
+    }
+
+    pub fn find_history(self: &Self, tick: u64) -> Option<PredictSnap> {
+        for(0usize..self.history.len()) {
+            i => {
+                if(self.history[i].valid and { self.history[i].tick == tick }) {
+                    return(Some(self.history[i]), @find_history)
+                };
+            }
+        };
+        None
+    }
+
+    pub fn update_history_state(self: &mut Self, tick: u64, state: PredictState) {
+        for(0usize..self.history.len()) {
+            i => {
+                if(self.history[i].valid and { self.history[i].tick == tick }) {
+                    self.history[i].pos = state.pos;
+                    self.history[i].rot = state.rot;
+                    self.history[i].vel = state.vel;
+                    self.history[i].ang_vel = state.ang_vel;
+                    self.history[i].custom = state.custom;
+                    return((), @update_history_state)
+                };
+            }
+        };
+    }
+
+    // Collect recorded input snapshots strictly after `after_tick` up to `up_to_tick`,
+    // sorted in ascending tick order for deterministic rollback + replay.
+    pub fn collect_replay_inputs(
+        self: &Self,
+        after_tick: u64,
+        up_to_tick: u64
+    ) -> Vec<PredictSnap> {
+        let mut out: Vec<PredictSnap> = Vec::new();
+        for(0usize..self.history.len()) {
+            i => {
+                let s = self.history[i];
+                if(s.valid and { s.has_input } and { s.tick > after_tick }
+                    and { s.tick <= up_to_tick }) {
+                    Vec::push(&mut out, s);
+                };
+            }
+        };
+        // Insertion sort ascending by tick (bounded <= 64 entries).
+        for(1usize..out.len()) {
+            i => {
+                let key = out[i];
+                let mut j = i;
+                while({ j > 0usize and { out[j - 1usize].tick > key.tick } }) {
+                    out[j] = out[j - 1usize];
+                    j = j - 1usize;
+                };
+                out[j] = key;
+            }
+        };
+        out
+    }
+}

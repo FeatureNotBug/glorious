@@ -15,10 +15,13 @@
 
 pub mod index;
 pub mod schema;
+pub mod predict;
 pub mod table;
+pub mod reflect_schema;
 pub mod tree;
 pub mod auth;
 
+use std::reflect::{Reflect};
 use std::vec::{Vec};
 use covey_math::{Vec3, Quat, Color};
 use nexus_net::{blake3};
@@ -28,8 +31,13 @@ pub use schema::{RefId, TableId, LamportStamp, FieldDrive, ColPolicy, TablePolic
     TableSchema, FT_BOOL, FT_I64, FT_F32, FT_VEC3, FT_QUAT, FT_COLOR, FT_STRING, FT_REF_ID,
     FT_ASSET_HASH, FT_BYTES, ROLE_NONE, ROLE_POS, ROLE_ROT, ROLE_VEL, ROLE_ANG_VEL,
     table_id_from_name, clone_val, val_approx_eq, lerp_val, encode_field_val, decode_field_val};
-pub use table::{InterpRing, PredictSnap, PredictSlot, ReconcileOutcome, ColData, ColStorage,
-    CellDelta, Table, MERKLE_BUCKETS, clone_cell_delta};
+pub use predict::{PREDICT_HISTORY_LEN, PredictInput, PredictState, PredictSnap, PredictSlot,
+    ReconcileOutcome, default_predict_step};
+pub use table::{InterpRing, ColData, ColStorage, CellDelta, Table, MERKLE_BUCKETS, clone_cell_delta,
+    read_predicted_state, read_predicted_visual, step_predicted_row, reconcile_predicted_row};
+pub use reflect_schema::{NexusField, is_nexus_component, component_table_name, component_table_id,
+    schema_from_type, write_struct_to_table_row, read_struct_from_table_row,
+    read_struct_visual_from_table_row};
 pub use tree::{MoveOp, SlotNode, MoveTree, MAX_MOVE_LOG};
 pub use auth::{AuthEvent, ResolvedAuthState, WorldAuthDag, ROLE_VISITOR, ROLE_BUILDER, ROLE_ADMIN,
     ROLE_OWNER, AUTH_GENESIS_OWNER, AUTH_SET_ROLE, AUTH_BAN, AUTH_UNBAN, AUTH_SET_DEFAULT_ROLE,
@@ -162,6 +170,116 @@ impl NexusDb {
         Vec::push(&mut self.tables, Table::new(schema));
         let _ = self.table_map.insert(tid.raw, idx);
         tid
+    }
+
+    // Idiomatic Glorious component registration via `Reflect` + `#[nexus::...]` attributes.
+    pub fn register_component<T>(self: &mut Self) -> TableId where T: Reflect {
+        let tid = component_table_id::<T>();
+        if(self.table_map.get(tid.raw)) { _ => return(tid, @register_component) };
+        self.register_table(schema_from_type::<T>())
+    }
+
+    // Typed component insert: registers the component table if needed, inserts the row,
+    // writes all struct fields via comptime `for_fields`, and initializes `Predicted` state.
+    pub fn insert_component<T>(self: &mut Self, ref_id: RefId, val: &T) -> Option<usize>
+    where T: Reflect {
+        let tid = self.register_component::<T>();
+        let row = self.insert_row(tid, ref_id) else { return(None, @insert_component) };
+        let ti = self.table_map.get(tid.raw) else { return(None, @insert_component) };
+        let st = self.next_stamp();
+        let tick = self.tick;
+        let _ = write_struct_to_table_row::<T>(&mut self.tables[ti], ref_id, val, st, tick);
+        Some(row)
+    }
+
+    // Typed component overwrite for an existing row.
+    pub fn write_component<T>(self: &mut Self, ref_id: RefId, val: &T) -> Bool where T: Reflect {
+        let tid = component_table_id::<T>();
+        let ti = self.table_map.get(tid.raw) else { return(false, @write_component) };
+        let st = self.next_stamp();
+        let tick = self.tick;
+        let ok = write_struct_to_table_row::<T>(&mut self.tables[ti], ref_id, val, st, tick);
+        if(ok) { self.emit_trigger(TRIG_UPDATE, tid, ref_id, 0u16); };
+        ok
+    }
+
+    // Typed raw component read via comptime `for_fields_mut`.
+    pub fn read_component<T>(self: &Self, ref_id: RefId, out: &mut T) -> Bool where T: Reflect {
+        let tid = component_table_id::<T>();
+        let ti = self.table_map.get(tid.raw) else { return(false, @read_component) };
+        read_struct_from_table_row::<T>(&self.tables[ti], ref_id, out)
+    }
+
+    // Typed visual component read (ring-interpolated columns + predicted `pos + visual_err`).
+    pub fn read_component_visual<T>(
+        self: &Self,
+        ref_id: RefId,
+        render_ms: u64,
+        out: &mut T
+    ) -> Bool where T: Reflect {
+        let tid = component_table_id::<T>();
+        let ti = self.table_map.get(tid.raw) else { return(false, @read_component_visual) };
+        read_struct_visual_from_table_row::<T>(&self.tables[ti], ref_id, render_ms, out)
+    }
+
+    // Step one Predicted row with a custom deterministic reducer `step_fn`.
+    pub fn step_predicted_row(
+        self: &mut Self,
+        tid: TableId,
+        ref_id: RefId,
+        input: PredictInput,
+        dt: f32,
+        step_fn: fn(PredictState, &PredictInput, f32) -> PredictState
+    ) -> Vec<CellDelta> {
+        let ti = self.table_map.get(tid.raw) else { return(Vec::new(), @step_predicted_row) };
+        let tick = if(input.tick == 0u64) {
+            self.tick = self.tick + 1u64;
+            self.tick
+        } else {
+            if(input.tick > self.tick) { self.tick = input.tick; };
+            input.tick
+        };
+        let clk = self.clock + 1u64;
+        let local_peer = self.local_peer;
+        let settled = self.tables[ti].step_predicted_row(
+            ref_id,
+            tick,
+            input,
+            dt,
+            local_peer,
+            clk,
+            step_fn
+        );
+        if(settled.len() > 0usize) { self.clock = clk; };
+        settled
+    }
+
+    // Reconcile one Predicted row against authoritative state with deterministic rollback + replay.
+    pub fn reconcile_predicted_row(
+        self: &mut Self,
+        tid: TableId,
+        ref_id: RefId,
+        confirmed_tick: u64,
+        owner_peer: u32,
+        owner_seq: u32,
+        confirmed: PredictState,
+        eps: f32,
+        step_fn: fn(PredictState, &PredictInput, f32) -> PredictState
+    ) -> ReconcileOutcome {
+        let ti = self.table_map.get(tid.raw) else {
+            return(ReconcileOutcome::IgnoredStale, @reconcile_predicted_row)
+        };
+        let local_peer = self.local_peer;
+        self.tables[ti].reconcile_predicted_row(
+            ref_id,
+            confirmed_tick,
+            owner_peer,
+            owner_seq,
+            local_peer,
+            confirmed,
+            eps,
+            step_fn
+        )
     }
 
     pub fn table_index(self: &Self, tid: TableId) -> Option<usize> { self.table_map.get(tid.raw) }
@@ -480,24 +598,35 @@ impl NexusDb {
                 let d = &deltas[i];
                 if(self.table_map.get(d.table_id.raw)) {
                     ti => {
-                        if(self.tables[ti].row_of(d.row_ref).is_none()) {
-                            let _ = self.tables[ti].insert_row(
-                                d.row_ref,
-                                d.stamp.peer_tag,
-                                LamportStamp::zero(),
-                                self.tick
-                            );
-                            let _ = self.tree.ensure_node(d.row_ref);
-                        };
-                        if(self.set_cell_checked(
-                            actor_pubkey,
-                            d.table_id,
-                            d.row_ref,
-                            d.col_idx,
-                            clone_val(&d.val),
-                            d.stamp,
+                        let ci = d.col_idx as usize;
+                        let is_local_col = if(ci < self.tables[ti].cols.len()) {
+                            match(self.tables[ti].cols[ci].policy) {
+                                ColPolicy::Local => true,
+                                _ => false
+                            }
+                        } else {
                             false
-                        )) { _ => { applied = applied + 1usize; } };
+                        };
+                        if(not(is_local_col)) {
+                            if(self.tables[ti].row_of(d.row_ref).is_none()) {
+                                let _ = self.tables[ti].insert_row(
+                                    d.row_ref,
+                                    d.stamp.peer_tag,
+                                    LamportStamp::zero(),
+                                    self.tick
+                                );
+                                let _ = self.tree.ensure_node(d.row_ref);
+                            };
+                            if(self.set_cell_checked(
+                                actor_pubkey,
+                                d.table_id,
+                                d.row_ref,
+                                d.col_idx,
+                                clone_val(&d.val),
+                                d.stamp,
+                                false
+                            )) { _ => { applied = applied + 1usize; } };
+                        };
                     }
                 };
             }
@@ -595,6 +724,22 @@ pub fn schema_script_tiles() -> TableSchema {
     let _ = s.add_col(ColDef::crdt("pinned", FT_BOOL, FieldVal::Bool(false)));
     s
 }
+
+pub fn insert_component<T>(db: &mut NexusDb, ref_id: RefId, val: &T) -> Option<usize>
+where T: Reflect { db.insert_component::<T>(ref_id, val) }
+
+pub fn write_component<T>(db: &mut NexusDb, ref_id: RefId, val: &T) -> Bool
+where T: Reflect { db.write_component::<T>(ref_id, val) }
+
+pub fn read_component<T>(db: &NexusDb, ref_id: RefId, out: &mut T) -> Bool
+where T: Reflect { db.read_component::<T>(ref_id, out) }
+
+pub fn read_component_visual<T>(
+    db: &NexusDb,
+    ref_id: RefId,
+    render_ms: u64,
+    out: &mut T
+) -> Bool where T: Reflect { db.read_component_visual::<T>(ref_id, render_ms, out) }
 
 pub fn register_builtin_schemas(db: &mut NexusDb) {
     let _ = db.register_table(schema_slots());

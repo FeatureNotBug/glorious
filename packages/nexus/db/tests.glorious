@@ -1,16 +1,20 @@
 // Comprehensive test suite for `nexus_db` (Decentralized CRDT-Native Predictive Spatial ECS).
 
 use std::host::{run_host, println, exit, Console, Process};
+use std::reflect::{Reflect};
 use std::vec::{Vec};
 use covey_math::{Vec3, Quat, Color};
 use iroh::crypto::{ed25519_public};
 use nexus_db::{U64Map, RefId, TableId, LamportStamp, FieldDrive, ColPolicy, TablePolicy, FieldVal,
-    ColDef, TableSchema, FT_BOOL, FT_I64, FT_F32, FT_VEC3, FT_QUAT, FT_COLOR, FT_STRING, ROLE_POS,
-    ROLE_ROT, ROLE_VEL, ReconcileOutcome, MoveOp, NexusDb, ROLE_VISITOR, ROLE_BUILDER, ROLE_ADMIN,
-    ROLE_OWNER, AUTH_GENESIS_OWNER, AUTH_SET_ROLE, AUTH_BAN, AUTH_SET_SLOT_ACL, ACL_OPEN_BUILD,
-    LOD_FULL, LOD_NEIGHBOR, LOD_HORIZON, sign_auth_event, verify_auth_event_sig, key_eq,
-    clone_auth_event, val_approx_eq, encode_field_val, decode_field_val, register_builtin_schemas,
-    schema_point_light, schema_dynamic_body, schema_avatar_pose, table_id_from_name};
+    ColDef, TableSchema, CellDelta, FT_BOOL, FT_I64, FT_F32, FT_VEC3, FT_QUAT, FT_COLOR, FT_STRING,
+    ROLE_POS, ROLE_ROT, ROLE_VEL, ReconcileOutcome, PredictInput, PredictState,
+    default_predict_step, read_predicted_state, read_predicted_visual, MoveOp, NexusDb,
+    ROLE_VISITOR, ROLE_BUILDER, ROLE_ADMIN, ROLE_OWNER, AUTH_GENESIS_OWNER, AUTH_SET_ROLE, AUTH_BAN,
+    AUTH_SET_SLOT_ACL, ACL_OPEN_BUILD, LOD_FULL, LOD_NEIGHBOR, LOD_HORIZON, sign_auth_event,
+    verify_auth_event_sig, key_eq, clone_auth_event, val_approx_eq, encode_field_val,
+    decode_field_val, register_builtin_schemas, schema_point_light, schema_dynamic_body,
+    schema_avatar_pose, table_id_from_name, is_nexus_component, component_table_name,
+    schema_from_type};
 
 fn seed_with_byte(b: u8) -> [u8; 32] {
     let mut s = [0u8; 32];
@@ -582,6 +586,496 @@ fn test_custom_user_schema_evolution_spatial_lod_and_soak() / {Console, Process}
     assert_true(db.triggers.len() == 0usize, "triggers drained cleanly");
 }
 
+#[nexus::component]
+pub struct Drone {
+    #[nexus::predicted]
+    pub pos: Vec3,
+    #[nexus::predicted]
+    pub rot: Quat,
+    #[nexus::interpolated]
+    pub charge: f32,
+    #[nexus::driven]
+    pub beacon: f32,
+    #[nexus::local]
+    pub debug_tag: i64,
+    pub label: String
+}
+
+#[nexus::component(
+    name = "HoverCraft",
+    max_extrap_ms = "160",
+    blend_rate = "15.0",
+    settle_eps = "0.02",
+    settle_ms = "300"
+)]
+pub struct HoverRig {
+    #[nexus::predicted]
+    pub pos: Vec3,
+    #[nexus::predicted]
+    pub vel: Vec3,
+    #[nexus::interpolated(delay_ms = "50")]
+    pub hover_h: f32
+}
+
+fn drone_step(state: PredictState, input: &PredictInput, dt: f32) -> PredictState {
+    let thrust = Vec3::scale(input.move_dir, 10.0f32);
+    let drag = 1.0f32 - 0.5f32 * dt;
+    let next_vel = Vec3::scale(state.vel, drag) + Vec3::scale(thrust, dt);
+    let next_pos = state.pos + Vec3::scale(next_vel, dt);
+    let yaw_rate = input.look_dir.y;
+    let next_rot = if(abs_f(yaw_rate) > 0.0001f32) {
+        (Quat::from_axis_angle(Vec3::Y, yaw_rate * dt) * state.rot).normalize()
+    } else {
+        state.rot
+    };
+    let mut c = state.custom;
+    let drain = input.move_dir.length() * dt * 2.0f32;
+    c[0] = if(c[0] > drain) { c[0] - drain } else { 0.0f32 };
+    PredictState {
+        pos: next_pos,
+        rot: next_rot,
+        vel: next_vel,
+        ang_vel: Vec3::new(0.0f32, yaw_rate, 0.0f32),
+        custom: c
+    }
+}
+
+fn test_reflect_nexus_attributes_and_typed_component_io() / {Console, Process} {
+    assert_true(is_nexus_component::<Drone>(), "Drone has #[nexus::component]");
+    assert_true(
+        String::as_str(&component_table_name::<Drone>()) == "Drone",
+        "Drone table name derived via Reflect"
+    );
+
+    // 1. Verify schema derivation for Drone (`#[nexus::predicted]`, `#[nexus::interpolated]`,
+    //    `#[nexus::driven]`, `#[nexus::local]`, and default CrdtLww).
+    let ds = schema_from_type::<Drone>();
+    assert_true(String::as_str(&ds.name) == "Drone", "schema name Drone");
+    match(ds.policy) {
+        TablePolicy::Predicted(me, br, se, sm, sc) => {
+            assert_true(me == 120u16, "default max_extrap_ms=120");
+            assert_true(abs_f(br - 12.0f32) < 0.001f32, "default blend_rate=12");
+            assert_true(abs_f(se - 0.05f32) < 0.001f32, "default settle_eps=0.05");
+            assert_true(sm == 400u16, "default settle_ms=400");
+            assert_true(sc, "default settle_to_crdt=true");
+        },
+        TablePolicy::Standard => fail("Drone must auto-detect TablePolicy::Predicted")
+    };
+    assert_true(ds.columns.len() == 6usize, "Drone has 6 derived columns");
+    assert_true(
+        String::as_str(&ds.columns[0].name) == "pos" and { ds.columns[0].ty == FT_VEC3 }
+            and { ds.columns[0].spatial_role == ROLE_POS },
+        "col 0 pos Vec3 ROLE_POS"
+    );
+    assert_true(
+        String::as_str(&ds.columns[1].name) == "rot" and { ds.columns[1].ty == FT_QUAT }
+            and { ds.columns[1].spatial_role == ROLE_ROT },
+        "col 1 rot Quat ROLE_ROT"
+    );
+    match(ds.columns[2].policy) {
+        ColPolicy::Interpolated(delay) => assert_true(
+            delay == 80u16 and { ds.columns[2].ty == FT_F32 },
+            "col 2 charge Interpolated(80)"
+        ),
+        _ => fail("charge must be Interpolated")
+    };
+    match(ds.columns[3].policy) {
+        ColPolicy::CrdtLww => assert_true(ds.columns[3].driven, "col 3 beacon marked driven"),
+        _ => fail("beacon must be CrdtLww + driven")
+    };
+    match(ds.columns[4].policy) {
+        ColPolicy::Local => assert_true(ds.columns[4].ty == FT_I64, "col 4 debug_tag Local i64"),
+        _ => fail("debug_tag must be ColPolicy::Local")
+    };
+    match(ds.columns[5].policy) {
+        ColPolicy::CrdtLww => assert_true(
+            ds.columns[5].ty == FT_STRING and { not(ds.columns[5].driven) },
+            "col 5 label defaults to CrdtLww"
+        ),
+        _ => fail("label must default to CrdtLww")
+    };
+
+    // 2. Verify custom attribute kv overrides on HoverRig -> "HoverCraft".
+    let hs = schema_from_type::<HoverRig>();
+    assert_true(String::as_str(&hs.name) == "HoverCraft", "custom component name override");
+    match(hs.policy) {
+        TablePolicy::Predicted(me, br, se, sm, sc) => {
+            assert_true(me == 160u16, "custom max_extrap_ms=160");
+            assert_true(abs_f(br - 15.0f32) < 0.001f32, "custom blend_rate=15");
+            assert_true(abs_f(se - 0.02f32) < 0.001f32, "custom settle_eps=0.02");
+            assert_true(sm == 300u16, "custom settle_ms=300");
+            assert_true(sc, "settle_to_crdt=true");
+        },
+        TablePolicy::Standard => fail("HoverRig must be Predicted")
+    };
+    match(hs.columns[1].policy) {
+        ColPolicy::Volatile => assert_true(
+            hs.columns[1].spatial_role == ROLE_VEL,
+            "vel auto-infers Volatile + ROLE_VEL"
+        ),
+        _ => fail("vel must be Volatile")
+    };
+    match(hs.columns[2].policy) {
+        ColPolicy::Interpolated(delay) => assert_true(delay == 50u16, "custom delay_ms=50"),
+        _ => fail("hover_h must be Interpolated(50)")
+    };
+
+    // 3. Register Drone into NexusDb + typed insert_component / read_component / read_component_visual.
+    let pk_a = pubkey_for_seed(&seed_with_byte(71u8));
+    let pk_b = pubkey_for_seed(&seed_with_byte(72u8));
+    let mut db = NexusDb::new(11u32, pk_a);
+    let mut peer_db = NexusDb::new(12u32, pk_b);
+    let drone_tid = db.register_component::<Drone>();
+    let _ = peer_db.register_component::<Drone>();
+    let ti = unwrap_usize(db.table_index(drone_tid), "missing registered Drone table");
+
+    let d_ref = db.alloc_ref();
+    let d0 = Drone {
+        pos: Vec3::new(1.0f32, 2.0f32, 3.0f32),
+        rot: Quat::from_axis_angle(Vec3::Y, 0.5f32),
+        charge: 88.5f32,
+        beacon: 4.25f32,
+        debug_tag: 777i64,
+        label: String::from("Alpha-1")
+    };
+    assert_true(db.insert_component::<Drone>(d_ref, &d0).is_some(), "insert_component Drone");
+
+    let mut out = Drone {
+        pos: Vec3::ZERO,
+        rot: Quat::IDENTITY,
+        charge: 0.0f32,
+        beacon: 0.0f32,
+        debug_tag: 0i64,
+        label: String::new()
+    };
+    assert_true(db.read_component::<Drone>(d_ref, &mut out), "read_component Drone");
+    assert_true((out.pos - d0.pos).length() < 0.001f32, "roundtrip pos");
+    assert_true(abs_f(out.charge - 88.5f32) < 0.001f32, "roundtrip charge");
+    assert_true(abs_f(out.beacon - 4.25f32) < 0.001f32, "roundtrip beacon");
+    assert_true(out.debug_tag == 777i64, "roundtrip local debug_tag");
+    assert_true(String::as_str(&out.label) == "Alpha-1", "roundtrip label");
+
+    // 4. Interpolated visual read on charge (delay=80ms: 50@100ms, 90@200ms -> 70@230ms).
+    let charge_col = 2u16;
+    assert_true(
+        db.tables[ti].push_interp_sample(d_ref, charge_col, 100u64, FieldVal::F32(50.0f32), 1u64),
+        "charge sample 0"
+    );
+    assert_true(
+        db.tables[ti].push_interp_sample(d_ref, charge_col, 200u64, FieldVal::F32(90.0f32), 2u64),
+        "charge sample 1"
+    );
+    assert_true(
+        db.read_component_visual::<Drone>(d_ref, 230u64, &mut out),
+        "read_component_visual Drone"
+    );
+    assert_true(abs_f(out.charge - 70.0f32) < 0.01f32, "visual charge interpolated to 70.0");
+
+    // 5. Resonite FieldDrive on #[nexus::driven] beacon column.
+    let d_ref2 = db.alloc_ref();
+    let d1 = Drone {
+        pos: Vec3::ZERO,
+        rot: Quat::IDENTITY,
+        charge: 10.0f32,
+        beacon: 0.0f32,
+        debug_tag: 1i64,
+        label: String::from("Follower")
+    };
+    assert_true(db.insert_component::<Drone>(d_ref2, &d1).is_some(), "insert second drone");
+    assert_true(
+        db.tables[ti].set_field_drive(d_ref2, 3u16, Some(FieldDrive::new(drone_tid, d_ref, 3u16))),
+        "drive beacon col"
+    );
+    assert_true(db.evaluate_field_drives() == 1usize, "driven beacon updated");
+    assert_true(db.read_component::<Drone>(d_ref2, &mut out), "read driven drone");
+    assert_true(abs_f(out.beacon - 4.25f32) < 0.001f32, "driven beacon == 4.25");
+
+    // 6. Verify #[nexus::local] column never enters Merkle root or CRDT replication.
+    let root_before = db.world_merkle_root();
+    assert_true(
+        db.set_cell_local(drone_tid, d_ref, 4u16, FieldVal::I64(99999i64)).is_some(),
+        "set local debug_tag"
+    );
+    let root_after = db.world_merkle_root();
+    assert_true(key_eq(&root_before, &root_after), "local column edit never changes Merkle root");
+
+    let exported = db.tables[ti].export_crdt_deltas();
+    for(0usize..exported.len()) {
+        i => assert_true(exported[i].col_idx != 4u16, "local column never exported in CRDT deltas");
+    };
+    let mut forged: Vec<CellDelta> = Vec::new();
+    Vec::push(&mut forged, CellDelta {
+        table_id: drone_tid,
+        row_ref: d_ref,
+        col_idx: 4u16,
+        stamp: LamportStamp::new(999u64, 11u32),
+        val: FieldVal::I64(12345i64)
+    });
+    let applied = peer_db.apply_crdt_deltas(&pk_a, &forged);
+    assert_true(applied == 0usize, "remote delta targeting Local column ignored");
+}
+
+fn test_general_predicted_drone_rollback_replay_and_settle() / {Console, Process} {
+    let pk = pubkey_for_seed(&seed_with_byte(88u8));
+    let mut db = NexusDb::new(10u32, pk);
+    let drone_tid = db.register_component::<Drone>();
+    let ti = unwrap_usize(db.table_index(drone_tid), "missing Drone table");
+
+    let d_ref = db.alloc_ref();
+    let init_drone = Drone {
+        pos: Vec3::ZERO,
+        rot: Quat::IDENTITY,
+        charge: 100.0f32,
+        beacon: 1.0f32,
+        debug_tag: 0i64,
+        label: String::from("Scout-Pred")
+    };
+    assert_true(
+        db.insert_component::<Drone>(d_ref, &init_drone).is_some(),
+        "insert predicted Drone"
+    );
+    let r = unwrap_usize(db.tables[ti].row_of(d_ref), "missing Drone row");
+
+    let start_state = PredictState::full(
+        Vec3::ZERO,
+        Quat::IDENTITY,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        [100.0f32, 0.0f32, 0.0f32, 0.0f32]
+    );
+    assert_true(db.tables[ti].write_predicted_state(d_ref, start_state, 0u64), "init PredictState");
+
+    // 1. Simulate 6 local ticks (dt = 0.1s) with thrust + yaw inputs and track exact reference.
+    let dt = 0.1f32;
+    let mut ref_states: Vec<PredictState> = Vec::new();
+    let mut inputs: Vec<PredictInput> = Vec::new();
+    let mut sim_ref = start_state;
+    for(1usize..7usize) {
+        t => {
+            let mv = if(t % 2usize == 1usize) {
+                Vec3::new(1.0f32, 0.0f32, 0.0f32)
+            } else {
+                Vec3::new(0.5f32, 0.0f32, 1.0f32)
+            };
+            let lk = Vec3::new(0.0f32, 0.4f32, 0.0f32);
+            let inp = PredictInput::new(t as u64, dt, mv, lk, 1u32);
+            sim_ref = drone_step(sim_ref, &inp, dt);
+            Vec::push(&mut inputs, inp);
+            Vec::push(&mut ref_states, sim_ref);
+            let _ = db.step_predicted_row(drone_tid, d_ref, inp, dt, drone_step);
+        }
+    };
+    let cur_t6 = read_predicted_state(&db.tables[ti], d_ref) else {
+        fail("missing state at tick 6");
+        PredictState::zero()
+    };
+    assert_true(cur_t6.approx_eq(&ref_states[5], 0.0005f32), "local sim matches deterministic ref");
+
+    // 2. FastPathMatch at tick 2 -> zero rollback, zero replay, zero visual error.
+    let r_fast = db.reconcile_predicted_row(
+        drone_tid,
+        d_ref,
+        2u64,
+        10u32,
+        1u32,
+        ref_states[1],
+        0.01f32,
+        drone_step
+    );
+    match(r_fast) {
+        ReconcileOutcome::FastPathMatch => {},
+        _ => fail("expected FastPathMatch at tick 2")
+    };
+    assert_true(
+        db.tables[ti].predict[r].last_replayed_ticks == 0usize,
+        "fast path replays 0 ticks"
+    );
+    assert_true(
+        db.tables[ti].predict[r].visual_err_pos.length() < 0.0001f32,
+        "fast path has zero visual_err"
+    );
+
+    // 3. Stale confirmation at tick 1 -> IgnoredStale.
+    let r_stale = db.reconcile_predicted_row(
+        drone_tid,
+        d_ref,
+        1u64,
+        10u32,
+        1u32,
+        ref_states[0],
+        0.01f32,
+        drone_step
+    );
+    match(r_stale) {
+        ReconcileOutcome::IgnoredStale => {},
+        _ => fail("expected IgnoredStale for older tick")
+    };
+
+    // 4. Late diverged authority at tick 3 (wind gust +2.0m Y, +1.0m/s Y vel) while local is at tick 6:
+    //    Must rollback to tick 3, deterministically replay inputs 4, 5, 6, and preserve visual continuity!
+    let (before_vis_pos, _before_vis_rot) = read_predicted_visual(&db.tables[ti], d_ref) else {
+        fail("missing pre-reconcile visual");
+        (Vec3::ZERO, Quat::IDENTITY)
+    };
+    let mut auth_t3 = ref_states[2];
+    auth_t3.pos = auth_t3.pos + Vec3::new(0.0f32, 2.0f32, 0.0f32);
+    auth_t3.vel = auth_t3.vel + Vec3::new(0.0f32, 1.0f32, 0.0f32);
+
+    // Compute exact ground-truth replay for ticks 4, 5, 6.
+    let exp_t4 = drone_step(auth_t3, &inputs[3], dt);
+    let exp_t5 = drone_step(exp_t4, &inputs[4], dt);
+    let exp_t6 = drone_step(exp_t5, &inputs[5], dt);
+
+    let r_div = db.reconcile_predicted_row(
+        drone_tid,
+        d_ref,
+        3u64,
+        10u32,
+        1u32,
+        auth_t3,
+        0.01f32,
+        drone_step
+    );
+    match(r_div) {
+        ReconcileOutcome::ReconciledSmooth => {},
+        _ => fail("expected ReconciledSmooth on diverged tick 3")
+    };
+    assert_true(
+        db.tables[ti].predict[r].last_replayed_ticks == 3usize,
+        "replayed exact 3 ticks (4, 5, 6)"
+    );
+    let after_sim = read_predicted_state(&db.tables[ti], d_ref) else {
+        fail("missing post-replay state");
+        PredictState::zero()
+    };
+    assert_true(
+        after_sim.approx_eq(&exp_t6, 0.001f32),
+        "replayed state matches exact deterministic replay of ticks 4..6"
+    );
+
+    // Immediately after reconcile, rendered visual pose MUST equal pre-reconcile visual (ZERO pop!).
+    let (after_vis_pos, _after_vis_rot) = read_predicted_visual(&db.tables[ti], d_ref) else {
+        fail("missing post-reconcile visual");
+        (Vec3::ZERO, Quat::IDENTITY)
+    };
+    assert_true(
+        (after_vis_pos - before_vis_pos).length() < 0.001f32,
+        "zero teleport pop right after rollback+replay"
+    );
+    let mut vis_drone = Drone {
+        pos: Vec3::ZERO,
+        rot: Quat::IDENTITY,
+        charge: 0.0f32,
+        beacon: 0.0f32,
+        debug_tag: 0i64,
+        label: String::new()
+    };
+    assert_true(
+        db.read_component_visual::<Drone>(d_ref, 0u64, &mut vis_drone),
+        "read_component_visual after rollback"
+    );
+    assert_true(
+        (vis_drone.pos - before_vis_pos).length() < 0.001f32,
+        "typed read_component_visual also shows zero pop"
+    );
+
+    // 5. Subsequent confirmation for tick 5 matching replayed history hits FastPathMatch!
+    let r_fast5 = db.reconcile_predicted_row(
+        drone_tid,
+        d_ref,
+        5u64,
+        10u32,
+        1u32,
+        exp_t5,
+        0.01f32,
+        drone_step
+    );
+    match(r_fast5) {
+        ReconcileOutcome::FastPathMatch => {},
+        _ => fail("replayed tick 5 should hit FastPathMatch")
+    };
+    assert_true(db.tables[ti].predict[r].last_replayed_ticks == 0usize, "0 ticks replayed on t5");
+
+    // 6. Stop drone & decay visual_err exponentially -> smooth convergence + automatic settle_to_crdt!
+    let resting = PredictState::full(
+        after_sim.pos,
+        after_sim.rot,
+        Vec3::ZERO,
+        Vec3::ZERO,
+        after_sim.custom
+    );
+    assert_true(db.tables[ti].write_predicted_state(d_ref, resting, 6u64), "bring drone to rest");
+    let mut settled_events = 0usize;
+    let mut settled_deltas_total = 0usize;
+    for(0usize..25usize) {
+        _ => {
+            let sd = db.step_predicted_row(
+                drone_tid,
+                d_ref,
+                PredictInput::zero(),
+                0.05f32,
+                drone_step
+            );
+            if(sd.len() > 0usize) {
+                settled_events = settled_events + 1usize;
+                settled_deltas_total = settled_deltas_total + sd.len();
+            };
+        }
+    };
+    let (conv_vis_pos, _) = read_predicted_visual(&db.tables[ti], d_ref) else {
+        fail("missing converged visual");
+        (Vec3::ZERO, Quat::IDENTITY)
+    };
+    assert_true(
+        (conv_vis_pos - resting.pos).length() < 0.01f32,
+        "visual_err decayed smoothly to converged simulated pos"
+    );
+    assert_true(settled_events == 1usize, "auto settle_to_crdt fired exactly once");
+    assert_true(settled_deltas_total == 2usize, "settled emitted CRDT deltas for pos + rot");
+    assert_true(db.tables[ti].predict[r].settled, "slot marked settled");
+
+    // 7. Remote ownership steal + dead-reckoning extrapolation clamped at max_extrap_ms (120ms)!
+    let remote_state = PredictState::new(
+        Vec3::new(0.0f32, 5.0f32, 0.0f32),
+        Quat::IDENTITY,
+        Vec3::new(10.0f32, 0.0f32, 0.0f32)
+    );
+    let r_steal = db.reconcile_predicted_row(
+        drone_tid,
+        d_ref,
+        50u64,
+        77u32,
+        2u32,
+        remote_state,
+        0.01f32,
+        default_predict_step
+    );
+    match(r_steal) {
+        ReconcileOutcome::OwnershipChanged => {},
+        _ => fail("expected OwnershipChanged on remote steal")
+    };
+    // Step 5 frames of 50ms = 250ms total -> dead-reckons 120ms (x = 1.2m) and clamps strictly!
+    for(0usize..5usize) {
+        _ => {
+            let _ = db.step_predicted_row(
+                drone_tid,
+                d_ref,
+                PredictInput::zero(),
+                0.05f32,
+                default_predict_step
+            );
+        }
+    };
+    let extrap_st = read_predicted_state(&db.tables[ti], d_ref) else {
+        fail("missing extrapolated state");
+        PredictState::zero()
+    };
+    assert_true(
+        abs_f(extrap_st.pos.x - 1.2f32) < 0.01f32,
+        "remote dead-reckoning clamped cleanly at max_extrap_ms (120ms -> x=1.2)"
+    );
+}
+
 fn main() {
     run_host {
         test_u64_map_and_ref_ids();
@@ -590,6 +1084,8 @@ fn main() {
         test_kleppmann_move_tree_cycle_freedom_and_dirty_transforms();
         test_matrix_signed_auth_dag();
         test_custom_user_schema_evolution_spatial_lod_and_soak();
-        println("ALL NEXUS_DB TESTS PASSED (6/6)");
+        test_reflect_nexus_attributes_and_typed_component_io();
+        test_general_predicted_drone_rollback_replay_and_settle();
+        println("ALL NEXUS_DB TESTS PASSED (8/8)");
     }
 }

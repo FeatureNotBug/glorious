@@ -8,17 +8,14 @@
 use std::intrinsics::{int_and, int_or, int_shl};
 use std::vec::{Vec};
 use covey_math::{Vec3, Quat};
-
-fn exp_decay(rate_dt: f32) -> f32 {
-    let x = if(rate_dt < 0.0f32) { 0.0f32 } else if(rate_dt > 20.0f32) { 20.0f32 } else { rate_dt };
-    1.0f32 / (1.0f32 + x + 0.5f32 * x * x + 0.1666667f32 * x * x * x)
-}
 use nexus_net::{blake3};
 use super::index::{U64Map};
+use super::predict::{PREDICT_HISTORY_LEN, PredictInput, PredictState, PredictSnap, ReconcileOutcome,
+    PredictSlot, exp_decay};
 use super::schema::{RefId, TableId, LamportStamp, FieldDrive, ColPolicy, TablePolicy, FieldVal,
     TableSchema, FT_BOOL, FT_I64, FT_F32, FT_VEC3, FT_QUAT, FT_REF_ID, ROLE_POS, ROLE_ROT, ROLE_VEL,
-    clone_val, val_type_tag, val_approx_eq, lerp_val, push_u8, push_u16, push_u32, push_u64,
-    encode_field_val};
+    ROLE_ANG_VEL, clone_val, val_type_tag, val_approx_eq, lerp_val, push_u8, push_u16, push_u32,
+    push_u64, encode_field_val};
 
 // =========================================================================
 // 4-Sample Timestamped Interpolation Ring (Fixed-Size, Zero Per-Sample Alloc)
@@ -131,103 +128,8 @@ impl InterpRing {
     }
 }
 
-// =========================================================================
-// Atomic Row-Level Prediction, Extrapolation & Fast Consensus Reconciliation
-// =========================================================================
-
-pub const PREDICT_HISTORY_LEN: usize = 8usize;
-
-pub struct PredictSnap {
-    pub tick: u64,
-    pub pos: Vec3,
-    pub rot: Quat,
-    pub vel: Vec3,
-    pub valid: Bool
-}
-impl Use<[0, *]> for PredictSnap {}
-
-impl PredictSnap {
-    pub fn empty() -> PredictSnap {
-        PredictSnap {
-            tick: 0u64,
-            pos: Vec3::ZERO,
-            rot: Quat::IDENTITY,
-            vel: Vec3::ZERO,
-            valid: false
-        }
-    }
-}
-
-pub enum ReconcileOutcome {
-    FastPathMatch,
-    ReconciledSmooth,
-    OwnershipChanged,
-    IgnoredStale
-}
-impl Use<[0, *]> for ReconcileOutcome {}
-
-pub struct PredictSlot {
-    pub owner_peer: u32,
-    pub owner_seq: u32,
-    pub confirmed_tick: u64,
-    pub predicted_tick: u64,
-    pub confirmed_pos: Vec3,
-    pub confirmed_rot: Quat,
-    pub confirmed_vel: Vec3,
-    pub visual_err_pos: Vec3,
-    pub visual_err_rot: Quat,
-    pub extrap_elapsed_ms: f32,
-    pub settle_accum_ms: f32,
-    pub settled: Bool,
-    pub hist_head: usize,
-    pub history: Vec<PredictSnap>
-}
-
-impl PredictSlot {
-    pub fn new(owner_peer: u32, pos: Vec3, rot: Quat, vel: Vec3) -> PredictSlot {
-        let mut history: Vec<PredictSnap> = Vec::with_capacity(PREDICT_HISTORY_LEN);
-        for(0usize..PREDICT_HISTORY_LEN) { _ => Vec::push(&mut history, PredictSnap::empty()); };
-        PredictSlot {
-            owner_peer: owner_peer,
-            owner_seq: 1u32,
-            confirmed_tick: 0u64,
-            predicted_tick: 0u64,
-            confirmed_pos: pos,
-            confirmed_rot: rot,
-            confirmed_vel: vel,
-            visual_err_pos: Vec3::ZERO,
-            visual_err_rot: Quat::IDENTITY,
-            extrap_elapsed_ms: 0.0f32,
-            settle_accum_ms: 0.0f32,
-            settled: false,
-            hist_head: 0usize,
-            history: history
-        }
-    }
-
-    pub fn record_history(self: &mut Self, tick: u64, pos: Vec3, rot: Quat, vel: Vec3) {
-        let idx = self.hist_head;
-        self.history[idx] = PredictSnap {
-            tick: tick,
-            pos: pos,
-            rot: rot,
-            vel: vel,
-            valid: true
-        };
-        self.hist_head = (idx + 1usize) % PREDICT_HISTORY_LEN;
-    }
-
-    pub fn find_history(self: &Self, tick: u64) -> Option<PredictSnap> {
-        for(0usize..self.history.len()) {
-            i => {
-                if(self.history[i].valid and { self.history[i].tick == tick }) {
-                    return(Some(self.history[i]), @find_history)
-                };
-            }
-        };
-        None
-    }
-}
+// (Prediction types `PredictInput`, `PredictState`, `PredictSnap`, `ReconcileOutcome`,
+// `PredictSlot`, and `PREDICT_HISTORY_LEN` live in `nexus_db::predict`.)
 
 // =========================================================================
 // Hot/Cold Typed Primitive SoA Column Storage
@@ -460,7 +362,8 @@ impl ColStorage {
             ColPolicy::Interpolated(_) => {
                 Vec::push(&mut self.rings, InterpRing::new(default_val));
             },
-            ColPolicy::Volatile => {}
+            ColPolicy::Volatile => {},
+            ColPolicy::Local => {}
         };
     }
 
@@ -495,7 +398,8 @@ impl ColStorage {
                 };
                 let _ = Vec::pop(&mut self.rings);
             },
-            ColPolicy::Volatile => {}
+            ColPolicy::Volatile => {},
+            ColPolicy::Local => {}
         };
     }
 }
@@ -536,6 +440,7 @@ pub struct Table {
     pub pos_col: Option<u16>,
     pub rot_col: Option<u16>,
     pub vel_col: Option<u16>,
+    pub ang_vel_col: Option<u16>,
     pub merkle_dirty_mask: u64,
     pub bucket_hashes: Vec<[u8; 32]>,
     pub cached_merkle: [u8; 32],
@@ -564,6 +469,7 @@ impl Table {
         let pos_col = schema.find_role_col(ROLE_POS);
         let rot_col = schema.find_role_col(ROLE_ROT);
         let vel_col = schema.find_role_col(ROLE_VEL);
+        let ang_vel_col = schema.find_role_col(ROLE_ANG_VEL);
         let mut bucket_hashes: Vec<[u8; 32]> = Vec::with_capacity(MERKLE_BUCKETS);
         for(0usize..MERKLE_BUCKETS) { _ => Vec::push(&mut bucket_hashes, [0u8; 32]); };
         Table {
@@ -576,6 +482,7 @@ impl Table {
             pos_col: pos_col,
             rot_col: rot_col,
             vel_col: vel_col,
+            ang_vel_col: ang_vel_col,
             merkle_dirty_mask: MERKLE_ALL_DIRTY,
             bucket_hashes: bucket_hashes,
             cached_merkle: [0u8; 32],
@@ -610,6 +517,7 @@ impl Table {
         if(col.spatial_role == ROLE_POS) { self.pos_col = Some(idx); };
         if(col.spatial_role == ROLE_ROT) { self.rot_col = Some(idx); };
         if(col.spatial_role == ROLE_VEL) { self.vel_col = Some(idx); };
+        if(col.spatial_role == ROLE_ANG_VEL) { self.ang_vel_col = Some(idx); };
         self.merkle_dirty_mask = MERKLE_ALL_DIRTY;
         idx
     }
@@ -666,25 +574,7 @@ impl Table {
         for(0usize..self.cols.len()) { c => self.cols[c].swap_remove_row(row_idx); };
         if(self.is_predicted()) {
             if(row_idx < last) {
-                let lp = &self.predict[last];
-                let mut hcopy: Vec<PredictSnap> = Vec::with_capacity(lp.history.len());
-                for(0usize..lp.history.len()) { i => Vec::push(&mut hcopy, lp.history[i]); };
-                self.predict[row_idx] = PredictSlot {
-                    owner_peer: lp.owner_peer,
-                    owner_seq: lp.owner_seq,
-                    confirmed_tick: lp.confirmed_tick,
-                    predicted_tick: lp.predicted_tick,
-                    confirmed_pos: lp.confirmed_pos,
-                    confirmed_rot: lp.confirmed_rot,
-                    confirmed_vel: lp.confirmed_vel,
-                    visual_err_pos: lp.visual_err_pos,
-                    visual_err_rot: lp.visual_err_rot,
-                    extrap_elapsed_ms: lp.extrap_elapsed_ms,
-                    settle_accum_ms: lp.settle_accum_ms,
-                    settled: lp.settled,
-                    hist_head: lp.hist_head,
-                    history: hcopy
-                };
+                self.predict[row_idx] = self.predict[last].clone_slot();
             };
             let _ = Vec::pop(&mut self.predict);
         };
@@ -727,7 +617,8 @@ impl Table {
                 let col = &mut self.cols[ci];
                 col.rings[r].push_sample(stamp.clock, clone_val(&val));
             },
-            ColPolicy::Volatile => {}
+            ColPolicy::Volatile => {},
+            ColPolicy::Local => {}
         };
         let col_w = &mut self.cols[ci];
         let prev = col_w.get_val(r);
@@ -997,7 +888,9 @@ impl Table {
         self.predict[r].confirmed_pos = pos;
         self.predict[r].confirmed_rot = rot;
         self.predict[r].confirmed_vel = vel;
+        self.predict[r].cur_vel = vel;
         self.predict[r].extrap_elapsed_ms = 0.0f32;
+        self.predict[r].last_replayed_ticks = 0usize;
         let pcol_w = &mut self.cols[p_ci];
         pcol_w.set_vec3(r, pos);
         if(self.rot_col) {
@@ -1016,6 +909,318 @@ impl Table {
         // Absorb delta into visual_err so the visual position/rotation NEVER teleports!
         self.predict[r].visual_err_pos = old_pos - pos;
         self.predict[r].visual_err_rot = (old_rot * rot.conjugate()).normalize();
+
+        if(owner_changed) { ReconcileOutcome::OwnershipChanged }
+        else { ReconcileOutcome::ReconciledSmooth }
+    }
+
+    // Read full `PredictState` for a Predicted row (falling back to slot `cur_vel`/`cur_ang_vel`
+    // when the component schema omits dedicated `vel`/`ang_vel` columns).
+    pub fn read_predicted_state(self: &Self, ref_id: RefId) -> Option<PredictState> {
+        if(not(self.is_predicted())) { return(None, @read_predicted_state) };
+        let r = self.ref_to_row.get(ref_id.raw) else { return(None, @read_predicted_state) };
+        let pos = match(self.pos_col) {
+            Some(ci) => self.cols[ci as usize].get_vec3(r),
+            None => self.predict[r].confirmed_pos
+        };
+        let rot = match(self.rot_col) {
+            Some(ci) => self.cols[ci as usize].get_quat(r),
+            None => self.predict[r].confirmed_rot
+        };
+        let vel = match(self.vel_col) {
+            Some(ci) => self.cols[ci as usize].get_vec3(r),
+            None => self.predict[r].cur_vel
+        };
+        let ang_vel = match(self.ang_vel_col) {
+            Some(ci) => self.cols[ci as usize].get_vec3(r),
+            None => self.predict[r].cur_ang_vel
+        };
+        Some(PredictState {
+            pos: pos,
+            rot: rot,
+            vel: vel,
+            ang_vel: ang_vel,
+            custom: self.predict[r].cur_custom
+        })
+    }
+
+    // Write full `PredictState` into a Predicted row's spatial columns + slot state.
+    pub fn write_predicted_state(
+        self: &mut Self,
+        ref_id: RefId,
+        state: PredictState,
+        tick: u64
+    ) -> Bool {
+        if(not(self.is_predicted())) { return(false, @write_predicted_state) };
+        let r = self.ref_to_row.get(ref_id.raw) else { return(false, @write_predicted_state) };
+        if(self.pos_col) {
+            ci => {
+                let c = &mut self.cols[ci as usize];
+                c.set_vec3(r, state.pos);
+                c.dirty_tick[r] = tick;
+            }
+        };
+        if(self.rot_col) {
+            ci => {
+                let c = &mut self.cols[ci as usize];
+                c.set_quat(r, state.rot);
+                c.dirty_tick[r] = tick;
+            }
+        };
+        if(self.vel_col) {
+            ci => {
+                let c = &mut self.cols[ci as usize];
+                c.set_vec3(r, state.vel);
+                c.dirty_tick[r] = tick;
+            }
+        };
+        if(self.ang_vel_col) {
+            ci => {
+                let c = &mut self.cols[ci as usize];
+                c.set_vec3(r, state.ang_vel);
+                c.dirty_tick[r] = tick;
+            }
+        };
+        self.predict[r].cur_vel = state.vel;
+        self.predict[r].cur_ang_vel = state.ang_vel;
+        self.predict[r].cur_custom = state.custom;
+        true
+    }
+
+    // Read smoothly-blended visual `(pos, rot)` for a Predicted row (including decaying visual_err).
+    pub fn read_predicted_visual(self: &Self, ref_id: RefId) -> Option<(Vec3, Quat)> {
+        if(not(self.is_predicted())) { return(None, @read_predicted_visual) };
+        let r = self.ref_to_row.get(ref_id.raw) else { return(None, @read_predicted_visual) };
+        let pos = match(self.pos_col) {
+            Some(ci) => self.cols[ci as usize].get_vec3(r),
+            None => self.predict[r].confirmed_pos
+        };
+        let rot = match(self.rot_col) {
+            Some(ci) => self.cols[ci as usize].get_quat(r),
+            None => self.predict[r].confirmed_rot
+        };
+        let vpos = pos + self.predict[r].visual_err_pos;
+        let vrot = (self.predict[r].visual_err_rot * rot).normalize();
+        Some((vpos, vrot))
+    }
+
+    // General-purpose per-row prediction step with custom deterministic reducer `step_fn`:
+    // - Locally owned row: runs `step_fn(state, &input, dt)` & records `(tick, input, state)` into ring.
+    // - Remotely owned row: dead-reckons using `step_fn(state, &zero_input, eff_dt)` clamped at `max_extrap_ms`.
+    // - Decays `visual_err_pos`/`visual_err_rot` exponentially (`blend_rate`).
+    // - Automatically emits CRDT checkpoint delta(s) once resting (`|vel| <= settle_eps`) for `settle_ms`.
+    pub fn step_predicted_row(
+        self: &mut Self,
+        ref_id: RefId,
+        tick: u64,
+        input: PredictInput,
+        dt: f32,
+        local_peer: u32,
+        stamp_clock: u64,
+        step_fn: fn(PredictState, &PredictInput, f32) -> PredictState
+    ) -> Vec<CellDelta> {
+        let mut settled_deltas: Vec<CellDelta> = Vec::new();
+        let (max_extrap_ms, blend_rate, settle_eps, settle_ms, settle_to_crdt) = match(
+            self.schema.policy
+        ) {
+            TablePolicy::Predicted(me, br, se, sm, sc) => (me, br, se, sm, sc),
+            TablePolicy::Standard => return(settled_deltas, @step_predicted_row)
+        };
+        let r = self.ref_to_row.get(ref_id.raw) else {
+            return(settled_deltas, @step_predicted_row)
+        };
+        let cur = self.read_predicted_state(ref_id) else {
+            return(settled_deltas, @step_predicted_row)
+        };
+        let max_ex = max_extrap_ms as f32;
+        let sm_f = settle_ms as f32;
+        let mut next = cur;
+
+        if(self.predict[r].owner_peer == local_peer) {
+            next = step_fn(cur, &input, dt);
+            let _ = self.write_predicted_state(ref_id, next, tick);
+            self.predict[r].predicted_tick = tick;
+            self.predict[r].extrap_elapsed_ms = 0.0f32;
+            self.predict[r].record_predicted_step(tick, dt, input, next);
+        } else {
+            let rem_ms = max_ex - self.predict[r].extrap_elapsed_ms;
+            if(rem_ms > 0.0001f32) {
+                let dt_ms = dt * 1000.0f32;
+                let step_ms = if(dt_ms < rem_ms) { dt_ms } else { rem_ms };
+                let eff_dt = step_ms / 1000.0f32;
+                let zero_in = PredictInput::zero();
+                next = step_fn(cur, &zero_in, eff_dt);
+                let _ = self.write_predicted_state(ref_id, next, tick);
+                self.predict[r].extrap_elapsed_ms = self.predict[r].extrap_elapsed_ms + step_ms;
+            };
+        };
+
+        // Exponential decay of visual reconciliation error (smooth, zero teleport pops).
+        let decay = exp_decay(blend_rate * dt);
+        self.predict[r].visual_err_pos = Vec3::scale(self.predict[r].visual_err_pos, decay);
+        if(self.predict[r].visual_err_pos.length_sq() < 0.000001f32) {
+            self.predict[r].visual_err_pos = Vec3::ZERO;
+        };
+        self.predict[r].visual_err_rot = Quat::slerp(
+            Quat::IDENTITY,
+            self.predict[r].visual_err_rot,
+            decay
+        );
+
+        // Automatic settle-to-CRDT commit when velocity stays below settle_eps for settle_ms.
+        let eps_sq = settle_eps * settle_eps;
+        let is_resting = next.vel.length_sq() <= eps_sq and { next.ang_vel.length_sq() <= eps_sq };
+        if(is_resting) {
+            self.predict[r].settle_accum_ms = self.predict[r].settle_accum_ms + dt * 1000.0f32;
+            if(settle_to_crdt and { not(self.predict[r].settled) }
+                and { self.predict[r].settle_accum_ms >= sm_f }) {
+                self.predict[r].settled = true;
+                let st = LamportStamp::new(stamp_clock, local_peer);
+                if(self.pos_col) {
+                    p_ci => {
+                        let pci = p_ci as usize;
+                        match(self.cols[pci].policy) {
+                            ColPolicy::CrdtLww => {
+                                let pcol = &mut self.cols[pci];
+                                pcol.stamps[r] = st;
+                                self.mark_bucket_dirty(ref_id);
+                                Vec::push(&mut settled_deltas, CellDelta {
+                                    table_id: self.schema.id,
+                                    row_ref: ref_id,
+                                    col_idx: p_ci,
+                                    stamp: st,
+                                    val: FieldVal::Vec3(next.pos)
+                                });
+                            },
+                            _ => {}
+                        };
+                    }
+                };
+                if(self.rot_col) {
+                    r_ci => {
+                        let rci = r_ci as usize;
+                        match(self.cols[rci].policy) {
+                            ColPolicy::CrdtLww => {
+                                let rcol = &mut self.cols[rci];
+                                rcol.stamps[r] = st;
+                                self.mark_bucket_dirty(ref_id);
+                                Vec::push(&mut settled_deltas, CellDelta {
+                                    table_id: self.schema.id,
+                                    row_ref: ref_id,
+                                    col_idx: r_ci,
+                                    stamp: st,
+                                    val: FieldVal::Quat(next.rot)
+                                });
+                            },
+                            _ => {}
+                        };
+                    }
+                };
+            };
+        } else {
+            self.predict[r].settle_accum_ms = 0.0f32;
+            self.predict[r].settled = false;
+        };
+        settled_deltas
+    }
+
+    // General-purpose per-row consensus reconciliation with deterministic rollback & replay:
+    // - Stale owner_seq or older confirmed_tick -> IgnoredStale
+    // - Same owner & history[confirmed_tick] matches within `eps` -> FastPathMatch (zero rollback!)
+    // - Diverged:
+    //     1. Captures pre-reconcile rendered visual `(pos, rot)`
+    //     2. Rolls back simulation to `confirmed` at `confirmed_tick`
+    //     3. If locally owned (`owner_peer == local_peer`), deterministically replays every recorded
+    //        input in `(confirmed_tick + 1) ..= predicted_tick` via `step_fn`, updating history!
+    //     4. Absorbs `(old_visual - replayed_sim)` into `visual_err_pos`/`visual_err_rot` (ZERO pop!)
+    pub fn reconcile_predicted_row(
+        self: &mut Self,
+        ref_id: RefId,
+        confirmed_tick: u64,
+        owner_peer: u32,
+        owner_seq: u32,
+        local_peer: u32,
+        confirmed: PredictState,
+        eps: f32,
+        step_fn: fn(PredictState, &PredictInput, f32) -> PredictState
+    ) -> ReconcileOutcome {
+        if(not(self.is_predicted())) {
+            return(ReconcileOutcome::IgnoredStale, @reconcile_predicted_row)
+        };
+        let r = self.ref_to_row.get(ref_id.raw) else {
+            return(ReconcileOutcome::IgnoredStale, @reconcile_predicted_row)
+        };
+        if(owner_seq < self.predict[r].owner_seq) {
+            return(ReconcileOutcome::IgnoredStale, @reconcile_predicted_row)
+        };
+        if(owner_seq == self.predict[r].owner_seq
+            and { confirmed_tick < self.predict[r].confirmed_tick }) {
+            return(ReconcileOutcome::IgnoredStale, @reconcile_predicted_row)
+        };
+
+        let owner_changed = owner_seq > self.predict[r].owner_seq
+            or { owner_peer != self.predict[r].owner_peer };
+
+        // Fast-path check: zero rollback when history matches confirmed state within `eps`.
+        if(not(owner_changed)) {
+            if(self.predict[r].find_history(confirmed_tick)) {
+                snap => {
+                    let hist_state = snap.to_state();
+                    if(hist_state.approx_eq(&confirmed, eps)) {
+                        self.predict[r].confirmed_tick = confirmed_tick;
+                        self.predict[r].confirmed_pos = confirmed.pos;
+                        self.predict[r].confirmed_rot = confirmed.rot;
+                        self.predict[r].confirmed_vel = confirmed.vel;
+                        self.predict[r].confirmed_ang_vel = confirmed.ang_vel;
+                        self.predict[r].confirmed_custom = confirmed.custom;
+                        self.predict[r].extrap_elapsed_ms = 0.0f32;
+                        self.predict[r].last_replayed_ticks = 0usize;
+                        return(ReconcileOutcome::FastPathMatch, @reconcile_predicted_row)
+                    };
+                }
+            };
+        };
+
+        // Capture current visual pose BEFORE snapping/replaying to guarantee zero teleport pop!
+        let (old_vis_pos, old_vis_rot) = self.read_predicted_visual(ref_id) else {
+            (confirmed.pos, confirmed.rot)
+        };
+
+        // Commit confirmed anchor at `confirmed_tick`.
+        self.predict[r].owner_peer = owner_peer;
+        self.predict[r].owner_seq = owner_seq;
+        self.predict[r].confirmed_tick = confirmed_tick;
+        self.predict[r].confirmed_pos = confirmed.pos;
+        self.predict[r].confirmed_rot = confirmed.rot;
+        self.predict[r].confirmed_vel = confirmed.vel;
+        self.predict[r].confirmed_ang_vel = confirmed.ang_vel;
+        self.predict[r].confirmed_custom = confirmed.custom;
+        self.predict[r].extrap_elapsed_ms = 0.0f32;
+        self.predict[r].update_history_state(confirmed_tick, confirmed);
+
+        // Deterministic rollback & replay from `(confirmed_tick + 1) ..= predicted_tick` if locally owned.
+        let mut sim = confirmed;
+        let mut replayed = 0usize;
+        let pred_tick = self.predict[r].predicted_tick;
+        if(owner_peer == local_peer and { pred_tick > confirmed_tick }) {
+            let replay_list = self.predict[r].collect_replay_inputs(confirmed_tick, pred_tick);
+            for(0usize..replay_list.len()) {
+                i => {
+                    let entry = replay_list[i];
+                    sim = step_fn(sim, &entry.input, entry.dt);
+                    self.predict[r].update_history_state(entry.tick, sim);
+                    replayed = replayed + 1usize;
+                }
+            };
+        };
+        self.predict[r].last_replayed_ticks = replayed;
+
+        let write_tick = if(pred_tick > confirmed_tick) { pred_tick } else { confirmed_tick };
+        let _ = self.write_predicted_state(ref_id, sim, write_tick);
+
+        // Absorb difference into visual_err so rendered pose stays strictly continuous!
+        self.predict[r].visual_err_pos = old_vis_pos - sim.pos;
+        self.predict[r].visual_err_rot = (old_vis_rot * sim.rot.conjugate()).normalize();
 
         if(owner_changed) { ReconcileOutcome::OwnershipChanged }
         else { ReconcileOutcome::ReconciledSmooth }
@@ -1152,4 +1357,52 @@ impl Table {
         };
         out
     }
+}
+
+// =========================================================================
+// Reusable Free-Function Wrappers for Per-Row Prediction & Reconciliation
+// =========================================================================
+
+pub fn read_predicted_state(table: &Table, ref_id: RefId) -> Option<PredictState> {
+    table.read_predicted_state(ref_id)
+}
+
+pub fn read_predicted_visual(table: &Table, ref_id: RefId) -> Option<(Vec3, Quat)> {
+    table.read_predicted_visual(ref_id)
+}
+
+pub fn step_predicted_row(
+    table: &mut Table,
+    ref_id: RefId,
+    tick: u64,
+    input: PredictInput,
+    dt: f32,
+    local_peer: u32,
+    stamp_clock: u64,
+    step_fn: fn(PredictState, &PredictInput, f32) -> PredictState
+) -> Vec<CellDelta> {
+    table.step_predicted_row(ref_id, tick, input, dt, local_peer, stamp_clock, step_fn)
+}
+
+pub fn reconcile_predicted_row(
+    table: &mut Table,
+    ref_id: RefId,
+    confirmed_tick: u64,
+    owner_peer: u32,
+    owner_seq: u32,
+    local_peer: u32,
+    confirmed: PredictState,
+    eps: f32,
+    step_fn: fn(PredictState, &PredictInput, f32) -> PredictState
+) -> ReconcileOutcome {
+    table.reconcile_predicted_row(
+        ref_id,
+        confirmed_tick,
+        owner_peer,
+        owner_seq,
+        local_peer,
+        confirmed,
+        eps,
+        step_fn
+    )
 }
