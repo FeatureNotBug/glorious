@@ -7178,10 +7178,18 @@ async function bootBrowserApp() {
         if (typeof toggleScreenShare === "function") toggleScreenShare();
         else showToast("Screen share toggled");
       } else if (act === "reconnect_relay") {
-        connectPublicRelay(activeRelayUrl, activeExplicitHostHex, activeRoomSlug);
-        showToast("Reconnecting to Public n0 Iroh Relay…");
+        if (urlParams.get("offline") === "1") {
+          showToast("Offline mode — local P2P only");
+        } else {
+          connectPublicRelay(activeRelayUrl, activeExplicitHostHex, activeRoomSlug);
+          showToast("Reconnecting to Public n0 Iroh Relay…");
+        }
       } else if (act === "save_snapshot") {
         saveNexusDbSnapshot(false);
+      }
+      if (act.startsWith("toast:Tool:") || act === "toast:Updated 3D brush color") {
+        const stHud = wasm.hudJson();
+        if (stHud && typeof stHud.activeToolId === "number") activeToolId = stHud.activeToolId;
       }
       currentEpoch = wasm.ex.nexus_asset_epoch();
     }

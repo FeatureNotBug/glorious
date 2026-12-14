@@ -270,7 +270,7 @@ class DesktopDriver:
 
     def get_clipboard(self) -> str:
         s = self._cmd("CLIPBOARD_GET", "CLIP ")
-        return s[5:]
+        return s[5:].replace("\\n", "\n")
 
     def paste(self, txt: str):
         self.set_clipboard(txt)
@@ -291,9 +291,15 @@ class DesktopDriver:
     def drag(self, nx1: float, ny1: float, nx2: float, ny2: float, steps: int = 10, btn: int = 0):
         self.mouse_down(btn, nx1, ny1)
         self.step(1)
+        prev_nx, prev_ny = nx1, ny1
         for i in range(1, steps + 1):
             t = i / float(steps)
-            self.mouse_move(nx1 + (nx2 - nx1) * t, ny1 + (ny2 - ny1) * t)
+            cur_nx = nx1 + (nx2 - nx1) * t
+            cur_ny = ny1 + (ny2 - ny1) * t
+            dx = int(round((cur_nx - prev_nx) * 1440.0))
+            dy = int(round((cur_ny - prev_ny) * 900.0))
+            self.mouse_move(cur_nx, cur_ny, dx=dx, dy=dy)
+            prev_nx, prev_ny = cur_nx, cur_ny
             self.step(1)
         self.mouse_up(btn, nx2, ny2)
         self.step(2)
@@ -323,6 +329,12 @@ class DesktopDriver:
             self.proc.wait(timeout=5)
         except Exception:
             self.proc.kill()
+        for pipe in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+            try:
+                if pipe is not None:
+                    pipe.close()
+            except Exception:
+                pass
 
 
 # =============================================================================
