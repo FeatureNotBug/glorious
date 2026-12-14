@@ -4381,150 +4381,20 @@ async function bootBrowserApp() {
   const hoverHudEl = document.getElementById("hover-hud");
   const hoverLabelEl = document.getElementById("hover-label");
   const hoverHintEl = document.getElementById("hover-hint");
-  const quickChatWrap = document.getElementById("quick-chat-wrap");
-  const quickChatInput = document.getElementById("quick-chat-input");
   const toastEl = document.getElementById("toast");
   const dropOverlay = document.getElementById("drop-overlay");
-
-  // Dash Shell & Navigation
-  const dashBackdrop = document.getElementById("dash-backdrop");
-  const btnDashClose = document.getElementById("btn-dash-close");
-  const dashTabBtns = Array.from(document.querySelectorAll("[data-dash-tab]"));
-  const dashPanes = {
-    worlds: document.getElementById("dash-tab-worlds"),
-    inventory: document.getElementById("dash-tab-inventory"),
-    inspector: document.getElementById("dash-tab-inspector"),
-    avatar: document.getElementById("dash-tab-avatar"),
-    people: document.getElementById("dash-tab-people"),
-    settings: document.getElementById("dash-tab-settings")
-  };
-
-  // Telemetry & Footer
-  const hudFps = document.getElementById("hud-fps");
-  const hudBackend = document.getElementById("hud-backend");
-  const hudCam = document.getElementById("hud-cam");
-  const relayDot = document.getElementById("relay-dot");
-  const btnCopyRoom = document.getElementById("btn-copy-room");
-  const btnCopyRoomSettings = document.getElementById("btn-copy-room-settings");
-  const btnVr = document.getElementById("btn-vr");
-  const btnMic = document.getElementById("btn-mic");
-  const btnFooterScreen = document.getElementById("btn-footer-screen");
-
-  // Worlds Tab
-  const worldsCurrentRoom = document.getElementById("worlds-current-room");
-  const worldCreateTitle = document.getElementById("world-create-title");
-  const worldCreateTemplate = document.getElementById("world-create-template");
-  const worldCreateVis = document.getElementById("world-create-vis");
-  const worldCreateRole = document.getElementById("world-create-role");
-  const btnWorldCreate = document.getElementById("btn-world-create");
-  const btnWorldsRefresh = document.getElementById("btn-worlds-refresh");
-  const worldDirFilter = document.getElementById("world-dir-filter");
-  const worldDirList = document.getElementById("world-dir-list");
-  const btnWorldImport = document.getElementById("btn-world-import");
-  const worldImportInput = document.getElementById("world-import-input");
-  const worldSavedList = document.getElementById("world-saved-list");
-
-  // Inspector / Builder Tab
-  const inspSlotSelect = document.getElementById("insp-slot-select");
-  const inspFuel = document.getElementById("insp-fuel");
-  const btnBuilderUndo = document.getElementById("btn-builder-undo");
-  const btnBuilderRedo = document.getElementById("btn-builder-redo");
-  const btnBuilderDup = document.getElementById("btn-builder-dup");
-  const btnBuilderDel = document.getElementById("btn-builder-del");
-  const inspReparentSelect = document.getElementById("insp-reparent-select");
-  const btnBuilderReparent = document.getElementById("btn-builder-reparent");
-  const inspRoleBadge = document.getElementById("insp-role-badge");
-  const inspCompKind = document.getElementById("insp-comp-kind");
-  const btnCompAdd = document.getElementById("btn-comp-add");
-  const inspCompList = document.getElementById("insp-comp-list");
-  const inspSubBtns = Array.from(document.querySelectorAll("[data-insp-sub]"));
-  const inspSubPanes = {
-    script: document.getElementById("insp-sub-script"),
-    shader: document.getElementById("insp-sub-shader"),
-    console: document.getElementById("insp-sub-console")
-  };
-  const scriptExamplesRow = document.getElementById("script-examples-row");
-  const scriptSourceEl = document.getElementById("script-source");
-  const scriptStatusEl = document.getElementById("script-status");
-  const btnReloadScript = document.getElementById("btn-reload-script");
-  const shaderSourceEl = document.getElementById("shader-source");
-  const shaderStatusEl = document.getElementById("shader-status");
-  const btnCompileShader = document.getElementById("btn-compile-shader");
-  const btnConsoleRefresh = document.getElementById("btn-console-refresh");
-  const inspConsoleLog = document.getElementById("insp-console-log");
-
-  // Inventory Tab
-  const invSaveName = document.getElementById("inv-save-name");
-  const btnInvSave = document.getElementById("btn-inv-save");
-  const invListEl = document.getElementById("inv-list");
-  const invCountEl = document.getElementById("inv-count");
-  const btnBrushUndo = document.getElementById("btn-brush-undo");
-  const btnBrushClear = document.getElementById("btn-brush-clear");
-
-  // Avatar & Profile Tab
-  const hudAvatarLabel = document.getElementById("hud-avatar-label");
-  const statusDot = document.getElementById("status-dot");
-  const drawerTris = document.getElementById("drawer-tris");
-  const presetSelect = document.getElementById("vrm-preset");
-  const btnUploadVrm = document.getElementById("btn-upload-vrm");
   const fileInput = document.getElementById("vrm-file-input");
-  const profileNameInput = document.getElementById("profile-name-input");
-  const btnProfileSave = document.getElementById("btn-profile-save");
-  const profileIdMeta = document.getElementById("profile-id-meta");
-
-  // People Tab
-  const peopleSelfRole = document.getElementById("people-self-role");
-  const peoplePeersList = document.getElementById("people-peers-list");
-  const friendsCount = document.getElementById("friends-count");
-  const peopleFriendsList = document.getElementById("people-friends-list");
-  const peopleChatLog = document.getElementById("people-chat-log");
-  const peopleChatInput = document.getElementById("people-chat-input");
-  const btnPeopleChatSend = document.getElementById("btn-people-chat-send");
-
-  // World Controls, Cinema, Relay, Settings
-  const btnMirror = document.getElementById("btn-mirror");
-  const btnPublicDock = document.getElementById("btn-public-dock");
-  const btnHovercraft = document.getElementById("btn-hovercraft");
-  const btnProp = document.getElementById("btn-prop");
-  const btnBot = document.getElementById("btn-bot");
-  const btnDebug = document.getElementById("btn-debug");
-  const btnReset = document.getElementById("btn-reset");
-  const btnCinemaShare = document.getElementById("btn-cinema-share");
-  const btnCinemaPlay = document.getElementById("btn-cinema-play");
-  const btnCinemaMute = document.getElementById("btn-cinema-mute");
-  const relayUrlInput = document.getElementById("relay-url");
-  const btnRelay = document.getElementById("btn-relay");
-  const btnShareRoom = document.getElementById("btn-share-room");
-  const relayStatus = document.getElementById("relay-status");
-  const statBodies = document.getElementById("stat-bodies");
-  const statScripts = document.getElementById("stat-scripts");
-  const statPeers = document.getElementById("stat-peers");
-  const statStep = document.getElementById("stat-step");
-  const assetProgressBox = document.getElementById("asset-progress-box");
-
-  const toolBtns = Array.from(document.querySelectorAll("[data-tool]"));
-  const emoteBtns = Array.from(document.querySelectorAll("[data-emote]"));
-  const todBtns = Array.from(document.querySelectorAll("[data-tod]"));
-  const shapeBtns = Array.from(document.querySelectorAll("[data-shape]"));
-  const shaderPresetChips = Array.from(document.querySelectorAll("[data-shader-preset]"));
-  const gizmoBtns = Array.from(document.querySelectorAll("[data-gizmo]"));
-  const gadgetBtns = Array.from(document.querySelectorAll("[data-gadget]"));
-  const qualityBtns = Array.from(document.querySelectorAll("[data-quality]"));
 
   const audio = new NexusAudio();
   const worldsDb = new NexusWorldsDB();
   let toastTimer = null;
   function showToast(msg) {
+    if (!toastEl) return;
     toastEl.textContent = msg;
     toastEl.classList.add("show");
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => toastEl.classList.remove("show"), 2600);
   }
-
-  let dashOpen = false;
-  let activeDashTab = "worlds";
-  let activeInspSub = "script";
-  let quickChatOpen = false;
 
   function isTextInputFocused() {
     const el = document.activeElement;
@@ -4544,8 +4414,6 @@ async function bootBrowserApp() {
       onError: (s) => console.error("[nexus-web]", s.trim())
     });
   } catch (err) {
-    if (statusDot) statusDot.className = "menu-avatar-dot err";
-    if (hudAvatarLabel) hudAvatarLabel.textContent = "WASM Error";
     showToast(`Failed to load WASM: ${err.message}`);
     return;
   }
@@ -4572,16 +4440,10 @@ async function bootBrowserApp() {
   const { profile, seedBytes } = loadOrCreateProfile();
   const tabNonce = new Uint8Array(16);
   try { crypto.getRandomValues(tabNonce); } catch (_err) {}
-  let profileInfo = null;
   if (typeof wasm.ex.nexus_profile_init === "function") {
-    profileInfo = wasm.profileInit(seedBytes, tabNonce, profile.name);
+    wasm.profileInit(seedBytes, tabNonce, profile.name);
   } else {
     try { wasm.setIdentitySeed(seedBytes); } catch (_err) {}
-  }
-  if (profileNameInput) profileNameInput.value = profile.name;
-  if (profileIdMeta) {
-    const rid = (profileInfo && profileInfo.rootPubkey) ? profileInfo.rootPubkey.slice(0, 16) : profile.seedHex.slice(0, 16);
-    profileIdMeta.textContent = `Root ID: ${rid}…`;
   }
 
   // Load persisted friends list into WASM
@@ -4597,7 +4459,6 @@ async function bootBrowserApp() {
     if (savedQ !== null && savedQ !== "") currentQuality = Math.max(0, Math.min(2, Number(savedQ) | 0));
   } catch (_err) {}
   wasm.setQuality(currentQuality);
-  qualityBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.quality) === currentQuality));
 
   // Parse `?join=<host>&relay=<url>&room=<slug>` or `?room=<slug>` via pure-Glorious parser
   const urlParams = new URLSearchParams(window.location.search);
@@ -4608,7 +4469,6 @@ async function bootBrowserApp() {
   const initialRelayUrl = joinParams.relayUrl || DEFAULT_PUBLIC_IROH_RELAYS[0];
   wasm.relaySetUrl(initialRelayUrl);
   wasm.setRoom(initialRoom);
-  if (relayUrlInput) relayUrlInput.value = initialRelayUrl;
 
   // 2. Select best GPU renderer: WebGPU -> WebGL2 -> SW
   let renderer = null;
@@ -4631,12 +4491,6 @@ async function bootBrowserApp() {
     wasm.resize(swW, swH);
     renderer = new SoftwareCanvasRenderer(canvas);
   }
-
-  if (hudBackend) {
-    hudBackend.textContent = renderer.kind;
-    hudBackend.className = "hud-badge " + (renderer.kind === "WebGPU" ? "webgpu" : renderer.kind === "WebGL2" ? "webgl2" : "sw");
-  }
-  if (statusDot) statusDot.className = "menu-avatar-dot";
 
   // 3. Responsive full-viewport ResizeObserver
   const syncCanvasSize = () => {
@@ -4665,7 +4519,6 @@ async function bootBrowserApp() {
   let activeGizmoMode = -1;
   let gizmoDragging = false;
   let brushDrawing = false;
-  let publicDockOn = false;
   let relayWs = null;
   let relayKeepaliveTimer = null;
   let bgPoseTimer = null;
@@ -4684,322 +4537,31 @@ async function bootBrowserApp() {
   let relayFallbackIdx = 0;
   let activeRoomSlug = initialRoom;
   let activeRelayUrl = initialRelayUrl;
+  let relayStatusText = "Offline / Local P2P";
   let cinemaVideo = null;
   let cinemaStream = null;
   let remoteScreenStreams = new Map();
   let xrSession = null;
   let xrRefSpace = null;
-  let lastSelectedSlotId = -1;
   const presetCache = new Map();
-
-  // ---- Dash & Quick Chat Open/Close ----
-  function setQuickChatOpen(open) {
-    quickChatOpen = !!open;
-    if (quickChatWrap) quickChatWrap.hidden = !quickChatOpen;
-    if (quickChatOpen) {
-      if (document.pointerLockElement && document.exitPointerLock) {
-        try { document.exitPointerLock(); } catch (_err) {}
-      }
-      heldKeys = 0;
-      primaryMouseHeld = false;
-      if (quickChatInput) {
-        quickChatInput.value = "";
-        quickChatInput.focus();
-      }
-    } else if (quickChatInput) {
-      quickChatInput.blur();
-      canvas.focus();
-    }
-  }
-
-  function selectDashTab(tabName) {
-    if (!dashPanes[tabName]) return;
-    activeDashTab = tabName;
-    dashTabBtns.forEach((b) => b.classList.toggle("active", b.dataset.dashTab === tabName));
-    for (const [k, el] of Object.entries(dashPanes)) {
-      if (el) el.hidden = k !== tabName;
-    }
-    if (tabName === "worlds") refreshWorldsUi();
-    else if (tabName === "inventory") refreshInventoryUi();
-    else if (tabName === "inspector") refreshInspectorUi(true);
-    else if (tabName === "people") refreshPeopleUi();
-  }
-
-  function setDashOpen(open, tabName) {
-    dashOpen = !!open;
-    if (dashBackdrop) dashBackdrop.hidden = !dashOpen;
-    document.body.classList.toggle("dash-open", dashOpen);
-    if (dashOpen) {
-      if (quickChatOpen) setQuickChatOpen(false);
-      if (document.pointerLockElement && document.exitPointerLock) {
-        try { document.exitPointerLock(); } catch (_err) {}
-      }
-      heldKeys = 0;
-      primaryMouseHeld = false;
-      dragging = false;
-      selectDashTab(tabName || activeDashTab);
-    } else {
-      canvas.focus();
-    }
-  }
-
-  dashTabBtns.forEach((b) => b.addEventListener("click", () => selectDashTab(b.dataset.dashTab)));
-  if (btnDashClose) btnDashClose.addEventListener("click", () => setDashOpen(false));
-  if (dashBackdrop) {
-    dashBackdrop.addEventListener("mousedown", (e) => {
-      if (e.target === dashBackdrop) setDashOpen(false);
-    });
-  }
-
-  if (quickChatInput) {
-    quickChatInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        const txt = quickChatInput.value.trim();
-        if (txt) {
-          wasm.chatSend(txt);
-          flushRelayTxQueue();
-        }
-        setQuickChatOpen(false);
-      } else if (e.key === "Escape") {
-        e.preventDefault();
-        setQuickChatOpen(false);
-      }
-    });
-  }
 
   // ---- Room Switching Helper ----
   function switchRoom(slug, explicitHostHex = "") {
     const norm = (slug || "lobby").trim() || "lobby";
     activeRoomSlug = norm;
     wasm.setRoom(norm);
-    if (worldsCurrentRoom) worldsCurrentRoom.textContent = `?room=${norm}`;
-    if (btnCopyRoom) btnCopyRoom.textContent = `?room=${norm}`;
     if (rtc) rtc.hangupAll();
     discoverOrHostRoom(norm, explicitHostHex || "");
     showToast(`Joined room ?room=${norm}`);
   }
 
-  // ---- Worlds Tab (Create, Live Directory, IndexedDB Saved Worlds, Import/Export/Fork) ----
-  const FALLBACK_TEMPLATES = [
-    { id: 0, name: "Meadow Sanctuary" },
-    { id: 1, name: "Sky Archipelago" },
-    { id: 2, name: "Neon Studio" },
-    { id: 3, name: "Zen Courtyard" },
-    { id: 4, name: "Sandbox Grid" }
-  ];
-  function populateWorldTemplates() {
-    if (!worldCreateTemplate) return;
-    const tpls = wasm.worldsTemplatesJson();
-    const list = tpls.length > 0 ? tpls : FALLBACK_TEMPLATES;
-    worldCreateTemplate.innerHTML = "";
-    for (const t of list) {
-      const opt = document.createElement("option");
-      opt.value = String(t.id);
-      opt.textContent = t.name || `Template ${t.id}`;
-      worldCreateTemplate.appendChild(opt);
-    }
-  }
-  populateWorldTemplates();
-
-  function refreshWorldsDirectoryUi() {
-    if (!worldDirList) return;
-    const filter = worldDirFilter ? worldDirFilter.value.trim() : "";
-    const list = wasm.worldsDirectoryJson(filter);
-    worldDirList.innerHTML = "";
-    if (!list || list.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "list-row-meta";
-      empty.textContent = "No live public worlds found right now.";
-      worldDirList.appendChild(empty);
-      return;
-    }
-    for (const w of list) {
-      const row = document.createElement("div");
-      row.className = "list-row";
-      const main = document.createElement("div");
-      main.className = "list-row-main";
-      const title = document.createElement("div");
-      title.className = "list-row-title";
-      title.textContent = w.title || w.room || w.worldId;
-      const meta = document.createElement("div");
-      meta.className = "list-row-meta";
-      meta.textContent = `${w.template || "World"} • ${w.peers || 0} peers • ?room=${w.room || ""}`;
-      main.appendChild(title);
-      main.appendChild(meta);
-
-      const bJoin = document.createElement("button");
-      bJoin.type = "button";
-      bJoin.className = "drawer-btn accent sm";
-      bJoin.textContent = "Join";
-      bJoin.addEventListener("click", () => {
-        if (w.room) {
-          switchRoom(w.room, w.hostNodeId || "");
-          setDashOpen(false);
-        }
-      });
-      row.appendChild(main);
-      row.appendChild(bJoin);
-      worldDirList.appendChild(row);
-    }
-  }
-
-  function downloadBytes(bytes, filename) {
-    const blob = new Blob([bytes], { type: "application/octet-stream" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  function refreshSavedWorldsUi() {
-    if (!worldSavedList) return;
-    const saved = wasm.worldsSavedJson();
-    worldSavedList.innerHTML = "";
-    if (!saved || saved.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "list-row-meta";
-      empty.textContent = "No saved worlds yet. Create one above or import a .nxworld file.";
-      worldSavedList.appendChild(empty);
-      return;
-    }
-    for (const w of saved) {
-      const row = document.createElement("div");
-      row.className = "list-row";
-      const main = document.createElement("div");
-      main.className = "list-row-main";
-      const title = document.createElement("div");
-      title.className = "list-row-title";
-      title.textContent = w.title || w.worldId;
-      const meta = document.createElement("div");
-      meta.className = "list-row-meta";
-      const kb = ((w.bytes || 0) / 1024).toFixed(1);
-      meta.textContent = `${w.template || "World"} • ${kb} KB${w.owned ? " • Owned" : ""}`;
-      main.appendChild(title);
-      main.appendChild(meta);
-
-      const actions = document.createElement("div");
-      actions.className = "drawer-row";
-
-      const bJoin = document.createElement("button");
-      bJoin.type = "button";
-      bJoin.className = "preset-chip";
-      bJoin.textContent = "Join";
-      bJoin.addEventListener("click", () => {
-        const res = wasm.worldsJoin(w.worldId);
-        if (res && res.room) {
-          switchRoom(res.room);
-          setDashOpen(false);
-        }
-      });
-
-      const bFork = document.createElement("button");
-      bFork.type = "button";
-      bFork.className = "preset-chip";
-      bFork.textContent = "Fork";
-      bFork.addEventListener("click", async () => {
-        const forked = wasm.worldsFork(w.worldId);
-        if (forked && forked.worldId) {
-          const raw = wasm.worldsExport(forked.worldId);
-          if (raw.byteLength > 0) await worldsDb.put(forked.worldId, raw, forked.title || "");
-          refreshSavedWorldsUi();
-          showToast(`Forked "${forked.title || forked.worldId}"`);
-        }
-      });
-
-      const bExp = document.createElement("button");
-      bExp.type = "button";
-      bExp.className = "preset-chip";
-      bExp.textContent = "Export";
-      bExp.addEventListener("click", () => {
-        const raw = wasm.worldsExport(w.worldId);
-        if (raw.byteLength > 0) {
-          const safe = (w.title || w.worldId).replace(/[^a-z0-9_-]+/gi, "_");
-          downloadBytes(raw, `${safe}.nxworld`);
-          showToast(`Exported ${safe}.nxworld`);
-        }
-      });
-
-      const bDel = document.createElement("button");
-      bDel.type = "button";
-      bDel.className = "preset-chip";
-      bDel.textContent = "×";
-      bDel.title = "Delete saved world";
-      bDel.addEventListener("click", async () => {
-        wasm.worldsDelete(w.worldId);
-        await worldsDb.delete(w.worldId);
-        refreshSavedWorldsUi();
-        showToast("Deleted saved world");
-      });
-
-      actions.appendChild(bJoin);
-      actions.appendChild(bFork);
-      actions.appendChild(bExp);
-      actions.appendChild(bDel);
-      row.appendChild(main);
-      row.appendChild(actions);
-      worldSavedList.appendChild(row);
-    }
-  }
-
-  function refreshWorldsUi() {
-    if (worldsCurrentRoom) worldsCurrentRoom.textContent = `?room=${activeRoomSlug}`;
-    refreshWorldsDirectoryUi();
-    refreshSavedWorldsUi();
-  }
-
-  if (btnWorldCreate) {
-    btnWorldCreate.addEventListener("click", async () => {
-      const title = (worldCreateTitle ? worldCreateTitle.value.trim() : "") || "New Nexus World";
-      const tpl = worldCreateTemplate ? Number(worldCreateTemplate.value) | 0 : 0;
-      const vis = worldCreateVis ? Number(worldCreateVis.value) | 0 : 0;
-      const role = worldCreateRole ? Number(worldCreateRole.value) | 0 : 1;
-      const res = wasm.worldsCreate(title, tpl, vis, role);
-      if (res && res.worldId) {
-        const raw = wasm.worldsExport(res.worldId);
-        if (raw.byteLength > 0) await worldsDb.put(res.worldId, raw, res.title || title);
-        if (worldCreateTitle) worldCreateTitle.value = "";
-        refreshSavedWorldsUi();
-        if (res.room) switchRoom(res.room);
-        setDashOpen(false);
-      } else {
-        showToast("World creation requires Stage 2 WASM");
-      }
-    });
-  }
-  if (btnWorldsRefresh) btnWorldsRefresh.addEventListener("click", refreshWorldsUi);
-  if (worldDirFilter) worldDirFilter.addEventListener("input", refreshWorldsDirectoryUi);
-  if (btnWorldImport && worldImportInput) {
-    btnWorldImport.addEventListener("click", () => worldImportInput.click());
-    worldImportInput.addEventListener("change", async () => {
-      const f = worldImportInput.files && worldImportInput.files[0];
-      worldImportInput.value = "";
-      if (!f) return;
-      const bytes = new Uint8Array(await f.arrayBuffer());
-      const res = wasm.worldsImport(bytes);
-      if (res && res.worldId) {
-        await worldsDb.put(res.worldId, bytes, res.title || f.name);
-        refreshSavedWorldsUi();
-        showToast(`Imported world "${res.title || res.worldId}"`);
-      } else {
-        showToast("Invalid or unsigned .nxworld file");
-      }
-    });
-  }
-
   // Boot-time IndexedDB saved worlds load + 10s autosave poll
   worldsDb.getAll().then((records) => {
-    let imported = 0;
     for (const rec of records) {
       if (rec && rec.bytes && rec.bytes.byteLength > 0) {
-        if (wasm.worldsImport(rec.bytes)) imported++;
+        wasm.worldsImport(rec.bytes);
       }
     }
-    if (imported > 0 && dashOpen && activeDashTab === "worlds") refreshSavedWorldsUi();
   }).catch(() => {});
 
   setInterval(async () => {
@@ -5008,925 +4570,16 @@ async function bootBrowserApp() {
       const bytes = wasm.worldsExport(dirty.worldId);
       if (bytes.byteLength > 0) {
         await worldsDb.put(dirty.worldId, bytes, dirty.title || "");
-        if (dashOpen && activeDashTab === "worlds") refreshSavedWorldsUi();
       }
     }
   }, 10000);
 
-  // ---- Inspector / Builder / Gadgets / Scripts / #[gpu] Shader / Console ----
-  const FALLBACK_COMP_KINDS = [
-    "Transform", "MeshRenderer", "Light", "Collider", "RigidBody", "Grabbable",
-    "Script", "AudioSource", "ParticleEmitter", "Seat", "Portal", "CanvasUI", "Interactable"
-  ];
-  function populateComponentKinds() {
-    if (!inspCompKind) return;
-    const kinds = wasm.builderComponentKindsJson();
-    const list = kinds.length > 0 ? kinds : FALLBACK_COMP_KINDS;
-    inspCompKind.innerHTML = "";
-    for (const k of list) {
-      const opt = document.createElement("option");
-      opt.value = k;
-      opt.textContent = k;
-      inspCompKind.appendChild(opt);
-    }
-  }
-  populateComponentKinds();
-
-  function populateScriptExamples() {
-    if (!scriptExamplesRow) return;
-    const examples = wasm.scriptExamplesJson();
-    if (examples.length > 0) {
-      scriptExamplesRow.innerHTML = "";
-      for (const ex of examples) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "preset-chip";
-        btn.textContent = ex.name;
-        if (ex.description) btn.title = ex.description;
-        btn.addEventListener("click", () => {
-          if (wasm.applyScriptExample(ex.name) || wasm.applyScriptPreset(ex.name)) {
-            refreshInspectorUi(true);
-            showToast(`Applied ${ex.name} script`);
-          }
-        });
-        scriptExamplesRow.appendChild(btn);
-      }
-    } else {
-      for (const chip of Array.from(scriptExamplesRow.querySelectorAll("[data-preset]"))) {
-        chip.addEventListener("click", () => {
-          const name = chip.dataset.preset;
-          if (wasm.applyScriptPreset(name)) {
-            refreshInspectorUi(true);
-            showToast(`Applied ${name} script`);
-          }
-        });
-      }
-    }
-  }
-  populateScriptExamples();
-
-  function selectInspectorSubTab(subName) {
-    activeInspSub = subName;
-    inspSubBtns.forEach((b) => b.classList.toggle("active", b.dataset.inspSub === subName));
-    for (const [k, el] of Object.entries(inspSubPanes)) {
-      if (el) el.hidden = k !== subName;
-    }
-    if (subName === "console") refreshConsoleUi();
-  }
-  inspSubBtns.forEach((b) => b.addEventListener("click", () => selectInspectorSubTab(b.dataset.inspSub)));
-
-  function refreshConsoleUi() {
-    if (!inspConsoleLog) return;
-    const lines = wasm.scriptConsoleJson();
-    inspConsoleLog.innerHTML = "";
-    if (!lines || lines.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "list-row-meta";
-      empty.textContent = "No script console output yet.";
-      inspConsoleLog.appendChild(empty);
-      return;
-    }
-    for (const entry of lines) {
-      const div = document.createElement("div");
-      const lvl = (entry.level || "info").toLowerCase();
-      div.className = "console-line" + (lvl === "error" ? " error" : lvl === "warn" ? " warn" : "");
-      div.textContent = `[#${entry.slot ?? 0}] ${entry.text || ""}`;
-      inspConsoleLog.appendChild(div);
-    }
-    inspConsoleLog.scrollTop = inspConsoleLog.scrollHeight;
-  }
-  if (btnConsoleRefresh) btnConsoleRefresh.addEventListener("click", refreshConsoleUi);
-
-  function refreshInspectorUi(forceText) {
-    const data = wasm.inspectorJson();
-    if (data) {
-      if (inspSlotSelect) {
-        inspSlotSelect.innerHTML = "";
-        for (const s of data.slots || []) {
-          const opt = document.createElement("option");
-          opt.value = String(s.id);
-          opt.textContent = s.script ? `${s.name} [${s.script}]` : s.name;
-          if (s.id === data.selectedId) opt.selected = true;
-          inspSlotSelect.appendChild(opt);
-        }
-      }
-      if (inspReparentSelect) {
-        inspReparentSelect.innerHTML = `<option value="0">Root (0)</option>`;
-        for (const s of data.slots || []) {
-          if (s.id === data.selectedId) continue;
-          const opt = document.createElement("option");
-          opt.value = String(s.id);
-          opt.textContent = `${s.name} (#${s.id})`;
-          inspReparentSelect.appendChild(opt);
-        }
-      }
-      if (inspFuel) inspFuel.textContent = `Fuel ${data.fuel || 0}`;
-      if (scriptSourceEl && (forceText || data.selectedId !== lastSelectedSlotId)) {
-        scriptSourceEl.value = data.source || "";
-        lastSelectedSlotId = data.selectedId;
-      }
-      if (scriptStatusEl) {
-        if (data.error) {
-          scriptStatusEl.textContent = data.error;
-          scriptStatusEl.className = "script-status err";
-        } else {
-          scriptStatusEl.textContent = `OK • Slot #${data.selectedId} (${data.name})`;
-          scriptStatusEl.className = "script-status";
-        }
-      }
-    }
-
-    const bcomp = wasm.builderComponentsJson();
-    if (bcomp) {
-      if (inspRoleBadge) {
-        const r = bcomp.role || "Builder";
-        inspRoleBadge.textContent = r;
-        inspRoleBadge.className = `role-badge ${r}`;
-      }
-      if (btnBuilderUndo) {
-        btnBuilderUndo.disabled = !bcomp.canUndo;
-        btnBuilderUndo.title = bcomp.undoLabel ? `Undo: ${bcomp.undoLabel} (Ctrl+Z)` : "Undo (Ctrl+Z)";
-      }
-      if (btnBuilderRedo) btnBuilderRedo.disabled = !bcomp.canRedo;
-      if (inspReparentSelect && typeof bcomp.parent === "number") {
-        inspReparentSelect.value = String(bcomp.parent);
-      }
-      if (inspCompList) {
-        inspCompList.innerHTML = "";
-        const comps = bcomp.components || [];
-        if (comps.length === 0) {
-          const empty = document.createElement("div");
-          empty.className = "list-row-meta";
-          empty.textContent = "No components on selected slot.";
-          inspCompList.appendChild(empty);
-        } else {
-          for (const c of comps) {
-            const row = document.createElement("div");
-            row.className = "list-row";
-            const main = document.createElement("div");
-            main.className = "list-row-main";
-            const t = document.createElement("div");
-            t.className = "list-row-title";
-            t.textContent = c.kind || "Component";
-            const m = document.createElement("div");
-            m.className = "list-row-meta";
-            m.textContent = c.summary || "";
-            main.appendChild(t);
-            if (c.summary) main.appendChild(m);
-            const bRem = document.createElement("button");
-            bRem.type = "button";
-            bRem.className = "preset-chip";
-            bRem.textContent = "×";
-            bRem.disabled = bcomp.canEdit === false;
-            bRem.addEventListener("click", () => {
-              if (wasm.builderRemoveComponent(c.index)) {
-                currentEpoch = wasm.ex.nexus_asset_epoch();
-                refreshInspectorUi(false);
-              }
-            });
-            row.appendChild(main);
-            row.appendChild(bRem);
-            inspCompList.appendChild(row);
-          }
-        }
-      }
-    }
-    if (activeInspSub === "console") refreshConsoleUi();
-  }
-
-  function hotReloadScript() {
-    if (!scriptSourceEl) return;
-    const res = wasm.reloadScript(scriptSourceEl.value);
-    if (res.ok) {
-      if (scriptStatusEl) {
-        scriptStatusEl.textContent = `Hot-reloaded! (${res.preserved || 0} state vars preserved)`;
-        scriptStatusEl.className = "script-status";
-      }
-      showToast("Glorious script hot-reloaded");
-    } else if (scriptStatusEl) {
-      scriptStatusEl.textContent = res.error || "Compile error";
-      scriptStatusEl.className = "script-status err";
-    }
-  }
-  if (btnReloadScript) btnReloadScript.addEventListener("click", hotReloadScript);
-  if (scriptSourceEl) {
-    scriptSourceEl.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        e.preventDefault();
-        hotReloadScript();
-      }
-    });
-  }
-  if (inspSlotSelect) {
-    inspSlotSelect.addEventListener("change", () => {
-      wasm.selectSlot(Number(inspSlotSelect.value));
-      refreshInspectorUi(true);
-    });
-  }
-
-  // =========================================================================
-  // Spatial Tiling Script-Graph Workspace (Niri/Hyprland Columns + Live Wires)
-  // =========================================================================
-  const sgOverlay = document.getElementById("script-graph-overlay");
-  const sgWiresSvg = document.getElementById("sg-wires-svg");
-  const sgViewport = document.getElementById("sg-viewport");
-  const sgColumnsEl = document.getElementById("sg-columns");
-  const sgSlotSelect = document.getElementById("sg-slot-select");
-  const sgPresetSelect = document.getElementById("sg-preset-select");
-  const sgStatusEl = document.getElementById("sg-status");
-  const btnSgNewFn = document.getElementById("btn-sg-new-fn");
-  const btnSgRetile = document.getElementById("btn-sg-retile");
-  const btnSgReload = document.getElementById("btn-sg-reload");
-  const btnSgClose = document.getElementById("btn-sg-close");
-  const btnOpenScriptGraph = document.getElementById("btn-open-script-graph");
-  const btnFooterScriptGraph = document.getElementById("btn-footer-script-graph");
-
-  let scriptGraphOpen = false;
-  let sgLastData = null;
-  let sgTileEls = new Map();
-  let sgWirePathEls = [];
-  let sgFloatingPos = new Map();
-  let sgHelperSeq = 1;
-  let sgTetherPath = null;
-  let sgTetherRing = null;
-  let sgTetherDot = null;
-  let sgRedrawScheduled = false;
-
-  function setSgStatus(text, isErr) {
-    if (!sgStatusEl) return;
-    sgStatusEl.textContent = text;
-    sgStatusEl.className = isErr ? "sg-status-pill err" : "sg-status-pill";
-  }
-
-  function scheduleSgWireRedraw() {
-    if (sgRedrawScheduled || !scriptGraphOpen) return;
-    sgRedrawScheduled = true;
-    requestAnimationFrame(() => {
-      sgRedrawScheduled = false;
-      drawSgWires();
-    });
-  }
-
-  function highlightSgWires(matchFn) {
-    for (const entry of sgWirePathEls) {
-      if (!matchFn) {
-        entry.el.classList.remove("hi", "dim");
-      } else if (matchFn(entry.wire)) {
-        entry.el.classList.add("hi");
-        entry.el.classList.remove("dim");
-      } else {
-        entry.el.classList.add("dim");
-        entry.el.classList.remove("hi");
-      }
-    }
-  }
-
-  function focusSgTile(tileId) {
-    const el = sgTileEls.get(tileId);
-    if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
-    el.classList.remove("sg-pulse");
-    void el.offsetWidth;
-    el.classList.add("sg-pulse");
-    const ta = el.querySelector("textarea.sg-code");
-    if (ta) {
-      el.classList.remove("collapsed");
-      ta.focus();
-    }
-    setTimeout(() => {
-      el.classList.remove("sg-pulse");
-      drawSgWires();
-    }, 900);
-    setTimeout(drawSgWires, 240);
-  }
-
-  function makeSvgEl(tag, attrs) {
-    const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
-    for (const [k, v] of Object.entries(attrs || {})) el.setAttribute(k, String(v));
-    return el;
-  }
-
-  function updateSgTetherGeom(anchor) {
-    if (!sgTetherPath || !sgTetherRing || !sgTetherDot) return;
-    const worldEl = sgTileEls.get("tile_world");
-    if (!worldEl || !anchor) {
-      sgTetherPath.setAttribute("d", "");
-      sgTetherRing.setAttribute("opacity", "0");
-      sgTetherDot.setAttribute("opacity", "0");
-      return;
-    }
-    const r = worldEl.getBoundingClientRect();
-    const x1 = r.left + r.width * 0.5;
-    const y1 = r.bottom;
-    const vw = window.innerWidth || 1280;
-    const vh = window.innerHeight || 720;
-    const tx = Math.max(24, Math.min(vw - 24, (Number(anchor.x || 500) / 1000) * vw));
-    const ty = Math.max(72, Math.min(vh - 24, (Number(anchor.y || 500) / 1000) * vh));
-    const dy = Math.max(50, Math.abs(ty - y1) * 0.45);
-    sgTetherPath.setAttribute("d", `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${x1.toFixed(1)} ${(y1 + dy).toFixed(1)}, ${tx.toFixed(1)} ${(ty - dy).toFixed(1)}, ${tx.toFixed(1)} ${ty.toFixed(1)}`);
-    const visOp = anchor.visible === false ? "0.35" : "0.92";
-    sgTetherRing.setAttribute("cx", tx.toFixed(1));
-    sgTetherRing.setAttribute("cy", ty.toFixed(1));
-    sgTetherRing.setAttribute("opacity", visOp);
-    sgTetherDot.setAttribute("cx", tx.toFixed(1));
-    sgTetherDot.setAttribute("cy", ty.toFixed(1));
-    sgTetherDot.setAttribute("opacity", visOp);
-  }
-
-  function drawSgWires() {
-    if (!sgWiresSvg || !scriptGraphOpen || !sgLastData) return;
-    sgWiresSvg.innerHTML = "";
-    sgWirePathEls = [];
-    const wires = (sgLastData.graph && sgLastData.graph.wires) || [];
-
-    // 1. Live 3D Object tether (from tile_world -> live projected 3D reticle on canvas)
-    sgTetherPath = makeSvgEl("path", { class: "sg-wire tether", d: "" });
-    sgTetherRing = makeSvgEl("circle", {
-      r: "12",
-      fill: "rgba(52,211,153,0.12)",
-      stroke: "#34d399",
-      "stroke-width": "2",
-      opacity: "0"
-    });
-    sgTetherDot = makeSvgEl("circle", { r: "3.5", fill: "#6ee7b7", opacity: "0" });
-    sgWiresSvg.appendChild(sgTetherPath);
-    sgWiresSvg.appendChild(sgTetherRing);
-    sgWiresSvg.appendChild(sgTetherDot);
-    updateSgTetherGeom(sgLastData.anchor);
-
-    // 2. Semantic code-to-code & code-to-world Bezier wires
-    const pairCounts = new Map();
-    for (const w of wires) {
-      const srcEl = sgTileEls.get(w.srcTile);
-      const dstEl = sgTileEls.get(w.dstTile);
-      if (!srcEl || !dstEl) continue;
-      const sr = srcEl.getBoundingClientRect();
-      const dr = dstEl.getBoundingClientRect();
-      const pk = `${w.srcTile}->${w.dstTile}`;
-      const idx = pairCounts.get(pk) || 0;
-      pairCounts.set(pk, idx + 1);
-      const laneOff = (idx - 0.5) * 14;
-
-      const goRight = dr.left >= sr.left + 20;
-      const goLeft = dr.right <= sr.right - 20;
-      let x1, y1, x2, y2, cx1, cy1, cx2, cy2;
-      if (goRight) {
-        x1 = sr.right;
-        y1 = Math.min(sr.bottom - 18, sr.top + 38 + idx * 18);
-        x2 = dr.left;
-        y2 = dr.top + Math.min(44 + idx * 14, dr.height * 0.65);
-        const dx = Math.max(46, (x2 - x1) * 0.48);
-        cx1 = x1 + dx; cy1 = y1;
-        cx2 = x2 - dx; cy2 = y2;
-      } else if (goLeft) {
-        x1 = sr.left;
-        y1 = Math.min(sr.bottom - 18, sr.top + 38 + idx * 18);
-        x2 = dr.right;
-        y2 = dr.top + Math.min(44 + idx * 14, dr.height * 0.65);
-        const dx = Math.max(46, (x1 - x2) * 0.48);
-        cx1 = x1 - dx; cy1 = y1;
-        cx2 = x2 + dx; cy2 = y2;
-      } else {
-        x1 = sr.right;
-        y1 = sr.top + sr.height * 0.5 + laneOff;
-        x2 = dr.right;
-        y2 = dr.top + dr.height * 0.5 + laneOff;
-        const arc = 48 + idx * 14;
-        cx1 = x1 + arc; cy1 = y1;
-        cx2 = x2 + arc; cy2 = y2;
-      }
-
-      const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-      const cls = w.kind === "call" ? "call" : w.kind === "state" ? "state" : "world";
-      const path = makeSvgEl("path", { class: `sg-wire ${cls}`, d });
-      const endDot = makeSvgEl("circle", {
-        cx: x2.toFixed(1),
-        cy: y2.toFixed(1),
-        r: "3.2",
-        fill: cls === "call" ? "#38bdf8" : cls === "state" ? "#fbbf24" : "#34d399"
-      });
-      sgWiresSvg.appendChild(path);
-      sgWiresSvg.appendChild(endDot);
-      sgWirePathEls.push({ el: path, wire: w });
-    }
-  }
-
-  function enableSgTileDrag(tileEl, handleEl, tileId) {
-    handleEl.addEventListener("mousedown", (e) => {
-      if (!tileEl.classList.contains("floating")) return;
-      if (e.target.closest("button")) return;
-      e.preventDefault();
-      const startX = e.clientX;
-      const startY = e.clientY;
-      const rect = tileEl.getBoundingClientRect();
-      const origLeft = rect.left;
-      const origTop = rect.top;
-      const onMove = (ev) => {
-        const nl = Math.max(8, Math.min(window.innerWidth - 120, origLeft + (ev.clientX - startX)));
-        const nt = Math.max(58, Math.min(window.innerHeight - 60, origTop + (ev.clientY - startY)));
-        tileEl.style.left = `${nl}px`;
-        tileEl.style.top = `${nt}px`;
-        sgFloatingPos.set(tileId, { left: nl, top: nt });
-        scheduleSgWireRedraw();
-      };
-      const onUp = () => {
-        window.removeEventListener("mousemove", onMove);
-        window.removeEventListener("mouseup", onUp);
-      };
-      window.addEventListener("mousemove", onMove);
-      window.addEventListener("mouseup", onUp);
-    });
-  }
-
-  function toggleSgTileFloat(tileEl, tileId, colEl, btnEl) {
-    const isFloat = tileEl.classList.toggle("floating");
-    if (isFloat) {
-      const saved = sgFloatingPos.get(tileId);
-      const r = tileEl.getBoundingClientRect();
-      const left = saved ? saved.left : Math.max(20, Math.min(window.innerWidth - 380, r.left + 16));
-      const top = saved ? saved.top : Math.max(66, Math.min(window.innerHeight - 260, r.top + 12));
-      tileEl.style.left = `${left}px`;
-      tileEl.style.top = `${top}px`;
-      sgFloatingPos.set(tileId, { left, top });
-      sgOverlay.appendChild(tileEl);
-      btnEl.textContent = "Tile";
-      btnEl.classList.add("active");
-    } else {
-      sgFloatingPos.delete(tileId);
-      tileEl.style.left = "";
-      tileEl.style.top = "";
-      colEl.appendChild(tileEl);
-      btnEl.textContent = "Float";
-      btnEl.classList.remove("active");
-    }
-    scheduleSgWireRedraw();
-  }
-
-  function renderScriptGraph() {
-    if (!sgColumnsEl) return;
-    const data = wasm.scriptGraphJson();
-    if (!data) return;
-    sgLastData = data;
-
-    // Populate slot selector from inspector list
-    const insp = wasm.inspectorJson();
-    if (sgSlotSelect && insp && Array.isArray(insp.slots)) {
-      sgSlotSelect.innerHTML = "";
-      for (const s of insp.slots) {
-        const opt = document.createElement("option");
-        opt.value = String(s.id);
-        opt.textContent = s.script ? `${s.name} [${s.script}]` : `${s.name} (#${s.id})`;
-        if (s.id === data.slotId) opt.selected = true;
-        sgSlotSelect.appendChild(opt);
-      }
-    }
-
-    // Clear any previously detached floating tiles from overlay
-    sgOverlay.querySelectorAll(":scope > .sg-tile.floating").forEach((el) => el.remove());
-    sgColumnsEl.innerHTML = "";
-    sgTileEls.clear();
-
-    const tiles = (data.graph && data.graph.tiles) || [];
-    const wires = (data.graph && data.graph.wires) || [];
-    let maxCol = 1;
-    for (const t of tiles) maxCol = Math.max(maxCol, Number(t.column || 0));
-    maxCol = Math.max(maxCol, 2);
-
-    const colNames = [
-      "Col 0 · 3D Anchor & State",
-      "Col 1 · Event Entrypoints",
-      "Col 2 · Go-To-Def Helpers",
-      "Col 3 · Callees",
-      "Col 4 · Leaf Helpers"
-    ];
-    const colEls = [];
-    for (let c = 0; c <= maxCol; c++) {
-      const colEl = document.createElement("div");
-      colEl.className = "sg-column";
-      colEl.dataset.col = String(c);
-      const hdr = document.createElement("div");
-      hdr.className = "sg-col-header";
-      hdr.innerHTML = `<span>${colNames[c] || `Col ${c} · Helpers`}</span>`;
-      colEl.appendChild(hdr);
-      colEl.addEventListener("scroll", scheduleSgWireRedraw, { passive: true });
-      sgColumnsEl.appendChild(colEl);
-      colEls.push(colEl);
-    }
-
-    // Build Column 0 Live 3D Object / NexusDb Anchor Tile (`tile_world`)
-    const worldTile = document.createElement("div");
-    worldTile.className = "sg-tile kind-world";
-    worldTile.dataset.tileId = "tile_world";
-    const worldHead = document.createElement("div");
-    worldHead.className = "sg-tile-head";
-    const worldTitle = document.createElement("div");
-    worldTitle.className = "sg-tile-title";
-    worldTitle.innerHTML = `<span class="sg-kind-pill world">3D OBJ</span><span>${data.slotName || `Slot #${data.slotId}`}</span>`;
-    const worldBtns = document.createElement("div");
-    worldBtns.className = "sg-tile-actions";
-    const btnWorldFloat = document.createElement("button");
-    btnWorldFloat.className = "sg-mini-btn";
-    btnWorldFloat.type = "button";
-    btnWorldFloat.textContent = "Float";
-    worldBtns.appendChild(btnWorldFloat);
-    worldHead.appendChild(worldTitle);
-    worldHead.appendChild(worldBtns);
-    worldTile.appendChild(worldHead);
-
-    const db = data.db || {};
-    const anc = data.anchor || {};
-    const worldBody = document.createElement("div");
-    worldBody.className = "sg-world-body";
-    const wx = ((anc.wx || 0) / 100).toFixed(2);
-    const wy = ((anc.wy || 0) / 100).toFixed(2);
-    const wz = ((anc.wz || 0) / 100).toFixed(2);
-    worldBody.innerHTML = `
-      <div class="sg-world-kv"><span>Slot ID</span><span>#${data.slotId}</span></div>
-      <div class="sg-world-kv"><span>World Pos</span><span>(${wx}, ${wy}, ${wz})</span></div>
-      <div class="sg-world-kv"><span>NexusDb</span><span>${db.tables || 0} tbl · ${db.rows || 0} rows</span></div>
-      <div class="sg-world-kv"><span>Merkle</span><span>${String(db.merkle || "00000000").slice(0, 12)}</span></div>
-      <div class="sg-world-kv"><span>VM Fuel</span><span>${data.fuel || 0} ops</span></div>
-    `;
-    worldTile.appendChild(worldBody);
-    colEls[0].appendChild(worldTile);
-    sgTileEls.set("tile_world", worldTile);
-    enableSgTileDrag(worldTile, worldHead, "tile_world");
-    btnWorldFloat.addEventListener("click", () => toggleSgTileFloat(worldTile, "tile_world", colEls[0], btnWorldFloat));
-    if (sgFloatingPos.has("tile_world")) toggleSgTileFloat(worldTile, "tile_world", colEls[0], btnWorldFloat);
-
-    // Build Code Tiles
-    for (const t of tiles) {
-      const colIdx = Math.max(0, Math.min(colEls.length - 1, Number(t.column || 0)));
-      const tileEl = document.createElement("div");
-      const kind = t.kind || "fn";
-      tileEl.className = `sg-tile kind-${kind}`;
-      tileEl.dataset.tileId = t.id;
-      tileEl.dataset.tileKind = kind;
-      tileEl.dataset.tileCol = String(colIdx);
-
-      const head = document.createElement("div");
-      head.className = "sg-tile-head";
-      const title = document.createElement("div");
-      title.className = "sg-tile-title";
-      const pill = document.createElement("span");
-      pill.className = `sg-kind-pill ${kind}`;
-      pill.textContent = kind === "state" ? "STATE" : kind === "entry" ? "ENTRY" : kind === "type" ? "TYPE" : "FN";
-      const nmSpan = document.createElement("span");
-      nmSpan.textContent = t.name;
-      title.appendChild(pill);
-      title.appendChild(nmSpan);
-
-      const acts = document.createElement("div");
-      acts.className = "sg-tile-actions";
-      const btnCol = document.createElement("button");
-      btnCol.className = "sg-mini-btn";
-      btnCol.type = "button";
-      btnCol.textContent = "−";
-      btnCol.title = "Collapse / Expand tile";
-      btnCol.addEventListener("click", () => {
-        const collapsed = tileEl.classList.toggle("collapsed");
-        btnCol.textContent = collapsed ? "+" : "−";
-        scheduleSgWireRedraw();
-      });
-      const btnFloat = document.createElement("button");
-      btnFloat.className = "sg-mini-btn";
-      btnFloat.type = "button";
-      btnFloat.textContent = "Float";
-      btnFloat.title = "Detach floating window over 3D viewport";
-      acts.appendChild(btnCol);
-      acts.appendChild(btnFloat);
-      head.appendChild(title);
-      head.appendChild(acts);
-      tileEl.appendChild(head);
-
-      const ta = document.createElement("textarea");
-      ta.className = "sg-code";
-      ta.spellcheck = false;
-      ta.value = t.source || "";
-      const lineCount = Math.max(3, Math.min(16, (t.source || "").split("\n").length + 1));
-      ta.rows = lineCount;
-      ta.addEventListener("keydown", (e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-          e.preventDefault();
-          reassembleAndReloadScriptGraph();
-        }
-      });
-      ta.addEventListener("input", scheduleSgWireRedraw);
-      tileEl.appendChild(ta);
-
-      // Outgoing semantic wire chips (Click = Spatial Go-To-Definition!)
-      const outWires = wires.filter((w) => w.srcTile === t.id);
-      if (outWires.length > 0) {
-        const chips = document.createElement("div");
-        chips.className = "sg-chips";
-        for (const w of outWires) {
-          const chip = document.createElement("button");
-          chip.type = "button";
-          chip.className = `sg-chip ${w.kind}`;
-          const icon = w.kind === "call" ? "→" : w.kind === "state" ? "◆" : "⚡";
-          chip.textContent = `${icon} ${w.symbol}`;
-          chip.title = w.kind === "call"
-            ? `Go to definition: ${w.symbol}()`
-            : w.kind === "state"
-              ? `Go to State var: ${w.symbol}`
-              : `Wired to 3D Object / NexusDb: ${w.symbol}()`;
-          chip.addEventListener("mouseenter", () => {
-            highlightSgWires((x) => x.srcTile === w.srcTile && x.dstTile === w.dstTile && x.symbol === w.symbol);
-          });
-          chip.addEventListener("mouseleave", () => highlightSgWires(null));
-          chip.addEventListener("click", () => focusSgTile(w.dstTile));
-          chips.appendChild(chip);
-        }
-        tileEl.appendChild(chips);
-      }
-
-      tileEl.addEventListener("mouseenter", () => {
-        highlightSgWires((x) => x.srcTile === t.id || x.dstTile === t.id);
-      });
-      tileEl.addEventListener("mouseleave", () => highlightSgWires(null));
-
-      colEls[colIdx].appendChild(tileEl);
-      sgTileEls.set(t.id, tileEl);
-      enableSgTileDrag(tileEl, head, t.id);
-      btnFloat.addEventListener("click", () => toggleSgTileFloat(tileEl, t.id, colEls[colIdx], btnFloat));
-      if (sgFloatingPos.has(t.id)) toggleSgTileFloat(tileEl, t.id, colEls[colIdx], btnFloat);
-    }
-
-    if (data.error) {
-      setSgStatus(data.error, true);
-    } else {
-      setSgStatus(`${tiles.length} tiles · ${wires.length} wires · Fuel ${data.fuel || 0}`, false);
-    }
-    requestAnimationFrame(drawSgWires);
-  }
-
-  function reassembleAndReloadScriptGraph() {
-    if (!sgOverlay) return;
-    const allTiles = Array.from(sgOverlay.querySelectorAll(".sg-tile[data-tile-kind]"));
-    const orderRank = (k) => (k === "state" ? 0 : k === "type" ? 1 : k === "entry" ? 2 : 3);
-    allTiles.sort((a, b) => {
-      const ra = orderRank(a.dataset.tileKind);
-      const rb = orderRank(b.dataset.tileKind);
-      if (ra !== rb) return ra - rb;
-      return Number(a.dataset.tileCol || 0) - Number(b.dataset.tileCol || 0);
-    });
-    const parts = [];
-    for (const el of allTiles) {
-      const ta = el.querySelector("textarea.sg-code");
-      if (ta && ta.value.trim().length > 0) parts.push(ta.value.trimEnd());
-    }
-    const combined = parts.join("\n\n") + "\n";
-    const res = wasm.reloadScript(combined);
-    if (res && res.ok) {
-      if (scriptSourceEl) scriptSourceEl.value = combined;
-      refreshInspectorUi(true);
-      renderScriptGraph();
-      setSgStatus(`Hot-reloaded! (${res.preserved || 0} state vars preserved)`, false);
-      showToast("Script Graph hot-reloaded");
-    } else {
-      const err = (res && res.error) || "Compile error";
-      setSgStatus(err, true);
-      showToast(err);
-    }
-  }
-
-  function addNewFnTile() {
-    if (!sgColumnsEl) return;
-    const cols = sgColumnsEl.querySelectorAll(".sg-column");
-    const targetCol = cols[Math.min(2, cols.length - 1)];
-    if (!targetCol) return;
-    const fnName = `helper_${sgHelperSeq++}`;
-    const tid = `tile_${fnName}`;
-    const tileEl = document.createElement("div");
-    tileEl.className = "sg-tile kind-fn sg-pulse";
-    tileEl.dataset.tileId = tid;
-    tileEl.dataset.tileKind = "fn";
-    tileEl.dataset.tileCol = "2";
-    const head = document.createElement("div");
-    head.className = "sg-tile-head";
-    head.innerHTML = `<div class="sg-tile-title"><span class="sg-kind-pill fn">FN</span><span>${fnName}</span></div>`;
-    const acts = document.createElement("div");
-    acts.className = "sg-tile-actions";
-    const btnFloat = document.createElement("button");
-    btnFloat.className = "sg-mini-btn";
-    btnFloat.type = "button";
-    btnFloat.textContent = "Float";
-    acts.appendChild(btnFloat);
-    head.appendChild(acts);
-    tileEl.appendChild(head);
-    const ta = document.createElement("textarea");
-    ta.className = "sg-code";
-    ta.spellcheck = false;
-    ta.rows = 5;
-    ta.value = `fn ${fnName}(t: f32) -> f32 {\n    return sin(t * 2.0) * 0.5 + 0.5;\n}`;
-    ta.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        e.preventDefault();
-        reassembleAndReloadScriptGraph();
-      }
-    });
-    tileEl.appendChild(ta);
-    targetCol.appendChild(tileEl);
-    sgTileEls.set(tid, tileEl);
-    enableSgTileDrag(tileEl, head, tid);
-    btnFloat.addEventListener("click", () => toggleSgTileFloat(tileEl, tid, targetCol, btnFloat));
-    tileEl.scrollIntoView({ behavior: "smooth", inline: "center" });
-    ta.focus();
-    setSgStatus(`Added ${fnName}() — press Ctrl+Enter to wire & reload`, false);
-    scheduleSgWireRedraw();
-  }
-
-  function setScriptGraphOpen(open) {
-    scriptGraphOpen = !!open;
-    if (!sgOverlay) return;
-    sgOverlay.hidden = !scriptGraphOpen;
-    if (scriptGraphOpen) {
-      if (dashOpen) setDashOpen(false);
-      if (quickChatOpen) setQuickChatOpen(false);
-      heldKeys = 0;
-      primaryMouseHeld = false;
-      dragging = false;
-      renderScriptGraph();
-    } else if (sgWiresSvg) {
-      sgWiresSvg.innerHTML = "";
-    }
-  }
-
-  if (sgViewport) sgViewport.addEventListener("scroll", scheduleSgWireRedraw, { passive: true });
-  window.addEventListener("resize", scheduleSgWireRedraw);
-  if (btnOpenScriptGraph) btnOpenScriptGraph.addEventListener("click", () => setScriptGraphOpen(true));
-  if (btnFooterScriptGraph) btnFooterScriptGraph.addEventListener("click", () => setScriptGraphOpen(true));
-  if (btnSgClose) btnSgClose.addEventListener("click", () => setScriptGraphOpen(false));
-  if (btnSgReload) btnSgReload.addEventListener("click", reassembleAndReloadScriptGraph);
-  if (btnSgNewFn) btnSgNewFn.addEventListener("click", addNewFnTile);
-  if (btnSgRetile) {
-    btnSgRetile.addEventListener("click", () => {
-      sgFloatingPos.clear();
-      renderScriptGraph();
-    });
-  }
-  if (sgSlotSelect) {
-    sgSlotSelect.addEventListener("change", () => {
-      wasm.selectSlot(Number(sgSlotSelect.value));
-      refreshInspectorUi(true);
-      renderScriptGraph();
-    });
-  }
-  if (sgPresetSelect) {
-    sgPresetSelect.addEventListener("change", () => {
-      const p = sgPresetSelect.value;
-      if (!p) return;
-      if (wasm.applyScriptExample(p) || wasm.applyScriptPreset(p)) {
-        refreshInspectorUi(true);
-        renderScriptGraph();
-        showToast(`Loaded ${p} into Script Graph`);
-      }
-      sgPresetSelect.value = "";
-    });
-  }
-  if (btnCompAdd) {
-    btnCompAdd.addEventListener("click", () => {
-      const kind = inspCompKind ? inspCompKind.value : "";
-      if (kind && wasm.builderAddComponent(kind)) {
-        currentEpoch = wasm.ex.nexus_asset_epoch();
-        refreshInspectorUi(false);
-        showToast(`Added ${kind}`);
-      }
-    });
-  }
-  if (btnBuilderReparent) {
-    btnBuilderReparent.addEventListener("click", () => {
-      const childId = inspSlotSelect ? Number(inspSlotSelect.value) : 0;
-      const parentId = inspReparentSelect ? Number(inspReparentSelect.value) : 0;
-      if (childId > 0 && wasm.builderReparent(childId, parentId)) {
-        refreshInspectorUi(false);
-        showToast(`Reparented slot #${childId} -> #${parentId}`);
-      }
-    });
-  }
-  if (btnBuilderDup) {
-    btnBuilderDup.addEventListener("click", () => {
-      if (wasm.builderDuplicate()) {
-        currentEpoch = wasm.ex.nexus_asset_epoch();
-        refreshInspectorUi(true);
-        showToast("Duplicated slot");
-      }
-    });
-  }
-  if (btnBuilderDel) {
-    btnBuilderDel.addEventListener("click", () => {
-      if (wasm.builderDelete()) {
-        currentEpoch = wasm.ex.nexus_asset_epoch();
-        refreshInspectorUi(true);
-        showToast("Deleted slot");
-      }
-    });
-  }
-  if (btnBuilderUndo) {
-    btnBuilderUndo.addEventListener("click", () => {
-      if (wasm.builderUndo()) {
-        currentEpoch = wasm.ex.nexus_asset_epoch();
-        refreshInspectorUi(true);
-        showToast("Undo");
-      }
-    });
-  }
-  if (btnBuilderRedo) {
-    btnBuilderRedo.addEventListener("click", () => {
-      if (wasm.builderRedo()) {
-        currentEpoch = wasm.ex.nexus_asset_epoch();
-        refreshInspectorUi(true);
-        showToast("Redo");
-      }
-    });
-  }
-  const GADGET_NAMES = ["Button", "Slider", "Door", "JumpPad", "NeonSign", "SynthPad"];
-  gadgetBtns.forEach((b) => {
-    b.addEventListener("click", () => {
-      const kind = Number(b.dataset.gadget) | 0;
-      if (wasm.spawnGadget(kind)) {
-        currentEpoch = wasm.ex.nexus_asset_epoch();
-        showToast(`Spawned ${GADGET_NAMES[kind] || "Gadget"}`);
-        if (dashOpen && activeDashTab === "inspector") refreshInspectorUi(true);
-      }
-    });
-  });
-
-  // Live `#[gpu]` Material Shader Editor & Presets
-  if (shaderSourceEl) {
-    const defSrc = wasm.shaderPresetSource("PortalVortex");
-    if (defSrc) shaderSourceEl.value = defSrc;
-  }
-  async function compileLiveShaderUi() {
-    if (!shaderSourceEl) return;
-    const res = wasm.compileLiveShader(shaderSourceEl.value);
-    if (!res || !res.ok) {
-      const msg = res && res.error ? `Line ${res.line || 1}: ${res.error}` : "Shader compile error";
-      if (shaderStatusEl) {
-        shaderStatusEl.textContent = msg;
-        shaderStatusEl.className = "script-status err";
-      }
-      return;
-    }
-    try {
-      if (typeof renderer.setLiveMaterialShader === "function") {
-        await renderer.setLiveMaterialShader(res.materialId, res.wgsl, res.glsl, !!res.hasAlpha);
-      }
-      currentEpoch = wasm.ex.nexus_asset_epoch();
-      if (shaderStatusEl) {
-        shaderStatusEl.textContent = `Compiled live #[gpu] shader -> mat #${res.materialId}`;
-        shaderStatusEl.className = "script-status";
-      }
-      showToast("Compiled live #[gpu] shader!");
-    } catch (err) {
-      if (shaderStatusEl) {
-        shaderStatusEl.textContent = `GPU Error: ${err.message}`;
-        shaderStatusEl.className = "script-status err";
-      }
-    }
-  }
-  if (btnCompileShader) btnCompileShader.addEventListener("click", compileLiveShaderUi);
-  if (shaderSourceEl) {
-    shaderSourceEl.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-        e.preventDefault();
-        compileLiveShaderUi();
-      }
-    });
-  }
-  for (const chip of shaderPresetChips) {
-    chip.addEventListener("click", () => {
-      const name = chip.dataset.shaderPreset;
-      const src = wasm.shaderPresetSource(name);
-      if (src && shaderSourceEl) {
-        shaderSourceEl.value = src;
-        compileLiveShaderUi();
-      }
-    });
-  }
-
-  // ---- Personal Inventory (`.nxslot` / `.nxho` base64 persisted in `localStorage`) ----
-  function u8ToBase64(u8) {
-    let bin = "";
-    for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
-    return btoa(bin);
-  }
+  // ---- Personal Inventory Boot Load (`.nxslot` / `.nxho` base64 persisted in `localStorage`) ----
   function base64ToU8(b64) {
     const bin = atob(b64);
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
     return out;
-  }
-  function persistInventoryToStorage() {
-    try {
-      const items = wasm.inventoryList();
-      const packets = [];
-      for (const it of items) {
-        const pkt = wasm.inventoryExport(it.hash);
-        if (pkt.byteLength > 0) packets.push(u8ToBase64(pkt));
-      }
-      localStorage.setItem(INV_STORAGE_KEY, JSON.stringify(packets));
-    } catch (_err) {}
   }
   function loadInventoryFromStorage() {
     try {
@@ -5942,346 +4595,15 @@ async function bootBrowserApp() {
       }
     } catch (_err) {}
   }
-  function refreshInventoryUi() {
-    if (!invListEl) return;
-    const items = wasm.inventoryList();
-    if (invCountEl) invCountEl.textContent = `${items.length} item${items.length === 1 ? "" : "s"}`;
-    invListEl.innerHTML = "";
-    if (items.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "list-row-meta";
-      empty.textContent = "No saved slots yet. Select a Slot & click Save Selected.";
-      invListEl.appendChild(empty);
-      return;
-    }
-    for (const it of items) {
-      const row = document.createElement("div");
-      row.className = "list-row";
-      const left = document.createElement("div");
-      left.className = "list-row-main";
-      const nm = document.createElement("div");
-      nm.className = "list-row-title";
-      nm.textContent = it.name;
-      const meta = document.createElement("div");
-      meta.className = "list-row-meta";
-      meta.textContent = `${it.hash.slice(0, 8)} • ${it.slots}s • ${it.bytes}B`;
-      left.appendChild(nm);
-      left.appendChild(meta);
-      const bSpawn = document.createElement("button");
-      bSpawn.type = "button";
-      bSpawn.className = "preset-chip";
-      bSpawn.textContent = "Spawn";
-      bSpawn.addEventListener("click", () => {
-        if (wasm.inventorySpawn(it.hash)) {
-          currentEpoch = wasm.ex.nexus_asset_epoch();
-          showToast(`Spawned ${it.name}`);
-        }
-      });
-      const bDel = document.createElement("button");
-      bDel.type = "button";
-      bDel.className = "preset-chip";
-      bDel.textContent = "×";
-      bDel.addEventListener("click", () => {
-        wasm.inventoryRemove(it.hash);
-        persistInventoryToStorage();
-        refreshInventoryUi();
-      });
-      row.appendChild(left);
-      row.appendChild(bSpawn);
-      row.appendChild(bDel);
-      invListEl.appendChild(row);
-    }
-  }
   loadInventoryFromStorage();
-  if (btnInvSave) {
-    btnInvSave.addEventListener("click", () => {
-      const nm = invSaveName ? invSaveName.value.trim() : "";
-      const hx = wasm.inventorySaveSelected(nm);
-      if (hx) {
-        if (invSaveName) invSaveName.value = "";
-        persistInventoryToStorage();
-        refreshInventoryUi();
-        showToast(`Saved .nxslot (${hx.slice(0, 8)})`);
-      } else {
-        showToast("Select a Slot first to save");
-      }
-    });
-  }
-  if (btnBrushUndo) btnBrushUndo.addEventListener("click", () => { if (wasm.brushEvent(3)) showToast("Undid ribbon stroke"); });
-  if (btnBrushClear) btnBrushClear.addEventListener("click", () => { wasm.brushEvent(4); showToast("Cleared ribbon strokes"); });
-
-  // ---- Profile Name, People Tab, Friends, Roles, Kick, Chat ----
-  if (btnProfileSave) {
-    btnProfileSave.addEventListener("click", () => {
-      const nextName = profileNameInput ? profileNameInput.value.trim().slice(0, 32) : "";
-      if (!nextName) return;
-      profile.name = nextName;
-      saveProfileToStorage(profile);
-      wasm.profileSetName(nextName);
-      flushRelayTxQueue();
-      showToast(`Display name set to ${nextName}`);
-    });
-  }
-
-  function persistFriendsToStorage() {
-    try {
-      const raw = wasm.friendsJson();
-      if (raw) localStorage.setItem(FRIENDS_STORAGE_KEY, raw);
-    } catch (_err) {}
-  }
-
-  const ROLE_RANK_MAP = { Visitor: 0, Builder: 1, Admin: 2, Owner: 3 };
-  function refreshPeopleUi(peopleDataOpt) {
-    const people = peopleDataOpt || wasm.peopleJson();
-    if (people && people.self && peopleSelfRole) {
-      const r = people.self.role || "Visitor";
-      peopleSelfRole.textContent = r;
-      peopleSelfRole.className = `role-badge ${r}`;
-    }
-    const selfRole = (people && people.self && people.self.role) || "Visitor";
-    const canModerate = selfRole === "Owner" || selfRole === "Admin";
-
-    if (peoplePeersList) {
-      peoplePeersList.innerHTML = "";
-      const peers = (people && people.peers) ? people.peers : [];
-      if (peers.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "list-row-meta";
-        empty.textContent = "No other peers in this room yet.";
-        peoplePeersList.appendChild(empty);
-      } else {
-        for (const p of peers) {
-          const row = document.createElement("div");
-          row.className = "list-row";
-          row.style.flexWrap = "wrap";
-
-          const main = document.createElement("div");
-          main.className = "list-row-main";
-          const title = document.createElement("div");
-          title.className = "list-row-title";
-          const spk = document.createElement("span");
-          spk.className = "speak-dot" + (p.speaking ? " speaking" : "");
-          title.appendChild(spk);
-          title.appendChild(document.createTextNode(p.name || p.nodeId.slice(0, 8)));
-          const badge = document.createElement("span");
-          const role = p.role || "Visitor";
-          badge.className = `role-badge ${role}`;
-          badge.textContent = role;
-          title.appendChild(badge);
-          const meta = document.createElement("div");
-          meta.className = "list-row-meta";
-          const distStr = typeof p.dist === "number" ? `${p.dist.toFixed(1)}m` : "";
-          meta.textContent = `${p.nodeId.slice(0, 10)}…${distStr ? " • " + distStr : ""}`;
-          main.appendChild(title);
-          main.appendChild(meta);
-
-          const controls = document.createElement("div");
-          controls.className = "drawer-row";
-
-          const mix = rtc.getPeerMix(p.nodeId);
-          const bMute = document.createElement("button");
-          bMute.type = "button";
-          bMute.className = "preset-chip" + (mix.muted ? " active" : "");
-          bMute.textContent = mix.muted ? "Unmute" : "Mute";
-          bMute.addEventListener("click", () => {
-            const cur = rtc.getPeerMix(p.nodeId);
-            rtc.setPeerMuted(p.nodeId, !cur.muted);
-            bMute.textContent = cur.muted ? "Unmute" : "Mute";
-            bMute.classList.toggle("active", cur.muted);
-          });
-
-          const vol = document.createElement("input");
-          vol.type = "range";
-          vol.className = "vol-slider";
-          vol.min = "0";
-          vol.max = "2";
-          vol.step = "0.05";
-          vol.value = String(mix.volume);
-          vol.title = "Peer Voice Volume";
-          vol.addEventListener("input", () => {
-            rtc.setPeerVolume(p.nodeId, Number(vol.value));
-          });
-
-          controls.appendChild(bMute);
-          controls.appendChild(vol);
-
-          if (!p.friend) {
-            const bAddF = document.createElement("button");
-            bAddF.type = "button";
-            bAddF.className = "preset-chip";
-            bAddF.textContent = "+ Friend";
-            bAddF.addEventListener("click", () => {
-              if (wasm.friendAdd(p.nodeId)) {
-                persistFriendsToStorage();
-                refreshPeopleUi();
-                showToast(`Added ${p.name || "peer"} as friend`);
-              }
-            });
-            controls.appendChild(bAddF);
-          }
-
-          if (canModerate && role !== "Owner") {
-            const roleSel = document.createElement("select");
-            roleSel.className = "drawer-select";
-            roleSel.style.width = "auto";
-            roleSel.style.padding = "3px 6px";
-            roleSel.style.fontSize = "10.5px";
-            for (const [rName, rRank] of [["Visitor", 0], ["Builder", 1], ["Admin", 2]]) {
-              const opt = document.createElement("option");
-              opt.value = String(rRank);
-              opt.textContent = rName;
-              if (ROLE_RANK_MAP[role] === rRank) opt.selected = true;
-              roleSel.appendChild(opt);
-            }
-            roleSel.addEventListener("change", () => {
-              const rank = Number(roleSel.value) | 0;
-              if (wasm.peerSetRole(p.nodeId, rank)) {
-                flushRelayTxQueue();
-                refreshPeopleUi();
-              }
-            });
-            const bKick = document.createElement("button");
-            bKick.type = "button";
-            bKick.className = "drawer-btn danger sm";
-            bKick.textContent = "Kick";
-            bKick.addEventListener("click", () => {
-              if (wasm.peerKick(p.nodeId)) {
-                flushRelayTxQueue();
-                showToast(`Kicked ${p.name || p.nodeId.slice(0, 8)}`);
-                refreshPeopleUi();
-              }
-            });
-            controls.appendChild(roleSel);
-            controls.appendChild(bKick);
-          }
-
-          row.appendChild(main);
-          row.appendChild(controls);
-          peoplePeersList.appendChild(row);
-        }
-      }
-    }
-
-    if (peopleFriendsList) {
-      const friends = wasm.friendsListJson();
-      if (friendsCount) friendsCount.textContent = String(friends.length);
-      peopleFriendsList.innerHTML = "";
-      if (friends.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "list-row-meta";
-        empty.textContent = "No friends added yet.";
-        peopleFriendsList.appendChild(empty);
-      } else {
-        for (const f of friends) {
-          const row = document.createElement("div");
-          row.className = "list-row";
-          const main = document.createElement("div");
-          main.className = "list-row-main";
-          const title = document.createElement("div");
-          title.className = "list-row-title";
-          const dot = document.createElement("span");
-          dot.className = "speak-dot" + (f.online ? " speaking" : "");
-          title.appendChild(dot);
-          title.appendChild(document.createTextNode(f.name || f.rootPubkey.slice(0, 10)));
-          const meta = document.createElement("div");
-          meta.className = "list-row-meta";
-          meta.textContent = f.online ? `Online • ?room=${f.room || "lobby"}` : "Offline";
-          main.appendChild(title);
-          main.appendChild(meta);
-
-          const actions = document.createElement("div");
-          actions.className = "drawer-row";
-          if (f.online) {
-            const bJoin = document.createElement("button");
-            bJoin.type = "button";
-            bJoin.className = "preset-chip";
-            bJoin.textContent = "Join";
-            bJoin.addEventListener("click", () => {
-              const res = wasm.friendJoin(f.rootPubkey);
-              if (res && res.room) {
-                switchRoom(res.room, res.hostNodeId || "");
-                setDashOpen(false);
-              } else if (f.room) {
-                switchRoom(f.room, f.nodeId || "");
-                setDashOpen(false);
-              }
-            });
-            actions.appendChild(bJoin);
-          }
-          const bRem = document.createElement("button");
-          bRem.type = "button";
-          bRem.className = "preset-chip";
-          bRem.textContent = "×";
-          bRem.addEventListener("click", () => {
-            wasm.friendRemove(f.rootPubkey);
-            persistFriendsToStorage();
-            refreshPeopleUi();
-          });
-          actions.appendChild(bRem);
-          row.appendChild(main);
-          row.appendChild(actions);
-          peopleFriendsList.appendChild(row);
-        }
-      }
-    }
-
-    if (peopleChatLog) {
-      const msgs = wasm.chatJson();
-      peopleChatLog.innerHTML = "";
-      if (!msgs || msgs.length === 0) {
-        const empty = document.createElement("div");
-        empty.className = "list-row-meta";
-        empty.textContent = "No messages yet. Press Enter in-world or type below.";
-        peopleChatLog.appendChild(empty);
-      } else {
-        for (const m of msgs) {
-          const line = document.createElement("div");
-          const s = document.createElement("span");
-          s.className = "chat-msg-sender";
-          s.textContent = `${m.sender || "Peer"}:`;
-          line.appendChild(s);
-          line.appendChild(document.createTextNode(m.text || ""));
-          if (typeof m.age === "number") {
-            const a = document.createElement("span");
-            a.className = "chat-msg-age";
-            a.textContent = m.age < 60 ? `${Math.round(m.age)}s` : `${Math.round(m.age / 60)}m`;
-            line.appendChild(a);
-          }
-          peopleChatLog.appendChild(line);
-        }
-        peopleChatLog.scrollTop = peopleChatLog.scrollHeight;
-      }
-    }
-  }
-
-  function sendPeopleChat() {
-    if (!peopleChatInput) return;
-    const txt = peopleChatInput.value.trim();
-    if (!txt) return;
-    wasm.chatSend(txt);
-    flushRelayTxQueue();
-    peopleChatInput.value = "";
-    refreshPeopleUi();
-  }
-  if (btnPeopleChatSend) btnPeopleChatSend.addEventListener("click", sendPeopleChat);
-  if (peopleChatInput) {
-    peopleChatInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        sendPeopleChat();
-      }
-    });
-  }
 
   // ---- 3D Transform Gizmos (`G` Move, `R` Rotate, `X` Scale) ----
   function setGizmoUi(modeId) {
     activeGizmoMode = activeGizmoMode === modeId ? -1 : modeId;
     wasm.gizmoSetMode(activeGizmoMode);
-    gizmoBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.gizmo) === activeGizmoMode));
     const names = { "-1": "Off", 0: "Move", 1: "Rotate", 2: "Scale" };
     showToast(`3D Gizmo: ${names[activeGizmoMode] || "Off"}`);
   }
-  gizmoBtns.forEach((b) => b.addEventListener("click", () => setGizmoUi(Number(b.dataset.gizmo))));
 
   // ---- Sunken Lounge Cinema + WebRTC Screen Share (`getDisplayMedia`) ----
   function attachCinemaVideoStream(stream) {
@@ -6318,18 +4640,6 @@ async function bootBrowserApp() {
     }
   }
 
-  function updateScreenShareButtons() {
-    const active = !!cinemaStream;
-    if (btnCinemaShare) {
-      btnCinemaShare.textContent = active ? "Stop Sharing" : "Share Screen";
-      btnCinemaShare.classList.toggle("active", active);
-    }
-    if (btnFooterScreen) {
-      btnFooterScreen.textContent = active ? "Screen: Live" : "Share Screen";
-      btnFooterScreen.classList.toggle("mic-on", active);
-    }
-  }
-
   function stopLocalScreenShare() {
     if (cinemaStream) {
       for (const tr of cinemaStream.getTracks()) tr.stop();
@@ -6338,10 +4648,13 @@ async function bootBrowserApp() {
     rtc.setLocalScreenStream(null);
     const nextRemote = remoteScreenStreams.values().next().value || null;
     attachCinemaVideoStream(nextRemote);
-    updateScreenShareButtons();
   }
 
   async function startCinemaScreenShare() {
+    if (urlParams.get("offline") === "1") {
+      showToast("Offline mode — screen share disabled");
+      return;
+    }
     if (cinemaStream) {
       stopLocalScreenShare();
       showToast("Stopped screen share");
@@ -6359,97 +4672,21 @@ async function bootBrowserApp() {
       rtc.setLocalScreenStream(stream);
       const vTrack = stream.getVideoTracks()[0];
       if (vTrack) vTrack.onended = () => stopLocalScreenShare();
-      updateScreenShareButtons();
       showToast("Streaming screen to Lounge Cinema & peers!");
     } catch (_err) {
       showToast("Screen share cancelled");
     }
   }
-  if (btnCinemaShare) btnCinemaShare.addEventListener("click", startCinemaScreenShare);
-  if (btnFooterScreen) btnFooterScreen.addEventListener("click", startCinemaScreenShare);
-  if (btnCinemaPlay) {
-    btnCinemaPlay.addEventListener("click", () => {
-      wasm.cinemaControl(1, 0);
-      if (cinemaVideo) {
-        if (cinemaVideo.paused) cinemaVideo.play().catch(() => {});
-        else cinemaVideo.pause();
-      }
-    });
-  }
-  if (btnCinemaMute) {
-    btnCinemaMute.addEventListener("click", () => {
-      wasm.cinemaControl(2, 0);
-      if (cinemaVideo) cinemaVideo.muted = !cinemaVideo.muted;
-    });
-  }
+  const toggleScreenShare = startCinemaScreenShare;
 
   function selectToolUi(id) {
     activeToolId = id;
     wasm.setTool(id);
-    toolBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.tool) === id));
     const colors = ["#ffffff", "#38bdf8", "#4ade80", "#c084fc", "#f59e0b", "#22d3ee"];
     const names = ["Grab", "Inspect", "Toolgun", "Glue", "3D Draw", "Wire"];
     if (crosshairEl) crosshairEl.style.background = colors[id] || "#ffffff";
     if (names[id]) showToast(`Tool: ${names[id]}`);
   }
-  toolBtns.forEach((b) => b.addEventListener("click", () => selectToolUi(Number(b.dataset.tool))));
-  emoteBtns.forEach((b) => b.addEventListener("click", () => {
-    const id = Number(b.dataset.emote);
-    wasm.setEmote(id);
-    emoteBtns.forEach((eb) => eb.classList.toggle("active", id !== 0 && Number(eb.dataset.emote) === id));
-  }));
-  todBtns.forEach((b) => b.addEventListener("click", () => {
-    const id = Number(b.dataset.tod);
-    wasm.setTimeOfDay(id);
-    todBtns.forEach((tb) => tb.classList.toggle("active", Number(tb.dataset.tod) === id));
-  }));
-  shapeBtns.forEach((b) => b.addEventListener("click", () => {
-    const id = Number(b.dataset.shape);
-    wasm.setToolgunShape(id);
-    shapeBtns.forEach((sb) => sb.classList.toggle("active", Number(sb.dataset.shape) === id));
-  }));
-  qualityBtns.forEach((b) => b.addEventListener("click", () => {
-    const q = Number(b.dataset.quality) | 0;
-    currentQuality = q;
-    wasm.setQuality(q);
-    try { localStorage.setItem(QUALITY_STORAGE_KEY, String(q)); } catch (_err) {}
-    qualityBtns.forEach((qb) => qb.classList.toggle("active", Number(qb.dataset.quality) === q));
-    showToast(`Quality set to ${["Low", "Medium", "High"][q] || q}`);
-  }));
-  if (btnMirror) btnMirror.addEventListener("click", () => wasm.toggleMirror());
-  if (btnPublicDock) {
-    btnPublicDock.addEventListener("click", () => {
-      publicDockOn = !publicDockOn;
-      wasm.togglePublicDock(publicDockOn);
-      btnPublicDock.classList.toggle("active", publicDockOn);
-      btnPublicDock.textContent = publicDockOn ? "Public Dock: ON" : "Host Public Dock";
-      showToast(publicDockOn ? "Hosting Public Dock at r=30m" : "Public Dock hidden");
-    });
-  }
-  if (btnHovercraft) {
-    btnHovercraft.addEventListener("click", () => {
-      if (wasm.spawnHovercraft()) {
-        currentEpoch = wasm.ex.nexus_asset_epoch();
-        showToast("Spawned Hovercraft — click to pilot!");
-      }
-    });
-  }
-
-  function copyRoomLink() {
-    const base = window.location.origin + window.location.pathname;
-    const shareUrl = wasm.shareJoinUrl(base);
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(shareUrl).then(
-        () => showToast(`Copied invite link (?room=${activeRoomSlug})`),
-        () => showToast(`Invite ready (?room=${activeRoomSlug})`)
-      );
-    } else {
-      showToast(`Room: ?room=${activeRoomSlug}`);
-    }
-  }
-  if (btnCopyRoom) btnCopyRoom.addEventListener("click", copyRoomLink);
-  if (btnCopyRoomSettings) btnCopyRoomSettings.addEventListener("click", copyRoomLink);
-  if (btnShareRoom) btnShareRoom.addEventListener("click", copyRoomLink);
 
   // Public n0 Iroh Relay (iroh-relay-v3/v2/v1) + Race-Free `dns.iroh.link/pkarr` Discovery
   function flushRelayTxQueue() {
@@ -6750,15 +4987,14 @@ async function bootBrowserApp() {
   function connectPublicRelay(targetUrl, hostNodeIdHex, roomSlug) {
     closePublicRelay();
     if (typeof navigator !== "undefined" && navigator.onLine === false) {
-      if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
+      relayStatusText = "Offline / Local P2P";
       return;
     }
     const url = targetUrl || DEFAULT_PUBLIC_IROH_RELAYS[0];
     activeRelayUrl = url;
-    if (relayUrlInput) relayUrlInput.value = url;
     wasm.relaySetUrl(url);
     try {
-      if (relayStatus) relayStatus.textContent = "Connecting…";
+      relayStatusText = "Connecting…";
       const ws = new WebSocket(url, IROH_SUBPROTOCOLS);
       ws.binaryType = "arraybuffer";
       relayWs = ws;
@@ -6768,9 +5004,7 @@ async function bootBrowserApp() {
         opened = true;
         wasm.relaySetProtocol(ws.protocol || "iroh-relay-v3");
         flushRelayTxQueue();
-        if (relayStatus) relayStatus.textContent = `Live (${ws.protocol || "v3"})`;
-        if (relayDot) relayDot.classList.add("live");
-        if (btnRelay) btnRelay.textContent = "Disconnect";
+        relayStatusText = `Live (${ws.protocol || "v3"})`;
         relayKeepaliveTimer = setInterval(() => {
           if (relayWs === ws && ws.readyState === WebSocket.OPEN) {
             wasm.relayKeepalive();
@@ -6798,29 +5032,24 @@ async function bootBrowserApp() {
       };
       ws.onerror = () => {
         if (relayWs !== ws) return;
-        if (relayDot) relayDot.classList.remove("live");
-        if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
-        if (btnRelay) btnRelay.textContent = "Reconnect";
+        relayStatusText = "Offline / Local P2P";
       };
       ws.onclose = () => {
         if (relayWs !== ws) return;
         closePublicRelay();
-        if (relayDot) relayDot.classList.remove("live");
         if (!opened && relayFallbackIdx + 1 < DEFAULT_PUBLIC_IROH_RELAYS.length) {
           relayFallbackIdx++;
           connectPublicRelay(DEFAULT_PUBLIC_IROH_RELAYS[relayFallbackIdx], hostNodeIdHex, roomSlug);
           return;
         }
-        if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
-        if (btnRelay) btnRelay.textContent = "Reconnect";
+        relayStatusText = "Offline / Local P2P";
       };
     } catch (_err) {
-      if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
-      if (btnRelay) btnRelay.textContent = "Reconnect";
+      relayStatusText = "Offline / Local P2P";
     }
   }
 
-  // Conditional WebXR 6DoF ("Enter VR" shown ONLY when immersive-vr is supported)
+  // WebXR 6DoF Session Hook (`navigator.xr`)
   async function startXrSession() {
     if (!navigator.xr || xrSession) return;
     try {
@@ -6832,12 +5061,10 @@ async function bootBrowserApp() {
       xrRefSpace = await session.requestReferenceSpace("local-floor").catch(
         () => session.requestReferenceSpace("local")
       );
-      if (btnVr) btnVr.textContent = "Exit VR";
       session.addEventListener("end", () => {
         xrSession = null;
         xrRefSpace = null;
         wasm.xrSetActive(false);
-        if (btnVr) btnVr.textContent = "Enter VR";
       });
       const onXrFrame = (time, xrFrame) => {
         if (!xrSession) return;
@@ -6896,30 +5123,19 @@ async function bootBrowserApp() {
       showToast("WebXR session cancelled");
     }
   }
-  if (typeof navigator !== "undefined" && navigator.xr && typeof navigator.xr.isSessionSupported === "function") {
-    navigator.xr.isSessionSupported("immersive-vr").then((ok) => {
-      if (ok && btnVr) {
-        btnVr.hidden = false;
-        btnVr.addEventListener("click", () => {
-          if (xrSession) xrSession.end().catch(() => {});
-          else startXrSession();
-        });
-      }
-    }).catch(() => {});
-  }
 
-  if (btnMic) {
-    btnMic.addEventListener("click", async () => {
-      try {
-        const on = await audio.toggleMic();
-        btnMic.textContent = on ? "Mic: Live" : "Mic: Off";
-        btnMic.classList.toggle("mic-on", on);
-        rtc.setLocalAudioStream(on ? audio.micStream : null);
-        showToast(on ? "Voice & lip-sync active" : "Microphone muted");
-      } catch (err) {
-        showToast(`Mic error: ${err.message}`);
-      }
-    });
+  async function toggleMicrophone() {
+    if (urlParams.get("offline") === "1") {
+      showToast("Offline mode — microphone disabled");
+      return;
+    }
+    try {
+      const on = await audio.toggleMic();
+      rtc.setLocalAudioStream(on ? audio.micStream : null);
+      showToast(on ? "Voice & lip-sync active" : "Microphone muted");
+    } catch (err) {
+      showToast(`Mic error: ${err.message}`);
+    }
   }
 
   async function applyPreset(key) {
@@ -6930,14 +5146,11 @@ async function bootBrowserApp() {
       const ep = wasm.loadLocalVrm(null);
       if (ep > 0) {
         currentEpoch = ep;
-        if (statusDot) statusDot.className = "menu-avatar-dot";
         showToast("Equipped Built-in VRM 1.0");
         if (typeof wsUi !== "undefined") wsUi.setActiveAvatarKey("builtin");
       }
       return;
     }
-    if (hudAvatarLabel) hudAvatarLabel.textContent = "Loading…";
-    if (statusDot) statusDot.className = "menu-avatar-dot loading";
     let bytes = presetCache.get(key);
     if (!bytes) {
       bytes = await fetchPresetBytes(key);
@@ -6947,18 +5160,14 @@ async function bootBrowserApp() {
       const ep = wasm.loadLocalVrm(bytes);
       if (ep > 0) {
         currentEpoch = ep;
-        if (presetSelect) presetSelect.value = key;
         const pid = key === "vita.vrm" ? 0 : (key === "shino.vrm" ? 1 : 2);
         wasm.setAvatarPresetId(pid);
-        if (statusDot) statusDot.className = "menu-avatar-dot";
         showToast(`Equipped ${key.replace(/\.vrm$/i, "")}`);
         if (typeof wsUi !== "undefined") wsUi.setActiveAvatarKey(key);
       } else {
-        if (statusDot) statusDot.className = "menu-avatar-dot err";
         showToast(`Failed to parse ${key}`);
       }
     } else {
-      if (statusDot) statusDot.className = "menu-avatar-dot";
       showToast(`Using fallback VRM (${key} offline)`);
     }
   }
@@ -6972,7 +5181,6 @@ async function bootBrowserApp() {
       const res = wasm.worldsImport(bytes);
       if (res && res.worldId) {
         await worldsDb.put(res.worldId, bytes, res.title || file.name);
-        if (dashOpen && activeDashTab === "worlds") refreshSavedWorldsUi();
         showToast(`Imported world "${res.title || res.worldId}"`);
       } else {
         showToast(`Invalid .nxworld: ${file.name}`);
@@ -7004,17 +5212,13 @@ async function bootBrowserApp() {
       }
       return;
     }
-    if (hudAvatarLabel) hudAvatarLabel.textContent = "Parsing…";
-    if (statusDot) statusDot.className = "menu-avatar-dot loading";
     const ep = wasm.loadLocalVrm(bytes);
     if (ep > 0) {
       currentEpoch = ep;
-      if (statusDot) statusDot.className = "menu-avatar-dot";
       wasm.assetAdvertise(1, bytes, file.name);
       flushRelayTxQueue();
       showToast(`Equipped ${file.name}`);
     } else {
-      if (statusDot) statusDot.className = "menu-avatar-dot err";
       showToast(`Invalid VRM: ${file.name}`);
     }
   }
@@ -7120,7 +5324,6 @@ async function bootBrowserApp() {
     if (n > 0) showToast(`Restored ${n} NexusDb cells from IndexedDB`);
   });
 
-  // =========================================================================
   // =========================================================================
   // Thin Web I/O Shim -> Unified Pure-Glorious All-Worldspace 3D UX Engine
   // (100% shared with native Desktop `nexus-desktop` in `worldspace_ui.glorious`!)
@@ -7275,29 +5478,10 @@ async function bootBrowserApp() {
       return;
     }
 
-    // Tab toggles Resonite Dash
+    // Prevent browser focus navigation on Tab repeat
     if (e.code === "Tab") {
       e.preventDefault();
-      if (!e.repeat) setDashOpen(!dashOpen);
       return;
-    }
-    // Escape closes Quick Chat, Script Graph, or Dash
-    if (e.code === "Escape") {
-      if (quickChatOpen) {
-        e.preventDefault();
-        setQuickChatOpen(false);
-        return;
-      }
-      if (scriptGraphOpen) {
-        e.preventDefault();
-        setScriptGraphOpen(false);
-        return;
-      }
-      if (dashOpen) {
-        e.preventDefault();
-        setDashOpen(false);
-        return;
-      }
     }
 
     const inputFocused = isTextInputFocused();
@@ -7308,7 +5492,6 @@ async function bootBrowserApp() {
         e.preventDefault();
         if (wasm.builderUndo()) {
           currentEpoch = wasm.ex.nexus_asset_epoch();
-          if (dashOpen && activeDashTab === "inspector") refreshInspectorUi(true);
           showToast("Undo");
         }
         return;
@@ -7317,29 +5500,13 @@ async function bootBrowserApp() {
         e.preventDefault();
         if (wasm.builderRedo()) {
           currentEpoch = wasm.ex.nexus_asset_epoch();
-          if (dashOpen && activeDashTab === "inspector") refreshInspectorUi(true);
           showToast("Redo");
         }
         return;
       }
     }
 
-    if (inputFocused || quickChatOpen || dashOpen || wsUi.hasAnyOpen()) return;
-
-    // K toggles Spatial Tiling Script-Graph Workspace
-    if (e.code === "KeyK" && !e.repeat) {
-      e.preventDefault();
-      setScriptGraphOpen(!scriptGraphOpen);
-      return;
-    }
-    if (scriptGraphOpen) return;
-
-    // Enter opens Quick Chat
-    if (e.code === "Enter" && !e.repeat) {
-      e.preventDefault();
-      setQuickChatOpen(true);
-      return;
-    }
+    if (inputFocused || wsUi.hasAnyOpen()) return;
 
     const bit = keyMap[e.code];
     if (bit) {
@@ -7364,17 +5531,14 @@ async function bootBrowserApp() {
       else if (e.code === "KeyE") pendingActions |= ACT_INTERACT;
       else if (e.code === "KeyF") wasm.toggleSit();
       else if (e.code === "KeyL") wasm.toggleMirror();
-      else if (e.code === "KeyI") setDashOpen(true, "inspector");
       else if (e.code === "KeyP") pendingActions |= ACT_SPAWN_PROP;
       else if (e.code === "KeyV") pendingActions |= ACT_CYCLE_DEBUG;
       else if (e.code === "KeyT") pendingActions |= ACT_TOGGLE_BOT;
-      else if (e.code === "KeyM") setDashOpen(true, "worlds");
       else if (e.code === "BracketLeft" || e.code === "BracketRight") {
         const opts = ["vita.vrm", "shino.vrm", "kai.vrm", "builtin"];
         const curIdx = opts.indexOf(profile.avatar || "vita.vrm");
         const cur = curIdx >= 0 ? curIdx : 0;
         const next = (cur + (e.code === "BracketRight" ? 1 : opts.length - 1)) % opts.length;
-        if (presetSelect) presetSelect.value = opts[next];
         applyPreset(opts[next]);
       }
     }
@@ -7418,7 +5582,6 @@ async function bootBrowserApp() {
       }
       return;
     }
-    if (dashOpen || quickChatOpen || scriptGraphOpen) return;
     canvas.focus();
     if (e.button === 0 && activeGizmoMode >= 0 && wasm.gizmoPointer(0, e.shiftKey)) {
       gizmoDragging = true;
@@ -7466,7 +5629,7 @@ async function bootBrowserApp() {
       brushDrawing = false;
       return;
     }
-    if (!wsUi.hasAnyOpen() && !dashOpen && !quickChatOpen && dragging && !dragMoved && e.target === canvas && document.pointerLockElement !== canvas) {
+    if (!wsUi.hasAnyOpen() && dragging && !dragMoved && e.target === canvas && document.pointerLockElement !== canvas) {
       pendingActions |= ACT_THROW;
       if (canvas.requestPointerLock) {
         try { canvas.requestPointerLock(); } catch (_err) {}
@@ -7489,7 +5652,6 @@ async function bootBrowserApp() {
       wsUi.handleMouseMove(e.clientX, e.clientY);
       return;
     }
-    if (dashOpen || quickChatOpen) return;
     if (gizmoDragging) {
       accumDx += (e.movementX || 0) * 0.4;
       accumDy += (e.movementY || 0) * 0.4;
@@ -7525,13 +5687,10 @@ async function bootBrowserApp() {
       e.preventDefault();
       return;
     }
-    if (dashOpen || quickChatOpen) return;
     e.preventDefault();
     accumScroll += e.deltaY > 0 ? -1 : 1;
   }, { passive: false });
 
-  if (presetSelect) presetSelect.addEventListener("change", () => applyPreset(presetSelect.value));
-  if (btnUploadVrm && fileInput) btnUploadVrm.addEventListener("click", () => fileInput.click());
   if (fileInput) {
     fileInput.addEventListener("change", () => {
       if (fileInput.files && fileInput.files[0]) handleAssetFile(fileInput.files[0]);
@@ -7560,37 +5719,11 @@ async function bootBrowserApp() {
     }
   });
 
-  if (btnProp) btnProp.addEventListener("click", () => { pendingActions |= ACT_SPAWN_PROP; });
-  if (btnBot) btnBot.addEventListener("click", () => { pendingActions |= ACT_TOGGLE_BOT; });
-  if (btnDebug) btnDebug.addEventListener("click", () => { pendingActions |= ACT_CYCLE_DEBUG; });
-  if (btnReset) {
-    btnReset.addEventListener("click", () => {
-      currentEpoch = wasm.reset();
-      showToast("Home World reset");
-    });
-  }
-
-  if (btnRelay) {
-    btnRelay.addEventListener("click", () => {
-      if (relayWs && relayWs.readyState <= 1) {
-        closePublicRelay();
-        if (relayDot) relayDot.classList.remove("live");
-        if (relayStatus) relayStatus.textContent = "Disconnected";
-        btnRelay.textContent = "Reconnect";
-        return;
-      }
-      relayFallbackIdx = 0;
-      const url = (relayUrlInput ? relayUrlInput.value.trim() : "") || DEFAULT_PUBLIC_IROH_RELAYS[0];
-      connectPublicRelay(url, joinParams.hostNodeId || "", activeRoomSlug);
-    });
-  }
-
   // Auto-connect to live public n0 Iroh Relay unless `?offline=1`
   if (urlParams.get("offline") !== "1") {
     connectPublicRelay(initialRelayUrl, joinParams.hostNodeId || "", activeRoomSlug);
   } else {
-    if (relayStatus) relayStatus.textContent = "Offline / Local P2P";
-    if (btnRelay) btnRelay.textContent = "Connect Relay";
+    relayStatusText = "Offline / Local P2P";
   }
 
   // Optional deep-link `?pos=x,y,z,camYaw,camPitch[,avatarYaw]` for sharing viewpoints
@@ -7618,15 +5751,10 @@ async function bootBrowserApp() {
 
   // 6. Locked 60 FPS `requestAnimationFrame` Render Loop (Zero per-frame allocations)
   let lastTs = performance.now();
-  let fpsAccum = 0;
-  let fpsFrames = 0;
   let hudTick = 0;
-  let stepMsSmooth = 0;
   let lastStatusSeen = "";
   let lastVoiceSampleMs = 0;
   let lastPeoplePollMs = 0;
-  let lastPeopleDomMs = 0;
-  let lastConsolePollMs = 0;
 
   function frame(now) {
     lastFrameMs = now;
@@ -7636,7 +5764,7 @@ async function bootBrowserApp() {
     audio.sampleIntoWasm(wasm);
 
     const wsOpen = wsUi.hasAnyOpen();
-    const inputBlocked = dashOpen || quickChatOpen || isTextInputFocused();
+    const inputBlocked = isTextInputFocused();
     const moveBlocked = inputBlocked || wsOpen;
     const dx = inputBlocked ? 0 : accumDx;
     const dy = inputBlocked ? 0 : accumDy;
@@ -7650,10 +5778,7 @@ async function bootBrowserApp() {
 
     wsUi.step(dt);
 
-    const t0 = performance.now();
     currentEpoch = wasm.step(dt, effectiveKeys, dx, dy, wheel, acts);
-    const stepMs = performance.now() - t0;
-    stepMsSmooth = stepMsSmooth * 0.9 + stepMs * 0.1;
 
     if (cinemaVideo && cinemaVideo.readyState >= 2 && typeof renderer.uploadVideoToTexture === "function") {
       renderer.uploadVideoToTexture(wasm.cinemaTexId(), cinemaVideo);
@@ -7684,42 +5809,17 @@ async function bootBrowserApp() {
 
     // ~10 Hz RTC peer sync + spatial audio listener/panner update (only when needed)
     if (now - lastPeoplePollMs >= 100) {
-      const peopleTabVisible = dashOpen && activeDashTab === "people";
-      if (rtc.hasActiveMediaOrPeers() || peopleTabVisible || (relayWs && relayWs.readyState === WebSocket.OPEN && (hudTick & 15) === 0)) {
+      if (rtc.hasActiveMediaOrPeers() || (relayWs && relayWs.readyState === WebSocket.OPEN && (hudTick & 15) === 0)) {
         lastPeoplePollMs = now;
         const rtcPeers = wasm.rtcPeersJson();
         if (rtcPeers.length > 0 || rtc.peers.size > 0) {
           rtc.syncPeers(rtcPeers);
         }
-        if (rtc.hasRemoteAudio() || peopleTabVisible) {
+        if (rtc.hasRemoteAudio()) {
           const people = wasm.peopleJson();
-          if (people) {
-            if (rtc.hasRemoteAudio()) rtc.updateSpatialAudio(people);
-            if (peopleTabVisible && now - lastPeopleDomMs >= 500) {
-              const ae = document.activeElement;
-              const adjustingControl = ae && (ae.type === "range" || ae.tagName === "SELECT");
-              if (!adjustingControl) {
-                lastPeopleDomMs = now;
-                refreshPeopleUi(people);
-              }
-            }
-          }
+          if (people) rtc.updateSpatialAudio(people);
         }
       }
-    }
-
-    // ~2 Hz Inspector Console live refresh when Console sub-tab is visible
-    if (dashOpen && activeDashTab === "inspector" && activeInspSub === "console" && now - lastConsolePollMs >= 500) {
-      lastConsolePollMs = now;
-      refreshConsoleUi();
-    }
-
-    fpsAccum += dt;
-    fpsFrames++;
-    if (fpsAccum >= 0.4) {
-      if (hudFps) hudFps.textContent = `${Math.round(fpsFrames / fpsAccum)} FPS`;
-      fpsAccum = 0;
-      fpsFrames = 0;
     }
 
     hudTick++;
@@ -7729,8 +5829,8 @@ async function bootBrowserApp() {
       if (hud) {
         activeRoomSlug = hud.room || activeRoomSlug;
         window.__nexusState = {
-          backend: hudBackend ? hudBackend.textContent : "",
-          relayStatus: relayStatus ? relayStatus.textContent : "",
+          backend: renderer.kind,
+          relayStatus: relayStatusText,
           relayConnected: !!hud.relayConnected,
           gossipPeers: Number(hud.gossipPeers || 0),
           livePeers: Number(hud.livePeers || 0),
@@ -7757,12 +5857,8 @@ async function bootBrowserApp() {
           reloadScriptGraph: () => wsUi.reloadGraphFromTiles(),
           focusGraphTile: (id) => wsUi.focusGraphTile(id),
           sendChat: (txt) => (typeof wasm.chatSend === "function" ? wasm.chatSend(txt) : false),
+          enterVr: () => startXrSession(),
         };
-        if (scriptGraphOpen) {
-          const liveSg = wasm.scriptGraphJson();
-          if (liveSg && liveSg.anchor) updateSgTetherGeom(liveSg.anchor);
-        }
-        if (btnCopyRoom) btnCopyRoom.textContent = `?room=${activeRoomSlug}`;
         // Auto-persist NexusDb CRDT snapshot to IndexedDB every ~15s when Merkle changes
         if (now - lastAutoSaveMs >= 15000) {
           lastAutoSaveMs = now;
@@ -7771,24 +5867,9 @@ async function bootBrowserApp() {
             saveNexusDbSnapshot(true);
           }
         }
-        if (worldsCurrentRoom) worldsCurrentRoom.textContent = `?room=${activeRoomSlug}`;
-        if (hudCam) hudCam.textContent = hud.firstPerson ? "1P" : "3P";
-        if (hudAvatarLabel) hudAvatarLabel.textContent = hud.vrmName;
-        if (drawerTris) drawerTris.textContent = `${hud.vrmTris} tris`;
-        if (statBodies) statBodies.textContent = `B:${hud.bodies} J:${hud.joints}`;
-        if (statScripts) statScripts.textContent = `S:${hud.scripts} P:${hud.particles}`;
-        if (statPeers) statPeers.textContent = `Peers:${hud.peers}`;
-        if (statStep) statStep.textContent = `${stepMsSmooth.toFixed(1)} ms`;
-        if (btnMirror) {
-          btnMirror.textContent = hud.mirror ? "Mirror: ON" : "Mirror: OFF";
-          btnMirror.classList.toggle("active", !!hud.mirror);
-        }
-        if (relayDot) relayDot.classList.toggle("live", !!hud.relayConnected);
-        todBtns.forEach((tb) => tb.classList.toggle("active", Number(tb.dataset.tod) === hud.todId));
-        toolBtns.forEach((b) => b.classList.toggle("active", Number(b.dataset.tool) === hud.toolId));
 
         // Minimal Hover HUD & Throw Charge Ring (hidden whenever any 3D Worldspace UI is open)
-        if (!dashOpen && !wsUi.hasAnyOpen()) {
+        if (!wsUi.hasAnyOpen()) {
           let hLabel = hud.hoverLabel || "";
           let hHint = hud.hoverHint || "";
           if (!hLabel && typeof wasm.ex.nexus_hover_json === "function") {
@@ -7821,15 +5902,6 @@ async function bootBrowserApp() {
           if (reticleChargeEl) reticleChargeEl.style.opacity = "0";
         }
 
-        if (dashOpen && activeDashTab === "settings" && assetProgressBox) {
-          const prog = wasm.assetProgressJson();
-          if (prog && prog.length > 0) {
-            assetProgressBox.textContent = prog.map((p) => `${p.name}: ${Math.round((p.progress || 0) * 100)}%`).join(" • ");
-          } else {
-            assetProgressBox.textContent = "";
-          }
-        }
-
         if (hud.avatarRequest) {
           applyPreset(hud.avatarRequest);
         }
@@ -7849,9 +5921,6 @@ async function bootBrowserApp() {
         if (hud.status && hud.status !== lastStatusSeen && acts !== 0) {
           lastStatusSeen = hud.status;
           showToast(hud.status);
-        }
-        if (dashOpen && activeDashTab === "inspector" && hud.selectedSlot !== lastSelectedSlotId) {
-          refreshInspectorUi(false);
         }
       }
     }
