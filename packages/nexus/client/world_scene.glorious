@@ -8,8 +8,8 @@ use covey_math::{Vec2, Vec3, Color, Quat, Mat4, Transform, AABB, sin, atan2, abs
 use nexus_vrm::{parse_glb, VisemeWeights};
 use nexus_physics::{RigidBody, BodyKind, Shape, CharacterInput, WORLD_BODY};
 use nexus_render::{RenderVertex, Texture2D, Material, MeshData, PointLight, CameraUniforms,
-    ShadowUniforms, compute_mirror_camera, SceneDrawList, pack_particle_billboards_into, load_glb,
-    upload_gltf_scene};
+    ShadowUniforms, compute_mirror_camera, SceneDrawList, pack_particle_billboards_into, GltfScene,
+    load_glb, sample_animation, apply_animation_sample, upload_gltf_scene};
 use nexus_terrain::{NEAR_CHUNK_COUNT, HORIZON_RING_COUNT, prop_kind_index};
 use nexus_net::{CellOpKind, world_to_cell, AssetHash};
 use nexus_portals::{SpacePresence, CommonsDirectory, PortalSpec, encode_presence,
@@ -20,10 +20,10 @@ use nexus_homeworld::{ToolMode, time_of_day_label, tool_accent_color};
 use nexus_script::{ScriptContext, ScriptCommand, ScriptStatus};
 use super::db_bridge::{NexusDbBridge};
 use super::world_types::{MAX_PROP_BATCH_COUNT, LIVE_PEER_TIMEOUT_S, HudTelemetry, InputState,
-    VrmAvatar, PropVisual, PendingTone, peer_id_from_node, sanitize_f32, sanitize_vec3,
-    clone_texture_local, clone_rgba_bytes, build_prim_indices, vec_to_bytes32, tool_mode_id,
-    extra_tool_label, emote_kind_id, emote_kind_label, time_of_day_id, copy_mesh_into,
-    copy_terrain_mesh_into};
+    VrmAvatar, PropVisual, AnimatedGlbSubMesh, AnimatedGlbInstance, PendingTone, peer_id_from_node,
+    sanitize_f32, sanitize_vec3, clone_texture_local, clone_rgba_bytes, build_prim_indices,
+    vec_to_bytes32, tool_mode_id, extra_tool_label, emote_kind_id, emote_kind_label, time_of_day_id,
+    copy_mesh_into, copy_terrain_mesh_into};
 use super::world::{NexusApp};
 
 fn mat4_is_identity(m: Mat4) -> Bool {
@@ -208,16 +208,44 @@ impl NexusApp {
     ) -> Result<String, String> {
         let mut parts: Vec<(usize, usize)> = Vec::new();
         let mut bounds = AABB::EMPTY;
+        let mut anim_scene_opt: Option<(GltfScene, Vec<AnimatedGlbSubMesh>)> = None;
 
         // Primary path: full multi-mesh / multi-material PBR glTF 2.0 importer with
-        // embedded PNG/JPEG textures and node hierarchy world transforms.
+        // embedded PNG/JPEG textures, node hierarchy transforms, and live keyframe playback.
         match(load_glb(bytes)) {
             Ok(gltf_scene) => {
+                let has_anims = gltf_scene.animations.len() > 0usize;
                 let prev_draws = self.scene.draws.len();
                 let uploaded = upload_gltf_scene(&gltf_scene, &mut self.scene);
                 Vec::truncate(&mut self.scene.draws, prev_draws);
 
-                if(uploaded.draws.len() > 0usize) {
+                if(has_anims and { uploaded.draws.len() > 0usize }) {
+                    let mut sub_meshes: Vec<AnimatedGlbSubMesh> = Vec::with_capacity(
+                        uploaded.draws.len()
+                    );
+                    for(0usize..uploaded.draws.len()) {
+                        di =>
+                            let d = uploaded.draws[di];
+                            if(d.mesh_id < self.scene.meshes.len()
+                                and { self.scene.meshes[d.mesh_id].vertices.len() >= 3usize }
+                                and { self.scene.meshes[d.mesh_id].indices.len() >= 3usize }) {
+                                let tb = self.scene.meshes[d.mesh_id].bounds.transformed(
+                                    d.world_matrix
+                                );
+                                bounds = bounds.expand_point(tb.min);
+                                bounds = bounds.expand_point(tb.max);
+                                Vec::push(&mut sub_meshes, AnimatedGlbSubMesh {
+                                    node_idx: d.node_index,
+                                    mesh_id: d.mesh_id,
+                                    mat_id: d.material_id
+                                });
+                                Vec::push(&mut parts, (d.mesh_id, d.material_id))
+                            };
+                    };
+                    if(sub_meshes.len() > 0usize) {
+                        anim_scene_opt = Some((gltf_scene, sub_meshes))
+                    };
+                } else if(uploaded.draws.len() > 0usize) {
                     for(0usize..uploaded.draws.len()) {
                         di =>
                             let d = uploaded.draws[di];
@@ -402,8 +430,11 @@ impl NexusApp {
 
         let primary = parts[0];
         let mut extras: Vec<(usize, usize)> = Vec::new();
-        for(1..parts.len()) { k => Vec::push(&mut extras, parts[k]) };
+        if(anim_scene_opt.is_none()) {
+            for(1..parts.len()) { k => Vec::push(&mut extras, parts[k]) };
+        };
         let me = self.local_peer_id();
+        let prop_idx = self.props.len();
         Vec::push(&mut self.props, PropVisual {
             slot_id: sid,
             body_idx: bi,
@@ -428,6 +459,19 @@ impl NexusApp {
             remote_last_rx_s: 0.0f32,
             spawn_shape: 255u8
         });
+        if(anim_scene_opt) {
+            (anim_scene, sub_meshes) => {
+                Vec::push(&mut self.animated_glbs, AnimatedGlbInstance {
+                    prop_idx: prop_idx,
+                    scene: anim_scene,
+                    clip_idx: 0usize,
+                    anim_time_s: 0.0f32,
+                    speed: 1.0f32,
+                    looping: true,
+                    sub_meshes: sub_meshes
+                })
+            }
+        };
         self.particles.emit_spawn_burst(pos, Color::rgb(0.32f32, 0.90f32, 0.64f32), 20usize);
         self.push_tone(587.0f32, 0.12f32, 0.35f32, pos);
         let hex = hash.to_hex();
@@ -1719,17 +1763,29 @@ impl NexusApp {
                     let draw_pos = b.transform.translation + verr_p;
                     let draw_rot = (verr_r * b.transform.rotation).normalize();
                     let model = Mat4::from_trs(draw_pos, draw_rot, Vec3::ONE);
-                    SceneDrawList::draw_mesh(
-                        &mut self.scene,
-                        pv.mesh_id,
-                        pv.material_id,
-                        model,
-                        None
-                    );
-                    for(0..pv.extra_meshes.len()) {
-                        ek =>
-                            let pair = pv.extra_meshes[ek];
-                            SceneDrawList::draw_mesh(&mut self.scene, pair.0, pair.1, model, None)
+                    let mut has_anim_glb = false;
+                    for(0usize..self.animated_glbs.len()) {
+                        ai => if(self.animated_glbs[ai].prop_idx == i) { has_anim_glb = true };
+                    };
+                    if(not(has_anim_glb)) {
+                        SceneDrawList::draw_mesh(
+                            &mut self.scene,
+                            pv.mesh_id,
+                            pv.material_id,
+                            model,
+                            None
+                        );
+                        for(0..pv.extra_meshes.len()) {
+                            ek =>
+                                let pair = pv.extra_meshes[ek];
+                                SceneDrawList::draw_mesh(
+                                    &mut self.scene,
+                                    pair.0,
+                                    pair.1,
+                                    model,
+                                    None
+                                )
+                        };
                     };
                     if(pv.has_light) {
                         SceneDrawList::add_point_light(&mut self.scene, PointLight::new(
@@ -1755,6 +1811,63 @@ impl NexusApp {
                         };
                         SceneDrawList::draw_debug_aabb(&mut self.scene, b.world_aabb(), c)
                     } else {};
+                };
+        };
+
+        // Live Per-Frame Animated `.glb` Keyframe Playback (parented under live physics Transform)
+        for(0usize..self.animated_glbs.len()) {
+            ai =>
+                let pi = self.animated_glbs[ai].prop_idx;
+                let clip_idx = self.animated_glbs[ai].clip_idx;
+                if(clip_idx < self.animated_glbs[ai].scene.animations.len()) {
+                    let dur = self.animated_glbs[ai].scene.animations[clip_idx].duration;
+                    let mut t_next = self.animated_glbs[ai].anim_time_s
+                        + dt * self.animated_glbs[ai].speed;
+                    if(dur > 0.0001f32) {
+                        if(self.animated_glbs[ai].looping) {
+                            while({ t_next >= dur }) { t_next = t_next - dur };
+                            while({ t_next < 0.0f32 }) { t_next = t_next + dur };
+                        } else {
+                            t_next = clamp_f32(t_next, 0.0f32, dur)
+                        };
+                    };
+                    self.animated_glbs[ai].anim_time_s = t_next;
+                    let samples = sample_animation(
+                        &self.animated_glbs[ai].scene.animations[clip_idx],
+                        t_next
+                    );
+                    let _ = apply_animation_sample(&mut self.animated_glbs[ai].scene, &samples);
+                };
+                if(pi < self.props.len()) {
+                    let pv = &self.props[pi];
+                    if(pv.body_idx < self.phys.bodies.len()) {
+                        let b = self.phys.bodies[pv.body_idx];
+                        let (verr_p, verr_r) = self.nexus_db.body_visual_error(pv.prop_id);
+                        let parent_tf = Transform {
+                            translation: b.transform.translation + verr_p,
+                            rotation: (verr_r * b.transform.rotation).normalize(),
+                            scale: Vec3::ONE
+                        };
+                        let parent_model = parent_tf.to_mat4();
+                        let sm_len = self.animated_glbs[ai].sub_meshes.len();
+                        let node_len = self.animated_glbs[ai].scene.nodes.len();
+                        for(0usize..sm_len) {
+                            si =>
+                                let sm = self.animated_glbs[ai].sub_meshes[si];
+                                let node_world = if(sm.node_idx < node_len) {
+                                    self.animated_glbs[ai].scene.nodes[sm.node_idx].world_matrix
+                                } else {
+                                    Mat4::IDENTITY
+                                };
+                                SceneDrawList::draw_mesh(
+                                    &mut self.scene,
+                                    sm.mesh_id,
+                                    sm.mat_id,
+                                    parent_model * node_world,
+                                    None
+                                )
+                        };
+                    };
                 };
         };
 
