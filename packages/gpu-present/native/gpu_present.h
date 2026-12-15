@@ -122,15 +122,41 @@ int32_t  gpupres_cu_launch(
     const uint64_t* params,
     uint32_t nparams
 );
+int32_t  gpupres_cu_launch_pingpong_batch(
+    uint64_t stream_h,
+    uint64_t func_h,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t bx, uint32_t by, uint32_t bz,
+    uint32_t smem_bytes,
+    uint32_t n_launches,
+    uint32_t buf_a_param_idx,
+    uint32_t buf_b_param_idx,
+    int32_t  step_param_idx,
+    uint64_t step_stride,
+    uint64_t odd_copyback_bytes,
+    uint64_t ev_start_h,
+    uint64_t ev_end_h,
+    const uint64_t* base_params,
+    uint32_t nparams
+);
+int32_t  gpupres_cu_set_smem_carveout(uint64_t func_h, int32_t pct);
+int32_t  gpupres_cu_max_active_blocks_per_sm(
+    uint64_t func_h,
+    uint32_t block_threads,
+    uint32_t dynamic_smem_bytes
+);
 int32_t  gpupres_cu_stream_query(uint64_t stream_h);
 int32_t  gpupres_cu_stream_sync(uint64_t stream_h);
 int32_t  gpupres_cu_upload_async(uint64_t dst_dptr, uint64_t src_host, uint64_t bytes, uint64_t stream_h);
 int32_t  gpupres_cu_copy_d2d_async(uint64_t dst_dptr, uint64_t src_dptr, uint64_t bytes, uint64_t stream_h);
 int32_t  gpupres_cu_download_async(uint64_t dst_host, uint64_t src_dptr, uint64_t bytes, uint64_t stream_h);
+int32_t  gpupres_cu_zero_async(uint64_t dptr, size_t bytes, uint64_t stream_h);
 uint64_t gpupres_cu_event_create(void);
+uint64_t gpupres_cu_event_create_timed(void);
 void     gpupres_cu_event_destroy(uint64_t ev_h);
 int32_t  gpupres_cu_event_record(uint64_t ev_h, uint64_t stream_h);
 int32_t  gpupres_cu_event_query(uint64_t ev_h);
+float    gpupres_cu_event_elapsed_ms(uint64_t start_ev, uint64_t end_ev);
 int32_t  gpupres_cu_stream_wait_event(uint64_t stream_h, uint64_t ev_h);
 
 // Window, VSync, Fullscreen, Cursor & Input polling

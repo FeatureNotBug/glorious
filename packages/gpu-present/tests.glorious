@@ -5,8 +5,42 @@
 
 pub mod lib;
 
-use lib::{Presenter, FrameToken, CudaStream, CudaEvent, DeviceBuf, Grid3, InputState, VsyncMode,
-    CursorMode, KEY_SPACE, KEY_ESC, KEY_EXT_W, MOUSE_LEFT};
+use std::vec::{Vec};
+use std::intrinsics::{ptr_address, ptr_const};
+use lib::{Presenter, FrameToken, CudaStream, CudaEvent, CudaModule, CudaFunc, DeviceBuf, Grid3,
+    PingPongConfig, InputState, VsyncMode, CursorMode, KEY_SPACE, KEY_ESC, KEY_EXT_W, MOUSE_LEFT};
+
+fn pingpong_test_ptx() -> String {
+    let mut s = String::from(".version 7.0\n.target sm_70\n.address_size 64\n");
+    s = s + ".visible .entry pingpong_step(\n";
+    s = s + "    .param .u64 p_src,\n";
+    s = s + "    .param .u64 p_dst,\n";
+    s = s + "    .param .u32 p_n,\n";
+    s = s + "    .param .u32 p_step\n";
+    s = s + ")\n{\n";
+    s = s + "    .reg .pred %p<2>;\n";
+    s = s + "    .reg .b32 %r<8>;\n";
+    s = s + "    .reg .b64 %rd<6>;\n";
+    s = s + "    mov.u32 %r1, %ctaid.x;\n";
+    s = s + "    mov.u32 %r2, %ntid.x;\n";
+    s = s + "    mov.u32 %r3, %tid.x;\n";
+    s = s + "    mad.lo.s32 %r4, %r1, %r2, %r3;\n";
+    s = s + "    ld.param.u32 %r5, [p_n];\n";
+    s = s + "    setp.ge.u32 %p1, %r4, %r5;\n";
+    s = s + "    @%p1 bra DONE;\n";
+    s = s + "    ld.param.u64 %rd1, [p_src];\n";
+    s = s + "    ld.param.u64 %rd2, [p_dst];\n";
+    s = s + "    ld.param.u32 %r6, [p_step];\n";
+    s = s + "    mul.wide.u32 %rd3, %r4, 4;\n";
+    s = s + "    add.s64 %rd4, %rd1, %rd3;\n";
+    s = s + "    add.s64 %rd5, %rd2, %rd3;\n";
+    s = s + "    ld.global.u32 %r7, [%rd4];\n";
+    s = s + "    add.u32 %r7, %r7, %r6;\n";
+    s = s + "    add.u32 %r7, %r7, 1;\n";
+    s = s + "    st.global.u32 [%rd5], %r7;\n";
+    s = s + "DONE:\n    ret;\n}\n";
+    s
+}
 
 fn assert_true(cond: Bool, msg: &str) / Console {
     if(not(cond)) {
@@ -33,6 +67,17 @@ fn test_value_types_and_masks() / Console {
     let g = Grid3::d2(16u32, 8u32);
     assert_true(g.x == 16u32 and { g.y == 8u32 } and { g.z == 1u32 }, "Grid3::d2");
 
+    let cfg = PingPongConfig::with_odd_copyback(
+        PingPongConfig::with_step(PingPongConfig::simple(5u32, 0u32, 1u32), 3u32, 10u64),
+        1024u64
+    );
+    assert_true(
+        cfg.n_launches == 5u32 and { cfg.buf_a_param == 0u32 } and { cfg.buf_b_param == 1u32 }
+            and { cfg.step_param == 3i32 } and { cfg.step_stride == 10u64 }
+            and { cfg.odd_copyback_bytes == 1024u64 },
+        "PingPongConfig builders"
+    );
+
     let inp = InputState {
         key_edges: KEY_SPACE,
         key_held: KEY_SPACE | KEY_ESC,
@@ -54,6 +99,192 @@ fn test_value_types_and_masks() / Console {
     assert_true(InputState::mouse_clicked(inp, MOUSE_LEFT), "mouse_clicked LEFT");
     assert_true(not(InputState::mouse_released(inp, MOUSE_LEFT)), "mouse_released false");
     println("PASS: test_value_types_and_masks");
+}
+
+fn vec_u32_addr(v: &Vec<u32>) -> u64 {
+    // SAFETY: Caller ensures `v` remains alive and non-reallocated for the duration of GPU transfer.
+    unsafe { ptr_address(ptr_const(Vec::as_mut_ptr(v))) as u64 }
+}
+
+fn check_all_u32(v: &Vec<u32>, expected: u32) -> Bool {
+    let mut ok = true;
+    for(0..Vec::len(v)) {
+        i =>
+            if(v[i] != expected) { ok = false };
+    };
+    ok
+}
+
+fn run_zero_async_test(cs: CudaStream, dptr_a: u64, n: u32, bytes: u64) -> Bool {
+    let host_init: Vec<u32> = Vec::filled(n as usize, 0x12345678u32);
+    let host_out: Vec<u32> = Vec::filled(n as usize, 0xDEADBEEFu32);
+    let up_ok = match(CudaStream::upload_async(cs, dptr_a, vec_u32_addr(&host_init), bytes)) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    let z_ok = match(CudaStream::zero_async(cs, dptr_a, bytes)) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    let dl_ok = match(CudaStream::download_async(cs, vec_u32_addr(&host_out), dptr_a, bytes)) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    let s_ok = match(CudaStream::sync(cs)) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    let _ = host_init;
+    up_ok and { z_ok } and { dl_ok } and { s_ok } and { check_all_u32(&host_out, 0u32) }
+}
+
+fn run_pingpong_batch_check(
+    cs: CudaStream,
+    func: CudaFunc,
+    dptr_a: u64,
+    dptr_b: u64,
+    n: u32,
+    bytes: u64,
+    start_step: u64,
+    cfg: PingPongConfig,
+    expected: u32,
+    ev_start: &CudaEvent,
+    ev_end: &CudaEvent
+) -> Bool {
+    let host_out: Vec<u32> = Vec::filled(n as usize, 0xDEADBEEFu32);
+    let mut params: Vec<u64> = Vec::new();
+    Vec::push(&mut params, dptr_a);
+    Vec::push(&mut params, dptr_b);
+    Vec::push(&mut params, n as u64);
+    Vec::push(&mut params, start_step);
+    let l_ok = match(
+        CudaStream::launch_pingpong_batch(
+            cs,
+            func,
+            Grid3::d1(2u32),
+            Grid3::d1(128u32),
+            0u32,
+            cfg,
+            &params
+        )
+    ) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    let dl_ok = match(CudaStream::download_async(cs, vec_u32_addr(&host_out), dptr_a, bytes)) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    let s_ok = match(CudaStream::sync(cs)) {
+        Ok(_) => true,
+        Err(_) => false
+    };
+    let ms = CudaEvent::elapsed_ms(ev_start, ev_end);
+    l_ok and { dl_ok } and { s_ok } and { ms >= 0.0f32 } and { check_all_u32(&host_out, expected) }
+}
+
+fn run_pingpong_and_timing_test(
+    cs: CudaStream,
+    func: CudaFunc,
+    dptr_a: u64,
+    dptr_b: u64,
+    n: u32,
+    bytes: u64
+) -> Bool {
+    let occ = CudaFunc::set_smem_carveout_for_occupancy(func, 65i32, 128u32, 0u32) else { 0u32 };
+    let occ_ok = occ >= 1u32;
+    match(CudaEvent::create_timed()) {
+        Ok(ev_start) =>
+            match(CudaEvent::create_timed()) {
+                Ok(ev_end) =>
+                    // Odd batch (5 launches): steps 0,10,20,30,40 -> sum(step+1) = 105
+                    // with `odd_copyback_bytes` copying `buf_b -> buf_a`.
+                    let cfg_odd = PingPongConfig::with_events(
+                        PingPongConfig::with_odd_copyback(
+                            PingPongConfig::with_step(
+                                PingPongConfig::simple(5u32, 0u32, 1u32), 3u32, 10u64
+                            ),
+                            bytes
+                        ),
+                        &ev_start,
+                        &ev_end
+                    );
+                    let odd_ok = run_pingpong_batch_check(
+                        cs,
+                        func,
+                        dptr_a,
+                        dptr_b,
+                        n,
+                        bytes,
+                        0u64,
+                        cfg_odd,
+                        105u32,
+                        &ev_start,
+                        &ev_end
+                    );
+                    // Even batch (4 launches): steps 100..130 -> +464 = 569, directly in `buf_a`.
+                    let cfg_even = PingPongConfig::with_events(
+                        PingPongConfig::with_step(
+                            PingPongConfig::simple(4u32, 0u32, 1u32), 3u32, 10u64
+                        ),
+                        &ev_start,
+                        &ev_end
+                    );
+                    let even_ok = run_pingpong_batch_check(
+                        cs,
+                        func,
+                        dptr_a,
+                        dptr_b,
+                        n,
+                        bytes,
+                        100u64,
+                        cfg_even,
+                        569u32,
+                        &ev_start,
+                        &ev_end
+                    );
+                    CudaEvent::destroy(ev_end);
+                    CudaEvent::destroy(ev_start);
+                    occ_ok and { odd_ok } and { even_ok },
+                Err(_) =>
+                    CudaEvent::destroy(ev_start);
+                    false
+            },
+        Err(_) => false
+    }
+}
+
+fn test_cuda_zero_bubble_helpers(cs: CudaStream) -> Bool {
+    let n = 256u32;
+    let bytes = (n as u64) * 4u64;
+    match(DeviceBuf::alloc(bytes)) {
+        Ok(buf_a) =>
+            match(DeviceBuf::alloc(bytes)) {
+                Ok(buf_b) =>
+                    let da = buf_a.dptr;
+                    let db = buf_b.dptr;
+                    let zero_ok = run_zero_async_test(cs, da, n, bytes);
+                    let ptx = pingpong_test_ptx();
+                    let kernel_ok = match(CudaModule::load_ptx(ptx.as_str())) {
+                        Ok(module) =>
+                            let ok = match(CudaModule::get_func(&module, "pingpong_step")) {
+                                Ok(func) =>
+                                    run_pingpong_and_timing_test(cs, func, da, db, n, bytes),
+                                Err(_) => false
+                            };
+                            CudaModule::unload(module);
+                            ok,
+                        Err(_) => false
+                    };
+                    DeviceBuf::free_buf(buf_b);
+                    DeviceBuf::free_buf(buf_a);
+                    zero_ok and { kernel_ok },
+                Err(_) =>
+                    DeviceBuf::free_buf(buf_a);
+                    false
+            },
+        Err(_) => false
+    }
 }
 
 fn test_headless_presenter() / Console {
@@ -112,6 +343,9 @@ fn test_headless_presenter() / Console {
                 Err(_) => false
             };
 
+            // Timed events, async memset, SMEM carveout/occupancy & ping-pong batch launcher
+            let ok_zero_bubble = test_cuda_zero_bubble_helpers(cs);
+
             Presenter::shutdown(pres);
 
             assert_true(ok_headless, "headless flag");
@@ -122,6 +356,10 @@ fn test_headless_presenter() / Console {
             assert_true(ok_frame, "FrameToken begin_frame & present");
             assert_true(ok_event, "CudaEvent record/wait/sync/ready");
             assert_true(ok_buf, "DeviceBuf alloc & free");
+            assert_true(
+                ok_zero_bubble,
+                "zero_async, timed events, SMEM carveout & ping-pong batch"
+            );
             println("PASS: test_headless_presenter"),
         Err(_) => println("SKIP: test_headless_presenter (no CUDA device available)")
     };

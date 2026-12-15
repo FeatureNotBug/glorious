@@ -951,6 +951,103 @@ int32_t gpupres_cu_launch(
     return (rc == CUDA_SUCCESS) ? 0 : -(int32_t)rc;
 }
 
+int32_t gpupres_cu_launch_pingpong_batch(
+    uint64_t stream_h,
+    uint64_t func_h,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t bx, uint32_t by, uint32_t bz,
+    uint32_t smem_bytes,
+    uint32_t n_launches,
+    uint32_t buf_a_param_idx,
+    uint32_t buf_b_param_idx,
+    int32_t  step_param_idx,
+    uint64_t step_stride,
+    uint64_t odd_copyback_bytes,
+    uint64_t ev_start_h,
+    uint64_t ev_end_h,
+    const uint64_t* base_params,
+    uint32_t nparams
+) {
+    if (!func_h || !base_params || nparams == 0u || nparams > 32u || n_launches == 0u) return -1;
+    if (buf_a_param_idx >= nparams || buf_b_param_idx >= nparams) return -1;
+    if (step_param_idx >= 0 && (uint32_t)step_param_idx >= nparams) return -1;
+
+    CUstream stream = (CUstream)(uintptr_t)stream_h;
+    CUfunction fn = (CUfunction)(uintptr_t)func_h;
+    uint64_t p[32];
+    void* ptrs[32];
+    for (uint32_t i = 0; i < nparams; i++) {
+        p[i] = base_params[i];
+        ptrs[i] = (void*)&p[i];
+    }
+
+    const uint64_t buf_a = base_params[buf_a_param_idx];
+    const uint64_t buf_b = base_params[buf_b_param_idx];
+    const uint64_t step0 = (step_param_idx >= 0) ? base_params[(uint32_t)step_param_idx] : 0u;
+
+    if (ev_start_h) {
+        CUresult rc = cuEventRecord((CUevent)(uintptr_t)ev_start_h, stream);
+        if (rc != CUDA_SUCCESS) return -(int32_t)rc;
+    }
+
+    for (uint32_t i = 0; i < n_launches; i++) {
+        if (buf_a_param_idx != buf_b_param_idx) {
+            p[buf_a_param_idx] = ((i & 1u) == 0u) ? buf_a : buf_b;
+            p[buf_b_param_idx] = ((i & 1u) == 0u) ? buf_b : buf_a;
+        }
+        if (step_param_idx >= 0) {
+            p[(uint32_t)step_param_idx] = step0 + (uint64_t)i * step_stride;
+        }
+        CUresult rc = cuLaunchKernel(
+            fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, ptrs, NULL
+        );
+        if (rc != CUDA_SUCCESS) return -(int32_t)rc;
+    }
+
+    if ((n_launches & 1u) != 0u && odd_copyback_bytes > 0u && buf_a != 0u && buf_b != 0u && buf_a != buf_b) {
+        CUresult rc = cuMemcpyDtoDAsync(
+            (CUdeviceptr)buf_a, (CUdeviceptr)buf_b, (size_t)odd_copyback_bytes, stream
+        );
+        if (rc != CUDA_SUCCESS) return -(int32_t)rc;
+    }
+
+    if (ev_end_h) {
+        CUresult rc = cuEventRecord((CUevent)(uintptr_t)ev_end_h, stream);
+        if (rc != CUDA_SUCCESS) return -(int32_t)rc;
+    }
+
+    return 0;
+}
+
+int32_t gpupres_cu_set_smem_carveout(uint64_t func_h, int32_t pct) {
+    if (!func_h) return -1;
+    int val = pct;
+    if (val < -1) val = CU_SHAREDMEM_CARVEOUT_DEFAULT;
+    if (val > 100) val = CU_SHAREDMEM_CARVEOUT_MAX_SHARED;
+    CUresult rc = cuFuncSetAttribute(
+        (CUfunction)(uintptr_t)func_h,
+        CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT,
+        val
+    );
+    return (rc == CUDA_SUCCESS) ? 0 : -(int32_t)rc;
+}
+
+int32_t gpupres_cu_max_active_blocks_per_sm(
+    uint64_t func_h,
+    uint32_t block_threads,
+    uint32_t dynamic_smem_bytes
+) {
+    if (!func_h || block_threads == 0u) return -1;
+    int blocks = 0;
+    CUresult rc = cuOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks,
+        (CUfunction)(uintptr_t)func_h,
+        (int)block_threads,
+        (size_t)dynamic_smem_bytes
+    );
+    return (rc == CUDA_SUCCESS) ? (int32_t)blocks : -(int32_t)rc;
+}
+
 int32_t gpupres_cu_stream_query(uint64_t stream_h) {
     CUresult rc = cuStreamQuery((CUstream)(uintptr_t)stream_h);
     if (rc == CUDA_SUCCESS) return 1;
@@ -993,9 +1090,26 @@ int32_t gpupres_cu_download_async(uint64_t dst_host, uint64_t src_dptr, uint64_t
     return (rc == CUDA_SUCCESS) ? 0 : -(int32_t)rc;
 }
 
+int32_t gpupres_cu_zero_async(uint64_t dptr, size_t bytes, uint64_t stream_h) {
+    if (!dptr || bytes == 0u) return 0;
+    CUresult rc = cuMemsetD8Async(
+        (CUdeviceptr)dptr,
+        0u,
+        bytes,
+        (CUstream)(uintptr_t)stream_h
+    );
+    return (rc == CUDA_SUCCESS) ? 0 : -(int32_t)rc;
+}
+
 uint64_t gpupres_cu_event_create(void) {
     CUevent ev = NULL;
     if (cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) return 0;
+    return (uint64_t)(uintptr_t)ev;
+}
+
+uint64_t gpupres_cu_event_create_timed(void) {
+    CUevent ev = NULL;
+    if (cuEventCreate(&ev, CU_EVENT_DEFAULT) != CUDA_SUCCESS) return 0;
     return (uint64_t)(uintptr_t)ev;
 }
 
@@ -1013,6 +1127,15 @@ int32_t gpupres_cu_event_query(uint64_t ev_h) {
     if (rc == CUDA_SUCCESS) return 1;
     if (rc == CUDA_ERROR_NOT_READY) return 0;
     return -(int32_t)rc;
+}
+
+float gpupres_cu_event_elapsed_ms(uint64_t start_ev, uint64_t end_ev) {
+    if (!start_ev || !end_ev) return 0.0f;
+    float ms = 0.0f;
+    if (cuEventElapsedTime(&ms, (CUevent)(uintptr_t)start_ev, (CUevent)(uintptr_t)end_ev) != CUDA_SUCCESS) {
+        return 0.0f;
+    }
+    return ms;
 }
 
 int32_t gpupres_cu_stream_wait_event(uint64_t stream_h, uint64_t ev_h) {
