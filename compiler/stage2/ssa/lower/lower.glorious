@@ -1660,7 +1660,11 @@ struct LoopTarget {
 
 fn close_ret_dest(f: &mut SFn, bb: usize, dest: &RetDest, res: &ValRep) {
     let vs = rep_flat_vals(f, bb, res, &dest.ret_tys);
-    if(dest.is_fn_ret) { sfn_set_term(f, bb, STerm::Ret(if(vs.len() > 0) { vs[0] } else { SNO })) }
+    if(dest.is_fn_ret) {
+        if(vs.len() == 0) { sfn_set_term(f, bb, STerm::Ret(SNO)) }
+        else if(vs.len() == 1) { sfn_set_term(f, bb, STerm::Ret(vs[0])) }
+        else { let sp = sfn_push_args(f, &vs); sfn_set_term(f, bb, STerm::RetMulti(sp)) }
+    }
     else { let sp = sfn_push_args(f, &vs); sfn_set_term(f, bb, STerm::Br(dest.merge_bb, sp)) }
 }
 
@@ -1770,7 +1774,10 @@ fn lower_fn_inline(
                         let mv = map_n(dest.ret_tys.len()) {
                             i => sfn_block_param(f, lmid, dest.ret_tys[i])
                         };
-                        close_term(f, lm, STerm::Ret(if(mv.len() > 0) { mv[0] } else { SNO }));
+                        let rterm = if(mv.len() == 0) { STerm::Ret(SNO) }
+                        else if(mv.len() == 1) { STerm::Ret(mv[0]) }
+                        else { STerm::RetMulti(sfn_push_args(f, &mv)) };
+                        close_term(f, lm, rterm);
                         lmid
                     } else { dest.merge_bb };
                     f.blocks[hid].hint = StructHint::Loop(loop_merge, cid);
@@ -2182,13 +2189,58 @@ fn emit_direct_call(
 ) -> ValRep {
     let (sid, rty) = se_ensure_sfn(p, se, core_fn);
     let mut ca: Vec<usize> = Vec::new();
-    for(0..areps.len()) { i => match(&areps[i]) {
-        ValRep::Flat(_, vs, _) => for(0..vs.len()) { j => Vec::push(&mut ca, vs[j]) },
-        ValRep::MemPtr(pv, _) => Vec::push(&mut ca, *pv), _ => ()
-    } };
+    match(sig_of(p, core_fn)) {
+        Some(sg) =>
+            for(0..sg.params.len) {
+                i =>
+                    let pl = p.laids[sg.params.start + i];
+                    match(flatten_lay(p, pl)) {
+                        Some(ls) =>
+                            let ts = map_n(ls.len()) { j => ls[j].ty };
+                            let vs = if(i < areps.len()) {
+                                rep_flat_vals(f, bb, &areps[i], &ts)
+                            } else {
+                                map_n(ts.len()) { j => k_int(f, bb, ts[j], 0i64) }
+                            };
+                            for(0..vs.len()) { j => Vec::push(&mut ca, vs[j]) },
+                        None =>
+                            let pv = if(i < areps.len()) {
+                                rep_flat_vals(f, bb, &areps[i], &vec1(STy::Ptr))[0]
+                            } else { k_int(f, bb, STy::Ptr, 0i64) };
+                            Vec::push(&mut ca, pv)
+                    }
+            },
+        None =>
+            for(0..areps.len()) { i => match(&areps[i]) {
+                ValRep::Flat(_, vs, _) => for(0..vs.len()) { j => Vec::push(&mut ca, vs[j]) },
+                ValRep::MemPtr(pv, _) => Vec::push(&mut ca, *pv), _ => ()
+            } }
+    };
     let sp = sfn_push_args(f, &ca);
-    let rv = sfn_emit(f, bb, rty, SOp::Call(sid, sp));
-    if(rv == SNO) { ValRep::Void } else { rep_scalar(rv, rty) }
+    match(sig_of(p, core_fn)) {
+        Some(sg) => match(flatten_lay(p, sg.ret)) {
+            Some(ls) =>
+                if(ls.len() == 0) {
+                    let _ = sfn_emit_void(f, bb, SOp::Call(sid, sp));
+                    ValRep::Void
+                } else if(ls.len() == 1) {
+                    let rv = sfn_emit(f, bb, rty, SOp::Call(sid, sp));
+                    rep_from_leaves(&ls, vec1(coerce(f, bb, rv, ls[0].ty, ls[0].signed)))
+                } else {
+                    let h = sfn_emit(f, bb, STy::I32, SOp::Call(sid, sp));
+                    let outs = map_n(ls.len()) {
+                        j => sfn_emit(f, bb, ls[j].ty, SOp::CallOut(h, j))
+                    };
+                    rep_from_leaves(&ls, outs)
+                },
+            None =>
+                let rv = sfn_emit(f, bb, STy::Ptr, SOp::Call(sid, sp));
+                ValRep::MemPtr(rv, sg.ret.lay)
+        },
+        None =>
+            let rv = sfn_emit(f, bb, rty, SOp::Call(sid, sp));
+            if(rv == SNO) { ValRep::Void } else { rep_scalar(rv, rty) }
+    }
 }
 
 fn lower_call_step(
@@ -2569,12 +2621,16 @@ fn lower_to_ssa_prepared_opts(
                         attrs: empty(),
                         inline_hint: 0
                     } };
-                    // Preserve `ret_ty` on placeholder so direct self-recursion sees the real return type!
+                    // Preserve `ret_ty` and `ret_tys` on placeholder so direct self-recursion sees real return types!
                     let saved_rty = se.sp.fns[sid].ret_ty;
-                    let mut sf = replace(
-                        &mut se.sp.fns[sid],
-                        new_sfn(sid, core_fn, String::new(), saved_rty)
-                    );
+                    let saved_rtys = copy_ty(&se.sp.fns[sid].ret_tys);
+                    let mut placeholder = new_sfn(sid, core_fn, String::new(), saved_rty);
+                    placeholder.ret_tys = saved_rtys;
+                    let mut sf = replace(&mut se.sp.fns[sid], placeholder);
+                    if(not(gpu_only) and { sf.ret_tys.len() > 1 }) {
+                        fail_ssa(String::from("ssa: multi-value return requires full SSA lowerer"))
+                    };
+                    sf.inline_hint = int_and(sg.inline_hint, 3usize);
                     if(int_and(sg.inline_hint, 4usize) != 0) {
                         sf.fast_math = true;
                         sf.gpu_flags = int_or(sf.gpu_flags, 1usize)

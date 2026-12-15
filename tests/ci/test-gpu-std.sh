@@ -572,7 +572,7 @@ for f in kernels.glorious blackwell_megakernel.glorious spv_compute.glorious spv
     ok "check --lib tests/gpu/$f"
 done
 
-for f in run_cuda_live.glorious single_file_cuda.glorious single_file_vulkan.glorious rich_gpu_and_simd.glorious rtx3080_bench.glorious tensor_llm_3dgs.glorious; do
+for f in run_cuda_live.glorious single_file_cuda.glorious single_file_vulkan.glorious rich_gpu_and_simd.glorious ptx_tuple_returns.glorious rtx3080_bench.glorious tensor_llm_3dgs.glorious; do
     "$G" check "$root/tests/gpu/$f" --library "$L"
     ok "check tests/gpu/$f"
 done
@@ -582,12 +582,20 @@ done
 "$G" ptx "$root/tests/gpu/blackwell_megakernel.glorious" --library "$L" --sm sm_120a -o "$TMP/bw120a.ptx"
 "$G" ptx "$root/tests/gpu/single_file_cuda.glorious" --library "$L" --sm sm_86 -o "$TMP/sf_cuda.ptx"
 "$G" ptx "$root/tests/gpu/rich_gpu_and_simd.glorious" --library "$L" --sm sm_86 -o "$TMP/rich.ptx"
+"$G" ptx "$root/tests/gpu/ptx_tuple_returns.glorious" --library "$L" --sm sm_86 -o "$TMP/tuple_ret.ptx"
+for tok in ".func (.param .align 4 .b8 __fret[8]) pair_f32_noinline(" ".func (.param .align 4 .b8 __fret[8]) pair_u32_f32_noinline(" ".func (.param .align 8 .b8 __fret[16]) triple_u64_f32_u32_noinline(" ".func (.param .align 4 .b8 __fret[12]) vec3_scale_noinline(" "st.param.f32 [__fret+" "ld.param.f32 " "call (__cret_"; do
+    grep -Fq "$tok" "$TMP/tuple_ret.ptx" || { echo "  FAIL: missing multi-return PTX token: $tok" >&2; exit 1; }
+done
+if grep -q "\.local" "$TMP/tuple_ret.ptx"; then
+    echo "  FAIL: unexpected .local overhead in ptx_tuple_returns.ptx!" >&2
+    exit 1
+fi
 "$G" ptx "$root/tests/gpu/rtx3080_bench.glorious" --library "$L" --sm sm_86 -o "$TMP/bench.ptx"
 "$G" ptx "$root/tests/gpu/tensor_llm_3dgs.glorious" --library "$L" --sm sm_86 -o "$TMP/tensor.ptx"
 for tok in ".version 8.7" ".target sm_100a" "setmaxnreg.dec" "setmaxnreg.inc" "elect.sync" "cp.async.bulk" "tcgen05.alloc" "tcgen05.mma" "tcgen05.commit" "tcgen05.dealloc"; do
     grep -q "$tok" "$TMP/bw100a.ptx" || { echo "  FAIL: missing Blackwell token: $tok" >&2; exit 1; }
 done
-ok "all 7 PTX targets compiled cleanly (sm_86, sm_100a, sm_120a)"
+ok "all 8 PTX targets compiled cleanly (sm_86, sm_100a, sm_120a, incl. multi-value tuple returns)"
 
 for f in spv_compute.glorious spv_graphics.glorious single_file_cuda.glorious single_file_vulkan.glorious; do
     "$G" spirv "$root/tests/gpu/$f" --library "$L" -o "$TMP/$f.spv"

@@ -2275,6 +2275,7 @@ fn pass_dce_ex(f: &mut SFn, pa: &Vec<Bool>) {
             };
             match(f.blocks[bi].term) {
                 STerm::Ret(v) => if(v != SNO) { mark(v) };,
+                STerm::RetMulti(rsp) => for(0..rsp.len) { j => mark(f.args[rsp.start + j]) },
                 STerm::CondBr(c, _, _, _, _) => mark(c),
                 STerm::Switch(v, _, _, _) => mark(v),
                 _ => ()
@@ -2359,7 +2360,9 @@ fn pass_compact_blocks(f: &mut SFn) {
         ni =>
             let ob = rpo[ni];
             old_bs[ob].term = match(old_bs[ob].term) {
-                STerm::Unreachable => STerm::Unreachable, STerm::Ret(v) => STerm::Ret(v),
+                STerm::Unreachable => STerm::Unreachable,
+                STerm::Ret(v) => STerm::Ret(v),
+                STerm::RetMulti(sp) => STerm::RetMulti(sp),
                 STerm::Br(t, sp) => STerm::Br(o2n[t], sp),
                 STerm::CondBr(c, tb, tsp, fb, fsp) => STerm::CondBr(c, o2n[tb], tsp, o2n[fb], fsp),
                 STerm::Switch(v, db, dsp, cs) =>
@@ -2988,7 +2991,8 @@ fn is_tiny_inlinable(
     cold_fns: &Vec<Bool>
 ) -> Bool {
     let nb = f.blocks.len();
-    if(nb == 0 or { f.inline_hint == INLINE_NEVER } or { f.export_kind == EXP_GPU_KERNEL }) {
+    if(nb == 0 or { f.inline_hint == INLINE_NEVER } or { f.export_kind == EXP_GPU_KERNEL }
+        or { f.ret_tys.len() > 1 }) {
         return(false, @is_tiny_inlinable)
     };
     let uses_frame = any_of(nb) { bi => any_of(f.blocks[bi].insts.len()) {
@@ -3095,7 +3099,7 @@ fn is_single_always_inlinable(f: &SFn, self_id: usize) -> Bool {
     let ih = int_and(f.inline_hint, 3usize);
     let is_cold = f.cold;
     if(nb == 0 or { nb > 24 } or { ih == INLINE_NEVER } or { is_cold }
-        or { f.export_kind == EXP_GPU_KERNEL }) {
+        or { f.export_kind == EXP_GPU_KERNEL } or { f.ret_tys.len() > 1 }) {
         return(false, @is_single_always_inlinable)
     };
     if(ih != INLINE_ALWAYS and { not(has_back_edge(f)) }) {
@@ -4970,6 +4974,10 @@ fn pass_hoist_checked_iv(f: &mut SFn, cold_fns: &Vec<Bool>, panic_eids: &Vec<Boo
                                             STerm::Unreachable => STerm::Unreachable,
                                             STerm::Ret(v) =>
                                                 STerm::Ret(if(v != SNO) { vm[v] } else { SNO }),
+                                            STerm::RetMulti(sp) =>
+                                                STerm::RetMulti(
+                                                    remap_span_uses(f, &old_args, sp, map_v)
+                                                ),
                                             STerm::Br(tb, sp) =>
                                                 STerm::Br(
                                                     map_b(tb),
@@ -5659,6 +5667,19 @@ fn pass_fp_promote_with(sp: &mut SProg, ext_fixed: &Vec<Bool>) {
             };
             c
     };
+    let call_cid_of: Vec<Vec<usize>> = map_n(n) {
+        fi =>
+            let f = &sp.fns[fi];
+            let mut m = Vec::filled(f.val_tys.len(), SNO);
+            for(0..f.insts.len()) {
+                ii =>
+                    let ins = f.insts[ii];
+                    if(not(ins.dead) and { ins.res != SNO } and { ins.res < m.len() }) {
+                        match(ins.op) { SOp::Call(cid, _) => m[ins.res] = cid, _ => () }
+                    };
+            };
+            m
+    };
     let mut any_seed = false;
     for(0..n) {
         fi =>
@@ -5711,6 +5732,17 @@ fn pass_fp_promote_with(sp: &mut SProg, ext_fixed: &Vec<Bool>) {
                                     if(cid >= n or { fixed[cid] }) {
                                         for(0..asp.len) { i => disq(f.args[asp.start + i]) };
                                         if(ins.res != SNO) { disq(ins.res) };
+                                    } else {
+                                        if(sp.fns[cid].ret_tys.len() > 1 and { ins.res != SNO }) {
+                                            disq(ins.res)
+                                        };
+                                    },
+                                SOp::CallOut(h, _) =>
+                                    disq(h);
+                                    let cid = if(h < call_cid_of[fi].len()) { call_cid_of[fi][h] }
+                                    else { SNO };
+                                    if(cid >= n or { fixed[cid] }) {
+                                        if(ins.res != SNO) { disq(ins.res) };
                                     };,
                                 _ =>
                                     visit_op_uses(&ins.op, &f.args, disq);
@@ -5719,6 +5751,10 @@ fn pass_fp_promote_with(sp: &mut SProg, ext_fixed: &Vec<Bool>) {
                     };
                     match(f.blocks[bi].term) {
                         STerm::Ret(v) => if(fixed[fi] and { v != SNO }) { disq(v) };,
+                        STerm::RetMulti(rsp) =>
+                            if(fixed[fi]) {
+                                for(0..rsp.len) { j => disq(f.args[rsp.start + j]) }
+                            };,
                         STerm::Switch(v, _, _, _) => disq(v),
                         _ => ()
                     }
@@ -5726,6 +5762,13 @@ fn pass_fp_promote_with(sp: &mut SProg, ext_fixed: &Vec<Bool>) {
     };
     if(not(any_seed)) { return((), @pass_fp_promote_with) };
     let (mut fn_ret_fp, mut iter, mut changed) = (Vec::filled(n, FpLat { tag: 0u8 }), 0usize, true);
+    let mut fn_ret_fp_m: Vec<Vec<FpLat>> = map_n(n) {
+        fi =>
+            Vec::filled(
+                sp.fns[fi].ret_tys.len(),
+                FpLat { tag: if(fixed[fi]) { 3u8 } else { 0u8 } }
+            )
+    };
     for(0..n) { fi => if(fixed[fi]) { fn_ret_fp[fi].tag = 3u8 }; };
     while({ changed and { iter < 16 } }) {
         changed = false; iter = iter + 1;
@@ -5775,7 +5818,7 @@ fn pass_fp_promote_with(sp: &mut SProg, ext_fixed: &Vec<Bool>) {
                                                     )) { changed = true };
                                                 };
                                         };
-                                        if(ins.res != SNO) {
+                                        if(ins.res != SNO and { sp.fns[cid].ret_tys.len() <= 1 }) {
                                             let (rs, is_) = (fn_ret_fp[cid], fp[fi][ins.res]);
                                             prop(ins.res, rs, false);
                                             if(fp_prop(
@@ -5786,6 +5829,24 @@ fn pass_fp_promote_with(sp: &mut SProg, ext_fixed: &Vec<Bool>) {
                                             )) { changed = true };
                                         };
                                     };,
+                                    SOp::CallOut(h, idx) =>
+                                        let cid = if(h < call_cid_of[fi].len()) {
+                                            call_cid_of[fi][h]
+                                        } else { SNO };
+                                        if(cid < n and { not(fixed[cid]) } and { ins.res != SNO }
+                                            and { idx < fn_ret_fp_m[cid].len() }) {
+                                            let (rs, is_) = (
+                                                fn_ret_fp_m[cid][idx],
+                                                fp[fi][ins.res]
+                                            );
+                                            prop(ins.res, rs, false);
+                                            if(fp_prop(
+                                                &mut fn_ret_fp_m[cid][idx],
+                                                is_,
+                                                fp_want_w(sp.fns[cid].ret_tys[idx]),
+                                                false
+                                            )) { changed = true };
+                                        };,
                                     _ => ()
                                 } };
                         };
@@ -5817,6 +5878,24 @@ fn pass_fp_promote_with(sp: &mut SProg, ext_fixed: &Vec<Bool>) {
                                     is_cint[fi][v]
                                 )) { changed = true };
                             };,
+                            STerm::RetMulti(rsp) => if(not(fixed[fi])) {
+                                let m = if(rsp.len < fn_ret_fp_m[fi].len()) { rsp.len }
+                                else { fn_ret_fp_m[fi].len() };
+                                for(0..m) {
+                                    j =>
+                                        let rv = f.args[rsp.start + j];
+                                        if(rv < nv) {
+                                            let (vs, rs) = (fp[fi][rv], fn_ret_fp_m[fi][j]);
+                                            prop(rv, rs, false);
+                                            if(fp_prop(
+                                                &mut fn_ret_fp_m[fi][j],
+                                                vs,
+                                                fp_want_w(f.ret_tys[j]),
+                                                is_cint[fi][rv]
+                                            )) { changed = true };
+                                        };
+                                }
+                            };,
                             _ => ()
                         }
                 }
@@ -5826,11 +5905,29 @@ fn pass_fp_promote_with(sp: &mut SProg, ext_fixed: &Vec<Bool>) {
         fi =>
             let f = &mut sp.fns[fi]; let nv = f.val_tys.len();
             if(not(fixed[fi])) {
-                if(fn_ret_fp[fi].tag == 1u8 and { f.ret_ty is STy::I64 }) { f.ret_ty = STy::F64 }
-                else {
-                    if(fn_ret_fp[fi].tag == 2u8 and { f.ret_ty is STy::I32 }) {
-                        f.ret_ty = STy::F32
+                if(f.ret_tys.len() > 1) {
+                    for(0..f.ret_tys.len()) {
+                        j =>
+                            if(fn_ret_fp_m[fi][j].tag == 1u8 and { f.ret_tys[j] is STy::I64 }) {
+                                f.ret_tys[j] = STy::F64
+                            } else {
+                                if(fn_ret_fp_m[fi][j].tag == 2u8 and { f.ret_tys[j] is STy::I32 }) {
+                                    f.ret_tys[j] = STy::F32
+                                };
+                            }
                     };
+                    f.ret_ty = f.ret_tys[0]
+                } else {
+                    if(fn_ret_fp[fi].tag == 1u8 and { f.ret_ty is STy::I64 }) {
+                        f.ret_ty = STy::F64;
+                        if(f.ret_tys.len() == 1) { f.ret_tys[0] = STy::F64 };
+                    }
+                    else {
+                        if(fn_ret_fp[fi].tag == 2u8 and { f.ret_ty is STy::I32 }) {
+                            f.ret_ty = STy::F32;
+                            if(f.ret_tys.len() == 1) { f.ret_tys[0] = STy::F32 };
+                        };
+                    }
                 }
             };
             for(0..nv) {
@@ -5889,8 +5986,12 @@ fn pass_noreturn_prune(sp: &mut SProg, panic_eids: &Vec<Bool>) -> Vec<Bool> {
                     let can_ret: Vec<Bool> = solve_backward_worklist(f, &cfg) {
                         ff, bi, out_r =>
                             *out_r or { ff.blocks[bi].term is STerm::Ret(_) }
+                                or { ff.blocks[bi].term is STerm::RetMulti(_) }
                     };
-                    if(not(can_ret[0] or { f.blocks[0].term is STerm::Ret(_) })) {
+                    if(
+                        not(can_ret[0] or { f.blocks[0].term is STerm::Ret(_) }
+                            or { f.blocks[0].term is STerm::RetMulti(_) })
+                    ) {
                         nr[fi] = true;
                         progress = true
                     };
@@ -6043,7 +6144,7 @@ fn run_opt_sprog(sp: &mut SProg, for_llvm: Bool) {
             map_n(n) {
                 i =>
                     match(sp.fns[i].mem_kind) { MemEffect::Pure => true, _ => false }
-                        and { sp.fns[i].is_acyclic }
+                        and { sp.fns[i].is_acyclic } and { sp.fns[i].ret_tys.len() <= 1 }
             },
             map_n(n) { i => sp.fns[i].mem_kind }
         )

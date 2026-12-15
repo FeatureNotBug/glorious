@@ -1,0 +1,209 @@
+// Regression test for multi-value tuple & struct returns from `#[inline(never)]` GPU device functions.
+//
+// Verifies that non-inlined PTX `.func` helpers returning tuples/structs of homogeneous, mixed,
+// 64-bit-aligned, predicate-carrying, chained tail-call, and loop-accumulated values:
+//   1. Stay uninlined as PTX `.func (.param .align A .b8 __fret[N]) ...` with ABI enabled (0 warnings)
+//   2. Pack & unpack every element cleanly with zero `.local` spills
+//   3. Execute live on CUDA GPU and match CPU reference values across all lanes.
+
+use std::intrinsics::{int_or, int_shl};
+use std::vec::{Vec};
+use std::host::{run_host, println, eprintln, exit};
+use std::gpu::{GpuSlice, GpuMutSlice, global_id_x, gpu_embedded_ptx, gpu_f32_add, gpu_f32_sub,
+    gpu_f32_mul, gpu_f32_fma};
+use std::cuda::{CudaCtx, DeviceBuf};
+
+struct Vec3 { x: f32, y: f32, z: f32 }
+impl Use<[0, *]> for Vec3 {}
+
+#[inline(never)]
+fn pair_f32_noinline(a: f32, b: f32) -> (f32, f32) { (gpu_f32_add(a, b), gpu_f32_sub(a, b)) }
+
+#[inline(never)]
+fn pair_u32_f32_noinline(x: u32, y: f32) -> (u32, f32) {
+    (x * 3u32 + 1u32, gpu_f32_mul(y, 2.5f32))
+}
+
+#[inline(never)]
+fn triple_u64_f32_u32_noinline(id: u32, v: f32) -> (u64, f32, u32) {
+    ((id as u64) * 1000003u64 + 7u64, gpu_f32_fma(v, 0.5f32, 1.25f32), id ^ 0x5au32)
+}
+
+#[inline(never)]
+fn vec3_scale_noinline(v: Vec3, s: f32) -> Vec3 {
+    Vec3 { x: gpu_f32_mul(v.x, s), y: gpu_f32_mul(v.y, s), z: gpu_f32_mul(v.z, s) }
+}
+
+#[inline(never)]
+fn pred_f32_noinline(x: u32, v: f32) -> (Bool, f32) {
+    (x % 2u32 == 0u32, gpu_f32_add(v, 3.0f32))
+}
+
+#[inline(never)]
+fn chained_pair_noinline(a: f32, b: f32) -> (f32, f32) {
+    pair_f32_noinline(gpu_f32_mul(a, 2.0f32), b)
+}
+
+#[inline(never)]
+fn accum_pair_noinline(steps: u32, init: f32) -> (u32, f32) {
+    let mut cnt = 0u32;
+    let mut acc = init;
+    for(0..(steps as usize)) {
+        _ =>
+            acc = gpu_f32_add(acc, 0.25f32);
+            cnt = cnt + 1u32
+    };
+    (cnt, acc)
+}
+
+#[gpu_kernel]
+pub fn test_ptx_tuple_returns(
+    in_a: u64,
+    in_b: u64,
+    out_f: u64,
+    out_u: u64,
+    out_u64: u64,
+    n: u32
+) {
+    let i = global_id_x();
+    // SAFETY: host launcher passes valid device buffer `in_a` of length `n`.
+    let as_: GpuSlice<f32> = unsafe { GpuSlice::new(in_a, n) };
+    // SAFETY: host launcher passes valid device buffer `in_b` of length `n`.
+    let bs: GpuSlice<f32> = unsafe { GpuSlice::new(in_b, n) };
+    // SAFETY: host launcher passes valid writable device buffer `out_f` of length `9 * n`.
+    let outf: GpuMutSlice<f32> = unsafe { GpuMutSlice::new(out_f, n * 9u32) };
+    // SAFETY: host launcher passes valid writable device buffer `out_u` of length `4 * n`.
+    let outu: GpuMutSlice<u32> = unsafe { GpuMutSlice::new(out_u, n * 4u32) };
+    // SAFETY: host launcher passes valid writable device buffer `out_u64` of length `n`.
+    let out64: GpuMutSlice<u64> = unsafe { GpuMutSlice::new(out_u64, n) };
+    if(i < n) {
+        let a = as_.get(i);
+        let b = bs.get(i);
+        let (s, d) = pair_f32_noinline(a, b);
+        let (u0, f0) = pair_u32_f32_noinline(i, s);
+        let (big, f1, xid) = triple_u64_f32_u32_noinline(i, d);
+        let v3 = vec3_scale_noinline(Vec3 { x: a, y: b, z: s }, 1.5f32);
+        let (is_even, f2) = pred_f32_noinline(i, v3.z);
+        let (cs, _) = chained_pair_noinline(a, b);
+        let (cnt, acc) = accum_pair_noinline(4u32, f2);
+        let fb = i * 9u32;
+        outf.set(fb, s);
+        outf.set(fb + 1u32, d);
+        outf.set(fb + 2u32, f0);
+        outf.set(fb + 3u32, f1);
+        outf.set(fb + 4u32, v3.x);
+        outf.set(fb + 5u32, v3.y);
+        outf.set(fb + 6u32, v3.z);
+        outf.set(fb + 7u32, cs);
+        outf.set(fb + 8u32, acc);
+        let ub = i * 4u32;
+        outu.set(ub, u0);
+        outu.set(ub + 1u32, xid);
+        outu.set(ub + 2u32, if(is_even) { 1u32 } else { 0u32 });
+        outu.set(ub + 3u32, cnt);
+        out64.set(i, big)
+    };
+}
+
+fn close(a: f32, b: f32) -> Bool {
+    let d = a - b;
+    let ad = if(d < 0.0f32) { 0.0f32 - d } else { d };
+    ad < 0.001f32
+}
+
+fn check_rc<T>(tag: &str, r: Result<T, i32>) -> T / {std::host::Console, std::host::Process} {
+    r else { rc => eprintln(("CUDA ERROR in " + tag + ": " + rc as i64).as_str()); exit(1i32) }
+}
+
+fn main() {
+    run_host({
+        let ptx = gpu_embedded_ptx();
+        let reqs = [
+            ".func (.param .align 4 .b8 __fret[8]) pair_f32_noinline(",
+            ".func (.param .align 4 .b8 __fret[8]) pair_u32_f32_noinline(",
+            ".func (.param .align 8 .b8 __fret[16]) triple_u64_f32_u32_noinline(",
+            ".func (.param .align 4 .b8 __fret[12]) vec3_scale_noinline(",
+            ".func (.param .align 4 .b8 __fret[8]) pred_f32_noinline(",
+            ".func (.param .align 4 .b8 __fret[8]) chained_pair_noinline(",
+            ".func (.param .align 4 .b8 __fret[8]) accum_pair_noinline(",
+            "st.param.f32 [__fret+",
+            "ld.param.f32 ",
+            "call (__cret_"
+        ];
+        for(0..reqs.len()) {
+            i =>
+                if(not(ptx.contains(reqs[i]))) {
+                    eprintln(("FAIL: missing expected multi-return PTX token: "
+                        + reqs[i]).as_str());
+                    exit(2i32)
+                };
+        };
+        if(ptx.contains(".local")) {
+            eprintln("FAIL: unexpected `.local` spill in multi-return PTX!");
+            exit(3i32)
+        };
+
+        let ctx = check_rc("cuCtxCreate", CudaCtx::new(0i32));
+        let m = ctx.load_embedded() else {
+            (rc, log) =>
+                eprintln(("PTX JIT FAILED (rc=" + rc as i64 + "):\n" + log.as_str()).as_str());
+                exit(4i32)
+        };
+        let n = 128usize;
+        let ha = map_n(n) { i => ((i % 13) as f32) * 0.5f32 - 2.0f32 };
+        let hb = map_n(n) { i => ((i % 7) as f32) * 0.75f32 + 0.25f32 };
+        let da = check_rc("alloc a", DeviceBuf::alloc(n * 4));
+        let db = check_rc("alloc b", DeviceBuf::alloc(n * 4));
+        let df = check_rc("alloc out_f", DeviceBuf::alloc(n * 9 * 4));
+        let du = check_rc("alloc out_u", DeviceBuf::alloc(n * 4 * 4));
+        let d64 = check_rc("alloc out_u64", DeviceBuf::alloc(n * 8));
+        let _ = check_rc("up a", da.upload_f32(&ha));
+        let _ = check_rc("up b", db.upload_f32(&hb));
+        let k = check_rc("get kernel", m.get_func("test_ptx_tuple_returns"));
+        let mut ps = Vec::from_array(
+            [da.dptr(), db.dptr(), df.dptr(), du.dptr(), d64.dptr(), n as u64]
+        );
+        // SAFETY: kernel arguments match `test_ptx_tuple_returns` parameter layout and buffer sizes.
+        let _ = check_rc("launch", unsafe { k.launch_1d(1u32, 128u32, 0u32, &mut ps) });
+        let _ = check_rc("sync", ctx.sync());
+        let mut hf = Vec::filled(n * 9, 0.0f32);
+        let mut hu = Vec::filled(n * 4, 0u32);
+        let mut h64_w = Vec::filled(n * 2, 0u32);
+        let _ = check_rc("dl f", df.download_f32(&mut hf));
+        let _ = check_rc("dl u", du.download_u32(&mut hu));
+        let _ = check_rc("dl u64", d64.download_u32(&mut h64_w));
+        let mut ok = true;
+        for(0..n) {
+            i =>
+                let (a, b) = (ha[i], hb[i]);
+                let s = a + b;
+                let d = a - b;
+                let f0 = s * 2.5f32;
+                let f1 = d * 0.5f32 + 1.25f32;
+                let (vx, vy, vz) = (a * 1.5f32, b * 1.5f32, s * 1.5f32);
+                let cs = a * 2.0f32 + b;
+                let acc = vz + 3.0f32 + 1.0f32;
+                let fb = i * 9;
+                if(not(close(hf[fb], s)) or { not(close(hf[fb + 1], d)) }
+                    or { not(close(hf[fb + 2], f0)) } or { not(close(hf[fb + 3], f1)) }
+                    or { not(close(hf[fb + 4], vx)) } or { not(close(hf[fb + 5], vy)) }
+                    or { not(close(hf[fb + 6], vz)) } or { not(close(hf[fb + 7], cs)) }
+                    or { not(close(hf[fb + 8], acc)) }) { ok = false };
+                let ub = i * 4;
+                let u0 = (i as u32) * 3u32 + 1u32;
+                let xid = (i as u32) ^ 0x5au32;
+                let ev = if(i % 2 == 0) { 1u32 } else { 0u32 };
+                if(hu[ub] != u0 or { hu[ub + 1] != xid } or { hu[ub + 2] != ev }
+                    or { hu[ub + 3] != 4u32 }) { ok = false };
+                let big = (i as u64) * 1000003u64 + 7u64;
+                let got64 = int_or(h64_w[i * 2] as u64, int_shl(h64_w[i * 2 + 1] as u64, 32u64));
+                if(got64 != big) { ok = false };
+        };
+        let _ = da.free(); let _ = db.free(); let _ = df.free(); let _ = du.free();
+        let _ = d64.free(); let _ = m.unload(); let _ = ctx.destroy();
+        if(not(ok)) { eprintln("FAIL: multi-return GPU output mismatch!"); exit(5i32) };
+        println(
+            "PASS: PTX multi-value tuple & struct returns (7 #[inline(never)] device helpers, live GPU verified!)"
+        )
+    })
+}
