@@ -1,0 +1,268 @@
+# Nexus CI & E2E:
+#   - nexus-packages:     bootstraps/caches the Stage 2 Glorious toolchain, runs glorious-lint
+#                         and glorious-fmt --check across packages/nexus/**, and executes release
+#                         unit tests for all 14 Nexus packages.
+#   - nexus-web-and-e2e:  checks Nexus JS syntax, rebuilds docs/site/nexus/nexus_web.wasm, and
+#                         runs the muted headless Chromium WebGL2 & 2-client multiplayer E2E suites.
+#   - nexus-desktop-build: builds nexus-desktop-gl with SDL2/OpenGL/OpenSSL/curl dev headers,
+#                         verifies package.sh --tarball, and smoke-tests the extracted bundle.
+name: Nexus CI & E2E
+
+on:
+  push:
+    paths:
+      - 'packages/nexus/**'
+      - 'docs/site/nexus/**'
+      - '.github/workflows/nexus-e2e.yml'
+  pull_request:
+    paths:
+      - 'packages/nexus/**'
+      - 'docs/site/nexus/**'
+      - '.github/workflows/nexus-e2e.yml'
+  workflow_dispatch:
+
+concurrency:
+  group: nexus-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  LLVM: '22'
+
+jobs:
+  nexus-packages:
+    name: nexus-packages (toolchain, lint/fmt, 14 Nexus packages)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang-${{ env.LLVM }} and lld-${{ env.LLVM }}
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -q
+          sudo apt-get install -yq "clang-$LLVM" "lld-$LLVM" "llvm-$LLVM"
+          echo "/usr/lib/llvm-$LLVM/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Stage 2 Glorious toolchain
+        id: cache-toolchain
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/bootstrap/glorious2
+            build/bootstrap/glorious-build
+            build/bootstrap/glorious-fmt
+            build/bootstrap/glorious-lint
+            build/bootstrap/libglorious_rt.a
+          key: nexus-glorious-toolchain-${{ runner.os }}-llvm${{ env.LLVM }}-${{ hashFiles('compiler/**', 'library/**', 'packages/tools/build/**', 'packages/tools/fmt/**', 'packages/tools/lint/**') }}
+
+      - name: Bootstrap Glorious Stage 2 toolchain (on cache miss)
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          sh compiler/bootstrap/bootstrap.sh build/bootstrap
+          export GLORIOUS="$PWD/build/bootstrap/glorious2"
+          export GLORIOUS_LIBRARY="$PWD/library"
+          export GLORIOUS_RT="$PWD/compiler/runtime/libglorious_rt.a"
+          "$GLORIOUS" native packages/tools/build/build.glorious -o build/bootstrap/glorious-build --library library --stats
+          build/bootstrap/glorious-build --manifest-path packages/tools/fmt --target-dir build/fmt build --bin fmt
+          cp build/fmt/bin/fmt build/bootstrap/glorious-fmt
+          build/bootstrap/glorious-build --manifest-path packages/tools/lint --target-dir build/lint build --bin lint
+          cp build/lint/bin/lint build/bootstrap/glorious-lint
+          cp compiler/runtime/libglorious_rt.a build/bootstrap/libglorious_rt.a
+          ls -lh build/bootstrap/
+
+      - name: Prepare toolchain binaries
+        run: |
+          chmod +x build/bootstrap/glorious2 build/bootstrap/glorious-build build/bootstrap/glorious-fmt build/bootstrap/glorious-lint
+          mkdir -p compiler/runtime
+          cp -f build/bootstrap/libglorious_rt.a compiler/runtime/libglorious_rt.a
+
+      - name: Upload Stage 2 toolchain artifact for downstream Nexus jobs
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-glorious-toolchain
+          path: |
+            build/bootstrap/glorious2
+            build/bootstrap/glorious-build
+            build/bootstrap/glorious-fmt
+            build/bootstrap/glorious-lint
+            build/bootstrap/libglorious_rt.a
+          retention-days: 7
+
+      - name: Lint & format check (packages/nexus/**)
+        run: |
+          mapfile -t nexus_files < <(git ls-files 'packages/nexus/*.glorious' 'packages/nexus/**/*.glorious')
+          echo "Checking ${#nexus_files[@]} Nexus .glorious file(s)..."
+          build/bootstrap/glorious-lint --deny-warnings --max-line 140 "${nexus_files[@]}"
+          build/bootstrap/glorious-fmt --check "${nexus_files[@]}"
+
+      - name: Run release unit tests across all 14 Nexus packages
+        run: |
+          export GLORIOUS="$PWD/build/bootstrap/glorious2"
+          export GLORIOUS_LIBRARY="$PWD/library"
+          export GLORIOUS_RT="$PWD/build/bootstrap/libglorious_rt.a"
+          for pkg in db script creative social tools worlds net render vrm physics terrain portals homeworld client; do
+            echo "=== Testing packages/nexus/$pkg (--release) ==="
+            build/bootstrap/glorious-build \
+              --manifest-path "packages/nexus/$pkg" \
+              --target-dir "build/nexus-test/$pkg" \
+              test --release
+            rm -f "packages/nexus/$pkg/Glorious.lock"
+          done
+
+  nexus-web-and-e2e:
+    name: nexus-web-and-e2e (JS check, WASM build, Chromium WebGL2 & Multiplayer E2E)
+    needs: [nexus-packages]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Stage 2 Glorious toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-glorious-toolchain
+          path: build/bootstrap
+
+      - name: Install clang-${{ env.LLVM }}, lld-${{ env.LLVM }}, wasm-opt, Mesa/Xvfb, and Chromium
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/noble/ llvm-toolchain-noble-$LLVM main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -q
+          sudo apt-get install -yq \
+            "clang-$LLVM" "lld-$LLVM" "llvm-$LLVM" \
+            binaryen xvfb libgl1-mesa-dri libegl1 libgles2
+          echo "/usr/lib/llvm-$LLVM/bin" >> "$GITHUB_PATH"
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            curl -fsSL https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb -o /tmp/chrome.deb
+            sudo apt-get install -yq /tmp/chrome.deb
+            rm -f /tmp/chrome.deb
+          fi
+          chmod +x build/bootstrap/glorious2 build/bootstrap/glorious-build
+          cp -f build/bootstrap/libglorious_rt.a compiler/runtime/libglorious_rt.a
+
+      - name: Verify Nexus Web JS syntax (nexus.js & xr_stereo.js)
+        run: |
+          node --check docs/site/nexus/nexus.js
+          node --check docs/site/nexus/xr_stereo.js
+
+      - name: Rebuild docs/site/nexus/nexus_web.wasm
+        run: |
+          GLORIOUS="$PWD/build/bootstrap/glorious2" \
+          GLORIOUS_BUILD="$PWD/build/bootstrap/glorious-build" \
+          GLORIOUS_LIBRARY="$PWD/library" \
+          GLORIOUS_RT="$PWD/build/bootstrap/libglorious_rt.a" \
+            bash docs/site/nexus/build.sh
+          ls -lh docs/site/nexus/nexus_web.wasm
+
+      - name: Run muted Headless Chromium WebGL2 E2E (TestWebGl2Interactions)
+        env:
+          NEXUS_MUTE: '1'
+          SDL_AUDIODRIVER: 'dummy'
+        run: |
+          PYTHONPATH="$PWD/packages/nexus/client/tests" \
+            xvfb-run -a -s "-screen 0 1440x900x24" \
+            python3 -m unittest -v test_e2e_interactions.TestWebGl2Interactions
+
+      - name: Run muted Headless Chromium 2-Client Multiplayer E2E (test_e2e_multiplayer.py)
+        env:
+          NEXUS_MUTE: '1'
+          SDL_AUDIODRIVER: 'dummy'
+        run: |
+          xvfb-run -a -s "-screen 0 1440x900x24" \
+            python3 -m unittest -v packages/nexus/client/tests/test_e2e_multiplayer.py
+
+  nexus-desktop-build:
+    name: nexus-desktop-build (SDL2/GL desktop build + package.sh --tarball)
+    needs: [nexus-packages]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download Stage 2 Glorious toolchain
+        uses: actions/download-artifact@v4
+        with:
+          name: nexus-glorious-toolchain
+          path: build/bootstrap
+
+      - name: Install LLVM ${{ env.LLVM }} and SDL2/OpenGL/OpenSSL/curl dev headers
+        run: |
+          UBUNTU_CODENAME="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo gpg --dearmor -o /usr/share/keyrings/llvm-archive-keyring.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.gpg] https://apt.llvm.org/${UBUNTU_CODENAME}/ llvm-toolchain-${UBUNTU_CODENAME}-$LLVM main" | sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update -q
+          sudo apt-get install -yq \
+            "clang-$LLVM" "lld-$LLVM" "llvm-$LLVM" \
+            build-essential pkg-config \
+            libsdl2-dev libgl-dev libgl1-mesa-dev libssl-dev libcurl4-openssl-dev \
+            xvfb libgl1-mesa-dri
+          echo "/usr/lib/llvm-$LLVM/bin" >> "$GITHUB_PATH"
+          chmod +x build/bootstrap/glorious2 build/bootstrap/glorious-build
+          cp -f build/bootstrap/libglorious_rt.a compiler/runtime/libglorious_rt.a
+
+      - name: Verify desktop shell scripts syntax
+        run: |
+          bash -n packages/nexus/client/desktop_gl/build.sh
+          bash -n packages/nexus/client/desktop_gl/package.sh
+
+      - name: Build nexus-desktop-gl (build.sh)
+        run: |
+          GLORIOUS2="$PWD/build/bootstrap/glorious2" \
+          GLORIOUS_BUILD="$PWD/build/bootstrap/glorious-build" \
+          GLORIOUS_LIBRARY="$PWD/library" \
+          GLORIOUS_RT="$PWD/build/bootstrap/libglorious_rt.a" \
+          OUT_DIR="$PWD/build/nexus-desktop-gl" \
+            bash packages/nexus/client/desktop_gl/build.sh
+
+      - name: Package & verify standalone tarball (package.sh --tarball)
+        run: |
+          GLORIOUS2="$PWD/build/bootstrap/glorious2" \
+          GLORIOUS_BUILD="$PWD/build/bootstrap/glorious-build" \
+          GLORIOUS_LIBRARY="$PWD/library" \
+          GLORIOUS_RT="$PWD/build/bootstrap/libglorious_rt.a" \
+          OUT_DIR="$PWD/dist/nexus-desktop-linux-x86_64" \
+            bash packages/nexus/client/desktop_gl/package.sh --tarball
+          ls -lh dist/nexus-desktop-linux-x86_64.tar.gz
+          tar -tzf dist/nexus-desktop-linux-x86_64.tar.gz
+
+      - name: Smoke-test extracted standalone desktop bundle from /tmp
+        run: |
+          rm -rf /tmp/nexus-ci-extract
+          mkdir -p /tmp/nexus-ci-extract
+          tar -xzf dist/nexus-desktop-linux-x86_64.tar.gz -C /tmp/nexus-ci-extract
+          out="$(
+            cd /tmp && \
+            printf 'STATE\nQUIT\n' | \
+            NEXUS_HIDDEN=1 SDL_AUDIODRIVER=dummy NEXUS_MUTE=1 NEXUS_DRIVE_STDIN=1 \
+            NEXUS_DATA_DIR=/tmp/nexus-ci-data \
+            xvfb-run -a -s "-screen 0 1280x720x24" \
+              /tmp/nexus-ci-extract/nexus-desktop-linux-x86_64/nexus-desktop
+          )"
+          printf '%s\n' "$out"
+          python3 - "$out" <<'PY'
+          import json, sys
+          raw = sys.argv[1]
+          state_line = next((l for l in raw.splitlines() if l.startswith("STATE ")), None)
+          assert state_line is not None, f"Missing STATE line in output:\n{raw}"
+          state = json.loads(state_line[6:])
+          assert state["gl_error"] == 0, f"Unexpected gl_error: {state['gl_error']}"
+          assert state["mcp_port"] > 0, f"Expected mcp_port > 0, got {state['mcp_port']}"
+          assert "Loaded bundled CC0 VRM avatar: vita.vrm" in raw, f"Bundled VRM not loaded:\n{raw}"
+          app = state.get("app", {})
+          vrm = app.get("ui", {}).get("activeAvatarKey", "")
+          assert vrm == "vita.vrm", f"Expected activeAvatarKey=='vita.vrm', got {vrm!r}"
+          assert app.get("meshes", 0) > 100, f"Expected VRM meshes loaded, got {app.get('meshes')}"
+          print(f"SMOKE PASS: gl_error={state['gl_error']} mcp_port={state['mcp_port']} vrm={vrm} meshes={app['meshes']}")
+          PY
+          rm -rf /tmp/nexus-ci-extract /tmp/nexus-ci-data
+
+      - name: Upload standalone Linux desktop tarball artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nexus-desktop-linux-x86_64
+          path: dist/nexus-desktop-linux-x86_64.tar.gz
+          retention-days: 7
