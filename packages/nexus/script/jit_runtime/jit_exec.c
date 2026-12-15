@@ -97,3 +97,21 @@ int64_t gbc_jit_exec_once(const uint8_t *code, size_t code_len,
     gbc_jit_free(h);
     return status;
 }
+
+/*
+ * Persistent W^X cache ABI used by `nexus-desktop-gl` (`native_gl_api.glorious`):
+ * allocates and mprotect(PROT_READ | PROT_EXEC)'s each compiled function ONCE,
+ * allowing zero-mmap reuse across frames until `nexus_jit_free_exec` on reload/destroy.
+ */
+void *nexus_jit_alloc_exec(const uint8_t *code, size_t len) {
+    return (void *)gbc_jit_alloc_wx(code, len);
+}
+
+int64_t nexus_jit_call_handle(void *handle, uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots) {
+    return gbc_jit_call((const GbcJitHandle *)handle, regs, fuel_ptr, slots);
+}
+
+void nexus_jit_free_exec(void *handle, size_t len) {
+    (void)len;
+    gbc_jit_free((GbcJitHandle *)handle);
+}

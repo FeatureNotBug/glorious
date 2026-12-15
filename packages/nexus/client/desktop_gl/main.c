@@ -208,6 +208,15 @@ extern int32_t   nexus_native_cinema_active(uintptr_t ctx);
 extern uint32_t  nexus_native_cinema_frame_count(uintptr_t ctx);
 extern uint32_t  nexus_native_take_cinema_action(uintptr_t ctx);
 
+// Native x86_64 W^X JIT Cache & Execution (`nexus_script::gbc_jit`)
+extern int64_t   nexus_native_jit_compile_and_run_gbc(uintptr_t ctx, uintptr_t gbc_ptr,
+                                                      size_t gbc_len, uintptr_t fn_name_ptr,
+                                                      size_t fn_name_len, int64_t fuel);
+extern int64_t   nexus_native_jit_compile_source_and_run(uintptr_t ctx, uintptr_t src_ptr,
+                                                         size_t src_len, uintptr_t fn_name_ptr,
+                                                         size_t fn_name_len, int64_t fuel);
+extern size_t    nexus_native_jit_stats_json(uintptr_t ctx);
+
 // =========================================================================
 // Constants (matching `native_gl_api.glorious` and `worldspace_ui.glorious`)
 // =========================================================================
@@ -3466,6 +3475,38 @@ static void run_stdin_drive_loop(SDL_Window *win, NexusHostState *host,
                    enc_len, inj_ok, dec_len, v_rms, host->audio.muted,
                    (unsigned)host->audio.dev, (unsigned)host->audio.mic_dev,
                    gl_r, gr_r, gl_far);
+            fflush(stdout);
+        } else if (strcmp(line, "JIT_TEST") == 0) {
+            static const char *jit_src =
+                "fn sum_10000() -> i64 {\n"
+                "    let mut acc: i64 = 0;\n"
+                "    for(1..10001) {\n"
+                "        i => { acc = acc + i; }\n"
+                "    }\n"
+                "    return acc;\n"
+                "}\n";
+            static const char *jit_fn = "sum_10000";
+            int64_t jst = nexus_native_jit_compile_source_and_run(
+                ctx, (uintptr_t)jit_src, strlen(jit_src),
+                (uintptr_t)jit_fn, strlen(jit_fn), 10000000);
+            size_t jlen = nexus_native_jit_stats_json(ctx);
+            const char *jptr = (const char *)nexus_native_out_buf_ptr(ctx);
+            char jbuf[512];
+            size_t copy_len = (jptr && jlen > 0)
+                ? (jlen < sizeof(jbuf) - 1 ? jlen : sizeof(jbuf) - 1)
+                : 0;
+            if (copy_len > 0) memcpy(jbuf, jptr, copy_len);
+            jbuf[copy_len] = '\0';
+            int pass = (jst == 0 && copy_len > 0 && strstr(jbuf, "\"last_val\":50005000") != NULL);
+            printf("JIT_TEST %s %s\n", pass ? "OK" : "ERR", copy_len > 0 ? jbuf : "{}");
+            fflush(stdout);
+        } else if (strcmp(line, "JIT_STATUS") == 0) {
+            size_t jlen = nexus_native_jit_stats_json(ctx);
+            const char *jptr = (const char *)nexus_native_out_buf_ptr(ctx);
+            fputs("JIT_STATUS ", stdout);
+            if (jptr && jlen > 0) fwrite(jptr, 1, jlen, stdout);
+            else fputs("{}", stdout);
+            fputc('\n', stdout);
             fflush(stdout);
         } else if (strncmp(line, "SHOT ", 5) == 0) {
             char sname[128] = {0};

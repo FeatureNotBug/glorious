@@ -49,17 +49,21 @@ if [[ "${NEXUS_ENABLE_OPENXR:-0}" == "1" ]]; then
     LD_EXTRA+=(-l openxr_loader -l X11)
 fi
 
-echo "[2/4] Compiling thin SDL2 + OpenGL 3.3 Core host object..."
+echo "[2/4] Compiling thin SDL2 + OpenGL 3.3 Core host & W^X JIT runtime objects..."
 cc -O2 -Wall -Wextra -Wno-unused-parameter \
     "${CC_EXTRA[@]}" \
     -I "$REPO_ROOT/packages/nexus/client/desktop_gl" \
     -c "$REPO_ROOT/packages/nexus/client/desktop_gl/main.c" \
     -o "$OUT_DIR/main.o"
+cc -O2 -Wall -Wextra -Werror \
+    -c "$REPO_ROOT/packages/nexus/script/jit_runtime/jit_exec.c" \
+    -o "$OUT_DIR/jit_exec.o"
 
 echo "[3/4] Compiling & linking single native GPU executable (nexus-desktop-gl, -O2)..."
 "$GLORIOUS2" native "$STAGE_DIR/native_gl_api.glorious" \
     --opt 2 --library "$REPO_ROOT/library" --cache-dir "$CACHE_DIR" \
     --link-arg "$OUT_DIR/main.o" \
+    --link-arg "$OUT_DIR/jit_exec.o" \
     -l SDL2 -l GL -l ssl -l crypto -l curl -l pthread -l m \
     "${LD_EXTRA[@]}" \
     -o "$OUT_DIR/nexus-desktop-gl"
