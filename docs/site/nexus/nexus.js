@@ -8,6 +8,8 @@
 //   - Zero per-frame GL/GPU resource creation (`bufferSubData`/`texSubImage2D`/`writeBuffer`/
 //     `writeTexture` ONLY — all shadow/mirror/bloom FBOs & textures are allocated once!).
 
+import { startXrStereoSession } from "./xr_stereo.js";
+
 const textDecoder = new TextDecoder("utf-8");
 const textEncoder = new TextEncoder();
 
@@ -176,10 +178,6 @@ export class NexusWasmHost {
     this.ex.nexus_resize(width | 0, height | 0);
   }
 
-  reset() {
-    return this.ex.nexus_reset();
-  }
-
   loadLocalVrm(bytes) {
     if (!bytes || bytes.byteLength === 0) return this.ex.nexus_load_local_vrm(0, 0);
     return this.withBytes(bytes, (p, n) => this.ex.nexus_load_local_vrm(p, n));
@@ -206,32 +204,15 @@ export class NexusWasmHost {
   }
 
   setTool(id) { this.ex.nexus_set_tool(id | 0); }
-  setToolgunShape(id) { this.ex.nexus_set_toolgun_shape(id | 0); }
   setEmote(id) { this.ex.nexus_set_emote(id | 0); }
-  setTimeOfDay(id) { this.ex.nexus_set_time_of_day(id | 0); }
   toggleMirror() { this.ex.nexus_toggle_mirror(); }
   setRoom(slug) { this.withUtf8(slug || "lobby", (p, n) => this.ex.nexus_set_room(p, n)); }
   setAvatarPresetId(id) {
     if (typeof this.ex.nexus_set_avatar_preset_id === "function") this.ex.nexus_set_avatar_preset_id(id | 0);
   }
-  selectSlot(slotId) { return this.ex.nexus_select_slot(slotId | 0) !== 0; }
-
-  reloadScript(source) {
-    const ok = this.withUtf8(source, (p, n) => this.ex.nexus_reload_script(p, n));
-    const raw = this.viewU8(this.ex.nexus_script_result_ptr(), this.ex.nexus_script_result_len());
-    if (raw.byteLength === 0) return { ok: ok !== 0, error: "" };
-    return JSON.parse(textDecoder.decode(raw));
-  }
 
   applyScriptPreset(name) {
     return this.withUtf8(name, (p, n) => this.ex.nexus_apply_script_preset(p, n)) !== 0;
-  }
-
-  inspectorJson() {
-    this.ex.nexus_refresh_inspector();
-    const raw = this.viewU8(this.ex.nexus_inspector_json_ptr(), this.ex.nexus_inspector_json_len());
-    if (raw.byteLength === 0) return null;
-    return JSON.parse(textDecoder.decode(raw));
   }
 
   // Zero-allocation per-frame PCM push (reuses single allocated WASM buffer)
@@ -247,11 +228,6 @@ export class NexusWasmHost {
       floatSamples.subarray(0, count)
     );
     this.ex.nexus_push_mic_pcm(this.micPtr, count | 0, sampleRate | 0);
-  }
-
-  pushRelayRx(bytes) {
-    if (!bytes || bytes.byteLength === 0) return;
-    this.withBytes(bytes, (p, n) => this.ex.nexus_push_relay_rx(p, n));
   }
 
   step(dt, keys, dx, dy, wheel, actions) {
@@ -277,10 +253,6 @@ export class NexusWasmHost {
     const raw = this.viewU8(this.ex.nexus_hud_json_ptr(), this.ex.nexus_hud_json_len());
     if (raw.byteLength === 0) return null;
     return JSON.parse(textDecoder.decode(raw));
-  }
-
-  relayTxBytes() {
-    return this.viewU8(this.ex.nexus_relay_tx_ptr(), this.ex.nexus_relay_tx_len());
   }
 
   readOutBytes() {
@@ -398,46 +370,6 @@ export class NexusWasmHost {
     return ok ? this.readOutJson() : null;
   }
 
-  shareJoinUrl(baseUrl) {
-    if (typeof this.ex.nexus_share_join_url !== "function") return baseUrl;
-    this.withUtf8(baseUrl || "", (p, n) => this.ex.nexus_share_join_url(p, n));
-    return this.readOutText() || baseUrl;
-  }
-
-  togglePublicDock(enabled) {
-    if (typeof this.ex.nexus_toggle_public_dock === "function") {
-      this.ex.nexus_toggle_public_dock(enabled ? 1 : 0);
-    }
-  }
-
-  inventorySaveSelected(name) {
-    if (typeof this.ex.nexus_inventory_save_selected !== "function") return "";
-    const ok = this.withUtf8(name || "", (p, n) => this.ex.nexus_inventory_save_selected(p, n));
-    return ok ? this.readOutText() : "";
-  }
-
-  inventorySpawn(hashHex) {
-    if (typeof this.ex.nexus_inventory_spawn !== "function" || !hashHex) return false;
-    return this.withUtf8(hashHex, (p, n) => this.ex.nexus_inventory_spawn(p, n)) !== 0;
-  }
-
-  inventoryRemove(hashHex) {
-    if (typeof this.ex.nexus_inventory_remove !== "function" || !hashHex) return false;
-    return this.withUtf8(hashHex, (p, n) => this.ex.nexus_inventory_remove(p, n)) !== 0;
-  }
-
-  inventoryList() {
-    if (typeof this.ex.nexus_inventory_list !== "function") return [];
-    this.ex.nexus_inventory_list();
-    return this.readOutJson() || [];
-  }
-
-  inventoryExport(hashHex) {
-    if (typeof this.ex.nexus_inventory_export !== "function" || !hashHex) return new Uint8Array(0);
-    const n = this.withUtf8(hashHex, (p, n) => this.ex.nexus_inventory_export(p, n));
-    return n > 0 ? this.readOutBytes() : new Uint8Array(0);
-  }
-
   inventoryImport(bytes) {
     if (typeof this.ex.nexus_inventory_import !== "function" || !bytes || bytes.byteLength === 0) return "";
     const ok = this.withBytes(bytes, (p, n) => this.ex.nexus_inventory_import(p, n));
@@ -456,20 +388,6 @@ export class NexusWasmHost {
   brushEvent(kind) {
     if (typeof this.ex.nexus_brush_event !== "function") return false;
     return this.ex.nexus_brush_event(kind | 0) !== 0;
-  }
-
-  brushSetStyle(r, g, b, w, em) {
-    if (typeof this.ex.nexus_brush_set_style === "function") {
-      this.ex.nexus_brush_set_style(r, g, b, w, em);
-    }
-  }
-
-  spawnHovercraft() {
-    return typeof this.ex.nexus_spawn_hovercraft === "function" && this.ex.nexus_spawn_hovercraft() !== 0;
-  }
-
-  seatExit() {
-    return typeof this.ex.nexus_seat_exit === "function" && this.ex.nexus_seat_exit() !== 0;
   }
 
   compileLiveShader(source) {
@@ -536,59 +454,16 @@ export class NexusWasmHost {
     }
   }
 
-  profileSetName(name) {
-    if (typeof this.ex.nexus_profile_set_name !== "function") return false;
-    return this.withUtf8(name || "", (p, n) => this.ex.nexus_profile_set_name(p, n)) !== 0;
-  }
-
   friendsLoadJson(jsonStr) {
     if (typeof this.ex.nexus_friends_load_json !== "function" || !jsonStr) return false;
     return this.withUtf8(jsonStr, (p, n) => this.ex.nexus_friends_load_json(p, n)) !== 0;
   }
 
-  friendsJson() {
-    if (typeof this.ex.nexus_friends_json !== "function") return "";
-    const n = this.ex.nexus_friends_json();
-    return n > 0 ? this.readOutText() : "";
-  }
-
-  friendAdd(peerNodeHex) {
-    if (typeof this.ex.nexus_friend_add !== "function" || !peerNodeHex) return false;
-    return this.withUtf8(peerNodeHex, (p, n) => this.ex.nexus_friend_add(p, n)) !== 0;
-  }
-
-  friendRemove(rootPubkeyHex) {
-    if (typeof this.ex.nexus_friend_remove !== "function" || !rootPubkeyHex) return false;
-    return this.withUtf8(rootPubkeyHex, (p, n) => this.ex.nexus_friend_remove(p, n)) !== 0;
-  }
-
-  friendsListJson() {
-    if (typeof this.ex.nexus_friends_list_json !== "function") return [];
-    const n = this.ex.nexus_friends_list_json();
-    return n > 0 ? (this.readOutJson() || []) : [];
-  }
-
-  friendJoin(rootPubkeyHex) {
-    if (typeof this.ex.nexus_friend_join !== "function" || !rootPubkeyHex) return null;
-    const n = this.withUtf8(rootPubkeyHex, (p, len) => this.ex.nexus_friend_join(p, len));
-    return n > 0 ? this.readOutJson() : null;
-  }
-
-  // People / Roles / Chat
+  // People / Voice / Chat
   peopleJson() {
     if (typeof this.ex.nexus_people_json !== "function") return null;
     const n = this.ex.nexus_people_json();
     return n > 0 ? this.readOutJson() : null;
-  }
-
-  peerSetRole(nodeHex, roleRank) {
-    if (typeof this.ex.nexus_peer_set_role !== "function" || !nodeHex) return false;
-    return this.withUtf8(nodeHex, (p, n) => this.ex.nexus_peer_set_role(p, n, roleRank | 0)) !== 0;
-  }
-
-  peerKick(nodeHex) {
-    if (typeof this.ex.nexus_peer_kick !== "function" || !nodeHex) return false;
-    return this.withUtf8(nodeHex, (p, n) => this.ex.nexus_peer_kick(p, n)) !== 0;
   }
 
   peerSetVoiceLevel(nodeHex, level) {
@@ -601,42 +476,7 @@ export class NexusWasmHost {
     return this.withUtf8(text, (p, n) => this.ex.nexus_chat_send(p, n)) !== 0;
   }
 
-  chatJson() {
-    if (typeof this.ex.nexus_chat_json !== "function") return [];
-    const n = this.ex.nexus_chat_json();
-    return n > 0 ? (this.readOutJson() || []) : [];
-  }
-
   // Worlds
-  worldsCreate(title, template, visibility, defaultRole) {
-    if (typeof this.ex.nexus_worlds_create !== "function") return null;
-    const n = this.withUtf8(title || "Untitled World", (p, len) =>
-      this.ex.nexus_worlds_create(p, len, template | 0, visibility | 0, defaultRole | 0)
-    );
-    return n > 0 ? this.readOutJson() : null;
-  }
-
-  worldsTemplatesJson() {
-    if (typeof this.ex.nexus_worlds_templates_json !== "function") return [];
-    const n = this.ex.nexus_worlds_templates_json();
-    return n > 0 ? (this.readOutJson() || []) : [];
-  }
-
-  worldsDirectoryJson(filter) {
-    if (typeof this.ex.nexus_worlds_directory_json !== "function") return [];
-    const f = filter || "";
-    const n = f.length > 0
-      ? this.withUtf8(f, (p, len) => this.ex.nexus_worlds_directory_json(p, len))
-      : this.ex.nexus_worlds_directory_json(0, 0);
-    return n > 0 ? (this.readOutJson() || []) : [];
-  }
-
-  worldsSavedJson() {
-    if (typeof this.ex.nexus_worlds_saved_json !== "function") return [];
-    const n = this.ex.nexus_worlds_saved_json();
-    return n > 0 ? (this.readOutJson() || []) : [];
-  }
-
   worldsExport(id) {
     if (typeof this.ex.nexus_worlds_export !== "function" || !id) return new Uint8Array(0);
     const n = this.withUtf8(id, (p, len) => this.ex.nexus_worlds_export(p, len));
@@ -649,33 +489,10 @@ export class NexusWasmHost {
     return n > 0 ? this.readOutJson() : null;
   }
 
-  worldsFork(id) {
-    if (typeof this.ex.nexus_worlds_fork !== "function" || !id) return null;
-    const n = this.withUtf8(id, (p, len) => this.ex.nexus_worlds_fork(p, len));
-    return n > 0 ? this.readOutJson() : null;
-  }
-
-  worldsDelete(id) {
-    if (typeof this.ex.nexus_worlds_delete !== "function" || !id) return false;
-    return this.withUtf8(id, (p, len) => this.ex.nexus_worlds_delete(p, len)) !== 0;
-  }
-
-  worldsJoin(id) {
-    if (typeof this.ex.nexus_worlds_join !== "function" || !id) return null;
-    const n = this.withUtf8(id, (p, len) => this.ex.nexus_worlds_join(p, len));
-    return n > 0 ? this.readOutJson() : null;
-  }
-
   worldsAutosave() {
     if (typeof this.ex.nexus_worlds_autosave !== "function") return null;
     const n = this.ex.nexus_worlds_autosave();
     return n > 0 ? this.readOutJson() : null;
-  }
-
-  archipelagoJson() {
-    if (typeof this.ex.nexus_archipelago_json !== "function") return [];
-    const n = this.ex.nexus_archipelago_json();
-    return n > 0 ? (this.readOutJson() || []) : [];
   }
 
   // WebRTC Signaling
@@ -746,50 +563,7 @@ export class NexusWasmHost {
     return this.withBytes(rgbaBytes, (p, len) => this.ex.nexus_spawn_poster_rgba(w | 0, h | 0, p, len));
   }
 
-  assetProgressJson() {
-    if (typeof this.ex.nexus_asset_progress_json !== "function") return [];
-    const n = this.ex.nexus_asset_progress_json();
-    return n > 0 ? (this.readOutJson() || []) : [];
-  }
-
-  // Builder / Inspector / Gadgets / Scripts / Hover
-  builderComponentsJson() {
-    if (typeof this.ex.nexus_builder_components_json !== "function") return null;
-    const n = this.ex.nexus_builder_components_json();
-    return n > 0 ? this.readOutJson() : null;
-  }
-
-  builderComponentKindsJson() {
-    if (typeof this.ex.nexus_builder_component_kinds_json !== "function") return [];
-    const n = this.ex.nexus_builder_component_kinds_json();
-    return n > 0 ? (this.readOutJson() || []) : [];
-  }
-
-  builderAddComponent(name) {
-    if (typeof this.ex.nexus_builder_add_component !== "function" || !name) return false;
-    return this.withUtf8(name, (p, len) => this.ex.nexus_builder_add_component(p, len)) !== 0;
-  }
-
-  builderRemoveComponent(index) {
-    if (typeof this.ex.nexus_builder_remove_component !== "function") return false;
-    return this.ex.nexus_builder_remove_component(index | 0) !== 0;
-  }
-
-  builderReparent(childSlot, parentSlot) {
-    if (typeof this.ex.nexus_builder_reparent !== "function") return false;
-    return this.ex.nexus_builder_reparent(childSlot | 0, parentSlot | 0) !== 0;
-  }
-
-  builderDuplicate() {
-    if (typeof this.ex.nexus_builder_duplicate !== "function") return false;
-    return this.ex.nexus_builder_duplicate() !== 0;
-  }
-
-  builderDelete() {
-    if (typeof this.ex.nexus_builder_delete !== "function") return false;
-    return this.ex.nexus_builder_delete() !== 0;
-  }
-
+  // Builder Undo/Redo / Hover / Db / Script Graph
   builderUndo() {
     if (typeof this.ex.nexus_builder_undo !== "function") return false;
     return this.ex.nexus_builder_undo() !== 0;
@@ -798,28 +572,6 @@ export class NexusWasmHost {
   builderRedo() {
     if (typeof this.ex.nexus_builder_redo !== "function") return false;
     return this.ex.nexus_builder_redo() !== 0;
-  }
-
-  spawnGadget(kind) {
-    if (typeof this.ex.nexus_spawn_gadget !== "function") return false;
-    return this.ex.nexus_spawn_gadget(kind | 0) !== 0;
-  }
-
-  scriptExamplesJson() {
-    if (typeof this.ex.nexus_script_examples_json !== "function") return [];
-    const n = this.ex.nexus_script_examples_json();
-    return n > 0 ? (this.readOutJson() || []) : [];
-  }
-
-  applyScriptExample(name) {
-    if (typeof this.ex.nexus_apply_script_example !== "function" || !name) return false;
-    return this.withUtf8(name, (p, len) => this.ex.nexus_apply_script_example(p, len)) !== 0;
-  }
-
-  scriptConsoleJson() {
-    if (typeof this.ex.nexus_script_console_json !== "function") return [];
-    const n = this.ex.nexus_script_console_json();
-    return n > 0 ? (this.readOutJson() || []) : [];
   }
 
   hoverJson() {
@@ -838,29 +590,6 @@ export class NexusWasmHost {
     if (typeof this.ex.nexus_script_graph_json !== "function") return null;
     const n = this.ex.nexus_script_graph_json();
     return n > 0 ? this.readOutJson() : null;
-  }
-
-  wsPanelTexId(idx) {
-    return typeof this.ex.nexus_ws_panel_tex_id === "function" ? this.ex.nexus_ws_panel_tex_id(idx | 0) : -1;
-  }
-
-  wsPanelSet(idx, active, px, py, pz, qx, qy, qz, qw, w, h) {
-    if (typeof this.ex.nexus_ws_panel_set !== "function") return false;
-    return this.ex.nexus_ws_panel_set(idx | 0, active ? 1 : 0, px, py, pz, qx, qy, qz, qw, w, h) !== 0;
-  }
-
-  wsWiresClear() {
-    if (typeof this.ex.nexus_ws_wires_clear === "function") this.ex.nexus_ws_wires_clear();
-  }
-
-  wsWiresAdd(x0, y0, z0, c1x, c1y, c1z, c2x, c2y, c2z, x1, y1, z1, r, g, b, a, hw) {
-    if (typeof this.ex.nexus_ws_wires_add === "function") {
-      this.ex.nexus_ws_wires_add(x0, y0, z0, c1x, c1y, c1z, c2x, c2y, c2z, x1, y1, z1, r, g, b, a, hw);
-    }
-  }
-
-  wsWiresCommit() {
-    if (typeof this.ex.nexus_ws_wires_commit === "function") this.ex.nexus_ws_wires_commit();
   }
 
   // Unified Pure-Glorious All-Worldspace 3D UX (shared identically with Desktop!)
@@ -927,22 +656,6 @@ export class NexusWasmHost {
     if (typeof this.ex.nexus_ws_ui_take_host_action !== "function") return "";
     const n = this.ex.nexus_ws_ui_take_host_action();
     return n > 0 ? this.readOutText() : "";
-  }
-
-  cameraPoseJson() {
-    if (typeof this.ex.nexus_camera_pose_json !== "function") return null;
-    const n = this.ex.nexus_camera_pose_json();
-    return n > 0 ? this.readOutJson() : null;
-  }
-
-  playUiTone(freq, dur = 0.04) {
-    if (typeof this.ex.nexus_play_ui_tone === "function") this.ex.nexus_play_ui_tone(freq, dur);
-  }
-
-  setLocalLaser(active, hx, hy, hz, r, g, b) {
-    if (typeof this.ex.nexus_set_local_laser === "function") {
-      this.ex.nexus_set_local_laser(active ? 1 : 0, hx, hy, hz, r, g, b);
-    }
   }
 
   dbExportSnapshot() {
@@ -3385,10 +3098,14 @@ class WebGl2Renderer {
     gl.depthMask(true);
   }
 
-  render(wasm, epoch) {
+  renderEye(wasm, epoch, targetFbo, viewport, eyeIdx) {
+    this.render(wasm, epoch, targetFbo, viewport, eyeIdx);
+  }
+
+  render(wasm, epoch, targetFbo = null, targetViewport = null, eyeIdx = 0) {
     const gl = this.gl;
-    const w = this.canvas.width;
-    const h = this.canvas.height;
+    const w = targetViewport ? Math.max(2, targetViewport.width | 0) : this.canvas.width;
+    const h = targetViewport ? Math.max(2, targetViewport.height | 0) : this.canvas.height;
     if (w < 2 || h < 2) return;
     this.ensurePostTargets(w, h);
     this.syncStaticAssets(wasm, epoch);
@@ -3437,38 +3154,40 @@ class WebGl2Renderer {
       gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 4, boneCount, gl.RGBA, gl.FLOAT, boneFloats);
     }
 
-    // PASS 1: 1024x1024 Directional Shadow Map Depth Pass
-    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
-    gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
-    gl.enable(gl.DEPTH_TEST);
-    gl.depthFunc(gl.LESS);
-    gl.depthMask(true);
-    gl.disable(gl.CULL_FACE);
-    gl.enable(gl.POLYGON_OFFSET_FILL);
-    gl.polygonOffset(1.5, 2.0);
-    gl.clear(gl.DEPTH_BUFFER_BIT);
-    gl.useProgram(this.shadowProg);
-    for (let i = 0; i < packetCount; i++) {
-      const base = i * PACKET_WORDS;
-      const meshId = packets[base];
-      const idxCount = packets[base + 2];
-      const drawOff = packets[base + 3];
-      const matFlags = packets[base + 10];
-      if ((matFlags & (MAT_MIRROR_FLAG | MAT_WATER_FLAG | MAT_ALPHA_BLEND_FLAG)) !== 0) continue;
-      const mesh = this.meshes[meshId];
-      if (!mesh || idxCount === 0) continue;
-      gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, this.drawUbo, drawOff, UNIFORM_STRIDE);
-      gl.bindVertexArray(mesh.vao);
-      gl.drawElements(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0);
+    // PASS 1: 1024x1024 Directional Shadow Map Depth Pass (eye 0 / mono only)
+    if (eyeIdx === 0) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+      gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthFunc(gl.LESS);
+      gl.depthMask(true);
+      gl.disable(gl.CULL_FACE);
+      gl.enable(gl.POLYGON_OFFSET_FILL);
+      gl.polygonOffset(1.5, 2.0);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      gl.useProgram(this.shadowProg);
+      for (let i = 0; i < packetCount; i++) {
+        const base = i * PACKET_WORDS;
+        const meshId = packets[base];
+        const idxCount = packets[base + 2];
+        const drawOff = packets[base + 3];
+        const matFlags = packets[base + 10];
+        if ((matFlags & (MAT_MIRROR_FLAG | MAT_WATER_FLAG | MAT_ALPHA_BLEND_FLAG)) !== 0) continue;
+        const mesh = this.meshes[meshId];
+        if (!mesh || idxCount === 0) continue;
+        gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, this.drawUbo, drawOff, UNIFORM_STRIDE);
+        gl.bindVertexArray(mesh.vao);
+        gl.drawElements(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0);
+      }
+      gl.disable(gl.POLYGON_OFFSET_FILL);
     }
-    gl.disable(gl.POLYGON_OFFSET_FILL);
 
     // Bind shadow map on TEXTURE2 for Mirror & Main passes
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
 
-    // PASS 2: 512x512 Planar Avatar Mirror Pass
-    if (mirrorActive && mCamBytes.byteLength > 0) {
+    // PASS 2: 512x512 Planar Avatar Mirror Pass (eye 0 / mono only)
+    if (eyeIdx === 0 && mirrorActive && mCamBytes.byteLength > 0) {
       this.uploadDynamicBuf(gl.UNIFORM_BUFFER, this.camUbo, mCamBytes, "camUboCap");
       gl.bindBufferBase(gl.UNIFORM_BUFFER, 0, this.camUbo);
       this.uploadDynamicBuf(gl.UNIFORM_BUFFER, this.skyUbo, mSkyBytes, "skyUboCap");
@@ -3590,9 +3309,13 @@ class WebGl2Renderer {
     gl.bindTexture(gl.TEXTURE_2D, this.bloomTexB);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
-    // 6d. Composite HDR Scene + Bloom -> ACES Filmic + Vignette onto Swapchain (`null`)
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.viewport(0, 0, w, h);
+    // 6d. Composite HDR Scene + Bloom -> ACES Filmic + Vignette onto Swapchain or XR eye viewport
+    gl.bindFramebuffer(gl.FRAMEBUFFER, targetFbo || null);
+    if (targetViewport) {
+      gl.viewport(targetViewport.x, targetViewport.y, targetViewport.width, targetViewport.height);
+    } else {
+      gl.viewport(0, 0, w, h);
+    }
     gl.useProgram(this.bloomCompProg);
     gl.uniform4f(this.bloomCompParamsLoc, bThresh, bIntens, 1.06, 0.14);
     gl.activeTexture(gl.TEXTURE0);
@@ -4541,8 +4264,7 @@ async function bootBrowserApp() {
   let cinemaVideo = null;
   let cinemaStream = null;
   let remoteScreenStreams = new Map();
-  let xrSession = null;
-  let xrRefSpace = null;
+  let xrController = null;
   const presetCache = new Map();
 
   // ---- Room Switching Helper ----
@@ -5049,77 +4771,33 @@ async function bootBrowserApp() {
     }
   }
 
-  // WebXR 6DoF Session Hook (`navigator.xr`)
+  // WebXR Stereoscopic Dual-Eye + 6DoF Hand-Laser Session (`xr_stereo.js`)
   async function startXrSession() {
-    if (!navigator.xr || xrSession) return;
+    if (xrController) return;
+    if (typeof navigator === "undefined" || !navigator.xr) {
+      showToast("WebXR headset not available in this browser");
+      return;
+    }
     try {
-      const session = await navigator.xr.requestSession("immersive-vr", {
-        optionalFeatures: ["local-floor", "bounded-floor"]
-      });
-      xrSession = session;
-      wasm.xrSetActive(true);
-      xrRefSpace = await session.requestReferenceSpace("local-floor").catch(
-        () => session.requestReferenceSpace("local")
-      );
-      session.addEventListener("end", () => {
-        xrSession = null;
-        xrRefSpace = null;
-        wasm.xrSetActive(false);
-      });
-      const onXrFrame = (time, xrFrame) => {
-        if (!xrSession) return;
-        xrSession.requestAnimationFrame(onXrFrame);
-        const pose = xrRefSpace ? xrFrame.getViewerPose(xrRefSpace) : null;
-        if (pose) {
-          const hp = pose.transform.position;
-          const hq = pose.transform.orientation;
-          const lPos = [hp.x - 0.25, hp.y - 0.35, hp.z - 0.3];
-          const lRot = [0, 0, 0, 1];
-          const rPos = [hp.x + 0.25, hp.y - 0.35, hp.z - 0.3];
-          const rRot = [0, 0, 0, 1];
-          let lTrig = 0, lGrip = 0, lTx = 0, lTy = 0;
-          let rTrig = 0, rGrip = 0, rTx = 0, rTy = 0, rBtn = false;
-          for (const src of session.inputSources) {
-            const gPose = src.gripSpace ? xrFrame.getPose(src.gripSpace, xrRefSpace) : null;
-            const gp = src.gamepad;
-            if (src.handedness === "left") {
-              if (gPose) {
-                const p = gPose.transform.position, q = gPose.transform.orientation;
-                lPos[0] = p.x; lPos[1] = p.y; lPos[2] = p.z;
-                lRot[0] = q.x; lRot[1] = q.y; lRot[2] = q.z; lRot[3] = q.w;
-              }
-              if (gp) {
-                lTrig = gp.buttons[0] ? gp.buttons[0].value : 0;
-                lGrip = gp.buttons[1] ? gp.buttons[1].value : 0;
-                lTx = gp.axes[2] || gp.axes[0] || 0;
-                lTy = gp.axes[3] || gp.axes[1] || 0;
-              }
-            } else if (src.handedness === "right") {
-              if (gPose) {
-                const p = gPose.transform.position, q = gPose.transform.orientation;
-                rPos[0] = p.x; rPos[1] = p.y; rPos[2] = p.z;
-                rRot[0] = q.x; rRot[1] = q.y; rRot[2] = q.z; rRot[3] = q.w;
-              }
-              if (gp) {
-                rTrig = gp.buttons[0] ? gp.buttons[0].value : 0;
-                rGrip = gp.buttons[1] ? gp.buttons[1].value : 0;
-                rTx = gp.axes[2] || gp.axes[0] || 0;
-                rTy = gp.axes[3] || gp.axes[1] || 0;
-                rBtn = !!(gp.buttons[4] && gp.buttons[4].pressed);
-              }
-            }
-          }
-          wasm.xrSetPose(
-            [hp.x, hp.y, hp.z], [hq.x, hq.y, hq.z, hq.w],
-            lPos, lRot, lTrig, lGrip, lTx, lTy,
-            rPos, rRot, rTrig, rGrip, rTx, rTy, rBtn
-          );
+      xrController = await startXrStereoSession({
+        gl: renderer.gl || null,
+        wasm,
+        renderer,
+        stepFrame: (dt) => {
+          wsUi.step(dt);
+          currentEpoch = wasm.step(dt, heldKeys, 0, 0, 0, 0);
+          return currentEpoch;
+        },
+        onStart: () => {
+          showToast("WebXR stereo session active");
+        },
+        onEnd: () => {
+          xrController = null;
+          showToast("Exited WebXR session");
         }
-        currentEpoch = wasm.step(1 / 72, heldKeys, 0, 0, 0, 0);
-        renderer.render(wasm, currentEpoch);
-      };
-      session.requestAnimationFrame(onXrFrame);
+      });
     } catch (_err) {
+      xrController = null;
       showToast("WebXR session cancelled");
     }
   }
@@ -5389,6 +5067,8 @@ async function bootBrowserApp() {
         }
       } else if (act === "save_snapshot") {
         saveNexusDbSnapshot(false);
+      } else if (act === "enter_vr") {
+        startXrSession();
       }
       if (act.startsWith("toast:Tool:") || act === "toast:Updated 3D brush color") {
         const stHud = wasm.hudJson();
@@ -5757,6 +5437,10 @@ async function bootBrowserApp() {
   let lastPeoplePollMs = 0;
 
   function frame(now) {
+    if (xrController) {
+      requestAnimationFrame(frame);
+      return;
+    }
     lastFrameMs = now;
     const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
     lastTs = now;

@@ -16,22 +16,17 @@
 use std::vec::{Vec};
 use std::intrinsics::{ptr_read, ptr_write, mem_alloc, mem_free, mem_copy, ptr_mut_at, ptr_ref,
     ptr_mut_ref, ptr_mut_address};
-use covey_math::{Vec3, Vec4, Quat, Mat4, Color};
+use covey_math::{Vec3, Vec4, Quat, Mat4};
 use nexus_render::{GpuMeshBuffers, CameraUniforms, UNIFORM_STRIDE, BONE_MATRIX_SIZE,
     POINT_LIGHT_SIZE, LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE,
-    SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, pack_vertex, scene_wgsl,
-    scene_lit_shadow_wgsl, shadow_wgsl, bloom_wgsl, particle_wgsl, skinning_compute_wgsl};
+    SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, pack_vertex, scene_lit_shadow_wgsl,
+    shadow_wgsl, bloom_wgsl, particle_wgsl};
 use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32, put_u32};
-use nexus_homeworld::{TimeOfDay, ToolMode};
-use nexus_script::{ScriptDiagnostic};
 use nexus_net::{parse_join_params, parse_node_id_hex, room_pkarr_url};
 use nexus_tools::{GizmoMode};
 use nexus_creative::{shader_preset_by_name, XrHandState, XrFrameInput, xr_eye_pos_from_view};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
-use nexus_client::world::{tool_mode_from_u32, time_of_day_from_u32, bytes_to_hex,
-    ground_material_id, LIVE_PEER_TIMEOUT_S};
-use nexus_client::archipelago_bridge::{ArchipelagoBridge};
-use nexus_client::builder_bridge::{BuilderBridge, component_kinds_json};
+use nexus_client::world::{bytes_to_hex, ground_material_id, LIVE_PEER_TIMEOUT_S};
 
 const STATE_SLOT: usize = 128usize;
 
@@ -63,15 +58,12 @@ struct WebState {
     packed_meshes: Vec<GpuMeshBuffers>,
     pending_gpu_dirty_meshes: Vec<u32>,
     packed_materials: Vec<u8>,
-    material_tex_ids: Vec<i32>,
     materials_dirty_frame: Bool,
     // Cached WGSL shader strings (UTF-8 bytes, built once on init)
-    scene_wgsl_bytes: Vec<u8>,
     scene_shadow_wgsl_bytes: Vec<u8>,
     shadow_wgsl_bytes: Vec<u8>,
     bloom_wgsl_bytes: Vec<u8>,
     particle_wgsl_bytes: Vec<u8>,
-    skin_wgsl_bytes: Vec<u8>,
     // Per-frame dynamic GPU buffers (reused in-place via `truncate(0)` — ZERO reallocs!)
     camera_buf: Vec<u8>,
     sky_buf: Vec<u8>,
@@ -89,13 +81,11 @@ struct WebState {
     packet_count: u32,
     lines_buf: Vec<u8>,
     line_vertex_count: u32,
-    // Per-frame HUD JSON, Inspector/Script JSON, tones JSON, relay TX, mic scratch, SW RGBA
+    // Per-frame HUD JSON, Inspector JSON, out buffer, mic scratch, SW RGBA
     hud_json_bytes: Vec<u8>,
     hud_dirty: Bool,
     inspector_json_bytes: Vec<u8>,
-    script_result_bytes: Vec<u8>,
     out_buf: Vec<u8>,
-    relay_tx_bytes: Vec<u8>,
     mic_pcm_scratch: Vec<f32>,
     sw_rgba_bytes: Vec<u8>,
     saved_local_vrm: Option<Vec<u8>>,
@@ -598,17 +588,10 @@ fn sync_static_assets(st: &mut WebState) {
         };
     };
     let mat_total = scene.materials.len();
-    let cur_mats = st.material_tex_ids.len();
+    let cur_mats = st.packed_materials.len() / UNIFORM_STRIDE;
     if(mat_total > cur_mats) {
         for(cur_mats..mat_total) {
-            i =>
-                let m = scene.materials[i];
-                pack_material(&mut st.packed_materials, m);
-                let tid = match(m.texture_id) {
-                    Some(t) => t as i32,
-                    None => -1i32
-                };
-                Vec::push(&mut st.material_tex_ids, tid)
+            i => pack_material(&mut st.packed_materials, scene.materials[i])
         };
         changed = true
     };
@@ -752,7 +735,6 @@ fn rebuild_world_preserving_vrms(st: &mut WebState) {
     st.packed_meshes = Vec::new();
     Vec::truncate(&mut st.pending_gpu_dirty_meshes, 0usize);
     Vec::truncate(&mut st.packed_materials, 0usize);
-    Vec::truncate(&mut st.material_tex_ids, 0usize);
     st.reset_epoch = st.reset_epoch + 1u32;
     sync_static_assets(st)
 }
@@ -789,12 +771,10 @@ pub extern "C" fn nexus_init(width: i32, height: i32) -> i32 {
 
     let mut app = NexusApp::new_for_web(w, h, None, None, 10usize);
     app.hud_enabled = false;
-    let swgsl = scene_wgsl();
     let sswgsl = scene_lit_shadow_wgsl();
     let shwgsl = shadow_wgsl();
     let bwgsl = bloom_wgsl();
     let pwgsl = particle_wgsl();
-    let skwgsl = skinning_compute_wgsl();
 
     let mut st = WebState {
         app: app,
@@ -803,14 +783,11 @@ pub extern "C" fn nexus_init(width: i32, height: i32) -> i32 {
         packed_meshes: Vec::with_capacity(256),
         pending_gpu_dirty_meshes: Vec::with_capacity(64),
         packed_materials: Vec::with_capacity(UNIFORM_STRIDE * 128),
-        material_tex_ids: Vec::with_capacity(128),
         materials_dirty_frame: false,
-        scene_wgsl_bytes: string_to_utf8_vec(swgsl.as_str()),
         scene_shadow_wgsl_bytes: string_to_utf8_vec(sswgsl.as_str()),
         shadow_wgsl_bytes: string_to_utf8_vec(shwgsl.as_str()),
         bloom_wgsl_bytes: string_to_utf8_vec(bwgsl.as_str()),
         particle_wgsl_bytes: string_to_utf8_vec(pwgsl.as_str()),
-        skin_wgsl_bytes: string_to_utf8_vec(skwgsl.as_str()),
         camera_buf: Vec::with_capacity(CAMERA_UNIFORM_SIZE),
         sky_buf: Vec::with_capacity(SKY_UNIFORM_SIZE),
         shadow_buf: Vec::with_capacity(SHADOW_UNIFORM_SIZE),
@@ -826,9 +803,7 @@ pub extern "C" fn nexus_init(width: i32, height: i32) -> i32 {
         hud_json_bytes: Vec::with_capacity(768),
         hud_dirty: true,
         inspector_json_bytes: Vec::with_capacity(2048),
-        script_result_bytes: Vec::with_capacity(512),
         out_buf: Vec::with_capacity(4096),
-        relay_tx_bytes: Vec::with_capacity(512),
         mic_pcm_scratch: Vec::with_capacity(2048),
         sw_rgba_bytes: Vec::new(),
         saved_local_vrm: None,
@@ -837,7 +812,7 @@ pub extern "C" fn nexus_init(width: i32, height: i32) -> i32 {
     sync_static_assets(&mut st);
     st.app.step_scene(&InputState::idle(), 1.0f32 / 60.0f32);
     pack_dynamic_gpu(&mut st);
-    st.relay_tx_bytes = st.app.drain_relay_tx_bytes();
+    let _ = st.app.drain_relay_tx_bytes();
     write_hud_json(&mut st);
     write_inspector_json(&mut st);
     let epoch = st.asset_epoch as i32;
@@ -858,22 +833,6 @@ pub extern "C" fn nexus_resize(width: i32, height: i32) {
     let w = if(width < 64i32) { 64u32 } else { width as u32 };
     let h = if(height < 48i32) { 48u32 } else { height as u32 };
     if(state_mut()) { st => st.app.resize_viewport(w, h) };
-}
-
-#[export_name = "nexus_reset"]
-pub extern "C" fn nexus_reset() -> i32 {
-    if(state_mut()) {
-        st =>
-            rebuild_world_preserving_vrms(st);
-            st.app.step_scene(&InputState::idle(), 1.0f32 / 60.0f32);
-            pack_dynamic_gpu(st);
-            st.relay_tx_bytes = st.app.drain_relay_tx_bytes();
-            write_hud_json(st);
-            write_inspector_json(st);
-            st.asset_epoch as i32
-    } else {
-        -1i32
-    }
 }
 
 #[export_name = "nexus_load_local_vrm"]
@@ -976,30 +935,11 @@ pub extern "C" fn nexus_set_tool(tool_id: i32) {
     };
 }
 
-#[export_name = "nexus_set_toolgun_shape"]
-pub extern "C" fn nexus_set_toolgun_shape(shape_id: i32) {
-    if(state_mut()) {
-        st =>
-            st.app.set_toolgun_shape(if(shape_id < 0i32) { 0u32 } else { shape_id as u32 });
-            write_hud_json(st)
-    };
-}
-
 #[export_name = "nexus_set_emote"]
 pub extern "C" fn nexus_set_emote(emote_id: i32) {
     if(state_mut()) {
         st =>
             st.app.set_emote(if(emote_id < 0i32) { 0u32 } else { emote_id as u32 });
-            write_hud_json(st)
-    };
-}
-
-#[export_name = "nexus_set_time_of_day"]
-pub extern "C" fn nexus_set_time_of_day(tod_id: i32) {
-    if(state_mut()) {
-        st =>
-            st.app.set_time_of_day(time_of_day_from_u32(if(tod_id < 0i32) { 0u32 }
-            else { tod_id as u32 }));
             write_hud_json(st)
     };
 }
@@ -1058,36 +998,6 @@ pub extern "C" fn nexus_push_mic_pcm(ptr: i32, sample_count: i32, sample_rate: i
     };
 }
 
-#[export_name = "nexus_reload_script"]
-pub extern "C" fn nexus_reload_script(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let src = copy_utf8_string(ptr, len);
-            match(st.app.reload_selected_script(src.as_str())) {
-                Ok(kept) => {
-                    sync_static_assets(st);
-                    write_inspector_json(st);
-                    write_hud_json(st);
-                    let msg = String::from("{\"ok\":true,\"preserved\":")
-                        + kept.to_string().as_str() + ",\"error\":\"\"}";
-                    write_str_into(&mut st.script_result_bytes, msg.as_str());
-                    1i32
-                },
-                Err(diag) => {
-                    let msg = String::from("{\"ok\":false,\"line\":")
-                        + (diag.line as i64).to_string().as_str() + ",\"col\":"
-                        + (diag.col as i64).to_string().as_str() + ",\"error\":\""
-                        + json_escape(ScriptDiagnostic::format(&diag).as_str()).as_str() + "\"}";
-                    write_str_into(&mut st.script_result_bytes, msg.as_str());
-                    write_hud_json(st);
-                    0i32
-                }
-            }
-    } else {
-        0i32
-    }
-}
-
 #[export_name = "nexus_apply_script_preset"]
 pub extern "C" fn nexus_apply_script_preset(ptr: i32, len: i32) -> i32 {
     if(state_mut()) {
@@ -1116,32 +1026,6 @@ pub extern "C" fn nexus_inspector_json_ptr() -> i32 {
 #[export_name = "nexus_inspector_json_len"]
 pub extern "C" fn nexus_inspector_json_len() -> i32 {
     if(state_ref()) { st => st.inspector_json_bytes.len() as i32 } else { 0i32 }
-}
-
-#[export_name = "nexus_script_result_ptr"]
-pub extern "C" fn nexus_script_result_ptr() -> i32 {
-    if(state_ref()) { st => vec_u8_ptr(&st.script_result_bytes) } else { 0i32 }
-}
-
-#[export_name = "nexus_script_result_len"]
-pub extern "C" fn nexus_script_result_len() -> i32 {
-    if(state_ref()) { st => st.script_result_bytes.len() as i32 } else { 0i32 }
-}
-
-#[export_name = "nexus_push_relay_rx"]
-pub extern "C" fn nexus_push_relay_rx(ptr: i32, len: i32) {
-    if(ptr <= 0i32 or { len <= 0i32 }) { return((), @nexus_push_relay_rx) };
-    if(state_mut()) {
-        st =>
-            let rx = copy_from_wasm_ptr(ptr, len);
-            if(rx.len() > 0usize) {
-                let mut bot_id: Vec<u8> = Vec::with_capacity(st.app.bot_session.node_id.len());
-                for(0..st.app.bot_session.node_id.len()) {
-                    i => Vec::push(&mut bot_id, st.app.bot_session.node_id[i])
-                };
-                st.app.relay.deliver(&bot_id, &rx)
-            };
-    };
 }
 
 #[export_name = "nexus_step"]
@@ -1182,7 +1066,7 @@ pub extern "C" fn nexus_step(
             let step_dt = if(dt > 0.001f32 and { dt < 0.1f32 }) { dt } else { 1.0f32 / 60.0f32 };
             st.app.step_scene(&inp, step_dt);
             pack_dynamic_gpu(st);
-            st.relay_tx_bytes = st.app.drain_relay_tx_bytes();
+            let _ = st.app.drain_relay_tx_bytes();
             st.hud_dirty = true;
             st.asset_epoch as i32
     } else {
@@ -1219,16 +1103,6 @@ pub extern "C" fn nexus_asset_epoch() -> i32 {
 #[export_name = "nexus_reset_epoch"]
 pub extern "C" fn nexus_reset_epoch() -> i32 {
     if(state_ref()) { st => st.reset_epoch as i32 } else { 0i32 }
-}
-
-#[export_name = "nexus_scene_wgsl_ptr"]
-pub extern "C" fn nexus_scene_wgsl_ptr() -> i32 {
-    if(state_ref()) { st => vec_u8_ptr(&st.scene_wgsl_bytes) } else { 0i32 }
-}
-
-#[export_name = "nexus_scene_wgsl_len"]
-pub extern "C" fn nexus_scene_wgsl_len() -> i32 {
-    if(state_ref()) { st => st.scene_wgsl_bytes.len() as i32 } else { 0i32 }
 }
 
 #[export_name = "nexus_scene_shadow_wgsl_ptr"]
@@ -1269,16 +1143,6 @@ pub extern "C" fn nexus_particle_wgsl_ptr() -> i32 {
 #[export_name = "nexus_particle_wgsl_len"]
 pub extern "C" fn nexus_particle_wgsl_len() -> i32 {
     if(state_ref()) { st => st.particle_wgsl_bytes.len() as i32 } else { 0i32 }
-}
-
-#[export_name = "nexus_skin_wgsl_ptr"]
-pub extern "C" fn nexus_skin_wgsl_ptr() -> i32 {
-    if(state_ref()) { st => vec_u8_ptr(&st.skin_wgsl_bytes) } else { 0i32 }
-}
-
-#[export_name = "nexus_skin_wgsl_len"]
-pub extern "C" fn nexus_skin_wgsl_len() -> i32 {
-    if(state_ref()) { st => st.skin_wgsl_bytes.len() as i32 } else { 0i32 }
 }
 
 #[export_name = "nexus_mesh_count"]
@@ -1448,11 +1312,6 @@ pub extern "C" fn nexus_clear_dirty_textures() {
     if(state_mut()) { st => Vec::truncate(&mut st.app.dirty_textures, 0usize) };
 }
 
-#[export_name = "nexus_material_count"]
-pub extern "C" fn nexus_material_count() -> i32 {
-    if(state_ref()) { st => st.material_tex_ids.len() as i32 } else { 0i32 }
-}
-
 #[export_name = "nexus_materials_ptr"]
 pub extern "C" fn nexus_materials_ptr() -> i32 {
     if(state_ref()) { st => vec_u8_ptr(&st.packed_materials) } else { 0i32 }
@@ -1466,16 +1325,6 @@ pub extern "C" fn nexus_materials_len() -> i32 {
 #[export_name = "nexus_materials_dirty"]
 pub extern "C" fn nexus_materials_dirty() -> i32 {
     if(state_ref()) { st => if(st.materials_dirty_frame) { 1i32 } else { 0i32 } } else { 0i32 }
-}
-
-#[export_name = "nexus_material_tex_id"]
-pub extern "C" fn nexus_material_tex_id(idx: i32) -> i32 {
-    if(idx < 0i32) { return(-1i32, @nexus_material_tex_id) };
-    if(state_ref()) {
-        st =>
-            let i = idx as usize;
-            if(i < st.material_tex_ids.len()) { st.material_tex_ids[i] } else { -1i32 }
-    } else { -1i32 }
 }
 
 // =========================================================================
@@ -1646,16 +1495,6 @@ pub extern "C" fn nexus_hud_json_len() -> i32 {
             };
             st.hud_json_bytes.len() as i32
     } else { 0i32 }
-}
-
-#[export_name = "nexus_relay_tx_ptr"]
-pub extern "C" fn nexus_relay_tx_ptr() -> i32 {
-    if(state_ref()) { st => vec_u8_ptr(&st.relay_tx_bytes) } else { 0i32 }
-}
-
-#[export_name = "nexus_relay_tx_len"]
-pub extern "C" fn nexus_relay_tx_len() -> i32 {
-    if(state_ref()) { st => st.relay_tx_bytes.len() as i32 } else { 0i32 }
 }
 
 // =========================================================================
@@ -1934,106 +1773,7 @@ pub extern "C" fn nexus_verify_pkarr_payload(ptr: i32, len: i32) -> i32 {
     } else { 0i32 }
 }
 
-#[export_name = "nexus_share_join_url"]
-pub extern "C" fn nexus_share_join_url(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let base = copy_utf8_string(ptr, len);
-            let url = st.app.share_join_url(base.as_str());
-            write_str_into(&mut st.out_buf, url.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_toggle_public_dock"]
-pub extern "C" fn nexus_toggle_public_dock(enabled: i32) {
-    if(state_mut()) {
-        st =>
-            st.app.toggle_public_dock(enabled != 0i32);
-            write_hud_json(st)
-    };
-}
-
 // Stage 3C: Personal Inventory, 3D Gizmos, Ribbon Brush & Seats/Hovercraft
-
-#[export_name = "nexus_inventory_save_selected"]
-pub extern "C" fn nexus_inventory_save_selected(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let name = copy_utf8_string(ptr, len);
-            match(st.app.save_selected_to_inventory(name.as_str())) {
-                Some(hx) => {
-                    write_str_into(&mut st.out_buf, hx.as_str());
-                    write_hud_json(st);
-                    1i32
-                },
-                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
-            }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_inventory_spawn"]
-pub extern "C" fn nexus_inventory_spawn(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let hx = copy_utf8_string(ptr, len);
-            let ok = st.app.spawn_from_inventory_hex(hx.as_str());
-            sync_static_assets(st);
-            write_hud_json(st);
-            if(ok) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_inventory_remove"]
-pub extern "C" fn nexus_inventory_remove(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let hx = copy_utf8_string(ptr, len);
-            if(st.app.remove_inventory_hex(hx.as_str())) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_inventory_list"]
-pub extern "C" fn nexus_inventory_list() -> i32 {
-    if(state_mut()) {
-        st =>
-            let mut j = String::with_capacity(512);
-            j.push('[');
-            for(0usize..st.app.inventory.items.len()) {
-                i =>
-                    let it = &st.app.inventory.items[i];
-                    if(i > 0usize) { j.push(',') };
-                    j.push_str("{\"hash\":\"");
-                    j.push_str(it.hash_hex().as_str());
-                    j.push_str("\",\"name\":\"");
-                    j.push_str(json_escape(it.name.as_str()).as_str());
-                    j.push_str("\",\"slots\":");
-                    j.push_str((it.slot_count as i64).to_string().as_str());
-                    j.push_str(",\"bytes\":");
-                    j.push_str((it.bytes.len() as i64).to_string().as_str());
-                    j.push('}')
-            };
-            j.push(']');
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_inventory_export"]
-pub extern "C" fn nexus_inventory_export(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let hx = copy_utf8_string(ptr, len);
-            Vec::truncate(&mut st.out_buf, 0usize);
-            match(st.app.export_inventory_hex(hx.as_str())) {
-                Some(bytes) => {
-                    for(0usize..bytes.len()) { i => Vec::push(&mut st.out_buf, bytes[i]) };
-                    st.out_buf.len() as i32
-                },
-                None => 0i32
-            }
-    } else { 0i32 }
-}
 
 #[export_name = "nexus_inventory_import"]
 pub extern "C" fn nexus_inventory_import(ptr: i32, len: i32) -> i32 {
@@ -2080,35 +1820,6 @@ pub extern "C" fn nexus_brush_event(kind: i32) -> i32 {
             else if(kind == 2i32) { st.app.brush_end(); 1i32 }
             else if(kind == 3i32) { if(st.app.brush_undo()) { 1i32 } else { 0i32 } }
             else { st.app.brush_clear(); 1i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_brush_set_style"]
-pub extern "C" fn nexus_brush_set_style(r: f32, g: f32, b: f32, width: f32, emissive: f32) {
-    if(state_mut()) { st => st.app.brush_set_style(r, g, b, width, emissive) };
-}
-
-#[export_name = "nexus_spawn_hovercraft"]
-pub extern "C" fn nexus_spawn_hovercraft() -> i32 {
-    if(state_mut()) {
-        st =>
-            let fwd = st.app.camera.flat_forward();
-            let pos = st.app.character.position + fwd.scale(4.0f32)
-                + Vec3::new(0.0f32, 1.35f32, 0.0f32);
-            let ok = st.app.spawn_hovercraft_at(pos);
-            sync_static_assets(st);
-            write_hud_json(st);
-            if(ok) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_seat_exit"]
-pub extern "C" fn nexus_seat_exit() -> i32 {
-    if(state_mut()) {
-        st =>
-            let ok = st.app.exit_active_seat();
-            write_hud_json(st);
-            if(ok) { 1i32 } else { 0i32 }
     } else { 0i32 }
 }
 
@@ -2178,64 +1889,6 @@ pub extern "C" fn nexus_poll_remote_shader() -> i32 {
             j.push_str("\"}");
             write_str_into(&mut st.out_buf, j.as_str());
             1i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_props_json"]
-pub extern "C" fn nexus_props_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let mut j = String::with_capacity(1024);
-            j.push('[');
-            for(0usize..st.app.props.len()) {
-                i =>
-                    let pv = &st.app.props[i];
-                    let (px, py, pz, vx, vy, vz, kin) = if(pv.body_idx < st.app.phys.bodies.len()) {
-                        let b = st.app.phys.bodies[pv.body_idx];
-                        (
-                            b.transform.translation.x,
-                            b.transform.translation.y,
-                            b.transform.translation.z,
-                            b.linear_velocity.x,
-                            b.linear_velocity.y,
-                            b.linear_velocity.z,
-                            b.is_kinematic()
-                        )
-                    } else {
-                        (0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, false)
-                    };
-                    if(i > 0usize) { j.push(',') };
-                    j.push_str("{\"id\":");
-                    j.push_str((pv.prop_id as i64).to_string().as_str());
-                    j.push_str(",\"bodyIdx\":");
-                    j.push_str((pv.body_idx as i64).to_string().as_str());
-                    j.push_str(",\"name\":\"");
-                    j.push_str(json_escape(pv.name.as_str()).as_str());
-                    j.push_str("\",\"pos\":[");
-                    j.push_str(fmt_f32_2(px).as_str());
-                    j.push(',');
-                    j.push_str(fmt_f32_2(py).as_str());
-                    j.push(',');
-                    j.push_str(fmt_f32_2(pz).as_str());
-                    j.push_str("],\"vel\":[");
-                    j.push_str(fmt_f32_2(vx).as_str());
-                    j.push(',');
-                    j.push_str(fmt_f32_2(vy).as_str());
-                    j.push(',');
-                    j.push_str(fmt_f32_2(vz).as_str());
-                    j.push_str("],\"held\":");
-                    j.push_str(if(pv.held_by_peer != 0u64) { "true" } else { "false" });
-                    j.push_str(",\"ownerSeq\":");
-                    j.push_str((pv.owner_seq as i64).to_string().as_str());
-                    j.push_str(",\"kinematic\":");
-                    j.push_str(if(kin) { "true" } else { "false" });
-                    j.push_str(",\"shape\":");
-                    j.push_str((pv.spawn_shape as i64).to_string().as_str());
-                    j.push('}')
-            };
-            j.push(']');
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
     } else { 0i32 }
 }
 
@@ -2428,71 +2081,12 @@ pub extern "C" fn nexus_profile_init(
     } else { 0i32 }
 }
 
-#[export_name = "nexus_profile_set_name"]
-pub extern "C" fn nexus_profile_set_name(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let nm = copy_utf8_string(ptr, len);
-            if(st.app.profile_set_name(nm.as_str())) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
 #[export_name = "nexus_friends_load_json"]
 pub extern "C" fn nexus_friends_load_json(ptr: i32, len: i32) -> i32 {
     if(state_mut()) {
         st =>
             let txt = copy_utf8_string(ptr, len);
             if(st.app.social.load_friends_json(txt.as_str())) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_friends_json"]
-pub extern "C" fn nexus_friends_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let j = st.app.social.save_friends_json();
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_friend_add"]
-pub extern "C" fn nexus_friend_add(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let hx = copy_utf8_string(ptr, len);
-            if(st.app.social.add_friend_by_node_hex(hx.as_str())) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_friend_remove"]
-pub extern "C" fn nexus_friend_remove(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let hx = copy_utf8_string(ptr, len);
-            if(st.app.social.remove_friend_by_pubkey_hex(hx.as_str())) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_friends_list_json"]
-pub extern "C" fn nexus_friends_list_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let j = st.app.social.friends_list_json();
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_friend_join"]
-pub extern "C" fn nexus_friend_join(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let hx = copy_utf8_string(ptr, len);
-            match(st.app.social.friend_join_json(hx.as_str())) {
-                Some(j) => { write_str_into(&mut st.out_buf, j.as_str()); st.out_buf.len() as i32 },
-                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
-            }
     } else { 0i32 }
 }
 
@@ -2503,24 +2097,6 @@ pub extern "C" fn nexus_people_json() -> i32 {
             let j = st.app.people_json();
             write_str_into(&mut st.out_buf, j.as_str());
             st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_peer_set_role"]
-pub extern "C" fn nexus_peer_set_role(ptr: i32, len: i32, rank: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let hx = copy_utf8_string(ptr, len);
-            if(st.app.set_peer_role_hex(hx.as_str(), rank)) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_peer_kick"]
-pub extern "C" fn nexus_peer_kick(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let hx = copy_utf8_string(ptr, len);
-            if(st.app.kick_peer_hex(hx.as_str())) { 1i32 } else { 0i32 }
     } else { 0i32 }
 }
 
@@ -2553,82 +2129,6 @@ pub extern "C" fn nexus_chat_json() -> i32 {
 }
 
 // --- Worlds & Continuous Archipelago (Track 1) ---
-
-#[export_name = "nexus_worlds_create"]
-pub extern "C" fn nexus_worlds_create(
-    title_ptr: i32,
-    title_len: i32,
-    template: i32,
-    visibility: i32,
-    default_role: i32
-) -> i32 {
-    if(state_mut()) {
-        st =>
-            let ttl = copy_utf8_string(title_ptr, title_len);
-            let now_ms = (st.app.sim_time * 1000.0f32) as u64 + 1u64;
-            let rseed = st.app.social.profile.root_seed;
-            let rpk = st.app.social.profile.root_pubkey;
-            let rurl = String::from(st.app.public_relay_url.as_str());
-            match(st.app.archipelago.create_world(
-                ttl.as_str(),
-                template,
-                visibility,
-                default_role,
-                &rseed,
-                rpk,
-                now_ms,
-                rurl.as_str()
-            )) {
-                Some(pair) => {
-                    let wid = pair.0;
-                    let title_out = pair.1;
-                    let mut j = String::with_capacity(256);
-                    j.push_str("{\"worldId\":\"");
-                    j.push_str(json_escape(wid.as_str()).as_str());
-                    j.push_str("\",\"room\":\"");
-                    j.push_str(json_escape(wid.as_str()).as_str());
-                    j.push_str("\",\"title\":\"");
-                    j.push_str(json_escape(title_out.as_str()).as_str());
-                    j.push_str("\"}");
-                    write_str_into(&mut st.out_buf, j.as_str());
-                    st.out_buf.len() as i32
-                },
-                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
-            }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_worlds_templates_json"]
-pub extern "C" fn nexus_worlds_templates_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let j = ArchipelagoBridge::templates_json();
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_worlds_directory_json"]
-pub extern "C" fn nexus_worlds_directory_json(filter_ptr: i32, filter_len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let filt = copy_utf8_string(filter_ptr, filter_len);
-            let j = st.app.archipelago.directory_json(filt.as_str(), st.app.character.position);
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_worlds_saved_json"]
-pub extern "C" fn nexus_worlds_saved_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let rpk = st.app.social.profile.root_pubkey;
-            let j = st.app.archipelago.saved_json(&rpk);
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
 
 #[export_name = "nexus_worlds_export"]
 pub extern "C" fn nexus_worlds_export(id_ptr: i32, id_len: i32) -> i32 {
@@ -2671,56 +2171,6 @@ pub extern "C" fn nexus_worlds_import(bytes_ptr: i32, bytes_len: i32) -> i32 {
     } else { 0i32 }
 }
 
-#[export_name = "nexus_worlds_fork"]
-pub extern "C" fn nexus_worlds_fork(id_ptr: i32, id_len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let wid = copy_utf8_string(id_ptr, id_len);
-            match(st.app.fork_saved_world_app(wid.as_str())) {
-                Some(pair) => {
-                    let new_wid = pair.0;
-                    let ttl = pair.1;
-                    let mut j = String::with_capacity(256);
-                    j.push_str("{\"worldId\":\"");
-                    j.push_str(json_escape(new_wid.as_str()).as_str());
-                    j.push_str("\",\"room\":\"");
-                    j.push_str(json_escape(new_wid.as_str()).as_str());
-                    j.push_str("\",\"title\":\"");
-                    j.push_str(json_escape(ttl.as_str()).as_str());
-                    j.push_str("\"}");
-                    write_str_into(&mut st.out_buf, j.as_str());
-                    st.out_buf.len() as i32
-                },
-                None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
-            }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_worlds_delete"]
-pub extern "C" fn nexus_worlds_delete(id_ptr: i32, id_len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let wid = copy_utf8_string(id_ptr, id_len);
-            if(st.app.archipelago.delete_saved_world(wid.as_str())) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_worlds_join"]
-pub extern "C" fn nexus_worlds_join(id_ptr: i32, id_len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let wid = copy_utf8_string(id_ptr, id_len);
-            if(wid.len() == 0usize) { return(0i32, @nexus_worlds_join) };
-            st.app.set_room_slug(wid.as_str());
-            let mut j = String::with_capacity(128);
-            j.push_str("{\"room\":\"");
-            j.push_str(json_escape(st.app.room.slug.as_str()).as_str());
-            j.push_str("\"}");
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
 #[export_name = "nexus_worlds_autosave"]
 pub extern "C" fn nexus_worlds_autosave() -> i32 {
     if(state_mut()) {
@@ -2736,16 +2186,6 @@ pub extern "C" fn nexus_worlds_autosave() -> i32 {
                 },
                 None => { Vec::truncate(&mut st.out_buf, 0usize); 0i32 }
             }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_archipelago_json"]
-pub extern "C" fn nexus_archipelago_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let j = st.app.archipelago.archipelago_json();
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
     } else { 0i32 }
 }
 
@@ -2853,16 +2293,6 @@ pub extern "C" fn nexus_spawn_poster_rgba(w: i32, h: i32, ptr: i32, len: i32) ->
     } else { 0i32 }
 }
 
-#[export_name = "nexus_asset_progress_json"]
-pub extern "C" fn nexus_asset_progress_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let j = st.app.social.asset_progress_json();
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
 // --- Resonite Builder, Undo/Redo, 6 Gadgets, Scripts & Hover (Track 4) ---
 
 #[export_name = "nexus_builder_components_json"]
@@ -2875,33 +2305,6 @@ pub extern "C" fn nexus_builder_components_json() -> i32 {
     } else { 0i32 }
 }
 
-#[export_name = "nexus_builder_component_kinds_json"]
-pub extern "C" fn nexus_builder_component_kinds_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let j = component_kinds_json();
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_builder_add_component"]
-pub extern "C" fn nexus_builder_add_component(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let nm = copy_utf8_string(ptr, len);
-            if(st.app.builder_add_component(nm.as_str())) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_builder_remove_component"]
-pub extern "C" fn nexus_builder_remove_component(idx: i32) -> i32 {
-    if(idx < 0i32) { return(0i32, @nexus_builder_remove_component) };
-    if(state_mut()) {
-        st => if(st.app.builder_remove_component(idx as usize)) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
 #[export_name = "nexus_builder_reparent"]
 pub extern "C" fn nexus_builder_reparent(child_slot: i32, parent_slot: i32) -> i32 {
     if(child_slot <= 0i32 or { parent_slot < 0i32 }) { return(0i32, @nexus_builder_reparent) };
@@ -2909,23 +2312,6 @@ pub extern "C" fn nexus_builder_reparent(child_slot: i32, parent_slot: i32) -> i
         st =>
             if(st.app.builder_reparent(child_slot as u64, parent_slot as u64)) { 1i32 }
             else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_builder_duplicate"]
-pub extern "C" fn nexus_builder_duplicate() -> i32 {
-    if(state_mut()) {
-        st =>
-            let ok = st.app.builder_duplicate_selected();
-            sync_static_assets(st);
-            if(ok) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_builder_delete"]
-pub extern "C" fn nexus_builder_delete() -> i32 {
-    if(state_mut()) {
-        st => if(st.app.builder_delete_selected()) { 1i32 } else { 0i32 }
     } else { 0i32 }
 }
 
@@ -2940,47 +2326,6 @@ pub extern "C" fn nexus_builder_undo() -> i32 {
 pub extern "C" fn nexus_builder_redo() -> i32 {
     if(state_mut()) {
         st => if(st.app.builder_redo()) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_spawn_gadget"]
-pub extern "C" fn nexus_spawn_gadget(kind_id: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let ok = st.app.spawn_gadget(kind_id);
-            sync_static_assets(st);
-            if(ok) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_script_examples_json"]
-pub extern "C" fn nexus_script_examples_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let j = BuilderBridge::script_examples_json();
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_apply_script_example"]
-pub extern "C" fn nexus_apply_script_example(ptr: i32, len: i32) -> i32 {
-    if(state_mut()) {
-        st =>
-            let nm = copy_utf8_string(ptr, len);
-            let ok = st.app.apply_script_preset(nm.as_str());
-            write_inspector_json(st);
-            if(ok) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_script_console_json"]
-pub extern "C" fn nexus_script_console_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let j = BuilderBridge::script_console_json(&st.app.script_engine);
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
     } else { 0i32 }
 }
 
@@ -3021,84 +2366,6 @@ pub extern "C" fn nexus_script_graph_json() -> i32 {
             write_str_into(&mut st.out_buf, j.as_str());
             st.out_buf.len() as i32
     } else { 0i32 }
-}
-
-#[export_name = "nexus_ws_panel_tex_id"]
-pub extern "C" fn nexus_ws_panel_tex_id(panel_idx: i32) -> i32 {
-    if(panel_idx < 0i32) { return(-1i32, @nexus_ws_panel_tex_id) };
-    if(state_ref()) {
-        st => st.app.ws_panel_tex_id(panel_idx as usize)
-    } else { -1i32 }
-}
-
-#[export_name = "nexus_ws_panel_set"]
-pub extern "C" fn nexus_ws_panel_set(
-    panel_idx: i32,
-    active: i32,
-    px: f32,
-    py: f32,
-    pz: f32,
-    qx: f32,
-    qy: f32,
-    qz: f32,
-    qw: f32,
-    w: f32,
-    h: f32
-) -> i32 {
-    if(panel_idx < 0i32) { return(0i32, @nexus_ws_panel_set) };
-    if(state_mut()) {
-        st =>
-            if(st.app.ws_panel_set(
-                panel_idx as usize,
-                active != 0i32,
-                Vec3::new(px, py, pz),
-                Quat { x: qx, y: qy, z: qz, w: qw },
-                w,
-                h
-            )) { 1i32 } else { 0i32 }
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_ws_wires_clear"]
-pub extern "C" fn nexus_ws_wires_clear() {
-    if(state_mut()) { st => st.app.ws_wires_clear() };
-}
-
-#[export_name = "nexus_ws_wires_add"]
-pub extern "C" fn nexus_ws_wires_add(
-    x0: f32,
-    y0: f32,
-    z0: f32,
-    c1x: f32,
-    c1y: f32,
-    c1z: f32,
-    c2x: f32,
-    c2y: f32,
-    c2z: f32,
-    x1: f32,
-    y1: f32,
-    z1: f32,
-    r: f32,
-    g: f32,
-    b: f32,
-    a: f32,
-    half_w: f32
-) {
-    if(state_mut()) {
-        st => st.app.ws_wires_add_cubic(
-            Vec3::new(x0, y0, z0),
-            Vec3::new(c1x, c1y, c1z),
-            Vec3::new(c2x, c2y, c2z),
-            Vec3::new(x1, y1, z1),
-            Color::rgba(r, g, b, a),
-            half_w
-        )
-    };
-}
-
-#[export_name = "nexus_ws_wires_commit"]
-pub extern "C" fn nexus_ws_wires_commit() {
-    if(state_mut()) { st => st.app.ws_wires_commit() };
 }
 
 // Unified Pure-Glorious All-Worldspace 3D UX Exports (shared identically with Desktop!)
@@ -3229,36 +2496,6 @@ pub extern "C" fn nexus_ws_ui_take_host_action() -> i32 {
             st.out_buf.len() as i32
         }
     } else { 0i32 }
-}
-
-#[export_name = "nexus_camera_pose_json"]
-pub extern "C" fn nexus_camera_pose_json() -> i32 {
-    if(state_mut()) {
-        st =>
-            let j = st.app.camera_pose_json();
-            write_str_into(&mut st.out_buf, j.as_str());
-            st.out_buf.len() as i32
-    } else { 0i32 }
-}
-
-#[export_name = "nexus_play_ui_tone"]
-pub extern "C" fn nexus_play_ui_tone(freq: f32, dur: f32) {
-    if(state_mut()) { st => st.app.play_ui_tone(freq, dur) };
-}
-
-#[export_name = "nexus_set_local_laser"]
-pub extern "C" fn nexus_set_local_laser(
-    active: i32,
-    hx: f32,
-    hy: f32,
-    hz: f32,
-    r: f32,
-    g: f32,
-    b: f32
-) {
-    if(state_mut()) {
-        st => st.app.set_local_laser(active != 0i32, Vec3::new(hx, hy, hz), Color::rgb(r, g, b))
-    };
 }
 
 #[export_name = "nexus_db_export_snapshot"]
