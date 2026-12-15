@@ -175,6 +175,7 @@ static inline void nexus_openxr_frame_reset(NexusOpenXrFrame *frame) {
 typedef struct NexusOpenXrContext {
     bool               initialized;
     bool               session_running;
+    bool               exit_requested;
     bool               frame_begun;
     XrInstance         instance;
     XrSystemId         system_id;
@@ -195,12 +196,179 @@ typedef struct NexusOpenXrContext {
     uint32_t           swapchain_lengths[2];
     uint32_t           eye_w[2];
     uint32_t           eye_h[2];
+    int64_t            swapchain_format;
+    XrTime             last_display_time;
     XrSwapchainImageOpenGLKHR swapchain_images[2][NEXUS_OPENXR_MAX_SWAPCHAIN_IMAGES];
     XrView             xr_views[2];
     bool               acquired[2];
 } NexusOpenXrContext;
 
 static inline bool nexus_openxr_is_compiled(void) { return true; }
+
+static inline bool nexus_openxr_poll_events(NexusOpenXrContext *ctx);
+static inline void nexus_openxr_end_frame(NexusOpenXrContext *ctx, const NexusOpenXrFrame *frame);
+
+static inline void nexus_openxr_destroy_handles(NexusOpenXrContext *ctx) {
+    if (!ctx) return;
+    if (ctx->frame_begun) {
+        nexus_openxr_end_frame(ctx, NULL);
+    }
+    if (ctx->session_running && ctx->session != XR_NULL_HANDLE) {
+        (void)xrRequestExitSession(ctx->session);
+        for (int tries = 0; tries < 16 && ctx->session_running; ++tries) {
+            nexus_openxr_poll_events(ctx);
+        }
+        if (ctx->session_running) {
+            (void)xrEndSession(ctx->session);
+            ctx->session_running = false;
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (ctx->acquired[i] && ctx->swapchains[i] != XR_NULL_HANDLE) {
+            XrSwapchainImageReleaseInfo ri;
+            memset(&ri, 0, sizeof(ri));
+            ri.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
+            (void)xrReleaseSwapchainImage(ctx->swapchains[i], &ri);
+            ctx->acquired[i] = false;
+        }
+        if (ctx->hand_spaces[i] != XR_NULL_HANDLE) {
+            (void)xrDestroySpace(ctx->hand_spaces[i]);
+            ctx->hand_spaces[i] = XR_NULL_HANDLE;
+        }
+        if (ctx->swapchains[i] != XR_NULL_HANDLE) {
+            (void)xrDestroySwapchain(ctx->swapchains[i]);
+            ctx->swapchains[i] = XR_NULL_HANDLE;
+        }
+    }
+    if (ctx->act_hand_pose != XR_NULL_HANDLE) { (void)xrDestroyAction(ctx->act_hand_pose); ctx->act_hand_pose = XR_NULL_HANDLE; }
+    if (ctx->act_trigger != XR_NULL_HANDLE) { (void)xrDestroyAction(ctx->act_trigger); ctx->act_trigger = XR_NULL_HANDLE; }
+    if (ctx->act_grip != XR_NULL_HANDLE) { (void)xrDestroyAction(ctx->act_grip); ctx->act_grip = XR_NULL_HANDLE; }
+    if (ctx->act_thumb_x != XR_NULL_HANDLE) { (void)xrDestroyAction(ctx->act_thumb_x); ctx->act_thumb_x = XR_NULL_HANDLE; }
+    if (ctx->act_thumb_y != XR_NULL_HANDLE) { (void)xrDestroyAction(ctx->act_thumb_y); ctx->act_thumb_y = XR_NULL_HANDLE; }
+    if (ctx->act_primary_btn != XR_NULL_HANDLE) { (void)xrDestroyAction(ctx->act_primary_btn); ctx->act_primary_btn = XR_NULL_HANDLE; }
+    if (ctx->action_set != XR_NULL_HANDLE) {
+        (void)xrDestroyActionSet(ctx->action_set);
+        ctx->action_set = XR_NULL_HANDLE;
+    }
+    if (ctx->view_space != XR_NULL_HANDLE) {
+        (void)xrDestroySpace(ctx->view_space);
+        ctx->view_space = XR_NULL_HANDLE;
+    }
+    if (ctx->local_space != XR_NULL_HANDLE) {
+        (void)xrDestroySpace(ctx->local_space);
+        ctx->local_space = XR_NULL_HANDLE;
+    }
+    if (ctx->session != XR_NULL_HANDLE) {
+        (void)xrDestroySession(ctx->session);
+        ctx->session = XR_NULL_HANDLE;
+    }
+    if (ctx->instance != XR_NULL_HANDLE) {
+        (void)xrDestroyInstance(ctx->instance);
+        ctx->instance = XR_NULL_HANDLE;
+    }
+    memset(ctx, 0, sizeof(*ctx));
+}
+
+static inline int64_t nexus_openxr_choose_swapchain_format(XrSession session) {
+    const int64_t preferred[] = {
+        0x8C43, // GL_SRGB8_ALPHA8
+        0x8058, // GL_RGBA8
+        0x881A, // GL_RGBA16F
+        0x8C41  // GL_SRGB8
+    };
+    uint32_t fmt_count = 0;
+    if (XR_FAILED(xrEnumerateSwapchainFormats(session, 0, &fmt_count, NULL)) || fmt_count == 0) {
+        return 0x8C43; // GL_SRGB8_ALPHA8 fallback
+    }
+    int64_t fmts[64];
+    uint32_t cap = fmt_count < 64u ? fmt_count : 64u;
+    if (XR_FAILED(xrEnumerateSwapchainFormats(session, cap, &fmt_count, fmts)) || fmt_count == 0) {
+        return 0x8C43;
+    }
+    if (fmt_count > cap) fmt_count = cap;
+    for (size_t p = 0; p < sizeof(preferred) / sizeof(preferred[0]); ++p) {
+        for (uint32_t i = 0; i < fmt_count; ++i) {
+            if (fmts[i] == preferred[p]) return preferred[p];
+        }
+    }
+    return fmts[0];
+}
+
+static inline void nexus_openxr_suggest_bindings(NexusOpenXrContext *ctx) {
+    if (!ctx || ctx->instance == XR_NULL_HANDLE || ctx->action_set == XR_NULL_HANDLE) return;
+
+    // 1. Oculus Touch Controller (full 6DoF pose + analog trigger/grip + thumbstick + primary buttons)
+    XrPath touch_profile = XR_NULL_PATH;
+    if (XR_SUCCEEDED(xrStringToPath(ctx->instance, "/interaction_profiles/oculus/touch_controller", &touch_profile))) {
+        XrActionSuggestedBinding bindings[12];
+        uint32_t bcnt = 0;
+        const struct { XrAction act; const char *path; } touch_map[] = {
+            { ctx->act_hand_pose,   "/user/hand/left/input/aim/pose" },
+            { ctx->act_hand_pose,   "/user/hand/right/input/aim/pose" },
+            { ctx->act_trigger,     "/user/hand/left/input/trigger/value" },
+            { ctx->act_trigger,     "/user/hand/right/input/trigger/value" },
+            { ctx->act_grip,        "/user/hand/left/input/squeeze/value" },
+            { ctx->act_grip,        "/user/hand/right/input/squeeze/value" },
+            { ctx->act_thumb_x,     "/user/hand/left/input/thumbstick/x" },
+            { ctx->act_thumb_x,     "/user/hand/right/input/thumbstick/x" },
+            { ctx->act_thumb_y,     "/user/hand/left/input/thumbstick/y" },
+            { ctx->act_thumb_y,     "/user/hand/right/input/thumbstick/y" },
+            { ctx->act_primary_btn, "/user/hand/left/input/x/click" },
+            { ctx->act_primary_btn, "/user/hand/right/input/a/click" }
+        };
+        for (size_t i = 0; i < sizeof(touch_map) / sizeof(touch_map[0]); ++i) {
+            if (touch_map[i].act == XR_NULL_HANDLE) continue;
+            XrPath p = XR_NULL_PATH;
+            if (XR_SUCCEEDED(xrStringToPath(ctx->instance, touch_map[i].path, &p)) && p != XR_NULL_PATH) {
+                bindings[bcnt].action = touch_map[i].act;
+                bindings[bcnt].binding = p;
+                bcnt++;
+            }
+        }
+        if (bcnt > 0) {
+            XrInteractionProfileSuggestedBinding sb;
+            memset(&sb, 0, sizeof(sb));
+            sb.type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING;
+            sb.interactionProfile = touch_profile;
+            sb.countSuggestedBindings = bcnt;
+            sb.suggestedBindings = bindings;
+            (void)xrSuggestInteractionProfileBindings(ctx->instance, &sb);
+        }
+    }
+
+    // 2. KHR Simple Controller fallback (universally supported by all OpenXR 1.0/1.1 runtimes)
+    XrPath simple_profile = XR_NULL_PATH;
+    if (XR_SUCCEEDED(xrStringToPath(ctx->instance, "/interaction_profiles/khr/simple_controller", &simple_profile))) {
+        XrActionSuggestedBinding bindings[6];
+        uint32_t bcnt = 0;
+        const struct { XrAction act; const char *path; } simple_map[] = {
+            { ctx->act_hand_pose,   "/user/hand/left/input/aim/pose" },
+            { ctx->act_hand_pose,   "/user/hand/right/input/aim/pose" },
+            { ctx->act_trigger,     "/user/hand/left/input/select/click" },
+            { ctx->act_trigger,     "/user/hand/right/input/select/click" },
+            { ctx->act_primary_btn, "/user/hand/left/input/menu/click" },
+            { ctx->act_primary_btn, "/user/hand/right/input/menu/click" }
+        };
+        for (size_t i = 0; i < sizeof(simple_map) / sizeof(simple_map[0]); ++i) {
+            if (simple_map[i].act == XR_NULL_HANDLE) continue;
+            XrPath p = XR_NULL_PATH;
+            if (XR_SUCCEEDED(xrStringToPath(ctx->instance, simple_map[i].path, &p)) && p != XR_NULL_PATH) {
+                bindings[bcnt].action = simple_map[i].act;
+                bindings[bcnt].binding = p;
+                bcnt++;
+            }
+        }
+        if (bcnt > 0) {
+            XrInteractionProfileSuggestedBinding sb;
+            memset(&sb, 0, sizeof(sb));
+            sb.type = XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING;
+            sb.interactionProfile = simple_profile;
+            sb.countSuggestedBindings = bcnt;
+            sb.suggestedBindings = bindings;
+            (void)xrSuggestInteractionProfileBindings(ctx->instance, &sb);
+        }
+    }
+}
 
 static inline bool nexus_openxr_init(
     NexusOpenXrContext *ctx,
@@ -213,6 +381,33 @@ static inline bool nexus_openxr_init(
     memset(ctx, 0, sizeof(*ctx));
     ctx->system_id = XR_NULL_SYSTEM_ID;
     ctx->session_state = XR_SESSION_STATE_UNKNOWN;
+
+    // Query runtime instance extensions and verify XR_KHR_opengl_enable is available.
+    uint32_t ext_count = 0;
+    if (XR_FAILED(xrEnumerateInstanceExtensionProperties(NULL, 0, &ext_count, NULL)) || ext_count == 0) {
+        return false;
+    }
+    bool has_opengl_ext = false;
+    if (ext_count <= 128u) {
+        XrExtensionProperties ext_props[128];
+        memset(ext_props, 0, sizeof(ext_props));
+        for (uint32_t i = 0; i < ext_count; ++i) {
+            ext_props[i].type = XR_TYPE_EXTENSION_PROPERTIES;
+        }
+        if (XR_SUCCEEDED(xrEnumerateInstanceExtensionProperties(NULL, ext_count, &ext_count, ext_props))) {
+            for (uint32_t i = 0; i < ext_count; ++i) {
+                if (strcmp(ext_props[i].extensionName, XR_KHR_OPENGL_ENABLE_EXTENSION_NAME) == 0) {
+                    has_opengl_ext = true;
+                    break;
+                }
+            }
+        }
+    } else {
+        has_opengl_ext = true;
+    }
+    if (!has_opengl_ext) {
+        return false;
+    }
 
     const char *exts[] = { XR_KHR_OPENGL_ENABLE_EXTENSION_NAME };
     XrInstanceCreateInfo ici;
@@ -227,7 +422,13 @@ static inline bool nexus_openxr_init(
     ici.enabledExtensionCount = 1;
     ici.enabledExtensionNames = exts;
 
-    if (XR_FAILED(xrCreateInstance(&ici, &ctx->instance))) {
+    XrResult inst_res = xrCreateInstance(&ici, &ctx->instance);
+    if (inst_res == XR_ERROR_API_VERSION_UNSUPPORTED) {
+        // Fallback cleanly to OpenXR 1.0 for 1.0-only runtimes.
+        ici.applicationInfo.apiVersion = XR_API_VERSION_1_0;
+        inst_res = xrCreateInstance(&ici, &ctx->instance);
+    }
+    if (XR_FAILED(inst_res)) {
         return false;
     }
 
@@ -236,20 +437,23 @@ static inline bool nexus_openxr_init(
     sgi.type = XR_TYPE_SYSTEM_GET_INFO;
     sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if (XR_FAILED(xrGetSystem(ctx->instance, &sgi, &ctx->system_id))) {
-        xrDestroyInstance(ctx->instance);
-        ctx->instance = XR_NULL_HANDLE;
+        nexus_openxr_destroy_handles(ctx);
         return false;
     }
 
     // Query required OpenGL requirements prior to session creation (mandated by OpenXR spec).
     PFN_xrGetOpenGLGraphicsRequirementsKHR pfn_reqs = NULL;
-    xrGetInstanceProcAddr(ctx->instance, "xrGetOpenGLGraphicsRequirementsKHR",
-                          (PFN_xrVoidFunction *)&pfn_reqs);
-    if (pfn_reqs) {
-        XrGraphicsRequirementsOpenGLKHR reqs;
-        memset(&reqs, 0, sizeof(reqs));
-        reqs.type = XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR;
-        pfn_reqs(ctx->instance, ctx->system_id, &reqs);
+    if (XR_FAILED(xrGetInstanceProcAddr(ctx->instance, "xrGetOpenGLGraphicsRequirementsKHR",
+                                        (PFN_xrVoidFunction *)&pfn_reqs)) || !pfn_reqs) {
+        nexus_openxr_destroy_handles(ctx);
+        return false;
+    }
+    XrGraphicsRequirementsOpenGLKHR reqs;
+    memset(&reqs, 0, sizeof(reqs));
+    reqs.type = XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR;
+    if (XR_FAILED(pfn_reqs(ctx->instance, ctx->system_id, &reqs))) {
+        nexus_openxr_destroy_handles(ctx);
+        return false;
     }
 
 #if defined(_WIN32)
@@ -266,6 +470,25 @@ static inline bool nexus_openxr_init(
     gl_bind.xDisplay = (Display *)gl_display;
     gl_bind.glxDrawable = (GLXDrawable)(uintptr_t)gl_drawable;
     gl_bind.glxContext = (GLXContext)gl_context;
+    if (gl_bind.xDisplay && gl_bind.glxContext) {
+        int fbconfig_id = 0;
+        int screen_num = DefaultScreen(gl_bind.xDisplay);
+        if (glXQueryContext(gl_bind.xDisplay, gl_bind.glxContext, GLX_FBCONFIG_ID, &fbconfig_id) == 0 &&
+            fbconfig_id != 0) {
+            int fb_attribs[] = { GLX_FBCONFIG_ID, fbconfig_id, None };
+            int nconfigs = 0;
+            GLXFBConfig *configs = glXChooseFBConfig(gl_bind.xDisplay, screen_num, fb_attribs, &nconfigs);
+            if (configs && nconfigs > 0) {
+                gl_bind.glxFBConfig = configs[0];
+                XVisualInfo *vi = glXGetVisualFromFBConfig(gl_bind.xDisplay, configs[0]);
+                if (vi) {
+                    gl_bind.visualid = (uint32_t)vi->visualid;
+                    XFree(vi);
+                }
+                XFree(configs);
+            }
+        }
+    }
 #endif
 
     XrSessionCreateInfo sci;
@@ -274,8 +497,7 @@ static inline bool nexus_openxr_init(
     sci.next = &gl_bind;
     sci.systemId = ctx->system_id;
     if (XR_FAILED(xrCreateSession(ctx->instance, &sci, &ctx->session))) {
-        xrDestroyInstance(ctx->instance);
-        ctx->instance = XR_NULL_HANDLE;
+        nexus_openxr_destroy_handles(ctx);
         return false;
     }
 
@@ -287,21 +509,37 @@ static inline bool nexus_openxr_init(
     rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
     if (XR_FAILED(xrCreateReferenceSpace(ctx->session, &rsci, &ctx->local_space))) {
         rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
-        xrCreateReferenceSpace(ctx->session, &rsci, &ctx->local_space);
+        if (XR_FAILED(xrCreateReferenceSpace(ctx->session, &rsci, &ctx->local_space))) {
+            nexus_openxr_destroy_handles(ctx);
+            return false;
+        }
     }
     rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_VIEW;
-    xrCreateReferenceSpace(ctx->session, &rsci, &ctx->view_space);
+    (void)xrCreateReferenceSpace(ctx->session, &rsci, &ctx->view_space);
 
-    // Stereo view configuration + per-eye OpenGL swapchains.
+    // Stereo view configuration + per-eye OpenGL swapchains with negotiated format.
     uint32_t view_count = 0;
+    if (XR_FAILED(xrEnumerateViewConfigurationViews(ctx->instance, ctx->system_id,
+                                                    XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                    0, &view_count, NULL)) || view_count == 0) {
+        nexus_openxr_destroy_handles(ctx);
+        return false;
+    }
+    if (view_count > 2u) view_count = 2u;
     XrViewConfigurationView vcvs[2];
     memset(vcvs, 0, sizeof(vcvs));
     vcvs[0].type = XR_TYPE_VIEW_CONFIGURATION_VIEW;
     vcvs[1].type = XR_TYPE_VIEW_CONFIGURATION_VIEW;
-    xrEnumerateViewConfigurationViews(ctx->instance, ctx->system_id,
-                                      XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
-                                      2, &view_count, vcvs);
-    if (view_count > 2) view_count = 2;
+    if (XR_FAILED(xrEnumerateViewConfigurationViews(ctx->instance, ctx->system_id,
+                                                    XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO,
+                                                    view_count, &view_count, vcvs)) || view_count == 0) {
+        nexus_openxr_destroy_handles(ctx);
+        return false;
+    }
+    if (view_count > 2u) view_count = 2u;
+
+    ctx->swapchain_format = nexus_openxr_choose_swapchain_format(ctx->session);
+
     for (uint32_t i = 0; i < view_count; ++i) {
         ctx->eye_w[i] = vcvs[i].recommendedImageRectWidth;
         ctx->eye_h[i] = vcvs[i].recommendedImageRectHeight;
@@ -309,27 +547,34 @@ static inline bool nexus_openxr_init(
         memset(&swci, 0, sizeof(swci));
         swci.type = XR_TYPE_SWAPCHAIN_CREATE_INFO;
         swci.usageFlags = XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_SAMPLED_BIT;
-        swci.format = 0x8C43; // GL_SRGB8_ALPHA8
+        swci.format = ctx->swapchain_format;
         swci.sampleCount = 1;
         swci.width = ctx->eye_w[i];
         swci.height = ctx->eye_h[i];
         swci.faceCount = 1;
         swci.arraySize = 1;
         swci.mipCount = 1;
-        if (XR_SUCCEEDED(xrCreateSwapchain(ctx->session, &swci, &ctx->swapchains[i]))) {
-            uint32_t img_cnt = 0;
-            for (uint32_t k = 0; k < NEXUS_OPENXR_MAX_SWAPCHAIN_IMAGES; ++k) {
-                ctx->swapchain_images[i][k].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
-            }
-            xrEnumerateSwapchainImages(ctx->swapchains[i], NEXUS_OPENXR_MAX_SWAPCHAIN_IMAGES,
-                                       &img_cnt, (XrSwapchainImageBaseHeader *)ctx->swapchain_images[i]);
-            ctx->swapchain_lengths[i] = img_cnt;
+        if (XR_FAILED(xrCreateSwapchain(ctx->session, &swci, &ctx->swapchains[i]))) {
+            nexus_openxr_destroy_handles(ctx);
+            return false;
         }
+        uint32_t img_cnt = 0;
+        for (uint32_t k = 0; k < NEXUS_OPENXR_MAX_SWAPCHAIN_IMAGES; ++k) {
+            memset(&ctx->swapchain_images[i][k], 0, sizeof(ctx->swapchain_images[i][k]));
+            ctx->swapchain_images[i][k].type = XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
+        }
+        if (XR_FAILED(xrEnumerateSwapchainImages(ctx->swapchains[i], NEXUS_OPENXR_MAX_SWAPCHAIN_IMAGES,
+                                                 &img_cnt, (XrSwapchainImageBaseHeader *)ctx->swapchain_images[i])) ||
+            img_cnt == 0) {
+            nexus_openxr_destroy_handles(ctx);
+            return false;
+        }
+        ctx->swapchain_lengths[i] = img_cnt;
     }
 
-    // 6DoF left/right controller action set & aim pose spaces.
-    xrStringToPath(ctx->instance, "/user/hand/left", &ctx->hand_paths[0]);
-    xrStringToPath(ctx->instance, "/user/hand/right", &ctx->hand_paths[1]);
+    // 6DoF left/right controller action set, interaction profile bindings & aim pose spaces.
+    (void)xrStringToPath(ctx->instance, "/user/hand/left", &ctx->hand_paths[0]);
+    (void)xrStringToPath(ctx->instance, "/user/hand/right", &ctx->hand_paths[1]);
 
     XrActionSetCreateInfo asci;
     memset(&asci, 0, sizeof(asci));
@@ -346,45 +591,49 @@ static inline bool nexus_openxr_init(
         aci.actionType = XR_ACTION_TYPE_POSE_INPUT;
         snprintf(aci.actionName, XR_MAX_ACTION_NAME_SIZE, "hand_aim_pose");
         snprintf(aci.localizedActionName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE, "Hand Aim Pose");
-        xrCreateAction(ctx->action_set, &aci, &ctx->act_hand_pose);
+        (void)xrCreateAction(ctx->action_set, &aci, &ctx->act_hand_pose);
 
         aci.actionType = XR_ACTION_TYPE_FLOAT_INPUT;
         snprintf(aci.actionName, XR_MAX_ACTION_NAME_SIZE, "trigger");
         snprintf(aci.localizedActionName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE, "Trigger");
-        xrCreateAction(ctx->action_set, &aci, &ctx->act_trigger);
+        (void)xrCreateAction(ctx->action_set, &aci, &ctx->act_trigger);
 
         snprintf(aci.actionName, XR_MAX_ACTION_NAME_SIZE, "grip");
         snprintf(aci.localizedActionName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE, "Grip");
-        xrCreateAction(ctx->action_set, &aci, &ctx->act_grip);
+        (void)xrCreateAction(ctx->action_set, &aci, &ctx->act_grip);
 
         snprintf(aci.actionName, XR_MAX_ACTION_NAME_SIZE, "thumb_x");
         snprintf(aci.localizedActionName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE, "Thumbstick X");
-        xrCreateAction(ctx->action_set, &aci, &ctx->act_thumb_x);
+        (void)xrCreateAction(ctx->action_set, &aci, &ctx->act_thumb_x);
 
         snprintf(aci.actionName, XR_MAX_ACTION_NAME_SIZE, "thumb_y");
         snprintf(aci.localizedActionName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE, "Thumbstick Y");
-        xrCreateAction(ctx->action_set, &aci, &ctx->act_thumb_y);
+        (void)xrCreateAction(ctx->action_set, &aci, &ctx->act_thumb_y);
 
         aci.actionType = XR_ACTION_TYPE_BOOLEAN_INPUT;
         snprintf(aci.actionName, XR_MAX_ACTION_NAME_SIZE, "primary_btn");
         snprintf(aci.localizedActionName, XR_MAX_LOCALIZED_ACTION_NAME_SIZE, "Primary Button");
-        xrCreateAction(ctx->action_set, &aci, &ctx->act_primary_btn);
+        (void)xrCreateAction(ctx->action_set, &aci, &ctx->act_primary_btn);
+
+        // Suggest hardware interaction profile bindings BEFORE attaching action sets (OpenXR spec).
+        nexus_openxr_suggest_bindings(ctx);
 
         XrSessionActionSetsAttachInfo attach;
         memset(&attach, 0, sizeof(attach));
         attach.type = XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO;
         attach.countActionSets = 1;
         attach.actionSets = &ctx->action_set;
-        xrAttachSessionActionSets(ctx->session, &attach);
+        (void)xrAttachSessionActionSets(ctx->session, &attach);
 
         for (int h = 0; h < 2; ++h) {
+            if (ctx->act_hand_pose == XR_NULL_HANDLE) continue;
             XrActionSpaceCreateInfo spci;
             memset(&spci, 0, sizeof(spci));
             spci.type = XR_TYPE_ACTION_SPACE_CREATE_INFO;
             spci.action = ctx->act_hand_pose;
             spci.subactionPath = ctx->hand_paths[h];
             spci.poseInActionSpace.orientation.w = 1.0f;
-            xrCreateActionSpace(ctx->session, &spci, &ctx->hand_spaces[h]);
+            (void)xrCreateActionSpace(ctx->session, &spci, &ctx->hand_spaces[h]);
         }
     }
 
@@ -394,20 +643,11 @@ static inline bool nexus_openxr_init(
 
 static inline void nexus_openxr_shutdown(NexusOpenXrContext *ctx) {
     if (!ctx || !ctx->initialized) return;
-    for (int i = 0; i < 2; ++i) {
-        if (ctx->hand_spaces[i]) xrDestroySpace(ctx->hand_spaces[i]);
-        if (ctx->swapchains[i]) xrDestroySwapchain(ctx->swapchains[i]);
-    }
-    if (ctx->action_set) xrDestroyActionSet(ctx->action_set);
-    if (ctx->view_space) xrDestroySpace(ctx->view_space);
-    if (ctx->local_space) xrDestroySpace(ctx->local_space);
-    if (ctx->session) xrDestroySession(ctx->session);
-    if (ctx->instance) xrDestroyInstance(ctx->instance);
-    memset(ctx, 0, sizeof(*ctx));
+    nexus_openxr_destroy_handles(ctx);
 }
 
 static inline bool nexus_openxr_poll_events(NexusOpenXrContext *ctx) {
-    if (!ctx || !ctx->initialized) return false;
+    if (!ctx || ctx->instance == XR_NULL_HANDLE) return false;
     XrEventDataBuffer ev;
     for (;;) {
         memset(&ev, 0, sizeof(ev));
@@ -425,8 +665,14 @@ static inline bool nexus_openxr_poll_events(NexusOpenXrContext *ctx) {
                     ctx->session_running = true;
                 }
             } else if (sc->state == XR_SESSION_STATE_STOPPING) {
-                xrEndSession(ctx->session);
+                if (ctx->session_running) {
+                    (void)xrEndSession(ctx->session);
+                    ctx->session_running = false;
+                }
+            } else if (sc->state == XR_SESSION_STATE_EXITING ||
+                       sc->state == XR_SESSION_STATE_LOSS_PENDING) {
                 ctx->session_running = false;
+                ctx->exit_requested = true;
             }
         }
     }
@@ -470,29 +716,39 @@ static inline void nexus_openxr_poll_hand(
     memset(&fs, 0, sizeof(fs));
     fs.type = XR_TYPE_ACTION_STATE_FLOAT;
 
-    gi.action = ctx->act_trigger;
-    if (XR_SUCCEEDED(xrGetActionStateFloat(ctx->session, &gi, &fs)) && fs.isActive) {
-        out->trigger = fs.currentState;
+    if (ctx->act_trigger != XR_NULL_HANDLE) {
+        gi.action = ctx->act_trigger;
+        if (XR_SUCCEEDED(xrGetActionStateFloat(ctx->session, &gi, &fs)) && fs.isActive) {
+            out->trigger = fs.currentState;
+        }
     }
-    gi.action = ctx->act_grip;
-    if (XR_SUCCEEDED(xrGetActionStateFloat(ctx->session, &gi, &fs)) && fs.isActive) {
-        out->grip = fs.currentState;
+    if (ctx->act_grip != XR_NULL_HANDLE) {
+        gi.action = ctx->act_grip;
+        if (XR_SUCCEEDED(xrGetActionStateFloat(ctx->session, &gi, &fs)) && fs.isActive) {
+            out->grip = fs.currentState;
+        }
     }
-    gi.action = ctx->act_thumb_x;
-    if (XR_SUCCEEDED(xrGetActionStateFloat(ctx->session, &gi, &fs)) && fs.isActive) {
-        out->thumbstick_x = fs.currentState;
+    if (ctx->act_thumb_x != XR_NULL_HANDLE) {
+        gi.action = ctx->act_thumb_x;
+        if (XR_SUCCEEDED(xrGetActionStateFloat(ctx->session, &gi, &fs)) && fs.isActive) {
+            out->thumbstick_x = fs.currentState;
+        }
     }
-    gi.action = ctx->act_thumb_y;
-    if (XR_SUCCEEDED(xrGetActionStateFloat(ctx->session, &gi, &fs)) && fs.isActive) {
-        out->thumbstick_y = fs.currentState;
+    if (ctx->act_thumb_y != XR_NULL_HANDLE) {
+        gi.action = ctx->act_thumb_y;
+        if (XR_SUCCEEDED(xrGetActionStateFloat(ctx->session, &gi, &fs)) && fs.isActive) {
+            out->thumbstick_y = fs.currentState;
+        }
     }
 
-    XrActionStateBoolean bs;
-    memset(&bs, 0, sizeof(bs));
-    bs.type = XR_TYPE_ACTION_STATE_BOOLEAN;
-    gi.action = ctx->act_primary_btn;
-    if (XR_SUCCEEDED(xrGetActionStateBoolean(ctx->session, &gi, &bs)) && bs.isActive) {
-        out->primary_btn = bs.currentState != XR_FALSE;
+    if (ctx->act_primary_btn != XR_NULL_HANDLE) {
+        XrActionStateBoolean bs;
+        memset(&bs, 0, sizeof(bs));
+        bs.type = XR_TYPE_ACTION_STATE_BOOLEAN;
+        gi.action = ctx->act_primary_btn;
+        if (XR_SUCCEEDED(xrGetActionStateBoolean(ctx->session, &gi, &bs)) && bs.isActive) {
+            out->primary_btn = bs.currentState != XR_FALSE;
+        }
     }
 }
 
@@ -519,12 +775,13 @@ static inline bool nexus_openxr_begin_frame(
     if (XR_FAILED(xrBeginFrame(ctx->session, &fbi))) return false;
 
     ctx->frame_begun = true;
+    ctx->last_display_time = fst.predictedDisplayTime;
     out_frame->active = true;
     out_frame->should_render = fst.shouldRender != XR_FALSE;
     out_frame->predicted_display_time = fst.predictedDisplayTime;
 
-    // Sync controller actions for this frame.
-    if (ctx->action_set) {
+    // Sync controller actions only when session is FOCUSED (per OpenXR 1.1 spec).
+    if (ctx->action_set != XR_NULL_HANDLE && ctx->session_state == XR_SESSION_STATE_FOCUSED) {
         XrActiveActionSet active_set;
         memset(&active_set, 0, sizeof(active_set));
         active_set.actionSet = ctx->action_set;
@@ -533,23 +790,30 @@ static inline bool nexus_openxr_begin_frame(
         sync.type = XR_TYPE_ACTIONS_SYNC_INFO;
         sync.countActiveActionSets = 1;
         sync.activeActionSets = &active_set;
-        xrSyncActions(ctx->session, &sync);
-        nexus_openxr_poll_hand(ctx, 0, fst.predictedDisplayTime, &out_frame->left_hand);
-        nexus_openxr_poll_hand(ctx, 1, fst.predictedDisplayTime, &out_frame->right_hand);
+        if (xrSyncActions(ctx->session, &sync) == XR_SUCCESS) {
+            nexus_openxr_poll_hand(ctx, 0, fst.predictedDisplayTime, &out_frame->left_hand);
+            nexus_openxr_poll_hand(ctx, 1, fst.predictedDisplayTime, &out_frame->right_hand);
+        }
     }
 
-    // Locate HMD head pose in local/stage space.
-    XrSpaceLocation hmd_loc;
-    memset(&hmd_loc, 0, sizeof(hmd_loc));
-    hmd_loc.type = XR_TYPE_SPACE_LOCATION;
-    if (XR_SUCCEEDED(xrLocateSpace(ctx->view_space, ctx->local_space, fst.predictedDisplayTime, &hmd_loc))) {
-        out_frame->head_pos[0] = hmd_loc.pose.position.x;
-        out_frame->head_pos[1] = hmd_loc.pose.position.y;
-        out_frame->head_pos[2] = hmd_loc.pose.position.z;
-        out_frame->head_rot[0] = hmd_loc.pose.orientation.x;
-        out_frame->head_rot[1] = hmd_loc.pose.orientation.y;
-        out_frame->head_rot[2] = hmd_loc.pose.orientation.z;
-        out_frame->head_rot[3] = hmd_loc.pose.orientation.w;
+    // Locate HMD head pose in local/stage space (verify valid flags before copying!).
+    if (ctx->view_space != XR_NULL_HANDLE && ctx->local_space != XR_NULL_HANDLE) {
+        XrSpaceLocation hmd_loc;
+        memset(&hmd_loc, 0, sizeof(hmd_loc));
+        hmd_loc.type = XR_TYPE_SPACE_LOCATION;
+        if (XR_SUCCEEDED(xrLocateSpace(ctx->view_space, ctx->local_space, fst.predictedDisplayTime, &hmd_loc))) {
+            XrSpaceLocationFlags req = XR_SPACE_LOCATION_POSITION_VALID_BIT |
+                                       XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
+            if ((hmd_loc.locationFlags & req) == req) {
+                out_frame->head_pos[0] = hmd_loc.pose.position.x;
+                out_frame->head_pos[1] = hmd_loc.pose.position.y;
+                out_frame->head_pos[2] = hmd_loc.pose.position.z;
+                out_frame->head_rot[0] = hmd_loc.pose.orientation.x;
+                out_frame->head_rot[1] = hmd_loc.pose.orientation.y;
+                out_frame->head_rot[2] = hmd_loc.pose.orientation.z;
+                out_frame->head_rot[3] = hmd_loc.pose.orientation.w;
+            }
+        }
     }
 
     if (!out_frame->should_render) return true;
@@ -564,10 +828,15 @@ static inline bool nexus_openxr_begin_frame(
     XrViewState vstate;
     memset(&vstate, 0, sizeof(vstate));
     vstate.type = XR_TYPE_VIEW_STATE;
+    memset(ctx->xr_views, 0, sizeof(ctx->xr_views));
     ctx->xr_views[0].type = XR_TYPE_VIEW;
     ctx->xr_views[1].type = XR_TYPE_VIEW;
     uint32_t vcnt = 0;
     if (XR_FAILED(xrLocateViews(ctx->session, &vli, &vstate, 2, &vcnt, ctx->xr_views))) {
+        return true;
+    }
+    XrViewStateFlags vreq = XR_VIEW_STATE_POSITION_VALID_BIT | XR_VIEW_STATE_ORIENTATION_VALID_BIT;
+    if ((vstate.viewStateFlags & vreq) != vreq) {
         return true;
     }
     if (vcnt > 2) vcnt = 2;
@@ -594,7 +863,7 @@ static inline bool nexus_openxr_begin_frame(
         eye->viewport_h = (int32_t)ctx->eye_h[i];
 
         ctx->acquired[i] = false;
-        if (ctx->swapchains[i]) {
+        if (ctx->swapchains[i] != XR_NULL_HANDLE) {
             XrSwapchainImageAcquireInfo ai;
             memset(&ai, 0, sizeof(ai));
             ai.type = XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO;
@@ -604,11 +873,17 @@ static inline bool nexus_openxr_begin_frame(
                 memset(&wi, 0, sizeof(wi));
                 wi.type = XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO;
                 wi.timeout = XR_INFINITE_DURATION;
-                xrWaitSwapchainImage(ctx->swapchains[i], &wi);
-                ctx->acquired[i] = true;
-                eye->swapchain_image_idx = img_idx;
-                if (img_idx < ctx->swapchain_lengths[i]) {
-                    eye->gl_swapchain_tex = ctx->swapchain_images[i][img_idx].image;
+                if (XR_SUCCEEDED(xrWaitSwapchainImage(ctx->swapchains[i], &wi))) {
+                    ctx->acquired[i] = true;
+                    eye->swapchain_image_idx = img_idx;
+                    if (img_idx < ctx->swapchain_lengths[i]) {
+                        eye->gl_swapchain_tex = ctx->swapchain_images[i][img_idx].image;
+                    }
+                } else {
+                    XrSwapchainImageReleaseInfo ri;
+                    memset(&ri, 0, sizeof(ri));
+                    ri.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
+                    (void)xrReleaseSwapchainImage(ctx->swapchains[i], &ri);
                 }
             }
         }
@@ -627,16 +902,15 @@ static inline void nexus_openxr_end_frame(
     memset(proj_views, 0, sizeof(proj_views));
     uint32_t submitted = 0;
 
-    if (frame && frame->should_render) {
-        uint32_t n = frame->eye_count <= 2 ? frame->eye_count : 2;
-        for (uint32_t i = 0; i < n; ++i) {
-            if (ctx->acquired[i] && ctx->swapchains[i]) {
-                XrSwapchainImageReleaseInfo ri;
-                memset(&ri, 0, sizeof(ri));
-                ri.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
-                xrReleaseSwapchainImage(ctx->swapchains[i], &ri);
-                ctx->acquired[i] = false;
+    for (uint32_t i = 0; i < 2; ++i) {
+        if (ctx->acquired[i] && ctx->swapchains[i] != XR_NULL_HANDLE) {
+            XrSwapchainImageReleaseInfo ri;
+            memset(&ri, 0, sizeof(ri));
+            ri.type = XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO;
+            (void)xrReleaseSwapchainImage(ctx->swapchains[i], &ri);
+            ctx->acquired[i] = false;
 
+            if (frame && frame->should_render && i < frame->eye_count) {
                 proj_views[submitted].type = XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW;
                 proj_views[submitted].pose = ctx->xr_views[i].pose;
                 proj_views[submitted].fov = ctx->xr_views[i].fov;
@@ -663,11 +937,13 @@ static inline void nexus_openxr_end_frame(
     XrFrameEndInfo fei;
     memset(&fei, 0, sizeof(fei));
     fei.type = XR_TYPE_FRAME_END_INFO;
-    fei.displayTime = frame ? frame->predicted_display_time : 0;
+    fei.displayTime = (frame && frame->predicted_display_time > 0)
+        ? frame->predicted_display_time
+        : ctx->last_display_time;
     fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
     fei.layerCount = submitted > 0 ? 1 : 0;
     fei.layers = submitted > 0 ? layers : NULL;
-    xrEndFrame(ctx->session, &fei);
+    (void)xrEndFrame(ctx->session, &fei);
 }
 
 #else // !NEXUS_ENABLE_OPENXR (Zero-dependency no-op fallback for standard Desktop GL builds)
