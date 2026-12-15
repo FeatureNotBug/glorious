@@ -23,6 +23,7 @@
 #include "native_persist.h"
 #include "native_audio.h"
 #include "native_ws.h"
+#include "native_screen.h"
 #ifdef NEXUS_ENABLE_OPENXR
 #include <SDL2/SDL_syswm.h>
 #include "openxr_bridge.h"
@@ -199,6 +200,13 @@ extern int32_t   nexus_native_xr_set_eye_view_proj(uintptr_t ctx, int32_t eye_id
                                                    uintptr_t view_ptr, uintptr_t proj_ptr);
 extern int32_t   nexus_native_xr_pack_eye_cam(uintptr_t ctx, int32_t eye_idx);
 extern int32_t   nexus_native_xr_step_hand_lasers(uintptr_t ctx);
+
+// Sunken Lounge Cinema / Desktop Screen Share RGBA Texture Streaming
+extern int32_t   nexus_native_set_cinema_rgba(uintptr_t ctx, uintptr_t ptr, uint32_t w, uint32_t h);
+extern void      nexus_native_set_cinema_active(uintptr_t ctx, int32_t active);
+extern int32_t   nexus_native_cinema_active(uintptr_t ctx);
+extern uint32_t  nexus_native_cinema_frame_count(uintptr_t ctx);
+extern uint32_t  nexus_native_take_cinema_action(uintptr_t ctx);
 
 // =========================================================================
 // Constants (matching `native_gl_api.glorious` and `worldspace_ui.glorious`)
@@ -834,8 +842,85 @@ static const char *GL3_BLOOM_COMP_FS =
 "in vec2 v_uv;\n"
 "out vec4 frag_color;\n"
 "vec3 acesFilmic(vec3 x) { return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0); }\n"
+"// FXAA 3.11 luma-based edge anti-aliasing helper (matching nexus_render::shaders::fxaa_glsl_330_helper).\n"
+"float fxaa311_luma(vec3 rgb) {\n"
+"  return dot(rgb, vec3(0.299, 0.587, 0.114));\n"
+"}\n"
+"vec3 fxaa311_sample(sampler2D tex, vec2 uv, vec2 rcpFrame) {\n"
+"  vec3 rgbM = texture(tex, uv).rgb;\n"
+"  float lumaM = fxaa311_luma(rgbM);\n"
+"  float lumaN = fxaa311_luma(texture(tex, uv + vec2(0.0, -rcpFrame.y)).rgb);\n"
+"  float lumaS = fxaa311_luma(texture(tex, uv + vec2(0.0, rcpFrame.y)).rgb);\n"
+"  float lumaW = fxaa311_luma(texture(tex, uv + vec2(-rcpFrame.x, 0.0)).rgb);\n"
+"  float lumaE = fxaa311_luma(texture(tex, uv + vec2(rcpFrame.x, 0.0)).rgb);\n"
+"  float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));\n"
+"  float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));\n"
+"  float lumaRange = lumaMax - lumaMin;\n"
+"  if (lumaRange < max(0.0312, lumaMax * 0.0625)) {\n"
+"    return rgbM;\n"
+"  }\n"
+"  float lumaNW = fxaa311_luma(texture(tex, uv + vec2(-rcpFrame.x, -rcpFrame.y)).rgb);\n"
+"  float lumaNE = fxaa311_luma(texture(tex, uv + vec2(rcpFrame.x, -rcpFrame.y)).rgb);\n"
+"  float lumaSW = fxaa311_luma(texture(tex, uv + vec2(-rcpFrame.x, rcpFrame.y)).rgb);\n"
+"  float lumaSE = fxaa311_luma(texture(tex, uv + vec2(rcpFrame.x, rcpFrame.y)).rgb);\n"
+"  float lumaNS = lumaN + lumaS;\n"
+"  float lumaWE = lumaW + lumaE;\n"
+"  float lumaL = (2.0 * (lumaNS + lumaWE) + lumaNW + lumaNE + lumaSW + lumaSE) / 12.0;\n"
+"  float subpixA = clamp(abs(lumaL - lumaM) / max(lumaRange, 0.0001), 0.0, 1.0);\n"
+"  float subpixB = (-2.0 * subpixA + 3.0) * subpixA * subpixA;\n"
+"  float subpixOffset = subpixB * subpixB * 0.75;\n"
+"  float edgeH = abs(-2.0 * lumaW + lumaNW + lumaSW) + abs(-2.0 * lumaM + lumaNS) * 2.0 + abs(-2.0 * lumaE + lumaNE + lumaSE);\n"
+"  float edgeV = abs(-2.0 * lumaN + lumaNW + lumaNE) + abs(-2.0 * lumaM + lumaWE) * 2.0 + abs(-2.0 * lumaS + lumaSW + lumaSE);\n"
+"  bool isHoriz = edgeH >= edgeV;\n"
+"  float lumaNeg = isHoriz ? lumaN : lumaW;\n"
+"  float lumaPos = isHoriz ? lumaS : lumaE;\n"
+"  float gradNeg = abs(lumaNeg - lumaM);\n"
+"  float gradPos = abs(lumaPos - lumaM);\n"
+"  bool negSteepest = gradNeg >= gradPos;\n"
+"  float gradScaled = 0.25 * max(gradNeg, gradPos);\n"
+"  float stepLen = isHoriz ? rcpFrame.y : rcpFrame.x;\n"
+"  float stepSigned = negSteepest ? -stepLen : stepLen;\n"
+"  float lumaLocalAvg = 0.5 * ((negSteepest ? lumaNeg : lumaPos) + lumaM);\n"
+"  vec2 curUv = uv;\n"
+"  if (isHoriz) { curUv.y += stepSigned * 0.5; } else { curUv.x += stepSigned * 0.5; }\n"
+"  vec2 off = isHoriz ? vec2(rcpFrame.x, 0.0) : vec2(0.0, rcpFrame.y);\n"
+"  vec2 uv1 = curUv - off;\n"
+"  vec2 uv2 = curUv + off;\n"
+"  float end1 = fxaa311_luma(texture(tex, uv1).rgb) - lumaLocalAvg;\n"
+"  float end2 = fxaa311_luma(texture(tex, uv2).rgb) - lumaLocalAvg;\n"
+"  bool reached1 = abs(end1) >= gradScaled;\n"
+"  bool reached2 = abs(end2) >= gradScaled;\n"
+"  float steps[6] = float[6](1.0, 1.5, 2.0, 2.0, 4.0, 8.0);\n"
+"  for (int i = 0; i < 6; ++i) {\n"
+"    if (reached1 && reached2) { break; }\n"
+"    float s = steps[i];\n"
+"    if (!reached1) {\n"
+"      uv1 -= off * s;\n"
+"      end1 = fxaa311_luma(texture(tex, uv1).rgb) - lumaLocalAvg;\n"
+"      reached1 = abs(end1) >= gradScaled;\n"
+"    }\n"
+"    if (!reached2) {\n"
+"      uv2 += off * s;\n"
+"      end2 = fxaa311_luma(texture(tex, uv2).rgb) - lumaLocalAvg;\n"
+"      reached2 = abs(end2) >= gradScaled;\n"
+"    }\n"
+"  }\n"
+"  float dist1 = isHoriz ? (uv.x - uv1.x) : (uv.y - uv1.y);\n"
+"  float dist2 = isHoriz ? (uv2.x - uv.x) : (uv2.y - uv.y);\n"
+"  bool dir1 = dist1 < dist2;\n"
+"  float distMin = min(dist1, dist2);\n"
+"  float span = max(dist1 + dist2, 0.0001);\n"
+"  float edgeOffset = -distMin / span + 0.5;\n"
+"  bool mSmaller = lumaM < lumaLocalAvg;\n"
+"  bool correctVar = ((dir1 ? end1 : end2) < 0.0) != mSmaller;\n"
+"  float finalOffset = max(correctVar ? edgeOffset : 0.0, subpixOffset);\n"
+"  vec2 finalUv = uv;\n"
+"  if (isHoriz) { finalUv.y += finalOffset * stepSigned; } else { finalUv.x += finalOffset * stepSigned; }\n"
+"  return texture(tex, clamp(finalUv, vec2(0.0), vec2(1.0))).rgb;\n"
+"}\n"
 "void main() {\n"
-"  vec3 hdr = texture(u_src_tex, v_uv).rgb;\n"
+"  vec2 rcpFrame = 1.0 / max(vec2(textureSize(u_src_tex, 0)), vec2(1.0));\n"
+"  vec3 hdr = fxaa311_sample(u_src_tex, v_uv, rcpFrame);\n"
 "  vec3 glow = texture(u_bloom_tex, v_uv).rgb;\n"
 "  vec3 combined = hdr + glow * u_bloom_params.y;\n"
 "  vec3 mapped = acesFilmic(combined * max(u_bloom_params.z, 0.01));\n"
@@ -1484,10 +1569,17 @@ static void sync_static_assets(GlRenderer *r, uintptr_t ctx, uint32_t epoch) {
                 uint32_t th = nexus_native_texture_height(ctx, (uint32_t)tid);
                 const void *px = (const void *)nexus_native_texture_ptr(ctx, (uint32_t)tid);
                 size_t plen = nexus_native_texture_len(ctx, (uint32_t)tid);
-                if (tw == t->w && th == t->h && px && plen >= (size_t)tw * th * 4) {
+                if (tw > 0 && th > 0 && px && plen >= (size_t)tw * th * 4) {
                     glBindTexture(GL_TEXTURE_2D, t->tex);
-                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)tw, (GLsizei)th,
-                                    GL_RGBA, GL_UNSIGNED_BYTE, px);
+                    if (tw == t->w && th == t->h) {
+                        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, (GLsizei)tw, (GLsizei)th,
+                                        GL_RGBA, GL_UNSIGNED_BYTE, px);
+                    } else {
+                        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)tw, (GLsizei)th, 0,
+                                     GL_RGBA, GL_UNSIGNED_BYTE, px);
+                        t->w = tw;
+                        t->h = th;
+                    }
                     p_glGenerateMipmap(GL_TEXTURE_2D);
                 }
             }
@@ -1933,12 +2025,14 @@ typedef struct {
     int dropped_file_count;
 
     NexusNativeAudio audio;
+    NexusNativeScreen screen;
 
 #ifdef NEXUS_ENABLE_OPENXR
     NexusOpenXrContext xr;
     NexusOpenXrFrame xr_frame;
     GLuint xr_eye_fbo;
     int xr_active;
+    uint32_t xr_frames_submitted;
 #endif
 
     // Non-blocking native file dialog child process (`zenity`/`kdialog`)
@@ -2429,6 +2523,143 @@ static void host_check_room_switch(NexusHostState *h) {
     h->last_pkarr_publish_ms = 0;
 }
 
+static int host_toggle_screen(NexusHostState *h) {
+    if (!h || !h->ctx) return 0;
+    int on = nexus_screen_toggle(&h->screen);
+    nexus_native_set_cinema_active(h->ctx, on ? 1 : 0);
+    if (on) {
+        host_set_status(h, "Desktop screen share ON");
+    } else {
+        host_set_status(h, "Desktop screen share OFF");
+    }
+    return on;
+}
+
+static void host_poll_screen_capture(NexusHostState *h) {
+    if (!h || !h->ctx) return;
+    uint32_t cin_act = nexus_native_take_cinema_action(h->ctx);
+    if (cin_act == 3u) {
+        (void)host_toggle_screen(h);
+    }
+    if (!nexus_screen_is_active(&h->screen)) return;
+    char note[160];
+    if (nexus_screen_take_status_note(&h->screen, note, sizeof(note))) {
+        host_set_status(h, note);
+    }
+    uint32_t sw = 0, sh = 0;
+    const uint8_t *rgba = nexus_screen_acquire_frame(&h->screen, &sw, &sh);
+    if (rgba && sw > 0 && sh > 0) {
+        (void)nexus_native_set_cinema_rgba(h->ctx, (uintptr_t)rgba, sw, sh);
+    }
+}
+
+static int host_toggle_vr(NexusHostState *h) {
+    if (!h || !h->ctx) return 0;
+    uintptr_t ctx = h->ctx;
+#ifdef NEXUS_ENABLE_OPENXR
+    if (h->xr_active) {
+        nexus_openxr_shutdown(&h->xr);
+        h->xr_active = 0;
+        nexus_native_xr_set_active(ctx, 0);
+        host_set_status(h, "Exited OpenXR VR session");
+        return 1;
+    } else {
+        SDL_SysWMinfo wm;
+        SDL_VERSION(&wm.version);
+        void *disp = NULL;
+        void *drawable = NULL;
+        void *glc = NULL;
+        if (h->win && SDL_GetWindowWMInfo(h->win, &wm) && wm.subsystem == SDL_SYSWM_X11) {
+            disp = (void *)wm.info.x11.display;
+            drawable = (void *)(uintptr_t)glXGetCurrentDrawable();
+            glc = (void *)glXGetCurrentContext();
+        }
+        if (disp && glc &&
+            nexus_openxr_init(&h->xr, "Nexus Desktop XR", disp, drawable, glc)) {
+            if (h->xr_eye_fbo == 0) {
+                p_glGenFramebuffers(1, &h->xr_eye_fbo);
+            }
+            h->xr_active = 1;
+            nexus_native_xr_set_active(ctx, 1);
+            host_set_status(h, "OpenXR VR session started");
+            return 1;
+        } else {
+            host_set_status(h, "OpenXR: no VR headset/runtime active");
+            return 0;
+        }
+    }
+#else
+    (void)ctx;
+    host_set_status(h, "OpenXR disabled (rebuild with NEXUS_ENABLE_OPENXR=1)");
+    return 0;
+#endif
+}
+
+static void host_render_openxr_frame(NexusHostState *h, uint32_t epoch) {
+    if (!h || !h->ctx || !h->renderer) return;
+#ifdef NEXUS_ENABLE_OPENXR
+    if (!h->xr_active) return;
+    uintptr_t ctx = h->ctx;
+    nexus_openxr_poll_events(&h->xr);
+    if (nexus_openxr_begin_frame(&h->xr, 0.05f, 320.0f, &h->xr_frame)) {
+        const NexusOpenXrFrame *xf = &h->xr_frame;
+        nexus_native_xr_set_pose(
+            ctx,
+            xf->head_pos[0], xf->head_pos[1], xf->head_pos[2],
+            xf->head_rot[0], xf->head_rot[1], xf->head_rot[2], xf->head_rot[3],
+            xf->left_hand.pos[0], xf->left_hand.pos[1], xf->left_hand.pos[2],
+            xf->left_hand.rot[0], xf->left_hand.rot[1], xf->left_hand.rot[2],
+            xf->left_hand.rot[3], xf->left_hand.trigger, xf->left_hand.grip,
+            xf->left_hand.thumbstick_x, xf->left_hand.thumbstick_y,
+            xf->right_hand.pos[0], xf->right_hand.pos[1], xf->right_hand.pos[2],
+            xf->right_hand.rot[0], xf->right_hand.rot[1], xf->right_hand.rot[2],
+            xf->right_hand.rot[3], xf->right_hand.trigger, xf->right_hand.grip,
+            xf->right_hand.thumbstick_x, xf->right_hand.thumbstick_y,
+            xf->right_hand.primary_btn ? 1 : 0
+        );
+        nexus_native_xr_step_hand_lasers(ctx);
+        if (xf->should_render && h->xr_eye_fbo != 0) {
+            uint32_t ecnt = xf->eye_count <= 2 ? xf->eye_count : 2;
+            for (uint32_t ei = 0; ei < ecnt; ei++) {
+                const NexusOpenXrEye *eye = &xf->eyes[ei];
+                if (eye->gl_swapchain_tex == 0 || eye->viewport_w <= 0 || eye->viewport_h <= 0) {
+                    continue;
+                }
+                nexus_native_xr_set_eye_view_proj(ctx, (int32_t)ei,
+                                                  (uintptr_t)eye->view,
+                                                  (uintptr_t)eye->proj);
+                nexus_native_xr_pack_eye_cam(ctx, (int32_t)ei);
+                p_glBindFramebuffer(GL_FRAMEBUFFER, h->xr_eye_fbo);
+                p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                         GL_TEXTURE_2D, eye->gl_swapchain_tex, 0);
+                gl_renderer_render_to_fbo(h->renderer, ctx, epoch,
+                                          eye->viewport_w, eye->viewport_h,
+                                          h->xr_eye_fbo);
+            }
+            p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        }
+        nexus_openxr_end_frame(&h->xr, &h->xr_frame);
+        h->xr_frames_submitted++;
+    }
+#else
+    (void)epoch;
+#endif
+}
+
+static void host_shutdown_openxr(NexusHostState *h) {
+    if (!h) return;
+#ifdef NEXUS_ENABLE_OPENXR
+    if (h->xr_active) {
+        nexus_openxr_shutdown(&h->xr);
+        h->xr_active = 0;
+    }
+    if (h->xr_eye_fbo != 0) {
+        p_glDeleteFramebuffers(1, &h->xr_eye_fbo);
+        h->xr_eye_fbo = 0;
+    }
+#endif
+}
+
 static void drain_host_actions(NexusHostState *h) {
     if (!h || !h->ctx) return;
     uintptr_t ctx = h->ctx;
@@ -2492,39 +2723,10 @@ static void drain_host_actions(NexusHostState *h) {
                     host_set_status(h, "Mic capture unavailable");
                 }
             }
+        } else if (act_len == 13 && memcmp(act_ptr, "toggle_screen", 13) == 0) {
+            (void)host_toggle_screen(h);
         } else if (act_len == 8 && memcmp(act_ptr, "enter_vr", 8) == 0) {
-#ifdef NEXUS_ENABLE_OPENXR
-            if (h->xr_active) {
-                nexus_openxr_shutdown(&h->xr);
-                h->xr_active = 0;
-                nexus_native_xr_set_active(ctx, 0);
-                host_set_status(h, "Exited OpenXR VR session");
-            } else {
-                SDL_SysWMinfo wm;
-                SDL_VERSION(&wm.version);
-                void *disp = NULL;
-                void *drawable = NULL;
-                void *glc = NULL;
-                if (h->win && SDL_GetWindowWMInfo(h->win, &wm) && wm.subsystem == SDL_SYSWM_X11) {
-                    disp = (void *)wm.info.x11.display;
-                    drawable = (void *)(uintptr_t)glXGetCurrentDrawable();
-                    glc = (void *)glXGetCurrentContext();
-                }
-                if (disp && glc &&
-                    nexus_openxr_init(&h->xr, "Nexus Desktop XR", disp, drawable, glc)) {
-                    if (h->xr_eye_fbo == 0) {
-                        p_glGenFramebuffers(1, &h->xr_eye_fbo);
-                    }
-                    h->xr_active = 1;
-                    nexus_native_xr_set_active(ctx, 1);
-                    host_set_status(h, "OpenXR VR session started");
-                } else {
-                    host_set_status(h, "OpenXR: no VR headset/runtime active");
-                }
-            }
-#else
-            host_set_status(h, "OpenXR disabled (rebuild with NEXUS_ENABLE_OPENXR=1)");
-#endif
+            (void)host_toggle_vr(h);
         }
     }
 }
@@ -2532,6 +2734,7 @@ static void drain_host_actions(NexusHostState *h) {
 static void host_tick_after_step(NexusHostState *h) {
     if (!h || !h->ctx) return;
     drain_host_actions(h);
+    host_poll_screen_capture(h);
     host_poll_file_picker(h);
     host_poll_remote_shaders(h);
     host_pump_network(h);
@@ -2955,6 +3158,7 @@ static void run_stdin_drive_loop(SDL_Window *win, NexusHostState *host,
         if (sel == 0) {
             nexus_native_mcp_poll(ctx);
             host_pump_network(host);
+            host_poll_screen_capture(host);
             continue;
         }
         if (sel < 0) break;
@@ -2994,6 +3198,7 @@ static void run_stdin_drive_loop(SDL_Window *win, NexusHostState *host,
                 if (i == 0) { mouse_dx = 0.0f; mouse_dy = 0.0f; wheel_delta = 0.0f; actions = 0u; }
                 epoch = nexus_native_step(ctx, 1.0f / 60.0f, keys, fx, fy, fw, fa);
                 host_tick_after_step(host);
+                host_render_openxr_frame(host, epoch);
                 gl_renderer_render(renderer, ctx, epoch, draw_w, draw_h);
                 SDL_GL_SwapWindow(win);
             }
@@ -3195,6 +3400,45 @@ static void run_stdin_drive_loop(SDL_Window *win, NexusHostState *host,
                    host->audio.enabled, host->audio.muted, (unsigned)host->audio.dev,
                    (unsigned)host->audio.mic_dev, mats_ready);
             fflush(stdout);
+        } else if (strcmp(line, "TOGGLE_SCREEN") == 0) {
+            int on = host_toggle_screen(host);
+            host_poll_screen_capture(host);
+            char bname[48];
+            nexus_screen_get_backend_name(&host->screen, bname, sizeof(bname));
+            printf("SCREEN_TOGGLE {\"active\":%d,\"cinema_active\":%d,\"cinema_frames\":%u,\"backend\":\"%s\"}\n",
+                   on, nexus_native_cinema_active(ctx), nexus_native_cinema_frame_count(ctx), bname);
+            fflush(stdout);
+        } else if (strcmp(line, "SCREEN_STATUS") == 0) {
+            host_poll_screen_capture(host);
+            GLenum gerr = glGetError();
+            uint64_t produced = 0, consumed = 0;
+            char bname[48];
+            nexus_screen_stats(&host->screen, &produced, &consumed);
+            nexus_screen_get_backend_name(&host->screen, bname, sizeof(bname));
+            printf("SCREEN {\"active\":%d,\"cinema_active\":%d,\"cinema_frames\":%u,"
+                   "\"produced_frames\":%llu,\"consumed_frames\":%llu,"
+                   "\"width\":%u,\"height\":%u,\"backend\":\"%s\",\"gl_error\":%u}\n",
+                   nexus_screen_is_active(&host->screen),
+                   nexus_native_cinema_active(ctx),
+                   nexus_native_cinema_frame_count(ctx),
+                   (unsigned long long)produced,
+                   (unsigned long long)consumed,
+                   NEXUS_SCREEN_W, NEXUS_SCREEN_H,
+                   bname,
+                   (unsigned)gerr);
+            fflush(stdout);
+        } else if (strcmp(line, "ENTER_VR") == 0) {
+            int ok = host_toggle_vr(host);
+            printf("%s\n", ok ? "OK" : "ERR");
+            fflush(stdout);
+        } else if (strcmp(line, "XR_STATUS") == 0) {
+#ifdef NEXUS_ENABLE_OPENXR
+            printf("XR_STATUS {\"compiled\":1,\"xr_active\":%d,\"xr_session_running\":%d,\"xr_frames\":%u}\n",
+                   host->xr_active, host->xr.session_running ? 1 : 0, host->xr_frames_submitted);
+#else
+            printf("XR_STATUS {\"compiled\":0,\"xr_active\":0,\"xr_session_running\":0,\"xr_frames\":0}\n");
+#endif
+            fflush(stdout);
         } else if (strcmp(line, "TEST_VOICE") == 0) {
             // Silent programmatic loopback verification of 16kHz IMA-ADPCM framing + spatial panning
             int16_t synth_pcm[NEXUS_AUDIO_MIC_FRAME_SAMPLES];
@@ -3379,6 +3623,7 @@ int nexus_gl_host_main(void) {
     nexus_resolve_data_dir(host.data_dir, sizeof(host.data_dir));
     nexus_ws_init(&host.ws);
     nexus_pkarr_init(&host.pkarr);
+    nexus_screen_init(&host.screen, is_hidden);
 
     uintptr_t ctx = nexus_native_init((uint32_t)draw_w, (uint32_t)draw_h,
                                       (uintptr_t)vrm_path, strlen(vrm_path),
@@ -3387,6 +3632,7 @@ int nexus_gl_host_main(void) {
                                       offline_mode ? 1 : 0);
     if (!ctx) {
         fprintf(stderr, "nexus_native_init failed\n");
+        nexus_screen_destroy(&host.screen);
         nexus_ws_destroy(&host.ws);
         nexus_pkarr_destroy(&host.pkarr);
         SDL_GL_DeleteContext(gl_ctx);
@@ -3421,6 +3667,8 @@ int nexus_gl_host_main(void) {
         if (win_h_cur < 48) win_h_cur = (int)init_h;
         run_stdin_drive_loop(win, &host, drive_dir, win_w_cur, win_h_cur, draw_w, draw_h);
         host_save_snapshot(&host, 1);
+        host_shutdown_openxr(&host);
+        nexus_screen_destroy(&host.screen);
         nexus_audio_shutdown(&host.audio);
         nexus_ws_destroy(&host.ws);
         nexus_pkarr_destroy(&host.pkarr);
@@ -3570,51 +3818,7 @@ int nexus_gl_host_main(void) {
 
         uint32_t epoch = nexus_native_step(ctx, dt, keys, mouse_dx, mouse_dy, wheel_delta, actions);
         host_tick_after_step(&host);
-
-#ifdef NEXUS_ENABLE_OPENXR
-        if (host.xr_active) {
-            nexus_openxr_poll_events(&host.xr);
-            if (nexus_openxr_begin_frame(&host.xr, 0.05f, 320.0f, &host.xr_frame)) {
-                const NexusOpenXrFrame *xf = &host.xr_frame;
-                nexus_native_xr_set_pose(
-                    ctx,
-                    xf->head_pos[0], xf->head_pos[1], xf->head_pos[2],
-                    xf->head_rot[0], xf->head_rot[1], xf->head_rot[2], xf->head_rot[3],
-                    xf->left_hand.pos[0], xf->left_hand.pos[1], xf->left_hand.pos[2],
-                    xf->left_hand.rot[0], xf->left_hand.rot[1], xf->left_hand.rot[2],
-                    xf->left_hand.rot[3], xf->left_hand.trigger, xf->left_hand.grip,
-                    xf->left_hand.thumbstick_x, xf->left_hand.thumbstick_y,
-                    xf->right_hand.pos[0], xf->right_hand.pos[1], xf->right_hand.pos[2],
-                    xf->right_hand.rot[0], xf->right_hand.rot[1], xf->right_hand.rot[2],
-                    xf->right_hand.rot[3], xf->right_hand.trigger, xf->right_hand.grip,
-                    xf->right_hand.thumbstick_x, xf->right_hand.thumbstick_y,
-                    xf->right_hand.primary_btn ? 1 : 0
-                );
-                nexus_native_xr_step_hand_lasers(ctx);
-                if (xf->should_render && host.xr_eye_fbo != 0) {
-                    uint32_t ecnt = xf->eye_count <= 2 ? xf->eye_count : 2;
-                    for (uint32_t ei = 0; ei < ecnt; ei++) {
-                        const NexusOpenXrEye *eye = &xf->eyes[ei];
-                        if (eye->gl_swapchain_tex == 0 || eye->viewport_w <= 0 || eye->viewport_h <= 0) {
-                            continue;
-                        }
-                        nexus_native_xr_set_eye_view_proj(ctx, (int32_t)ei,
-                                                          (uintptr_t)eye->view,
-                                                          (uintptr_t)eye->proj);
-                        nexus_native_xr_pack_eye_cam(ctx, (int32_t)ei);
-                        p_glBindFramebuffer(GL_FRAMEBUFFER, host.xr_eye_fbo);
-                        p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
-                                                 GL_TEXTURE_2D, eye->gl_swapchain_tex, 0);
-                        gl_renderer_render_to_fbo(&renderer, ctx, epoch,
-                                                  eye->viewport_w, eye->viewport_h,
-                                                  host.xr_eye_fbo);
-                    }
-                    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
-                }
-                nexus_openxr_end_frame(&host.xr, &host.xr_frame);
-            }
-        }
-#endif
+        host_render_openxr_frame(&host, epoch);
 
         gl_renderer_render(&renderer, ctx, epoch, draw_w, draw_h);
 
@@ -3756,16 +3960,8 @@ int nexus_gl_host_main(void) {
     if (drive_log) fclose(drive_log);
     set_pointer_lock(win, &pointer_locked, 0, is_hidden);
     host_save_snapshot(&host, 1);
-#ifdef NEXUS_ENABLE_OPENXR
-    if (host.xr_active) {
-        nexus_openxr_shutdown(&host.xr);
-        host.xr_active = 0;
-    }
-    if (host.xr_eye_fbo != 0) {
-        p_glDeleteFramebuffers(1, &host.xr_eye_fbo);
-        host.xr_eye_fbo = 0;
-    }
-#endif
+    host_shutdown_openxr(&host);
+    nexus_screen_destroy(&host.screen);
     nexus_audio_shutdown(&host.audio);
     nexus_ws_destroy(&host.ws);
     nexus_pkarr_destroy(&host.pkarr);
