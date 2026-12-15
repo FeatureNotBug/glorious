@@ -439,4 +439,269 @@ impl WorldAuthDag {
         };
         self.state = st;
     }
+
+    pub fn world_role_of(self: &Self, pk: &[u8; 32]) -> WorldRole {
+        self.state.world_role_of(pk)
+    }
+}
+
+// =========================================================================
+// Strict Ed25519 + WorldAuthDag Signed Wire-Op Verification & Replay Guard
+// =========================================================================
+
+pub const WIRE_OP_TRANSFORM: u8 = 1u8;
+pub const WIRE_OP_SPAWN_PROP: u8 = 2u8;
+pub const WIRE_OP_EDIT_SLOT: u8 = 3u8;
+pub const WIRE_OP_DELETE_SLOT: u8 = 4u8;
+pub const WIRE_OP_SET_ROLE: u8 = 5u8;
+pub const WIRE_OP_BAN_PEER: u8 = 6u8;
+pub const WIRE_OP_SCRIPT_UPDATE: u8 = 7u8;
+
+pub const MAX_NONCE_PEERS: usize = 512usize;
+
+pub enum WorldRole {
+    Banned,
+    Guest,
+    Builder,
+    Admin,
+    Owner
+}
+impl Use<[0, *]> for WorldRole {}
+
+impl WorldRole {
+    pub fn level(self: Self) -> u8 {
+        match(self) {
+            WorldRole::Banned => 0u8,
+            WorldRole::Guest => 1u8,
+            WorldRole::Builder => 2u8,
+            WorldRole::Admin => 3u8,
+            WorldRole::Owner => 4u8
+        }
+    }
+
+    pub fn meets(self: Self, required: WorldRole) -> Bool { self.level() >= required.level() }
+
+    pub fn from_role_u8(role_u8: u8, banned: Bool) -> WorldRole {
+        if(banned) { WorldRole::Banned }
+        else if(role_u8 >= ROLE_OWNER) { WorldRole::Owner }
+        else if(role_u8 == ROLE_ADMIN) { WorldRole::Admin }
+        else if(role_u8 == ROLE_BUILDER) { WorldRole::Builder }
+        else { WorldRole::Guest }
+    }
+}
+
+impl Eq for WorldRole {
+    fn ==(a: WorldRole, b: WorldRole) -> Bool { a.level() == b.level() }
+}
+
+impl ResolvedAuthState {
+    pub fn world_role_of(self: &Self, pk: &[u8; 32]) -> WorldRole {
+        if(self.has_owner and { key_eq(&self.owner_pubkey, pk) }) {
+            return(WorldRole::Owner, @world_role_of)
+        };
+        if(self.is_banned(pk)) { return(WorldRole::Banned, @world_role_of) };
+        WorldRole::from_role_u8(self.role_of(pk), false)
+    }
+}
+
+pub enum AuthError {
+    InvalidSignature,
+    PeerBanned,
+    InsufficientRole,
+    ReplayedSeq,
+    WrongRoomTopic
+}
+impl Use<[0, *]> for AuthError {}
+
+impl AuthError {
+    pub fn code(self: Self) -> u8 {
+        match(self) {
+            AuthError::InvalidSignature => 1u8,
+            AuthError::PeerBanned => 2u8,
+            AuthError::InsufficientRole => 3u8,
+            AuthError::ReplayedSeq => 4u8,
+            AuthError::WrongRoomTopic => 5u8
+        }
+    }
+}
+
+impl Eq for AuthError {
+    fn ==(a: AuthError, b: AuthError) -> Bool { a.code() == b.code() }
+}
+
+pub struct SignedWireOp {
+    pub op_kind: u8,
+    pub room_topic: [u8; 32],
+    pub author_pubkey: [u8; 32],
+    pub seq: u64,
+    pub payload: Vec<u8>,
+    pub signature: [u8; 64]
+}
+
+// Domain-separated Ed25519 signing input:
+//   "NX_WIRE_OP_V1" || room_topic[32] || op_kind[1] || seq[8] || blake3(payload)[32]
+pub fn wire_op_signing_bytes(
+    op_kind: u8,
+    room_topic: &[u8; 32],
+    seq: u64,
+    payload: &Vec<u8>
+) -> Vec<u8> {
+    let mut buf: Vec<u8> = Vec::with_capacity(86usize);
+    // ASCII "NX_WIRE_OP_V1"
+    push_u8(&mut buf, 78u8);
+    push_u8(&mut buf, 88u8);
+    push_u8(&mut buf, 95u8);
+    push_u8(&mut buf, 87u8);
+    push_u8(&mut buf, 73u8);
+    push_u8(&mut buf, 82u8);
+    push_u8(&mut buf, 69u8);
+    push_u8(&mut buf, 95u8);
+    push_u8(&mut buf, 79u8);
+    push_u8(&mut buf, 80u8);
+    push_u8(&mut buf, 95u8);
+    push_u8(&mut buf, 86u8);
+    push_u8(&mut buf, 49u8);
+    for(0usize..32usize) { i => Vec::push(&mut buf, room_topic[i]); };
+    push_u8(&mut buf, op_kind);
+    push_u64(&mut buf, seq);
+    let payload_hash = blake3(payload);
+    for(0usize..32usize) {
+        i => Vec::push(&mut buf, if(i < payload_hash.len()) { payload_hash[i] } else { 0u8 });
+    };
+    buf
+}
+
+pub fn sign_wire_op(
+    seed: &[u8; 32],
+    op_kind: u8,
+    room_topic: [u8; 32],
+    seq: u64,
+    payload: Vec<u8>
+) -> SignedWireOp {
+    let seed_v = key_to_vec(seed);
+    let pub_v = ed25519_public(&seed_v);
+    let author_pk = vec_to_key(&pub_v);
+    let msg = wire_op_signing_bytes(op_kind, &room_topic, seq, &payload);
+    let sig_v = ed25519_sign(&seed_v, &msg);
+    SignedWireOp {
+        op_kind: op_kind,
+        room_topic: room_topic,
+        author_pubkey: author_pk,
+        seq: seq,
+        payload: payload,
+        signature: vec_to_sig(&sig_v)
+    }
+}
+
+pub fn verify_wire_op_signature(op: &SignedWireOp) -> Bool {
+    let pk_v = key_to_vec(&op.author_pubkey);
+    let msg = wire_op_signing_bytes(op.op_kind, &op.room_topic, op.seq, &op.payload);
+    let sig_v = sig_to_vec(&op.signature);
+    ed25519_verify(&pk_v, &msg, &sig_v)
+}
+
+// Verify a signed wire operation against `WorldAuthDag`:
+//   1. Domain-separated Ed25519 signature over `(NX_WIRE_OP_V1 || room_topic || op_kind || seq || blake3(payload))`.
+//   2. Author is not banned in `auth_dag`.
+//   3. Author's resolved `WorldRole` meets or exceeds `required_role`.
+pub fn verify_wire_op(
+    auth_dag: &WorldAuthDag,
+    op: &SignedWireOp,
+    required_role: WorldRole
+) -> Result<(), AuthError> {
+    if(not(verify_wire_op_signature(op))) {
+        return(Err(AuthError::InvalidSignature), @verify_wire_op)
+    };
+    if(auth_dag.state.is_banned(&op.author_pubkey)) {
+        return(Err(AuthError::PeerBanned), @verify_wire_op)
+    };
+    let actual = auth_dag.world_role_of(&op.author_pubkey);
+    if(not(actual.meets(required_role))) {
+        return(Err(AuthError::InsufficientRole), @verify_wire_op)
+    };
+    Ok(())
+}
+
+struct PeerNonceEntry {
+    pubkey: [u8; 32],
+    highest_seq: u64,
+    last_access: u64
+}
+impl Use<[0, *]> for PeerNonceEntry {}
+
+// Monotonic per-peer replay protection window with bounded LRU peer tracking.
+pub struct PeerNonceWindow {
+    max_peers: usize,
+    entries: Vec<PeerNonceEntry>,
+    clock: u64
+}
+
+impl PeerNonceWindow {
+    pub fn new() -> PeerNonceWindow { PeerNonceWindow::with_capacity(MAX_NONCE_PEERS) }
+
+    pub fn with_capacity(max_peers: usize) -> PeerNonceWindow {
+        let cap = if(max_peers == 0usize) { 1usize } else { max_peers };
+        PeerNonceWindow { max_peers: cap, entries: Vec::new(), clock: 0u64 }
+    }
+
+    pub fn peer_count(self: &Self) -> usize { self.entries.len() }
+
+    pub fn highest_seq(self: &Self, pubkey: &[u8; 32]) -> Option<u64> {
+        for(0usize..self.entries.len()) {
+            i => if(key_eq(&self.entries[i].pubkey, pubkey)) {
+                return(Some(self.entries[i].highest_seq), @highest_seq)
+            };
+        };
+        None
+    }
+
+    // Accepts `seq` iff it is strictly greater than any previously accepted `seq`
+    // for `pubkey`. Rejects duplicate or replayed (older) sequence numbers.
+    pub fn check_and_record(
+        self: &mut Self,
+        pubkey: &[u8; 32],
+        seq: u64
+    ) -> Result<(), AuthError> {
+        self.clock = self.clock + 1u64;
+        let tick = self.clock;
+        for(0usize..self.entries.len()) {
+            i => if(key_eq(&self.entries[i].pubkey, pubkey)) {
+                if(seq <= self.entries[i].highest_seq) {
+                    return(Err(AuthError::ReplayedSeq), @check_and_record)
+                };
+                self.entries[i].highest_seq = seq;
+                self.entries[i].last_access = tick;
+                return(Ok(()), @check_and_record)
+            };
+        };
+        let entry = PeerNonceEntry { pubkey: *pubkey, highest_seq: seq, last_access: tick };
+        if(self.entries.len() >= self.max_peers) {
+            let mut oldest = 0usize;
+            for(1usize..self.entries.len()) {
+                i => if(self.entries[i].last_access < self.entries[oldest].last_access) {
+                    oldest = i;
+                };
+            };
+            self.entries[oldest] = entry;
+        } else {
+            Vec::push(&mut self.entries, entry);
+        };
+        Ok(())
+    }
+}
+
+// Full wire-op verification: room topic binding + Ed25519 + WorldAuthDag ban/role +
+// monotonic replay rejection. Mutates `nonces` ONLY after signature & auth succeed.
+pub fn verify_wire_op_with_replay(
+    auth_dag: &WorldAuthDag,
+    nonces: &mut PeerNonceWindow,
+    expected_room: &[u8; 32],
+    op: &SignedWireOp,
+    required_role: WorldRole
+) -> Result<(), AuthError> {
+    if(not(key_eq(&op.room_topic, expected_room))) {
+        return(Err(AuthError::WrongRoomTopic), @verify_wire_op_with_replay)
+    };
+    verify_wire_op(auth_dag, op, required_role).?(@verify_wire_op_with_replay);
+    nonces.check_and_record(&op.author_pubkey, op.seq)
 }

@@ -16,11 +16,13 @@ pub mod imgenc;
 pub mod image_tests;
 
 use covey_math::{Vec3, Quat, Mat4, Transform, approx_eq_f32, HALF_PI, TAU, sin, cos, to_radians};
-use nexus_vrm::image::{RgbaImage};
+use nexus_vrm::image::{RgbaImage, crc32_table, crc32_with, adler32, decode_png, decode_jpeg,
+    VRM_MAX_TEX_DIM};
 use imgenc::{encode_png, encode_jpeg};
 use nexus_vrm::gltf::{GLB_MAGIC, GLB_CHUNK_JSON, GLB_CHUNK_BIN, ALPHA_OPAQUE, ALPHA_MASK,
-    ALPHA_BLEND, MAX_SKIN_JOINTS, AlphaMode, push_u16_le, push_u32_le, push_f32_le, parse_glb,
-    compute_world_transforms, compute_world_trs, compute_skin_matrices, skin_vertex,
+    ALPHA_BLEND, MAX_SKIN_JOINTS, VRM_MAX_FILE_BYTES, VRM_MAX_VERTICES, VRM_MAX_TRIANGLES,
+    VRM_MAX_NODES, VRM_MAX_JOINTS, VRM_MAX_IMAGES, AlphaMode, push_u16_le, push_u32_le, push_f32_le,
+    parse_glb, compute_world_transforms, compute_world_trs, compute_skin_matrices, skin_vertex,
     morph_positions, is_orthonormal_3x3, base64_encode, base64_decode};
 use nexus_vrm::vrm::{HumanoidBone, ExpressionPreset, LookAtType, OutlineWidthMode, VrmModel,
     load_vrm, load_vrm_from_bytes, HumanoidRig, VrmPose};
@@ -1810,6 +1812,239 @@ fn run_vita_embodied_tests() / Console + Process + FileRead {
     test_spring_velocity_clamp(&vita);
 }
 
+fn load_bundled_vrm(name: &str) -> Option<Vec<u8>> / FileRead {
+    let p0 = String::from("../client/assets/") + name;
+    if(read_file(p0)) { b => return(Some(b), @load_bundled_vrm) };
+    let p1 = String::from("packages/nexus/client/assets/") + name;
+    if(read_file(p1)) { b => return(Some(b), @load_bundled_vrm) };
+    let p2 = String::from("assets/") + name;
+    if(read_file(p2)) { b => return(Some(b), @load_bundled_vrm) };
+    None
+}
+
+fn push_be32_local(out: &mut Vec<u8>, v: u32) {
+    out.push(((v >> 24u32) & 255u32) as u8);
+    out.push(((v >> 16u32) & 255u32) as u8);
+    out.push(((v >> 8u32) & 255u32) as u8);
+    out.push((v & 255u32) as u8);
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, table: &Vec<u32>, tag: u32, body: &Vec<u8>) {
+    push_be32_local(out, body.len() as u32);
+    let tag_pos = out.len();
+    push_be32_local(out, tag);
+    for(0..body.len()) { i => out.push(body[i]) };
+    let crc = crc32_with(table, out, tag_pos, out.len());
+    push_be32_local(out, crc);
+}
+
+fn make_crafted_png_ihdr(width: u32, height: u32, idat_body: &Vec<u8>) -> Vec<u8> {
+    let table = crc32_table();
+    let mut out: Vec<u8> = Vec::new();
+    let sig = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8];
+    for(0usize..8usize) { i => out.push(sig[i]) };
+    let mut ihdr: Vec<u8> = Vec::with_capacity(13usize);
+    push_be32_local(&mut ihdr, width);
+    push_be32_local(&mut ihdr, height);
+    ihdr.push(8u8);
+    ihdr.push(6u8);
+    ihdr.push(0u8);
+    ihdr.push(0u8);
+    ihdr.push(0u8);
+    push_png_chunk(&mut out, &table, 0x49484452u32, &ihdr);
+    if(idat_body.len() > 0usize) { push_png_chunk(&mut out, &table, 0x49444154u32, idat_body) };
+    let empty: Vec<u8> = Vec::new();
+    push_png_chunk(&mut out, &table, 0x49454E44u32, &empty);
+    out
+}
+
+fn make_zlib_stored_zeros(len: usize) -> Vec<u8> {
+    let raw: Vec<u8> = Vec::filled(len, 0u8);
+    let mut z: Vec<u8> = Vec::new();
+    z.push(0x78u8);
+    z.push(0x01u8);
+    z.push(1u8);
+    z.push((len & 255usize) as u8);
+    z.push(((len >> 8usize) & 255usize) as u8);
+    let nlen = len ^ 65535usize;
+    z.push((nlen & 255usize) as u8);
+    z.push(((nlen >> 8usize) & 255usize) as u8);
+    for(0..len) { i => z.push(raw[i]) };
+    push_be32_local(&mut z, adler32(&raw));
+    z
+}
+
+fn make_crafted_jpeg_sof0(width: u32, height: u32) -> Vec<u8> {
+    let mut j: Vec<u8> = Vec::new();
+    // SOI
+    j.push(0xFFu8);
+    j.push(0xD8u8);
+    // SOF0 (length = 11 for 1 component)
+    j.push(0xFFu8);
+    j.push(0xC0u8);
+    j.push(0x00u8);
+    j.push(11u8);
+    j.push(8u8);
+    j.push(((height >> 8u32) & 255u32) as u8);
+    j.push((height & 255u32) as u8);
+    j.push(((width >> 8u32) & 255u32) as u8);
+    j.push((width & 255u32) as u8);
+    j.push(1u8);
+    j.push(1u8);
+    j.push(0x11u8);
+    j.push(0u8);
+    // EOI
+    j.push(0xFFu8);
+    j.push(0xD9u8);
+    j
+}
+
+fn is_safety_err<T>(r: &Result<T, String>) -> Bool {
+    match(r) {
+        Ok(_) => false,
+        Err(msg) => String::as_str(msg).contains("VRM safety limit exceeded")
+    }
+}
+
+fn test_vrm_adversarial_safety_caps() / Console + Process + FileRead {
+    // 1. All 3 bundled CC0 VRMs (`vita.vrm`, `shino.vrm`, `kai.vrm`) pass comfortably below limits.
+    let bundled = ["vita.vrm", "shino.vrm", "kai.vrm"];
+    for(0usize..3usize) {
+        bi => {
+            let name = bundled[bi];
+            let bytes = load_bundled_vrm(name) else {
+                check(false, name);
+                return((), @test_vrm_adversarial_safety_caps)
+            };
+            check(bytes.len() <= VRM_MAX_FILE_BYTES, "bundled VRM under 16 MB");
+            let model = load_vrm(&bytes) else {
+                e => check(false, e.as_str()); return((), @test_vrm_adversarial_safety_caps)
+            };
+            check(model.gltf.nodes.len() <= VRM_MAX_NODES, "bundled VRM nodes <= 256");
+            check(model.gltf.images.len() <= VRM_MAX_IMAGES, "bundled VRM images <= 32");
+            check(model.gltf.max_skin_joints() <= VRM_MAX_JOINTS, "bundled VRM joints <= 256");
+            let mut verts = 0usize;
+            let mut tris = 0usize;
+            for(0..model.gltf.meshes.len()) {
+                m => for(0..model.gltf.meshes[m].primitives.len()) {
+                    p => {
+                        let prim = &model.gltf.meshes[m].primitives[p];
+                        verts = verts + prim.vertices.len();
+                        tris = tris + prim.indices.len() / 3usize;
+                    }
+                };
+            };
+            check(verts <= VRM_MAX_VERTICES, "bundled VRM compacted vertices <= 100k");
+            check(tris <= VRM_MAX_TRIANGLES, "bundled VRM triangles <= 150k");
+            for(0..model.gltf.images.len()) {
+                im => {
+                    let img = &model.gltf.images[im].image;
+                    check(
+                        img.width <= VRM_MAX_TEX_DIM and { img.height <= VRM_MAX_TEX_DIM },
+                        "bundled VRM texture dims <= 2048"
+                    );
+                }
+            };
+        }
+    };
+
+    // 2. Oversized file bomb (> 16 MB) rejected immediately before parsing.
+    let oversized: Vec<u8> = Vec::filled(VRM_MAX_FILE_BYTES + 1usize, 0u8);
+    check(is_safety_err(&parse_glb(&oversized)), "oversized GLB > 16 MB rejected");
+    check(is_safety_err(&load_vrm(&oversized)), "oversized VRM > 16 MB rejected");
+
+    // 3. Vertex bomb (bufferView-less zero-filled accessor claiming 200k & 500M vertices).
+    let empty_bin: Vec<u8> = Vec::new();
+    let vbomb_json = "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"count\":200000,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}";
+    let vbomb_glb = build_glb(vbomb_json, &empty_bin);
+    check(is_safety_err(&parse_glb(&vbomb_glb)), "200k vertex bomb rejected before alloc");
+
+    let huge_vbomb_json = "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"count\":500000000,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}";
+    let huge_vbomb_glb = build_glb(huge_vbomb_json, &empty_bin);
+    check(is_safety_err(&parse_glb(&huge_vbomb_glb)), "500M vertex OOM bomb rejected before alloc");
+
+    // 4. Triangle / index bomb (150,001 triangles = 450,003 indices).
+    let tbomb_json = "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},{\"componentType\":5125,\"count\":450003,\"type\":\"SCALAR\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":1}]}]}";
+    let tbomb_glb = build_glb(tbomb_json, &empty_bin);
+    check(
+        is_safety_err(&parse_glb(&tbomb_glb)),
+        "150001-triangle index bomb rejected before alloc"
+    );
+
+    // 5. Node count bomb (257 nodes > VRM_MAX_NODES = 256).
+    let mut nodes_json = String::from("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[");
+    for(0usize..257usize) {
+        i => {
+            if(i > 0usize) { nodes_json = nodes_json + ","; };
+            nodes_json = nodes_json + "{}";
+        }
+    };
+    nodes_json = nodes_json + "]}";
+    let nbomb_glb = build_glb(nodes_json.as_str(), &empty_bin);
+    check(is_safety_err(&parse_glb(&nbomb_glb)), "257-node bomb rejected");
+
+    // 6. Skin joint count bomb (257 joints > VRM_MAX_JOINTS = 256).
+    let mut joints_json = String::from(
+        "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{}],\"skins\":[{\"joints\":["
+    );
+    for(0usize..257usize) {
+        i => {
+            if(i > 0usize) { joints_json = joints_json + ","; };
+            joints_json = joints_json + "0";
+        }
+    };
+    joints_json = joints_json + "]}]}";
+    let jbomb_glb = build_glb(joints_json.as_str(), &empty_bin);
+    check(is_safety_err(&parse_glb(&jbomb_glb)), "257-joint skin bomb rejected");
+
+    // 7. Image count bomb (33 images > VRM_MAX_IMAGES = 32).
+    let tiny_png = make_test_png();
+    let mut img_bin: Vec<u8> = Vec::new();
+    let (poff, plen) = append_bytes(&mut img_bin, &tiny_png);
+    let mut imgs_json = String::from(
+        "{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":"
+    ) + img_bin.len().to_string().as_str() + "}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":"
+        + poff.to_string().as_str() + ",\"byteLength\":" + plen.to_string().as_str()
+        + "}],\"images\":[";
+    for(0usize..33usize) {
+        i => {
+            if(i > 0usize) { imgs_json = imgs_json + ","; };
+            imgs_json = imgs_json + "{\"bufferView\":0,\"mimeType\":\"image/png\"}";
+        }
+    };
+    imgs_json = imgs_json + "]}";
+    let ibomb_glb = build_glb(imgs_json.as_str(), &img_bin);
+    check(is_safety_err(&parse_glb(&ibomb_glb)), "33-image bomb rejected before decode");
+
+    // 8. Oversized PNG texture bomb (4096x4096 IHDR) rejected before allocating pixels.
+    let dummy_idat: Vec<u8> = Vec::filled(16usize, 0u8);
+    let png_4k = make_crafted_png_ihdr(4096u32, 4096u32, &dummy_idat);
+    check(is_safety_err(&decode_png(&png_4k)), "4096x4096 PNG bomb rejected in decode_png");
+
+    let mut png_bin: Vec<u8> = Vec::new();
+    let (p4off, p4len) = append_bytes(&mut png_bin, &png_4k);
+    let p4_json = String::from("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":")
+        + png_bin.len().to_string().as_str() + "}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":"
+        + p4off.to_string().as_str() + ",\"byteLength\":" + p4len.to_string().as_str()
+        + "}],\"images\":[{\"bufferView\":0,\"mimeType\":\"image/png\"}]}";
+    let p4_glb = build_glb(p4_json.as_str(), &png_bin);
+    check(is_safety_err(&parse_glb(&p4_glb)), "4096x4096 PNG embedded in GLB rejected");
+
+    // 9. Oversized JPEG texture bomb (4096x2048 SOF0) rejected before allocating planes.
+    let jpg_4k = make_crafted_jpeg_sof0(4096u32, 2048u32);
+    check(is_safety_err(&decode_jpeg(&jpg_4k)), "4096x2048 JPEG bomb rejected in decode_jpeg");
+
+    // 10. PNG zlib decompression bomb (4x4 PNG expecting 68 bytes, zlib tries to inflate 4096 bytes).
+    let zbomb_idat = make_zlib_stored_zeros(4096usize);
+    let png_zbomb = make_crafted_png_ihdr(4u32, 4u32, &zbomb_idat);
+    check(is_safety_err(&decode_png(&png_zbomb)), "PNG zlib decompression bomb rejected");
+
+    // 11. Negative accessor count rejected without integer underflow/wraparound.
+    let neg_json = "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"count\":-1,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}";
+    let neg_glb = build_glb(neg_json, &empty_bin);
+    check(parse_glb(&neg_glb).is_err(), "negative accessor count rejected cleanly");
+}
+
 fn main() {
     run_host() {
         image_tests::run();
@@ -1821,6 +2056,7 @@ fn main() {
         test_emotes_hand_socket_and_vr_ik();
         test_material_fidelity_facing_and_natural_idle();
         run_vita_embodied_tests();
+        test_vrm_adversarial_safety_caps();
         println("nexus_vrm: ALL_TESTS_PASSED");
     }
 }

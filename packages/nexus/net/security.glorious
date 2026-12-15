@@ -1,0 +1,445 @@
+// `nexus_net::security` — Per-peer resource quotas & rate limiting for untrusted
+// public multiplayer rooms. Pure Glorious, zero `unsafe`, Native (LLVM) + WASM.
+//
+// Enforces deterministic fixed-point token-bucket rate limits and hard resource
+// ceilings keyed by 32-byte `NodeId`, with bounded peer table size (`MAX_TRACKED_PEERS`)
+// and deterministic LRU eviction so peer-ID flooding cannot OOM memory.
+
+use std::vec::{Vec};
+
+pub const MAX_PACKETS_PER_SEC: u32 = 180u32;
+pub const MAX_PACKET_BYTES: usize = 65536usize;
+pub const MAX_PROPS_PER_PEER: u32 = 64u32;
+pub const MAX_SLOTS_PER_PEER: u32 = 256u32;
+pub const MAX_ASSET_BYTES_PER_PEER: u64 = 16777216u64;
+pub const MAX_SHADERS_PER_MIN: u32 = 20u32;
+pub const MAX_TRACKED_PEERS: usize = 512usize;
+
+pub const PACKET_WINDOW_MS: u64 = 1000u64;
+pub const SHADER_WINDOW_MS: u64 = 60000u64;
+
+pub fn node_id_eq(a: &[u8; 32], b: &[u8; 32]) -> Bool {
+    for(0usize..32usize) {
+        i => if(a[i] != b[i]) { return(false, @node_id_eq) };
+    };
+    true
+}
+
+pub enum QuotaVerdict {
+    Allowed,
+    PacketRateExceeded,
+    PacketTooLarge,
+    PropQuotaExceeded,
+    SlotQuotaExceeded,
+    AssetBudgetExceeded,
+    ShaderRateExceeded,
+    PeerBanned
+}
+impl Use<[0, *]> for QuotaVerdict {}
+
+impl QuotaVerdict {
+    pub fn is_allowed(self: Self) -> Bool {
+        match(self) { QuotaVerdict::Allowed => true, _ => false }
+    }
+
+    pub fn code(self: Self) -> u8 {
+        match(self) {
+            QuotaVerdict::Allowed => 0u8,
+            QuotaVerdict::PacketRateExceeded => 1u8,
+            QuotaVerdict::PacketTooLarge => 2u8,
+            QuotaVerdict::PropQuotaExceeded => 3u8,
+            QuotaVerdict::SlotQuotaExceeded => 4u8,
+            QuotaVerdict::AssetBudgetExceeded => 5u8,
+            QuotaVerdict::ShaderRateExceeded => 6u8,
+            QuotaVerdict::PeerBanned => 7u8
+        }
+    }
+}
+
+impl Eq for QuotaVerdict {
+    fn ==(a: QuotaVerdict, b: QuotaVerdict) -> Bool { a.code() == b.code() }
+}
+
+pub struct PeerQuotaConfig {
+    pub max_packets_per_sec: u32,
+    pub max_packet_bytes: usize,
+    pub max_props_per_peer: u32,
+    pub max_slots_per_peer: u32,
+    pub max_asset_bytes_per_peer: u64,
+    pub max_shaders_per_min: u32,
+    pub max_tracked_peers: usize
+}
+impl Use<[0, *]> for PeerQuotaConfig {}
+
+impl PeerQuotaConfig {
+    pub fn default() -> PeerQuotaConfig {
+        PeerQuotaConfig {
+            max_packets_per_sec: MAX_PACKETS_PER_SEC,
+            max_packet_bytes: MAX_PACKET_BYTES,
+            max_props_per_peer: MAX_PROPS_PER_PEER,
+            max_slots_per_peer: MAX_SLOTS_PER_PEER,
+            max_asset_bytes_per_peer: MAX_ASSET_BYTES_PER_PEER,
+            max_shaders_per_min: MAX_SHADERS_PER_MIN,
+            max_tracked_peers: MAX_TRACKED_PEERS
+        }
+    }
+}
+
+pub struct PeerQuotaStats {
+    pub peer_id: [u8; 32],
+    pub packets_accepted: u64,
+    pub packets_rejected: u64,
+    pub bytes_accepted: u64,
+    pub props_held: u32,
+    pub slots_held: u32,
+    pub asset_bytes_used: u64,
+    pub shaders_compiled: u64,
+    pub packet_tokens_remaining: u32,
+    pub shader_tokens_remaining: u32,
+    pub banned: Bool,
+    pub last_seen_ms: u64
+}
+impl Use<[0, *]> for PeerQuotaStats {}
+
+struct PeerEntry {
+    peer_id: [u8; 32],
+    // Fixed-point token buckets:
+    //   packet tokens are scaled by PACKET_WINDOW_MS (1000 units = 1 packet).
+    //   shader tokens are scaled by SHADER_WINDOW_MS (60000 units = 1 shader).
+    pkt_tokens_milli: u64,
+    pkt_last_refill_ms: u64,
+    shader_tokens_milli: u64,
+    shader_last_refill_ms: u64,
+    props_held: u32,
+    slots_held: u32,
+    asset_bytes_used: u64,
+    packets_accepted: u64,
+    packets_rejected: u64,
+    bytes_accepted: u64,
+    shaders_compiled: u64,
+    banned: Bool,
+    last_seen_ms: u64,
+    last_access_seq: u64
+}
+impl Use<[0, *]> for PeerEntry {}
+
+pub struct PeerQuotaTracker {
+    pub config: PeerQuotaConfig,
+    peers: Vec<PeerEntry>,
+    access_clock: u64,
+    evicted_peers: u64
+}
+
+fn refill_bucket(
+    tokens: u64,
+    last_ms: u64,
+    now_ms: u64,
+    rate_per_window: u32,
+    window_ms: u64
+) -> (u64, u64) {
+    let cap = (rate_per_window as u64) * window_ms;
+    if(now_ms <= last_ms) {
+        let clamped = if(tokens > cap) { cap } else { tokens };
+        return((clamped, last_ms), @refill_bucket)
+    };
+    let dt = now_ms - last_ms;
+    if(dt >= window_ms) { return((cap, now_ms), @refill_bucket) };
+    let added = dt * (rate_per_window as u64);
+    let next = if(added >= cap or { tokens > cap - added }) { cap } else { tokens + added };
+    (next, now_ms)
+}
+
+impl PeerQuotaTracker {
+    pub fn new() -> PeerQuotaTracker { PeerQuotaTracker::with_config(PeerQuotaConfig::default()) }
+
+    pub fn with_config(config: PeerQuotaConfig) -> PeerQuotaTracker {
+        let mut cfg = config;
+        if(cfg.max_tracked_peers == 0usize) { cfg.max_tracked_peers = 1usize; };
+        PeerQuotaTracker {
+            config: cfg,
+            peers: Vec::new(),
+            access_clock: 0u64,
+            evicted_peers: 0u64
+        }
+    }
+
+    pub fn tracked_peer_count(self: &Self) -> usize { self.peers.len() }
+
+    pub fn evicted_count(self: &Self) -> u64 { self.evicted_peers }
+
+    fn find_peer(self: &Self, peer_id: &[u8; 32]) -> Option<usize> {
+        for(0usize..self.peers.len()) {
+            i => if(node_id_eq(&self.peers[i].peer_id, peer_id)) { return(Some(i), @find_peer) };
+        };
+        None
+    }
+
+    fn choose_evict_index(self: &Self) -> usize {
+        // Prefer evicting the oldest non-banned peer so peer-ID flooding cannot
+        // push out ban records; fall back to oldest banned peer if table is full of bans.
+        let mut best_idx: Option<usize> = None;
+        for(0usize..self.peers.len()) {
+            i => {
+                if(not(self.peers[i].banned)) {
+                    match(best_idx) {
+                        None => { best_idx = Some(i); },
+                        Some(bi) => {
+                            let a = &self.peers[i];
+                            let b = &self.peers[bi];
+                            if(a.last_seen_ms < b.last_seen_ms
+                                or {
+                                    a.last_seen_ms == b.last_seen_ms
+                                        and { a.last_access_seq < b.last_access_seq }
+                                }) {
+                                best_idx = Some(i);
+                            };
+                        }
+                    };
+                };
+            }
+        };
+        best_idx else {
+            let mut oldest = 0usize;
+            for(1usize..self.peers.len()) {
+                i => {
+                    let a = &self.peers[i];
+                    let b = &self.peers[oldest];
+                    if(a.last_seen_ms < b.last_seen_ms
+                        or {
+                            a.last_seen_ms == b.last_seen_ms
+                                and { a.last_access_seq < b.last_access_seq }
+                        }) {
+                        oldest = i;
+                    };
+                }
+            };
+            oldest
+        }
+    }
+
+    fn get_or_insert_peer(self: &mut Self, peer_id: &[u8; 32], now_ms: u64) -> usize {
+        self.access_clock = self.access_clock + 1u64;
+        let seq = self.access_clock;
+        match(self.find_peer(peer_id)) {
+            Some(idx) => {
+                if(now_ms > self.peers[idx].last_seen_ms) {
+                    self.peers[idx].last_seen_ms = now_ms;
+                };
+                self.peers[idx].last_access_seq = seq;
+                idx
+            },
+            None => {
+                let fresh = PeerEntry {
+                    peer_id: *peer_id,
+                    pkt_tokens_milli: (self.config.max_packets_per_sec as u64) * PACKET_WINDOW_MS,
+                    pkt_last_refill_ms: now_ms,
+                    shader_tokens_milli: (self.config.max_shaders_per_min as u64)
+                        * SHADER_WINDOW_MS,
+                    shader_last_refill_ms: now_ms,
+                    props_held: 0u32,
+                    slots_held: 0u32,
+                    asset_bytes_used: 0u64,
+                    packets_accepted: 0u64,
+                    packets_rejected: 0u64,
+                    bytes_accepted: 0u64,
+                    shaders_compiled: 0u64,
+                    banned: false,
+                    last_seen_ms: now_ms,
+                    last_access_seq: seq
+                };
+                if(self.peers.len() >= self.config.max_tracked_peers) {
+                    let evict = self.choose_evict_index();
+                    self.peers[evict] = fresh;
+                    self.evicted_peers = self.evicted_peers + 1u64;
+                    evict
+                } else {
+                    Vec::push(&mut self.peers, fresh);
+                    self.peers.len() - 1usize
+                }
+            }
+        }
+    }
+
+    pub fn ban_peer(self: &mut Self, peer_id: &[u8; 32], now_ms: u64) {
+        let idx = self.get_or_insert_peer(peer_id, now_ms);
+        self.peers[idx].banned = true;
+    }
+
+    pub fn unban_peer(self: &mut Self, peer_id: &[u8; 32]) {
+        if(self.find_peer(peer_id)) { idx => { self.peers[idx].banned = false; } };
+    }
+
+    pub fn is_banned(self: &Self, peer_id: &[u8; 32]) -> Bool {
+        match(self.find_peer(peer_id)) {
+            Some(idx) => self.peers[idx].banned,
+            None => false
+        }
+    }
+
+    // Check and charge an inbound packet of `byte_len` bytes at timestamp `now_ms`.
+    pub fn check_packet(
+        self: &mut Self,
+        peer_id: &[u8; 32],
+        byte_len: usize,
+        now_ms: u64
+    ) -> QuotaVerdict {
+        let idx = self.get_or_insert_peer(peer_id, now_ms);
+        if(self.peers[idx].banned) {
+            self.peers[idx].packets_rejected = self.peers[idx].packets_rejected + 1u64;
+            return(QuotaVerdict::PeerBanned, @check_packet)
+        };
+        if(byte_len > self.config.max_packet_bytes) {
+            self.peers[idx].packets_rejected = self.peers[idx].packets_rejected + 1u64;
+            return(QuotaVerdict::PacketTooLarge, @check_packet)
+        };
+        let (toks, last_ms) = refill_bucket(
+            self.peers[idx].pkt_tokens_milli,
+            self.peers[idx].pkt_last_refill_ms,
+            now_ms,
+            self.config.max_packets_per_sec,
+            PACKET_WINDOW_MS
+        );
+        self.peers[idx].pkt_tokens_milli = toks;
+        self.peers[idx].pkt_last_refill_ms = last_ms;
+        if(self.peers[idx].pkt_tokens_milli < PACKET_WINDOW_MS) {
+            self.peers[idx].packets_rejected = self.peers[idx].packets_rejected + 1u64;
+            return(QuotaVerdict::PacketRateExceeded, @check_packet)
+        };
+        self.peers[idx].pkt_tokens_milli = self.peers[idx].pkt_tokens_milli - PACKET_WINDOW_MS;
+        self.peers[idx].packets_accepted = self.peers[idx].packets_accepted + 1u64;
+        self.peers[idx].bytes_accepted = self.peers[idx].bytes_accepted + (byte_len as u64);
+        QuotaVerdict::Allowed
+    }
+
+    // Check and reserve `count` props for `peer_id`.
+    pub fn check_prop_alloc(
+        self: &mut Self,
+        peer_id: &[u8; 32],
+        count: u32,
+        now_ms: u64
+    ) -> QuotaVerdict {
+        let idx = self.get_or_insert_peer(peer_id, now_ms);
+        if(self.peers[idx].banned) { return(QuotaVerdict::PeerBanned, @check_prop_alloc) };
+        let limit = self.config.max_props_per_peer;
+        if(count > limit or { self.peers[idx].props_held > limit - count }) {
+            return(QuotaVerdict::PropQuotaExceeded, @check_prop_alloc)
+        };
+        self.peers[idx].props_held = self.peers[idx].props_held + count;
+        QuotaVerdict::Allowed
+    }
+
+    pub fn release_prop(self: &mut Self, peer_id: &[u8; 32], count: u32) {
+        if(self.find_peer(peer_id)) {
+            idx => {
+                if(count >= self.peers[idx].props_held) {
+                    self.peers[idx].props_held = 0u32;
+                } else {
+                    self.peers[idx].props_held = self.peers[idx].props_held - count;
+                };
+            }
+        };
+    }
+
+    // Check and reserve `count` ECS slots for `peer_id`.
+    pub fn check_slot_alloc(
+        self: &mut Self,
+        peer_id: &[u8; 32],
+        count: u32,
+        now_ms: u64
+    ) -> QuotaVerdict {
+        let idx = self.get_or_insert_peer(peer_id, now_ms);
+        if(self.peers[idx].banned) { return(QuotaVerdict::PeerBanned, @check_slot_alloc) };
+        let limit = self.config.max_slots_per_peer;
+        if(count > limit or { self.peers[idx].slots_held > limit - count }) {
+            return(QuotaVerdict::SlotQuotaExceeded, @check_slot_alloc)
+        };
+        self.peers[idx].slots_held = self.peers[idx].slots_held + count;
+        QuotaVerdict::Allowed
+    }
+
+    pub fn release_slot(self: &mut Self, peer_id: &[u8; 32], count: u32) {
+        if(self.find_peer(peer_id)) {
+            idx => {
+                if(count >= self.peers[idx].slots_held) {
+                    self.peers[idx].slots_held = 0u32;
+                } else {
+                    self.peers[idx].slots_held = self.peers[idx].slots_held - count;
+                };
+            }
+        };
+    }
+
+    // Check and charge `bytes` of untrusted asset storage (VRM/GLB/PNG) to `peer_id`.
+    pub fn check_asset_bytes(
+        self: &mut Self,
+        peer_id: &[u8; 32],
+        bytes: u64,
+        now_ms: u64
+    ) -> QuotaVerdict {
+        let idx = self.get_or_insert_peer(peer_id, now_ms);
+        if(self.peers[idx].banned) { return(QuotaVerdict::PeerBanned, @check_asset_bytes) };
+        let limit = self.config.max_asset_bytes_per_peer;
+        if(bytes > limit or { self.peers[idx].asset_bytes_used > limit - bytes }) {
+            return(QuotaVerdict::AssetBudgetExceeded, @check_asset_bytes)
+        };
+        self.peers[idx].asset_bytes_used = self.peers[idx].asset_bytes_used + bytes;
+        QuotaVerdict::Allowed
+    }
+
+    pub fn release_asset_bytes(self: &mut Self, peer_id: &[u8; 32], bytes: u64) {
+        if(self.find_peer(peer_id)) {
+            idx => {
+                if(bytes >= self.peers[idx].asset_bytes_used) {
+                    self.peers[idx].asset_bytes_used = 0u64;
+                } else {
+                    self.peers[idx].asset_bytes_used = self.peers[idx].asset_bytes_used - bytes;
+                };
+            }
+        };
+    }
+
+    // Check and charge a shader compilation request (token bucket: MAX_SHADERS_PER_MIN / 60s).
+    pub fn check_shader_compile(
+        self: &mut Self,
+        peer_id: &[u8; 32],
+        now_ms: u64
+    ) -> QuotaVerdict {
+        let idx = self.get_or_insert_peer(peer_id, now_ms);
+        if(self.peers[idx].banned) { return(QuotaVerdict::PeerBanned, @check_shader_compile) };
+        let (toks, last_ms) = refill_bucket(
+            self.peers[idx].shader_tokens_milli,
+            self.peers[idx].shader_last_refill_ms,
+            now_ms,
+            self.config.max_shaders_per_min,
+            SHADER_WINDOW_MS
+        );
+        self.peers[idx].shader_tokens_milli = toks;
+        self.peers[idx].shader_last_refill_ms = last_ms;
+        if(self.peers[idx].shader_tokens_milli < SHADER_WINDOW_MS) {
+            return(QuotaVerdict::ShaderRateExceeded, @check_shader_compile)
+        };
+        self.peers[idx].shader_tokens_milli = self.peers[idx].shader_tokens_milli
+            - SHADER_WINDOW_MS;
+        self.peers[idx].shaders_compiled = self.peers[idx].shaders_compiled + 1u64;
+        QuotaVerdict::Allowed
+    }
+
+    pub fn stats(self: &Self, peer_id: &[u8; 32]) -> Option<PeerQuotaStats> {
+        let idx = self.find_peer(peer_id) else { return(None, @stats) };
+        let e = &self.peers[idx];
+        Some(PeerQuotaStats {
+            peer_id: e.peer_id,
+            packets_accepted: e.packets_accepted,
+            packets_rejected: e.packets_rejected,
+            bytes_accepted: e.bytes_accepted,
+            props_held: e.props_held,
+            slots_held: e.slots_held,
+            asset_bytes_used: e.asset_bytes_used,
+            shaders_compiled: e.shaders_compiled,
+            packet_tokens_remaining: (e.pkt_tokens_milli / PACKET_WINDOW_MS) as u32,
+            shader_tokens_remaining: (e.shader_tokens_milli / SHADER_WINDOW_MS) as u32,
+            banned: e.banned,
+            last_seen_ms: e.last_seen_ms
+        })
+    }
+}

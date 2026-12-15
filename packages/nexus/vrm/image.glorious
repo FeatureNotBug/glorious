@@ -4,6 +4,11 @@
 // baseline JPEG decoder (Huffman, DQT, restart markers, any sampling factors,
 // float IDCT, JFIF YCbCr -> RGB). Every decoder returns RGBA8, row-major.
 
+// Hard security caps for untrusted VRM/GLB textures and zlib inflation.
+pub const VRM_MAX_TEX_DIM: u32 = 2048u32;
+pub const VRM_MAX_ZLIB_BYTES: usize = 67108864usize;
+pub const VRM_MAX_IDAT_BYTES: usize = 16777216usize;
+
 // An RGBA8 image, row-major, 4 bytes per pixel, no padding between rows.
 pub struct RgbaImage { pub width: u32, pub height: u32, pub pixels: Vec<u8> }
 
@@ -262,13 +267,26 @@ fn fixed_tables() -> Result<(Huff, Huff), String> {
     Ok((lit, dist))
 }
 
-fn inflate_codes(b: &mut BitIn, out: &mut Vec<u8>, lit: &Huff, dist: &Huff) -> Result<(), String> {
+fn inflate_codes(
+    b: &mut BitIn,
+    out: &mut Vec<u8>,
+    lit: &Huff,
+    dist: &Huff,
+    max_out: usize
+) -> Result<(), String> {
     let mut going = true;
     while({ going }) {
         let sym = huff_decode(b, lit).?(@inflate_codes);
         if(bi_overrun(b)) { return(fail("inflate: unexpected end of data"), @inflate_codes) };
-        if(sym < 256u32) { Vec::push(out, sym as u8) }
-        else if(sym == 256u32) { going = false }
+        if(sym < 256u32) {
+            if(out.len() >= max_out) {
+                return(
+                    fail("VRM safety limit exceeded: zlib output exceeds cap"),
+                    @inflate_codes
+                )
+            };
+            Vec::push(out, sym as u8)
+        } else if(sym == 256u32) { going = false }
         else {
             let li = (sym - 257u32) as usize;
             if(li >= 29) { return(fail("inflate: invalid length symbol"), @inflate_codes) };
@@ -278,6 +296,12 @@ fn inflate_codes(b: &mut BitIn, out: &mut Vec<u8>, lit: &Huff, dist: &Huff) -> R
             let d = (DIST_BASE[ds] + bi_bits(b, DIST_EXTRA[ds])) as usize;
             if(bi_overrun(b)) { return(fail("inflate: unexpected end of data"), @inflate_codes) };
             if(d > out.len()) { return(fail("inflate: distance too far back"), @inflate_codes) };
+            if(len > max_out or { out.len() > max_out - len }) {
+                return(
+                    fail("VRM safety limit exceeded: zlib output exceeds cap"),
+                    @inflate_codes
+                )
+            };
             let start = out.len() - d;
             for(0..len) {
                 k =>
@@ -289,7 +313,7 @@ fn inflate_codes(b: &mut BitIn, out: &mut Vec<u8>, lit: &Huff, dist: &Huff) -> R
     Ok(())
 }
 
-fn inflate_stored(b: &mut BitIn, out: &mut Vec<u8>) -> Result<(), String> {
+fn inflate_stored(b: &mut BitIn, out: &mut Vec<u8>, max_out: usize) -> Result<(), String> {
     let partial = b.cnt % 8u32;
     b.buf = b.buf >> (partial as u64);
     b.cnt = b.cnt - partial;
@@ -306,12 +330,15 @@ fn inflate_stored(b: &mut BitIn, out: &mut Vec<u8>) -> Result<(), String> {
     };
     let p = b.pos + 4;
     if(p + len > n) { return(fail("inflate: truncated stored block"), @inflate_stored) };
+    if(len > max_out or { out.len() > max_out - len }) {
+        return(fail("VRM safety limit exceeded: zlib output exceeds cap"), @inflate_stored)
+    };
     for(0..len) { k => Vec::push(out, b.data[p + k]) };
     b.pos = p + len;
     Ok(())
 }
 
-fn inflate_dynamic(b: &mut BitIn, out: &mut Vec<u8>) -> Result<(), String> {
+fn inflate_dynamic(b: &mut BitIn, out: &mut Vec<u8>, max_out: usize) -> Result<(), String> {
     let hlit = (bi_bits(b, 5u32) as usize) + 257;
     let hdist = (bi_bits(b, 5u32) as usize) + 1;
     let hclen = (bi_bits(b, 4u32) as usize) + 4;
@@ -351,22 +378,22 @@ fn inflate_dynamic(b: &mut BitIn, out: &mut Vec<u8>) -> Result<(), String> {
     if(lens[256] == 0u32) { return(fail("inflate: no end-of-block code"), @inflate_dynamic) };
     let lit = huff_build(&lens, 0, hlit).?(@inflate_dynamic);
     let dist = huff_build(&lens, hlit, hdist).?(@inflate_dynamic);
-    inflate_codes(b, out, &lit, &dist)
+    inflate_codes(b, out, &lit, &dist, max_out)
 }
 
 // Inflates the raw DEFLATE stream starting at `b`, returning when the final
 // block ends. `b` is left just after the last block's bits.
-fn inflate_blocks(b: &mut BitIn, out: &mut Vec<u8>) -> Result<(), String> {
+fn inflate_blocks(b: &mut BitIn, out: &mut Vec<u8>, max_out: usize) -> Result<(), String> {
     loop {
         let is_last = bi_bits(b, 1u32) == 1u32;
         let btype = bi_bits(b, 2u32);
         if(bi_overrun(b)) { return(fail("inflate: unexpected end of data"), @inflate_blocks) };
-        if(btype == 0u32) { inflate_stored(b, out).?(@inflate_blocks) }
+        if(btype == 0u32) { inflate_stored(b, out, max_out).?(@inflate_blocks) }
         else if(btype == 1u32) {
             let (lit, dist) = fixed_tables().?(@inflate_blocks);
-            inflate_codes(b, out, &lit, &dist).?(@inflate_blocks)
+            inflate_codes(b, out, &lit, &dist, max_out).?(@inflate_blocks)
         }
-        else if(btype == 2u32) { inflate_dynamic(b, out).?(@inflate_blocks) }
+        else if(btype == 2u32) { inflate_dynamic(b, out, max_out).?(@inflate_blocks) }
         else { return(fail("inflate: invalid block type 3"), @inflate_blocks) };
         if(is_last) { break(()) };
     };
@@ -377,35 +404,43 @@ fn inflate_blocks(b: &mut BitIn, out: &mut Vec<u8>) -> Result<(), String> {
 pub fn inflate_raw(data: &Vec<u8>) -> Result<Vec<u8>, String> {
     let mut out: Vec<u8> = Vec::new();
     let mut b = BitIn { data: data, pos: 0, buf: 0u64, cnt: 0u32 };
-    inflate_blocks(&mut b, &mut out).?(@inflate_raw);
+    inflate_blocks(&mut b, &mut out, VRM_MAX_ZLIB_BYTES).?(@inflate_raw);
+    Ok(out)
+}
+
+// zlib (RFC 1950) with an explicit hard uncompressed byte cap.
+pub fn zlib_decompress_capped(data: &Vec<u8>, max_out: usize) -> Result<Vec<u8>, String> {
+    let n = data.len();
+    if(n < 6) { return(fail("zlib: stream too short"), @zlib_decompress_capped) };
+    let cmf = data[0] as u32;
+    let flg = data[1] as u32;
+    if((cmf & 15u32) != 8u32) {
+        return(fail("zlib: compression method is not deflate"), @zlib_decompress_capped)
+    };
+    if((cmf >> 4u32) > 7u32) {
+        return(fail("zlib: window size over 32K"), @zlib_decompress_capped)
+    };
+    if((cmf * 256u32 + flg) % 31u32 != 0u32) {
+        return(fail("zlib: header check failed"), @zlib_decompress_capped)
+    };
+    if((flg & 32u32) != 0u32) {
+        return(fail("zlib: preset dictionary not supported"), @zlib_decompress_capped)
+    };
+    let cap_hint = if(n <= max_out / 4usize) { n * 4usize } else { max_out };
+    let mut out: Vec<u8> = Vec::with_capacity(cap_hint);
+    let mut b = BitIn { data: data, pos: 2, buf: 0u64, cnt: 0u32 };
+    inflate_blocks(&mut b, &mut out, max_out).?(@zlib_decompress_capped);
+    let p = b.pos - ((b.cnt / 8u32) as usize);
+    if(p + 4 > n) { return(fail("zlib: missing Adler-32 checksum"), @zlib_decompress_capped) };
+    if(be32(data, p) != adler32(&out)) {
+        return(fail("zlib: Adler-32 mismatch"), @zlib_decompress_capped)
+    };
     Ok(out)
 }
 
 // zlib (RFC 1950): header check, inflate, then the Adler-32 of the output.
 pub fn zlib_decompress(data: &Vec<u8>) -> Result<Vec<u8>, String> {
-    let n = data.len();
-    if(n < 6) { return(fail("zlib: stream too short"), @zlib_decompress) };
-    let cmf = data[0] as u32;
-    let flg = data[1] as u32;
-    if((cmf & 15u32) != 8u32) {
-        return(fail("zlib: compression method is not deflate"), @zlib_decompress)
-    };
-    if((cmf >> 4u32) > 7u32) { return(fail("zlib: window size over 32K"), @zlib_decompress) };
-    if((cmf * 256u32 + flg) % 31u32 != 0u32) {
-        return(fail("zlib: header check failed"), @zlib_decompress)
-    };
-    if((flg & 32u32) != 0u32) {
-        return(fail("zlib: preset dictionary not supported"), @zlib_decompress)
-    };
-    let mut out: Vec<u8> = Vec::with_capacity(n * 4);
-    let mut b = BitIn { data: data, pos: 2, buf: 0u64, cnt: 0u32 };
-    inflate_blocks(&mut b, &mut out).?(@zlib_decompress);
-    let p = b.pos - ((b.cnt / 8u32) as usize);
-    if(p + 4 > n) { return(fail("zlib: missing Adler-32 checksum"), @zlib_decompress) };
-    if(be32(data, p) != adler32(&out)) {
-        return(fail("zlib: Adler-32 mismatch"), @zlib_decompress)
-    };
-    Ok(out)
+    zlib_decompress_capped(data, VRM_MAX_ZLIB_BYTES)
 }
 
 // =========================================================================
@@ -594,12 +629,14 @@ pub fn decode_png(data: &Vec<u8>) -> Result<RgbaImage, String> {
             height = be32(data, body + 4);
             depth = data[body + 8] as u32;
             ct = data[body + 9] as u32;
-            if(width == 0u32 or { height == 0u32 } or { width > 65536u32 }
-                or { height > 65536u32 }) {
+            if(width == 0u32 or { height == 0u32 }) {
                 return(fail("PNG: bad image dimensions"), @decode_png)
             };
-            if((width as usize) * (height as usize) > 268435456) {
-                return(fail("PNG: image too large"), @decode_png)
+            if(width > VRM_MAX_TEX_DIM or { height > VRM_MAX_TEX_DIM }) {
+                return(
+                    fail("VRM safety limit exceeded: PNG texture dimension exceeds 2048"),
+                    @decode_png
+                )
             };
             if(not(png_depth_ok(ct, depth))) {
                 return(fail("PNG: invalid color type / bit depth"), @decode_png)
@@ -622,7 +659,15 @@ pub fn decode_png(data: &Vec<u8>) -> Result<RgbaImage, String> {
         } else if(tag == TAG_TRNS) {
             trns = Vec::new();
             for(0..len) { i => Vec::push(&mut trns, data[body + i]) };
-        } else if(tag == TAG_IDAT) { for(0..len) { i => Vec::push(&mut idat, data[body + i]) } }
+        } else if(tag == TAG_IDAT) {
+            if(len > VRM_MAX_IDAT_BYTES or { idat.len() > VRM_MAX_IDAT_BYTES - len }) {
+                return(
+                    fail("VRM safety limit exceeded: PNG IDAT payload exceeds 16 MB"),
+                    @decode_png
+                )
+            };
+            for(0..len) { i => Vec::push(&mut idat, data[body + i]) }
+        }
         else if(tag == TAG_IEND) { break(()) }
         else if(((tag >> 24u32) & 32u32) == 0u32) {
             return(fail("PNG: unknown critical chunk"), @decode_png)
@@ -631,15 +676,16 @@ pub fn decode_png(data: &Vec<u8>) -> Result<RgbaImage, String> {
     };
     if(idat.len() == 0) { return(fail("PNG: no IDAT"), @decode_png) };
     if(ct == 3u32 and { plte.len() == 0 }) { return(fail("PNG: missing PLTE"), @decode_png) };
-    let raw = zlib_decompress(&idat) else {
-        e => return(Err(String::from("PNG: ") + e), @decode_png)
-    };
     let w = width as usize;
     let h = height as usize;
     let bits_pp = (png_channels(ct) * depth) as usize;
     let stride = (w * bits_pp + 7) / 8;
     let bpp = if(bits_pp < 8) { 1 } else { bits_pp / 8 };
-    if(raw.len() < h * (stride + 1)) { return(fail("PNG: not enough image data"), @decode_png) };
+    let expected = h * (stride + 1);
+    let raw = zlib_decompress_capped(&idat, expected) else {
+        e => return(Err(String::from("PNG: ") + e), @decode_png)
+    };
+    if(raw.len() < expected) { return(fail("PNG: not enough image data"), @decode_png) };
     let rows = png_unfilter(&raw, h, stride, bpp).?(@decode_png);
     let px = png_to_rgba(&rows, w, h, stride, depth, ct, &plte, &trns).?(@decode_png);
     Ok(RgbaImage { width: width, height: height, pixels: px })
@@ -1141,8 +1187,11 @@ pub fn decode_jpeg(data: &Vec<u8>) -> Result<RgbaImage, String> {
                     if(fr.w == 0 or { fr.h == 0 }) {
                         return(fail("JPEG: bad or unsupported (DNL) dimensions"), @decode_jpeg)
                     };
-                    if(fr.w * fr.h > 268435456) {
-                        return(fail("JPEG: image too large"), @decode_jpeg)
+                    if(fr.w > (VRM_MAX_TEX_DIM as usize) or { fr.h > (VRM_MAX_TEX_DIM as usize) }) {
+                        return(
+                            fail("VRM safety limit exceeded: JPEG texture dimension exceeds 2048"),
+                            @decode_jpeg
+                        )
                     };
                     if(nf != 1 and { nf != 3 }) {
                         return(fail("JPEG: only 1 or 3 components are supported"), @decode_jpeg)

@@ -28,6 +28,17 @@ pub const ALPHA_MASK: u32 = 1u32;
 pub const ALPHA_BLEND: u32 = 2u32;
 pub const MAX_SKIN_JOINTS: usize = 256usize;
 
+// Hard security caps for untrusted public multiplayer `.vrm` / `.glb` assets.
+// All caps are checked BEFORE allocating large vertex, index, skin, or texture buffers.
+pub const VRM_MAX_FILE_BYTES: usize = 16777216usize;
+pub const VRM_MAX_VERTICES: usize = 100000usize;
+pub const VRM_MAX_TRIANGLES: usize = 150000usize;
+pub const VRM_MAX_NODES: usize = 256usize;
+pub const VRM_MAX_JOINTS: usize = 256usize;
+pub const VRM_MAX_IMAGES: usize = 32usize;
+pub const VRM_MAX_ACCESSOR_ELEMENTS: usize = 450000usize;
+pub const VRM_MAX_MORPH_TARGETS: usize = 128usize;
+
 // =========================================================================
 // Little-endian byte readers & writers
 // =========================================================================
@@ -331,9 +342,31 @@ pub fn decode_data_uri(uri: &str) -> Result<Vec<u8>, String> {
     let (head, payload) = uri.split_once(",") else {
         @decode_data_uri(Err(text("malformed data URI")))
     };
-    if(head.ends_with(";base64")) { base64_decode(payload) } else {
-        let mut out: Vec<u8> = Vec::new();
+    if(head.ends_with(";base64")) {
+        let max_b64 = ((VRM_MAX_FILE_BYTES / 3usize) + 64usize) * 4usize;
+        if(payload.as_bytes().len() > max_b64) {
+            return(
+                Err(text("VRM safety limit exceeded: data URI exceeds 16 MB")),
+                @decode_data_uri
+            )
+        };
+        let decoded = base64_decode(payload) else { e => @decode_data_uri(Err(e)) };
+        if(decoded.len() > VRM_MAX_FILE_BYTES) {
+            return(
+                Err(text("VRM safety limit exceeded: data URI exceeds 16 MB")),
+                @decode_data_uri
+            )
+        };
+        Ok(decoded)
+    } else {
         let pb = payload.as_bytes();
+        if(pb.len() > VRM_MAX_FILE_BYTES) {
+            return(
+                Err(text("VRM safety limit exceeded: data URI exceeds 16 MB")),
+                @decode_data_uri
+            )
+        };
+        let mut out: Vec<u8> = Vec::with_capacity(pb.len());
         for(0..pb.len()) { i => out.push(pb[i]) };
         Ok(out)
     }
@@ -587,15 +620,31 @@ fn accessor_info(doc: &Gltf, idx: usize) -> Result<AccessorInfo, String> {
     let acc = jarr_at(&doc.json, "accessors", idx) else {
         @accessor_info(Err(text("accessor index out of range: ") + idx.to_string().as_str()))
     };
-    let ct = jget_i64(acc, "componentType", 0) as u32;
+    let ct_i = jget_i64(acc, "componentType", 0);
+    if(ct_i < 0) {
+        return(Err(text("accessor has an invalid componentType/type")), @accessor_info)
+    };
+    let ct = ct_i as u32;
     let ncomp = type_components(jget_str(acc, "type").as_str());
     if(component_size(ct) == 0 or { ncomp == 0 }) {
         return(Err(text("accessor has an invalid componentType/type")), @accessor_info)
     };
+    let off_i = jget_i64(acc, "byteOffset", 0);
+    let cnt_i = jget_i64(acc, "count", 0);
+    if(off_i < 0 or { cnt_i < 0 }) {
+        return(Err(text("accessor has negative byteOffset or count")), @accessor_info)
+    };
+    let cnt = cnt_i as usize;
+    if(cnt > VRM_MAX_ACCESSOR_ELEMENTS) {
+        return(
+            Err(text("VRM safety limit exceeded: accessor element count exceeds cap")),
+            @accessor_info
+        )
+    };
     Ok(AccessorInfo {
         view: jget_i64(acc, "bufferView", -1),
-        offset: jget_i64(acc, "byteOffset", 0) as usize,
-        count: jget_i64(acc, "count", 0) as usize,
+        offset: off_i as usize,
+        count: cnt,
         comp_type: ct,
         ncomp: ncomp,
         normalized: jget_bool(acc, "normalized", false)
@@ -616,9 +665,27 @@ fn view_span(
         return(Err(text("buffer index out of range")), @view_span)
     };
     let stride = if(bv.stride > 0) { bv.stride } else { elem_size };
+    let buf_len = doc.buffers[bv.buffer].len();
+    if(extra_offset > bv.length or { bv.offset > buf_len }) {
+        return(Err(text("accessor reads past the end of its bufferView")), @view_span)
+    };
     let start = bv.offset + extra_offset;
-    let need = if(count == 0) { 0 } else { (count - 1) * stride + elem_size };
-    if(extra_offset + need > bv.length or { start + need > doc.buffers[bv.buffer].len() }) {
+    if(start > buf_len) {
+        return(Err(text("accessor reads past the end of its bufferView")), @view_span)
+    };
+    let need = if(count == 0) {
+        0usize
+    } else {
+        if(elem_size > bv.length - extra_offset) {
+            return(Err(text("accessor reads past the end of its bufferView")), @view_span)
+        };
+        let avail_after_first = (bv.length - extra_offset) - elem_size;
+        if(stride > 0 and { count - 1 > avail_after_first / stride }) {
+            return(Err(text("accessor reads past the end of its bufferView")), @view_span)
+        };
+        (count - 1) * stride + elem_size
+    };
+    if(need > bv.length - extra_offset or { need > buf_len - start }) {
         return(Err(text("accessor reads past the end of its bufferView")), @view_span)
     };
     Ok((bv.buffer, start, stride))
@@ -656,7 +723,11 @@ pub fn read_accessor_f32(doc: &Gltf, idx: usize) -> Result<(Vec<f32>, usize), St
     };
     match(Json::get(acc, "sparse")) {
         Some(sp) =>
-            let scount = jget_i64(sp, "count", 0) as usize;
+            let scount_i = jget_i64(sp, "count", 0);
+            if(scount_i < 0 or { (scount_i as usize) > info.count }) {
+                return(Err(text("sparse count out of range")), @read_accessor_f32)
+            };
+            let scount = scount_i as usize;
             let si = Json::get(sp, "indices") else {
                 @read_accessor_f32(Err(text("sparse without indices")))
             };
@@ -665,17 +736,24 @@ pub fn read_accessor_f32(doc: &Gltf, idx: usize) -> Result<(Vec<f32>, usize), St
             };
             let ict = jget_i64(si, "componentType", 0) as u32;
             let isz = component_size(ict);
+            let si_bv = jget_i64(si, "bufferView", -1);
+            let si_off = jget_i64(si, "byteOffset", 0);
+            let sv_bv = jget_i64(sv, "bufferView", -1);
+            let sv_off = jget_i64(sv, "byteOffset", 0);
+            if(isz == 0 or { si_bv < 0 } or { si_off < 0 } or { sv_bv < 0 } or { sv_off < 0 }) {
+                return(Err(text("invalid sparse accessor view")), @read_accessor_f32)
+            };
             let (ib, istart, _) = view_span(
                 doc,
-                jget_i64(si, "bufferView", -1) as usize,
-                jget_i64(si, "byteOffset", 0) as usize,
+                si_bv as usize,
+                si_off as usize,
                 isz,
                 scount
             ) else { e => @read_accessor_f32(Err(e)) };
             let (vb, vstart, _) = view_span(
                 doc,
-                jget_i64(sv, "bufferView", -1) as usize,
-                jget_i64(sv, "byteOffset", 0) as usize,
+                sv_bv as usize,
+                sv_off as usize,
                 elem,
                 scount
             ) else { e => @read_accessor_f32(Err(e)) };
@@ -920,16 +998,62 @@ pub fn compute_smooth_normals(verts: &mut Vec<Vertex>, indices: &Vec<u32>) {
     for(0..n) { i => verts[i].normal = acc[i].normalize_or(Vec3::Y) };
 }
 
-fn parse_primitive(doc: &Gltf, p: &Json) -> Result<Primitive, String> {
+fn primitive_triangle_count(mode: PrimitiveMode, icount: usize) -> usize {
+    match(mode) {
+        PrimitiveMode::Triangles => icount / 3usize,
+        PrimitiveMode::TriangleStrip => if(icount >= 3usize) { icount - 2usize } else { 0usize },
+        PrimitiveMode::TriangleFan => if(icount >= 3usize) { icount - 2usize } else { 0usize },
+        _ => 0usize
+    }
+}
+
+fn parse_primitive(
+    doc: &Gltf,
+    p: &Json,
+    total_verts: &mut usize,
+    total_tris: &mut usize
+) -> Result<Primitive, String> {
     let attrs = Json::get(p, "attributes") else {
         @parse_primitive(Err(text("primitive without attributes")))
     };
     let pos_idx = jget_i64(attrs, "POSITION", -1);
     if(pos_idx < 0) { return(Err(text("primitive without POSITION")), @parse_primitive) };
-    let positions = read_vec3s(doc, pos_idx as usize) else { e => @parse_primitive(Err(e)) };
-    let raw_count = positions.len();
+    // Enforce vertex & triangle safety caps BEFORE reading or allocating large buffers.
+    let pos_info = accessor_info(doc, pos_idx as usize) else { e => @parse_primitive(Err(e)) };
+    if(pos_info.count > VRM_MAX_VERTICES) {
+        return(
+            Err(text("VRM safety limit exceeded: vertex count exceeds 100000")),
+            @parse_primitive
+        )
+    };
     let mode = mode_of(jget_i64(p, "mode", 4));
     let ind_idx = jget_i64(p, "indices", -1);
+    let icount = if(ind_idx >= 0) {
+        let ind_info = accessor_info(doc, ind_idx as usize) else {
+            e => @parse_primitive(Err(e))
+        };
+        ind_info.count
+    } else {
+        pos_info.count
+    };
+    let prim_tris = primitive_triangle_count(mode, icount);
+    if(icount > VRM_MAX_TRIANGLES * 3usize or { prim_tris > VRM_MAX_TRIANGLES }
+        or { *total_tris > VRM_MAX_TRIANGLES - prim_tris }) {
+        return(
+            Err(text("VRM safety limit exceeded: triangle count exceeds 150000")),
+            @parse_primitive
+        )
+    };
+    *total_tris = *total_tris + prim_tris;
+    let ntargets = jarr_len(p, "targets");
+    if(ntargets > VRM_MAX_MORPH_TARGETS) {
+        return(
+            Err(text("VRM safety limit exceeded: morph target count exceeds cap")),
+            @parse_primitive
+        )
+    };
+    let positions = read_vec3s(doc, pos_idx as usize) else { e => @parse_primitive(Err(e)) };
+    let raw_count = positions.len();
     let raw_indices = if(ind_idx >= 0) {
         let (ix, _) = read_accessor_u32(doc, ind_idx as usize) else {
             e => @parse_primitive(Err(e))
@@ -982,6 +1106,13 @@ fn parse_primitive(doc: &Gltf, p: &Json) -> Result<Primitive, String> {
     };
 
     let count = if(compacted) { used.len() } else { raw_count };
+    if(count > VRM_MAX_VERTICES or { *total_verts > VRM_MAX_VERTICES - count }) {
+        return(
+            Err(text("VRM safety limit exceeded: vertex count exceeds 100000")),
+            @parse_primitive
+        )
+    };
+    *total_verts = *total_verts + count;
     let mut verts: Vec<Vertex> = Vec::filled(count, Vertex::DEFAULT);
     if(compacted) {
         for(0..count) { i => verts[i].pos = positions[used[i]] };
@@ -1098,12 +1229,19 @@ fn parse_primitive(doc: &Gltf, p: &Json) -> Result<Primitive, String> {
     })
 }
 
-fn parse_mesh(doc: &Gltf, m: &Json) -> Result<Mesh, String> {
+fn parse_mesh(
+    doc: &Gltf,
+    m: &Json,
+    total_verts: &mut usize,
+    total_tris: &mut usize
+) -> Result<Mesh, String> {
     let mut prims: Vec<Primitive> = Vec::new();
     for(0..jarr_len(m, "primitives")) {
         i =>
             let pj = jarr_at(m, "primitives", i) else { @parse_mesh(Err(text("bad primitive"))) };
-            let prim = parse_primitive(doc, pj) else { e => @parse_mesh(Err(e)) };
+            let prim = parse_primitive(doc, pj, total_verts, total_tris) else {
+                e => @parse_mesh(Err(e))
+            };
             prims.push(prim);
     };
     let mut weights: Vec<f32> = Vec::new();
@@ -1122,8 +1260,15 @@ fn parse_mesh(doc: &Gltf, m: &Json) -> Result<Mesh, String> {
 }
 
 fn parse_skin(doc: &Gltf, s: &Json) -> Result<Skin, String> {
-    let mut joints: Vec<usize> = Vec::new();
-    for(0..jarr_len(s, "joints")) {
+    let njoints = jarr_len(s, "joints");
+    if(njoints > VRM_MAX_JOINTS) {
+        return(
+            Err(text("VRM safety limit exceeded: skin joint count exceeds 256")),
+            @parse_skin
+        )
+    };
+    let mut joints: Vec<usize> = Vec::with_capacity(njoints);
+    for(0..njoints) {
         i => if(jarr_at(s, "joints", i)) {
             j =>
                 let ji = json_i64(j, -1);
@@ -1182,6 +1327,9 @@ fn parse_image(doc: &Gltf, im: &Json, idx: usize) -> Result<Image, String> {
 
 // Parse a GLB (binary glTF 2.0) container.
 pub fn parse_glb(data: &Vec<u8>) -> Result<Gltf, String> {
+    if(data.len() > VRM_MAX_FILE_BYTES) {
+        return(Err(text("VRM safety limit exceeded: file size exceeds 16 MB")), @parse_glb)
+    };
     if(data.len() < 20) { return(Err(text("GLB: file too short")), @parse_glb) };
     if(rd_u32_le(data, 0) != GLB_MAGIC) {
         return(Err(text("GLB: bad magic (expected 'glTF')")), @parse_glb)
@@ -1202,10 +1350,11 @@ pub fn parse_glb(data: &Vec<u8>) -> Result<Gltf, String> {
         let clen = rd_u32_le(data, off) as usize;
         let ctype = rd_u32_le(data, off + 4);
         let start = off + 8;
-        if(start + clen > total) {
+        if(clen > total - start) {
             return(Err(text("GLB: chunk exceeds file length")), @parse_glb)
         };
         if(ctype == GLB_CHUNK_JSON and { not(have_json) }) {
+            json_bytes = Vec::with_capacity(clen);
             for(0..clen) { i => json_bytes.push(data[start + i]) };
             have_json = true
         } else if(ctype == GLB_CHUNK_BIN and { not(have_bin) }) {
@@ -1224,6 +1373,11 @@ pub fn parse_glb(data: &Vec<u8>) -> Result<Gltf, String> {
 
 // Parse glTF JSON text with an optional GLB-embedded binary buffer.
 pub fn parse_gltf(json_text: &str, bin: Vec<u8>) -> Result<Gltf, String> {
+    let jlen = json_text.as_bytes().len();
+    if(jlen > VRM_MAX_FILE_BYTES or { bin.len() > VRM_MAX_FILE_BYTES }
+        or { jlen > VRM_MAX_FILE_BYTES - bin.len() }) {
+        return(Err(text("VRM safety limit exceeded: file size exceeds 16 MB")), @parse_gltf)
+    };
     let json = Json::parse(json_text) else {
         e =>
             @parse_gltf(Err(text("glTF JSON error at byte ") + e.at.to_string().as_str() + ": "
@@ -1248,28 +1402,40 @@ pub fn parse_gltf(json_text: &str, bin: Vec<u8>) -> Result<Gltf, String> {
         skins: Vec::new(),
         scene_roots: Vec::new()
     };
+    let mut total_buf_bytes = 0usize;
     let nbuf = jarr_len(&doc.json, "buffers");
     let first_is_bin = match(jarr_at(&doc.json, "buffers", 0)) {
         Some(b0) => not(jhas(b0, "uri")),
         None => false
     };
     if(first_is_bin) {
-        let b0len = match(jarr_at(&doc.json, "buffers", 0)) {
-            Some(b0) => jget_i64(b0, "byteLength", 0) as usize,
+        let b0len_i = match(jarr_at(&doc.json, "buffers", 0)) {
+            Some(b0) => jget_i64(b0, "byteLength", 0),
             None => 0
         };
+        if(b0len_i < 0) { return(Err(text("buffer 0 has negative byteLength")), @parse_gltf) };
+        let b0len = b0len_i as usize;
         if(bin.len() < b0len) {
             return(
                 Err(text("buffer 0 has no uri and the GLB BIN chunk is missing or short")),
                 @parse_gltf
             )
         };
+        total_buf_bytes = bin.len();
         doc.buffers.push(bin);
     };
     for(0..nbuf) {
         i => if(i > 0 or { not(first_is_bin) }) {
             let bj = jarr_at(&doc.json, "buffers", i) else { @parse_gltf(Err(text("bad buffer"))) };
-            let blen = jget_i64(bj, "byteLength", 0) as usize;
+            let blen_i = jget_i64(bj, "byteLength", 0);
+            if(blen_i < 0) { return(Err(text("buffer has negative byteLength")), @parse_gltf) };
+            let blen = blen_i as usize;
+            if(blen > VRM_MAX_FILE_BYTES or { total_buf_bytes > VRM_MAX_FILE_BYTES - blen }) {
+                return(
+                    Err(text("VRM safety limit exceeded: total buffer bytes exceed 16 MB")),
+                    @parse_gltf
+                )
+            };
             if(not(jhas(bj, "uri"))) { return(Err(text("buffer without uri")), @parse_gltf) };
             let data = decode_data_uri(jget_str(bj, "uri").as_str()) else {
                 e => @parse_gltf(Err(e))
@@ -1277,6 +1443,14 @@ pub fn parse_gltf(json_text: &str, bin: Vec<u8>) -> Result<Gltf, String> {
             if(data.len() < blen) {
                 return(Err(text("buffer shorter than byteLength")), @parse_gltf)
             };
+            if(data.len() > VRM_MAX_FILE_BYTES
+                or { total_buf_bytes > VRM_MAX_FILE_BYTES - data.len() }) {
+                return(
+                    Err(text("VRM safety limit exceeded: total buffer bytes exceed 16 MB")),
+                    @parse_gltf
+                )
+            };
+            total_buf_bytes = total_buf_bytes + data.len();
             doc.buffers.push(data);
         };
     };
@@ -1285,20 +1459,30 @@ pub fn parse_gltf(json_text: &str, bin: Vec<u8>) -> Result<Gltf, String> {
             let v = jarr_at(&doc.json, "bufferViews", i) else {
                 @parse_gltf(Err(text("bad bufferView")))
             };
-            let bv = BufferView {
-                buffer: jget_i64(v, "buffer", 0) as usize,
-                offset: jget_i64(v, "byteOffset", 0) as usize,
-                length: jget_i64(v, "byteLength", 0) as usize,
-                stride: jget_i64(v, "byteStride", 0) as usize
+            let b_i = jget_i64(v, "buffer", 0);
+            let off_i = jget_i64(v, "byteOffset", 0);
+            let len_i = jget_i64(v, "byteLength", 0);
+            let str_i = jget_i64(v, "byteStride", 0);
+            if(b_i < 0 or { off_i < 0 } or { len_i < 0 } or { str_i < 0 }) {
+                return(Err(text("bufferView has negative index or offset")), @parse_gltf)
             };
-            if(bv.buffer >= doc.buffers.len()
-                or { bv.offset + bv.length > doc.buffers[bv.buffer].len() }) {
+            let bv = BufferView {
+                buffer: b_i as usize,
+                offset: off_i as usize,
+                length: len_i as usize,
+                stride: str_i as usize
+            };
+            if(bv.buffer >= doc.buffers.len() or { bv.length > doc.buffers[bv.buffer].len() }
+                or { bv.offset > doc.buffers[bv.buffer].len() - bv.length }) {
                 return(Err(text("bufferView out of buffer range")), @parse_gltf)
             };
             doc.views.push(bv);
     };
-    // Nodes + parent links.
+    // Nodes + parent links (enforce VRM_MAX_NODES before allocating).
     let nn = jarr_len(&doc.json, "nodes");
+    if(nn > VRM_MAX_NODES) {
+        return(Err(text("VRM safety limit exceeded: node count exceeds 256")), @parse_gltf)
+    };
     for(0..nn) {
         i =>
             let nj = jarr_at(&doc.json, "nodes", i) else { @parse_gltf(Err(text("bad node"))) };
@@ -1360,19 +1544,27 @@ pub fn parse_gltf(json_text: &str, bin: Vec<u8>) -> Result<Gltf, String> {
             };
             doc.textures.push(tex);
     };
-    let mut images: Vec<Image> = Vec::new();
-    for(0..jarr_len(&doc.json, "images")) {
+    let nimg = jarr_len(&doc.json, "images");
+    if(nimg > VRM_MAX_IMAGES) {
+        return(Err(text("VRM safety limit exceeded: image count exceeds 32")), @parse_gltf)
+    };
+    let mut images: Vec<Image> = Vec::with_capacity(nimg);
+    for(0..nimg) {
         i =>
             let ij = jarr_at(&doc.json, "images", i) else { @parse_gltf(Err(text("bad image"))) };
             let img = parse_image(&doc, ij, i) else { e => @parse_gltf(Err(e)) };
             images.push(img);
     };
     doc.images = images;
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
     let mut meshes: Vec<Mesh> = Vec::new();
     for(0..jarr_len(&doc.json, "meshes")) {
         i =>
             let mj = jarr_at(&doc.json, "meshes", i) else { @parse_gltf(Err(text("bad mesh"))) };
-            let mesh = parse_mesh(&doc, mj) else { e => @parse_gltf(Err(e)) };
+            let mesh = parse_mesh(&doc, mj, &mut total_verts, &mut total_tris) else {
+                e => @parse_gltf(Err(e))
+            };
             meshes.push(mesh);
     };
     doc.meshes = meshes;

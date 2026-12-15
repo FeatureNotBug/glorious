@@ -5,6 +5,9 @@ use std::reflect::{Reflect};
 use std::vec::{Vec};
 use covey_math::{Vec3, Quat, Color};
 use iroh::crypto::{ed25519_public};
+use nexus_db::auth::{WorldAuthDag, WorldRole, AuthError, SignedWireOp, PeerNonceWindow,
+    WIRE_OP_SPAWN_PROP, WIRE_OP_EDIT_SLOT, WIRE_OP_BAN_PEER, sign_wire_op, verify_wire_op_signature,
+    verify_wire_op, verify_wire_op_with_replay};
 use nexus_db::{U64Map, RefId, TableId, LamportStamp, FieldDrive, ColPolicy, TablePolicy, FieldVal,
     ColDef, TableSchema, CellDelta, FT_BOOL, FT_I64, FT_F32, FT_VEC3, FT_QUAT, FT_COLOR, FT_STRING,
     ROLE_POS, ROLE_ROT, ROLE_VEL, ReconcileOutcome, PredictInput, PredictState,
@@ -1156,6 +1159,385 @@ fn test_unified_scene_builder_inspector_and_gadgets() / {Console, Process} {
     assert_true(undo.undo_len() <= MAX_UNDO, "undo stack bounded");
 }
 
+fn make_payload(b0: u8, b1: u8, b2: u8) -> Vec<u8> {
+    let mut v: Vec<u8> = Vec::with_capacity(3usize);
+    Vec::push(&mut v, b0);
+    Vec::push(&mut v, b1);
+    Vec::push(&mut v, b2);
+    v
+}
+
+fn is_auth_err(r: Result<(), AuthError>, expected: AuthError) -> Bool {
+    match(r) { Ok(_) => false, Err(e) => e == expected }
+}
+
+fn test_signed_wire_op_auth_and_replay_security() / {Console, Process} {
+    let owner_seed = seed_with_byte(10u8);
+    let admin_seed = seed_with_byte(20u8);
+    let builder_seed = seed_with_byte(30u8);
+    let guest_seed = seed_with_byte(40u8);
+    let banned_seed = seed_with_byte(50u8);
+
+    let owner_pk = pubkey_for_seed(&owner_seed);
+    let admin_pk = pubkey_for_seed(&admin_seed);
+    let builder_pk = pubkey_for_seed(&builder_seed);
+    let guest_pk = pubkey_for_seed(&guest_seed);
+    let banned_pk = pubkey_for_seed(&banned_seed);
+
+    let room_a = seed_with_byte(101u8);
+    let room_b = seed_with_byte(202u8);
+
+    // Build WorldAuthDag: owner genesis with default ROLE_VISITOR (Guest) for public rooms.
+    let mut dag = WorldAuthDag::new();
+    let e0 = sign_auth_event(
+        &owner_seed,
+        Vec::new(),
+        1u64,
+        AUTH_GENESIS_OWNER,
+        owner_pk,
+        RefId::zero(),
+        ROLE_VISITOR
+    );
+    assert_true(dag.ingest(e0), "genesis owner ingested");
+
+    let e1 = sign_auth_event(
+        &owner_seed,
+        dag.head_hashes(),
+        2u64,
+        AUTH_SET_ROLE,
+        admin_pk,
+        RefId::zero(),
+        ROLE_ADMIN
+    );
+    assert_true(dag.ingest(e1), "owner promotes admin");
+
+    let e2 = sign_auth_event(
+        &admin_seed,
+        dag.head_hashes(),
+        3u64,
+        AUTH_SET_ROLE,
+        builder_pk,
+        RefId::zero(),
+        ROLE_BUILDER
+    );
+    assert_true(dag.ingest(e2), "admin promotes builder");
+
+    let e3 = sign_auth_event(
+        &admin_seed,
+        dag.head_hashes(),
+        4u64,
+        AUTH_SET_ROLE,
+        banned_pk,
+        RefId::zero(),
+        ROLE_BUILDER
+    );
+    assert_true(dag.ingest(e3), "admin promotes peer before banning");
+
+    let e4 = sign_auth_event(
+        &admin_seed,
+        dag.head_hashes(),
+        5u64,
+        AUTH_BAN,
+        banned_pk,
+        RefId::zero(),
+        0u8
+    );
+    assert_true(dag.ingest(e4), "admin bans peer");
+
+    // Verify resolved WorldRole mapping.
+    assert_true(dag.world_role_of(&owner_pk) == WorldRole::Owner, "owner role");
+    assert_true(dag.world_role_of(&admin_pk) == WorldRole::Admin, "admin role");
+    assert_true(dag.world_role_of(&builder_pk) == WorldRole::Builder, "builder role");
+    assert_true(dag.world_role_of(&guest_pk) == WorldRole::Guest, "guest default role");
+    assert_true(dag.world_role_of(&banned_pk) == WorldRole::Banned, "banned role");
+
+    // 1. Valid role checks across hierarchy.
+    let op_owner = sign_wire_op(
+        &owner_seed,
+        WIRE_OP_BAN_PEER,
+        room_a,
+        1u64,
+        make_payload(1u8, 2u8, 3u8)
+    );
+    assert_true(verify_wire_op(&dag, &op_owner, WorldRole::Owner).is_ok(), "owner passes Owner");
+    assert_true(verify_wire_op(&dag, &op_owner, WorldRole::Admin).is_ok(), "owner passes Admin");
+
+    let op_admin = sign_wire_op(
+        &admin_seed,
+        WIRE_OP_BAN_PEER,
+        room_a,
+        1u64,
+        make_payload(4u8, 5u8, 6u8)
+    );
+    assert_true(verify_wire_op(&dag, &op_admin, WorldRole::Admin).is_ok(), "admin passes Admin");
+    assert_true(
+        is_auth_err(verify_wire_op(&dag, &op_admin, WorldRole::Owner), AuthError::InsufficientRole),
+        "admin rejected for Owner op"
+    );
+
+    let op_builder = sign_wire_op(
+        &builder_seed,
+        WIRE_OP_SPAWN_PROP,
+        room_a,
+        1u64,
+        make_payload(7u8, 8u8, 9u8)
+    );
+    assert_true(
+        verify_wire_op(&dag, &op_builder, WorldRole::Builder).is_ok(),
+        "builder passes Builder"
+    );
+    assert_true(
+        is_auth_err(
+            verify_wire_op(&dag, &op_builder, WorldRole::Admin),
+            AuthError::InsufficientRole
+        ),
+        "builder rejected for Admin op"
+    );
+
+    // 2. Guest attempting Builder/Admin ops MUST be rejected.
+    let op_guest = sign_wire_op(
+        &guest_seed,
+        WIRE_OP_EDIT_SLOT,
+        room_a,
+        1u64,
+        make_payload(10u8, 11u8, 12u8)
+    );
+    assert_true(verify_wire_op(&dag, &op_guest, WorldRole::Guest).is_ok(), "guest passes Guest");
+    assert_true(
+        is_auth_err(
+            verify_wire_op(&dag, &op_guest, WorldRole::Builder),
+            AuthError::InsufficientRole
+        ),
+        "guest rejected for Builder op"
+    );
+    assert_true(
+        is_auth_err(
+            verify_wire_op(&dag, &op_guest, WorldRole::Admin),
+            AuthError::InsufficientRole
+        ),
+        "guest rejected for Admin op"
+    );
+
+    // 3. Banned peer rejected even for Guest ops despite valid Ed25519 signature.
+    let op_banned = sign_wire_op(
+        &banned_seed,
+        WIRE_OP_SPAWN_PROP,
+        room_a,
+        1u64,
+        make_payload(99u8, 98u8, 97u8)
+    );
+    assert_true(verify_wire_op_signature(&op_banned), "banned op has valid Ed25519 sig");
+    assert_true(
+        is_auth_err(verify_wire_op(&dag, &op_banned, WorldRole::Guest), AuthError::PeerBanned),
+        "banned peer rejected for Guest op"
+    );
+    assert_true(
+        is_auth_err(verify_wire_op(&dag, &op_banned, WorldRole::Builder), AuthError::PeerBanned),
+        "banned peer rejected for Builder op"
+    );
+
+    // 4. Forged Ed25519 signatures & tampering on every signed field MUST fail.
+    let mut bad_sig = sign_wire_op(
+        &owner_seed,
+        WIRE_OP_EDIT_SLOT,
+        room_a,
+        2u64,
+        make_payload(1u8, 2u8, 3u8)
+    );
+    bad_sig.signature[0usize] = bad_sig.signature[0usize] ^ 1u8;
+    assert_true(
+        is_auth_err(verify_wire_op(&dag, &bad_sig, WorldRole::Guest), AuthError::InvalidSignature),
+        "flipped signature bit rejected"
+    );
+
+    let mut bad_payload = sign_wire_op(
+        &owner_seed,
+        WIRE_OP_EDIT_SLOT,
+        room_a,
+        2u64,
+        make_payload(1u8, 2u8, 3u8)
+    );
+    bad_payload.payload[1usize] = 255u8;
+    assert_true(
+        is_auth_err(
+            verify_wire_op(&dag, &bad_payload, WorldRole::Guest),
+            AuthError::InvalidSignature
+        ),
+        "tampered payload rejected"
+    );
+
+    let mut bad_seq = sign_wire_op(
+        &owner_seed,
+        WIRE_OP_EDIT_SLOT,
+        room_a,
+        2u64,
+        make_payload(1u8, 2u8, 3u8)
+    );
+    bad_seq.seq = 3u64;
+    assert_true(
+        is_auth_err(verify_wire_op(&dag, &bad_seq, WorldRole::Guest), AuthError::InvalidSignature),
+        "tampered seq rejected"
+    );
+
+    let mut bad_kind = sign_wire_op(
+        &owner_seed,
+        WIRE_OP_EDIT_SLOT,
+        room_a,
+        2u64,
+        make_payload(1u8, 2u8, 3u8)
+    );
+    bad_kind.op_kind = WIRE_OP_BAN_PEER;
+    assert_true(
+        is_auth_err(verify_wire_op(&dag, &bad_kind, WorldRole::Guest), AuthError::InvalidSignature),
+        "tampered op_kind rejected"
+    );
+
+    let mut bad_room = sign_wire_op(
+        &owner_seed,
+        WIRE_OP_EDIT_SLOT,
+        room_a,
+        2u64,
+        make_payload(1u8, 2u8, 3u8)
+    );
+    bad_room.room_topic = room_b;
+    assert_true(
+        is_auth_err(verify_wire_op(&dag, &bad_room, WorldRole::Guest), AuthError::InvalidSignature),
+        "tampered room_topic rejected"
+    );
+
+    let mut spoofed_author = sign_wire_op(
+        &guest_seed,
+        WIRE_OP_EDIT_SLOT,
+        room_a,
+        2u64,
+        make_payload(1u8, 2u8, 3u8)
+    );
+    spoofed_author.author_pubkey = owner_pk;
+    assert_true(
+        is_auth_err(
+            verify_wire_op(&dag, &spoofed_author, WorldRole::Owner),
+            AuthError::InvalidSignature
+        ),
+        "spoofed author pubkey rejected"
+    );
+
+    // 5. Monotonic replay protection (`PeerNonceWindow`) + cross-room binding + anti-poisoning.
+    let mut nonces = PeerNonceWindow::new();
+    let seq1 = sign_wire_op(
+        &builder_seed,
+        WIRE_OP_SPAWN_PROP,
+        room_a,
+        1u64,
+        make_payload(1u8, 0u8, 0u8)
+    );
+    let seq2 = sign_wire_op(
+        &builder_seed,
+        WIRE_OP_SPAWN_PROP,
+        room_a,
+        2u64,
+        make_payload(2u8, 0u8, 0u8)
+    );
+    let seq10 = sign_wire_op(
+        &builder_seed,
+        WIRE_OP_SPAWN_PROP,
+        room_a,
+        10u64,
+        make_payload(3u8, 0u8, 0u8)
+    );
+    let wrong_room_op = sign_wire_op(
+        &builder_seed,
+        WIRE_OP_SPAWN_PROP,
+        room_b,
+        11u64,
+        make_payload(4u8, 0u8, 0u8)
+    );
+
+    assert_true(
+        verify_wire_op_with_replay(&dag, &mut nonces, &room_a, &seq1, WorldRole::Builder).is_ok(),
+        "seq 1 accepted"
+    );
+    assert_true(
+        is_auth_err(
+            verify_wire_op_with_replay(&dag, &mut nonces, &room_a, &seq1, WorldRole::Builder),
+            AuthError::ReplayedSeq
+        ),
+        "duplicate seq 1 rejected"
+    );
+    assert_true(
+        verify_wire_op_with_replay(&dag, &mut nonces, &room_a, &seq2, WorldRole::Builder).is_ok(),
+        "seq 2 accepted"
+    );
+    assert_true(
+        verify_wire_op_with_replay(&dag, &mut nonces, &room_a, &seq10, WorldRole::Builder).is_ok(),
+        "seq 10 accepted"
+    );
+    assert_true(
+        is_auth_err(
+            verify_wire_op_with_replay(&dag, &mut nonces, &room_a, &seq2, WorldRole::Builder),
+            AuthError::ReplayedSeq
+        ),
+        "replayed older seq 2 rejected"
+    );
+    assert_true(
+        is_auth_err(
+            verify_wire_op_with_replay(
+                &dag,
+                &mut nonces,
+                &room_a,
+                &wrong_room_op,
+                WorldRole::Builder
+            ),
+            AuthError::WrongRoomTopic
+        ),
+        "cross-room op rejected"
+    );
+
+    // Forged high-seq op MUST NOT poison builder's nonce window.
+    let mut forged_high = SignedWireOp {
+        op_kind: WIRE_OP_SPAWN_PROP,
+        room_topic: room_a,
+        author_pubkey: builder_pk,
+        seq: 999999u64,
+        payload: make_payload(9u8, 9u8, 9u8),
+        signature: [0u8; 64]
+    };
+    forged_high.signature[0usize] = 42u8;
+    assert_true(
+        is_auth_err(
+            verify_wire_op_with_replay(
+                &dag,
+                &mut nonces,
+                &room_a,
+                &forged_high,
+                WorldRole::Builder
+            ),
+            AuthError::InvalidSignature
+        ),
+        "forged high-seq rejected"
+    );
+    let seq11 = sign_wire_op(
+        &builder_seed,
+        WIRE_OP_SPAWN_PROP,
+        room_a,
+        11u64,
+        make_payload(5u8, 0u8, 0u8)
+    );
+    assert_true(
+        verify_wire_op_with_replay(&dag, &mut nonces, &room_a, &seq11, WorldRole::Builder).is_ok(),
+        "legitimate seq 11 still accepted after forged high-seq attempt"
+    );
+
+    // Bounded nonce table under peer-ID flooding.
+    let mut small_nonces = PeerNonceWindow::with_capacity(8usize);
+    for(0usize..32usize) {
+        i => {
+            let pk = seed_with_byte((100 + i) as u8);
+            assert_true(small_nonces.check_and_record(&pk, 1u64).is_ok(), "flood peer insert");
+        }
+    };
+    assert_true(small_nonces.peer_count() == 8usize, "nonce window bounded at capacity 8");
+}
+
 fn main() {
     run_host {
         test_u64_map_and_ref_ids();
@@ -1167,6 +1549,7 @@ fn main() {
         test_reflect_nexus_attributes_and_typed_component_io();
         test_general_predicted_drone_rollback_replay_and_settle();
         test_unified_scene_builder_inspector_and_gadgets();
-        println("ALL NEXUS_DB TESTS PASSED (9/9)");
+        test_signed_wire_op_auth_and_replay_security();
+        println("ALL NEXUS_DB TESTS PASSED (10/10)");
     }
 }

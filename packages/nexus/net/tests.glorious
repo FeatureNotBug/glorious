@@ -65,6 +65,9 @@ use nexus_net::asset_stream::{AssetKind, AssetNetMsg, AssetStreamManager, AssetP
     OutPacket, encode_asset_net_msg, decode_asset_net_msg, asset_chunk_count, advertise_local_asset,
     ASSET_NET_CHUNK_BYTES, ASSET_NET_MAX_FRAME_BYTES, MAX_ACTIVE_DOWNLOADS, MAX_PKTS_PER_POLL,
     UPLOAD_BYTES_PER_SEC, MAX_SERVE_JOBS, MAX_SERVE_SOURCES, MAX_PENDING_ANNOUNCES, MAX_CTRL_QUEUE};
+use nexus_net::security::{MAX_PACKETS_PER_SEC, MAX_PACKET_BYTES, MAX_PROPS_PER_PEER,
+    MAX_SLOTS_PER_PEER, MAX_ASSET_BYTES_PER_PEER, MAX_SHADERS_PER_MIN, MAX_TRACKED_PEERS,
+    QuotaVerdict, PeerQuotaConfig, PeerQuotaTracker};
 
 // ---------------------------------------------------------------- Harness
 
@@ -3086,6 +3089,246 @@ fn test_asset_streaming(st: &mut TestStats) / {Console} {
     );
 }
 
+fn make_peer_id(tag: u32) -> [u8; 32] {
+    let mut id = [0u8; 32];
+    id[0usize] = (tag & 255u32) as u8;
+    id[1usize] = ((tag >> 8u32) & 255u32) as u8;
+    id[2usize] = ((tag >> 16u32) & 255u32) as u8;
+    id[3usize] = ((tag >> 24u32) & 255u32) as u8;
+    for(4usize..32usize) { i => id[i] = ((tag as usize + i * 31usize) & 255usize) as u8; };
+    id
+}
+
+fn test_peer_quota_security(st: &mut TestStats) / {Console} {
+    println("-- 13. Per-peer resource quotas & adversarial flood protection --");
+    let mut tracker = PeerQuotaTracker::new();
+    let alice = make_peer_id(1u32);
+    let mallory = make_peer_id(2u32);
+
+    // 1. Packet flood: 180 packets/sec allowed, 181st rejected, refills deterministically.
+    let mut all_burst_ok = true;
+    for(0u32..MAX_PACKETS_PER_SEC) {
+        _ => {
+            if(tracker.check_packet(&alice, 128usize, 1000u64) != QuotaVerdict::Allowed) {
+                all_burst_ok = false;
+            };
+        }
+    };
+    check(st, "quota_packet_burst_up_to_180_allowed", all_burst_ok);
+    check(
+        st,
+        "quota_packet_181st_rejected",
+        tracker.check_packet(&alice, 128usize, 1000u64) == QuotaVerdict::PacketRateExceeded
+    );
+    // Half-second refill restores 90 packet tokens.
+    let mut refill_90_ok = true;
+    for(0u32..90u32) {
+        _ => {
+            if(tracker.check_packet(&alice, 64usize, 1500u64) != QuotaVerdict::Allowed) {
+                refill_90_ok = false;
+            };
+        }
+    };
+    check(
+        st,
+        "quota_packet_500ms_refills_90_and_caps_91st",
+        refill_90_ok
+            and {
+                tracker.check_packet(&alice, 64usize, 1500u64) == QuotaVerdict::PacketRateExceeded
+            }
+    );
+
+    // 2. Oversized packet rejection (> 65536 B).
+    check(
+        st,
+        "quota_packet_exact_max_bytes_allowed",
+        tracker.check_packet(&mallory, MAX_PACKET_BYTES, 1000u64) == QuotaVerdict::Allowed
+    );
+    check(
+        st,
+        "quota_packet_oversized_rejected",
+        tracker.check_packet(&mallory, MAX_PACKET_BYTES + 1usize, 1000u64)
+            == QuotaVerdict::PacketTooLarge
+    );
+
+    // 3. Telemetry stats accuracy.
+    match(tracker.stats(&alice)) {
+        Some(s) => check(
+            st,
+            "quota_stats_telemetry_accurate",
+            s.packets_accepted == 270u64 and { s.packets_rejected == 2u64 }
+                and { s.bytes_accepted == 180u64 * 128u64 + 90u64 * 64u64 }
+                and { s.packet_tokens_remaining == 0u32 } and { not(s.banned) }
+                and { s.last_seen_ms == 1500u64 }
+        ),
+        None => check(st, "quota_stats_telemetry_accurate", false)
+    };
+
+    // 4. Prop spam cap (64 per peer) + overflow protection + release.
+    let mut prop_ok = true;
+    for(0u32..MAX_PROPS_PER_PEER) {
+        _ => {
+            if(tracker.check_prop_alloc(&mallory, 1u32, 1100u64) != QuotaVerdict::Allowed) {
+                prop_ok = false;
+            };
+        }
+    };
+    check(
+        st,
+        "quota_prop_cap_64_enforced",
+        prop_ok
+            and {
+                tracker.check_prop_alloc(&mallory, 1u32, 1100u64) == QuotaVerdict::PropQuotaExceeded
+            }
+            and {
+                tracker.check_prop_alloc(&mallory, 4294967295u32, 1100u64)
+                    == QuotaVerdict::PropQuotaExceeded
+            }
+    );
+    tracker.release_prop(&mallory, 4u32);
+    check(
+        st,
+        "quota_prop_release_restores_headroom",
+        tracker.check_prop_alloc(&mallory, 4u32, 1100u64) == QuotaVerdict::Allowed
+            and {
+                tracker.check_prop_alloc(&mallory, 1u32, 1100u64) == QuotaVerdict::PropQuotaExceeded
+            }
+    );
+
+    // 5. Slot spam cap (256 per peer) + release.
+    check(
+        st,
+        "quota_slot_cap_256_enforced",
+        tracker.check_slot_alloc(&mallory, MAX_SLOTS_PER_PEER, 1200u64) == QuotaVerdict::Allowed
+            and {
+                tracker.check_slot_alloc(&mallory, 1u32, 1200u64) == QuotaVerdict::SlotQuotaExceeded
+            }
+    );
+    tracker.release_slot(&mallory, 16u32);
+    check(
+        st,
+        "quota_slot_release_restores_headroom",
+        tracker.check_slot_alloc(&mallory, 16u32, 1200u64) == QuotaVerdict::Allowed
+            and {
+                tracker.check_slot_alloc(&mallory, 1u32, 1200u64) == QuotaVerdict::SlotQuotaExceeded
+            }
+    );
+
+    // 6. Asset byte budget (16 MB per peer) + overflow protection + release.
+    let half = MAX_ASSET_BYTES_PER_PEER / 2u64;
+    check(
+        st,
+        "quota_asset_budget_16mb_enforced",
+        tracker.check_asset_bytes(&mallory, half, 1300u64) == QuotaVerdict::Allowed
+            and { tracker.check_asset_bytes(&mallory, half, 1300u64) == QuotaVerdict::Allowed }
+            and {
+                tracker.check_asset_bytes(&mallory, 1u64, 1300u64)
+                    == QuotaVerdict::AssetBudgetExceeded
+            }
+            and {
+                tracker.check_asset_bytes(&mallory, 18446744073709551615u64, 1300u64)
+                    == QuotaVerdict::AssetBudgetExceeded
+            }
+    );
+    tracker.release_asset_bytes(&mallory, 1024u64);
+    check(
+        st,
+        "quota_asset_release_restores_budget",
+        tracker.check_asset_bytes(&mallory, 1024u64, 1300u64) == QuotaVerdict::Allowed
+            and {
+                tracker.check_asset_bytes(&mallory, 1u64, 1300u64)
+                    == QuotaVerdict::AssetBudgetExceeded
+            }
+    );
+
+    // 7. Shader compilation rate limit (20/min) + refill.
+    let mut shader_ok = true;
+    for(0u32..MAX_SHADERS_PER_MIN) {
+        _ => {
+            if(tracker.check_shader_compile(&alice, 2000u64) != QuotaVerdict::Allowed) {
+                shader_ok = false;
+            };
+        }
+    };
+    check(
+        st,
+        "quota_shader_20_per_min_enforced",
+        shader_ok
+            and {
+                tracker.check_shader_compile(&alice, 2000u64) == QuotaVerdict::ShaderRateExceeded
+            }
+    );
+    check(
+        st,
+        "quota_shader_refills_1_after_3s",
+        tracker.check_shader_compile(&alice, 5000u64) == QuotaVerdict::Allowed
+            and {
+                tracker.check_shader_compile(&alice, 5000u64) == QuotaVerdict::ShaderRateExceeded
+            }
+    );
+
+    // 8. Ban enforcement across all quota gates + unban.
+    tracker.ban_peer(&mallory, 6000u64);
+    check(
+        st,
+        "quota_banned_peer_rejected_everywhere",
+        tracker.is_banned(&mallory)
+            and { tracker.check_packet(&mallory, 16usize, 6000u64) == QuotaVerdict::PeerBanned }
+            and { tracker.check_prop_alloc(&mallory, 1u32, 6000u64) == QuotaVerdict::PeerBanned }
+            and { tracker.check_slot_alloc(&mallory, 1u32, 6000u64) == QuotaVerdict::PeerBanned }
+            and { tracker.check_asset_bytes(&mallory, 1u64, 6000u64) == QuotaVerdict::PeerBanned }
+            and { tracker.check_shader_compile(&mallory, 6000u64) == QuotaVerdict::PeerBanned }
+    );
+    tracker.unban_peer(&mallory);
+    check(
+        st,
+        "quota_unban_restores_access",
+        not(tracker.is_banned(&mallory))
+            and { tracker.check_packet(&mallory, 16usize, 6000u64) == QuotaVerdict::Allowed }
+    );
+
+    // 9. Peer-ID flood: 1024 distinct peers never exceed MAX_TRACKED_PEERS (512),
+    //    and banned peer survives non-banned flood eviction.
+    let mut flood_tracker = PeerQuotaTracker::new();
+    let banned_attacker = make_peer_id(99999u32);
+    flood_tracker.ban_peer(&banned_attacker, 100u64);
+    for(0u32..1024u32) {
+        i => {
+            let pid = make_peer_id(1000u32 + i);
+            let _ = flood_tracker.check_packet(&pid, 64usize, 200u64 + (i as u64));
+        }
+    };
+    check(
+        st,
+        "quota_peer_flood_bounded_at_512_and_preserves_ban",
+        flood_tracker.tracked_peer_count() == MAX_TRACKED_PEERS
+            and { flood_tracker.evicted_count() == 513u64 }
+            and { flood_tracker.is_banned(&banned_attacker) }
+    );
+
+    // 10. Small custom capacity verifies exact LRU eviction order.
+    let mut small_cfg = PeerQuotaConfig::default();
+    small_cfg.max_tracked_peers = 3usize;
+    let mut lru = PeerQuotaTracker::with_config(small_cfg);
+    let p1 = make_peer_id(11u32);
+    let p2 = make_peer_id(12u32);
+    let p3 = make_peer_id(13u32);
+    let p4 = make_peer_id(14u32);
+    let _ = lru.check_packet(&p1, 16usize, 10u64);
+    let _ = lru.check_packet(&p2, 16usize, 20u64);
+    let _ = lru.check_packet(&p3, 16usize, 30u64);
+    // Refresh p1 so p2 becomes least-recently-used.
+    let _ = lru.check_packet(&p1, 16usize, 40u64);
+    let _ = lru.check_packet(&p4, 16usize, 50u64);
+    check(
+        st,
+        "quota_lru_evicts_oldest_untouched_peer",
+        lru.tracked_peer_count() == 3usize and { lru.stats(&p2).is_none() }
+            and { lru.stats(&p1).is_some() } and { lru.stats(&p3).is_some() }
+            and { lru.stats(&p4).is_some() }
+    );
+}
+
 fn main() {
     run_host() {
         println("=== nexus_net verification suite ===");
@@ -3102,6 +3345,7 @@ fn main() {
         test_zero_server_discovery_gossip_and_pkarr(&mut st);
         test_webrtc_signaling(&mut st);
         test_asset_streaming(&mut st);
+        test_peer_quota_security(&mut st);
         println(("NEXUS_NET SUITE: " + st.passed + " passed, " + st.failed + " failed").as_str());
         if(st.failed != 0) { exit(1i32) };
     }
