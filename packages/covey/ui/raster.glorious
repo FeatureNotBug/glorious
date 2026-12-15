@@ -17,7 +17,8 @@ use std::vec::{Vec};
 use std::text::{String};
 use std::fs;
 use std::host::{FileWrite, IoError};
-use std::simd::{U32x4};
+use std::num::{FastF32};
+use std::simd::{U32x4, U32x8};
 use std::intrinsics::{int_wrapping_mul, int_xor};
 use super::layout::{LayoutArena, Rect, Color, CornerRadius, BorderWidth, RenderCmd, RenderCmdKind,
     WrappedLine, unpack_text_start, unpack_text_len};
@@ -29,7 +30,8 @@ fn fabs(x: f32) -> f32 { if(x < 0.0f32) { 0.0f32 - x } else { x } }
 fn ffloor(x: f32) -> f32 { floor(x) }
 fn fceil(x: f32) -> f32 { ceil(x) }
 fn fround(x: f32) -> f32 { round(x) }
-fn fsqrt(x: f32) -> f32 { sqrt(x) }
+#[inline(always)]
+fn fsqrt(x: f32) -> f32 { FastF32::new(x).sqrt().get() }
 
 // ---------------------------------------------------------------- Pixel Packing & SIMD Blending
 
@@ -56,6 +58,12 @@ fn div255_u32x4(x: U32x4) -> U32x4 {
 }
 
 #[inline(always)]
+fn div255_u32x8(x: U32x8) -> U32x8 {
+    let t = x.add(U32x8::splat(128u32));
+    t.add(t.shr(8u32)).shr(8u32)
+}
+
+#[inline(always)]
 pub fn pack_argb(c: Color) -> u32 {
     ((c.a as u32) << 24u32) | ((c.r as u32) << 16u32) | ((c.g as u32) << 8u32) | (c.b as u32)
 }
@@ -77,14 +85,14 @@ pub fn pack_premul_argb(c: Color) -> u32 {
 
 #[inline(always)]
 pub fn lerp_color(c0: Color, c1: Color, t: f32) -> Color {
-    let u = fclamp(t, 0.0f32, 1.0f32);
-    let inv = 1.0f32 - u;
-    Color::rgba(
-        ((c0.r as f32) * inv + (c1.r as f32) * u + 0.5f32) as u8,
-        ((c0.g as f32) * inv + (c1.g as f32) * u + 0.5f32) as u8,
-        ((c0.b as f32) * inv + (c1.b as f32) * u + 0.5f32) as u8,
-        ((c0.a as f32) * inv + (c1.a as f32) * u + 0.5f32) as u8
-    )
+    let u = FastF32::new(t).clamp(FastF32::zero(), FastF32::one());
+    let inv = FastF32::one() - u;
+    let half = FastF32::new(0.5f32);
+    let r = FastF32::new(c1.r as f32).fma(u, FastF32::new(c0.r as f32).fma(inv, half));
+    let g = FastF32::new(c1.g as f32).fma(u, FastF32::new(c0.g as f32).fma(inv, half));
+    let b = FastF32::new(c1.b as f32).fma(u, FastF32::new(c0.b as f32).fma(inv, half));
+    let a = FastF32::new(c1.a as f32).fma(u, FastF32::new(c0.a as f32).fma(inv, half));
+    Color::rgba(r.get() as u8, g.get() as u8, b.get() as u8, a.get() as u8)
 }
 
 #[inline(always)]
@@ -133,13 +141,17 @@ pub fn blend_argb(dst: u32, col: Color, alpha: u32) -> u32 {
     }
 }
 
-// 4-wide SIMD opaque span fill using 128-bit `U32x4` stores.
+// 8-wide AVX2 SIMD opaque span fill using 256-bit `U32x8` stores (with `U32x4` + scalar tail).
 #[inline(always)]
 fn fill_span_u32(pixels: &mut Vec<u32>, row: usize, x0: usize, x1: usize, val: u32) {
     let mut x = x0;
-    let v4 = U32x4::splat(val);
-    while({ x + 4usize <= x1 }) {
-        U32x4::store_vec(pixels, row + x, v4);
+    let v8 = U32x8::splat(val);
+    while({ x + 8usize <= x1 }) {
+        U32x8::store_vec(pixels, row + x, v8);
+        x = x + 8usize
+    };
+    if(x + 4usize <= x1) {
+        U32x4::store_vec(pixels, row + x, U32x4::splat(val));
         x = x + 4usize
     };
     while({ x < x1 }) {
@@ -148,28 +160,56 @@ fn fill_span_u32(pixels: &mut Vec<u32>, row: usize, x0: usize, x1: usize, val: u
     }
 }
 
-// 4-wide SIMD constant-alpha ARGB8888 span blend (bit-exact to `blend_argb`).
+// 8-wide AVX2 SIMD constant-alpha ARGB8888 span blend (with `U32x4` + scalar tail, bit-exact to `blend_argb`).
 #[inline(always)]
 fn blend_span_u32(pixels: &mut Vec<u32>, row: usize, x0: usize, x1: usize, col: Color, alpha: u32) {
     let inv = 255u32 - alpha;
-    let mask = U32x4::splat(255u32);
-    let v_inv = U32x4::splat(inv);
-    let v_sr = U32x4::splat((col.r as u32) * alpha);
-    let v_sg = U32x4::splat((col.g as u32) * alpha);
-    let v_sb = U32x4::splat((col.b as u32) * alpha);
-    let v_sa = U32x4::splat(alpha);
+    let sr = (col.r as u32) * alpha;
+    let sg = (col.g as u32) * alpha;
+    let sb = (col.b as u32) * alpha;
+    let mask8 = U32x8::splat(255u32);
+    let v_inv8 = U32x8::splat(inv);
+    let v_sr8 = U32x8::splat(sr);
+    let v_sg8 = U32x8::splat(sg);
+    let v_sb8 = U32x8::splat(sb);
+    let v_sa8 = U32x8::splat(alpha);
     let mut x = x0;
-    while({ x + 4usize <= x1 }) {
+    while({ x + 8usize <= x1 }) {
         let off = row + x;
+        let dst = U32x8::load_vec(pixels, off);
+        let dr = dst.shr(16u32).bit_and(mask8);
+        let dg = dst.shr(8u32).bit_and(mask8);
+        let db = dst.bit_and(mask8);
+        let da = dst.shr(24u32).bit_and(mask8);
+        let nr = div255_u32x8(v_sr8.add(dr.mul(v_inv8)));
+        let ng = div255_u32x8(v_sg8.add(dg.mul(v_inv8)));
+        let nb = div255_u32x8(v_sb8.add(db.mul(v_inv8)));
+        let na = v_sa8.add(div255_u32x8(da.mul(v_inv8))).min(mask8);
+        let packed = na
+            .shl(24u32)
+            .bit_or(nr.shl(16u32))
+            .bit_or(ng.shl(8u32))
+            .bit_or(nb);
+        U32x8::store_vec(pixels, off, packed);
+        x = x + 8usize
+    };
+    if(x + 4usize <= x1) {
+        let off = row + x;
+        let mask4 = U32x4::splat(255u32);
+        let v_inv4 = U32x4::splat(inv);
+        let v_sr4 = U32x4::splat(sr);
+        let v_sg4 = U32x4::splat(sg);
+        let v_sb4 = U32x4::splat(sb);
+        let v_sa4 = U32x4::splat(alpha);
         let dst = U32x4::load_vec(pixels, off);
-        let dr = u32x4_shr(dst, 16u32).bit_and(mask);
-        let dg = u32x4_shr(dst, 8u32).bit_and(mask);
-        let db = dst.bit_and(mask);
-        let da = u32x4_shr(dst, 24u32).bit_and(mask);
-        let nr = div255_u32x4(v_sr.add(dr.mul(v_inv)));
-        let ng = div255_u32x4(v_sg.add(dg.mul(v_inv)));
-        let nb = div255_u32x4(v_sb.add(db.mul(v_inv)));
-        let na = v_sa.add(div255_u32x4(da.mul(v_inv))).min(mask);
+        let dr = u32x4_shr(dst, 16u32).bit_and(mask4);
+        let dg = u32x4_shr(dst, 8u32).bit_and(mask4);
+        let db = dst.bit_and(mask4);
+        let da = u32x4_shr(dst, 24u32).bit_and(mask4);
+        let nr = div255_u32x4(v_sr4.add(dr.mul(v_inv4)));
+        let ng = div255_u32x4(v_sg4.add(dg.mul(v_inv4)));
+        let nb = div255_u32x4(v_sb4.add(db.mul(v_inv4)));
+        let na = v_sa4.add(div255_u32x4(da.mul(v_inv4))).min(mask4);
         let packed = u32x4_shl(na, 24u32)
             .bit_or(u32x4_shl(nr, 16u32))
             .bit_or(u32x4_shl(ng, 8u32))
@@ -417,7 +457,7 @@ impl Canvas {
         }
     }
 
-    // Blend an 8-bit coverage bitmap (glyph) onto the canvas!
+    // Blend an 8-bit coverage bitmap (glyph) onto the canvas using 8-wide `U32x8` AVX2 SIMD!
     pub fn blit_glyph(
         c: &mut Canvas,
         cov: &Vec<u8>,
@@ -434,17 +474,55 @@ impl Canvas {
             let sp = Canvas::span(c, bounds, clip);
             if(Span::is_empty(sp)) { () } else {
                 let ca = color.a as u32;
+                let v_ca = U32x8::splat(ca);
+                let v_cr = U32x8::splat(color.r as u32);
+                let v_cg = U32x8::splat(color.g as u32);
+                let v_cb = U32x8::splat(color.b as u32);
+                let v_255 = U32x8::splat(255u32);
                 let mut py = sp.y0;
                 while({ py < sp.y1 }) {
                     let sy = ((py as i32) - gy) as usize;
                     let src_row = start + sy * gw;
                     let dst_row = py * c.stride;
                     let mut px = sp.x0;
+                    while({ px + 8usize <= sp.x1 }) {
+                        let s_off = src_row + (((px as i32) - gx) as usize);
+                        let c0 = (*Vec::index(cov, s_off)) as u32;
+                        let c1 = (*Vec::index(cov, s_off + 1usize)) as u32;
+                        let c2 = (*Vec::index(cov, s_off + 2usize)) as u32;
+                        let c3 = (*Vec::index(cov, s_off + 3usize)) as u32;
+                        let c4 = (*Vec::index(cov, s_off + 4usize)) as u32;
+                        let c5 = (*Vec::index(cov, s_off + 5usize)) as u32;
+                        let c6 = (*Vec::index(cov, s_off + 6usize)) as u32;
+                        let c7 = (*Vec::index(cov, s_off + 7usize)) as u32;
+                        if((c0 | c1 | c2 | c3 | c4 | c5 | c6 | c7) != 0u32) {
+                            let cv8 = U32x8::new(c0, c1, c2, c3, c4, c5, c6, c7);
+                            let alpha8 = div255_u32x8(cv8.mul(v_ca));
+                            let inv8 = v_255.sub(alpha8);
+                            let off = dst_row + px;
+                            let dst = U32x8::load_vec(&c.pixels, off);
+                            let dr = dst.shr(16u32).bit_and(v_255);
+                            let dg = dst.shr(8u32).bit_and(v_255);
+                            let db = dst.bit_and(v_255);
+                            let da = dst.shr(24u32).bit_and(v_255);
+                            let nr = div255_u32x8(v_cr.mul(alpha8).add(dr.mul(inv8)));
+                            let ng = div255_u32x8(v_cg.mul(alpha8).add(dg.mul(inv8)));
+                            let nb = div255_u32x8(v_cb.mul(alpha8).add(db.mul(inv8)));
+                            let na = alpha8.add(div255_u32x8(da.mul(inv8))).min(v_255);
+                            let packed = na
+                                .shl(24u32)
+                                .bit_or(nr.shl(16u32))
+                                .bit_or(ng.shl(8u32))
+                                .bit_or(nb);
+                            U32x8::store_vec(&mut c.pixels, off, packed);
+                        };
+                        px = px + 8usize
+                    };
                     while({ px < sp.x1 }) {
                         let sx = ((px as i32) - gx) as usize;
                         let cv = (*Vec::index(cov, src_row + sx)) as u32;
                         if(cv != 0u32) {
-                            let alpha = (cv * ca + 127u32) / 255u32;
+                            let alpha = div255(cv * ca);
                             let dst = *Vec::index(&c.pixels, dst_row + px);
                             *Vec::index_mut(&mut c.pixels, dst_row + px) = blend_argb(
                                 dst,
@@ -452,9 +530,9 @@ impl Canvas {
                                 alpha
                             );
                         };
-                        px = px + 1
+                        px = px + 1usize
                     };
-                    py = py + 1
+                    py = py + 1usize
                 };
                 c.touched = c.touched + ((sp.x1 - sp.x0) * (sp.y1 - sp.y0)) as u64;
             }
@@ -483,10 +561,15 @@ impl Canvas {
                     let sh_f = sh_u as f32;
                     let max_sx = sw_u - 1usize;
                     let max_sy = sh_u - 1usize;
-                    let max_sx_f = max_sx as f32;
-                    let max_sy_f = max_sy as f32;
-                    let inv_dw = sw_f / dst.width;
-                    let inv_dh = sh_f / dst.height;
+                    let max_sx_f = FastF32::new(max_sx as f32);
+                    let max_sy_f = FastF32::new(max_sy as f32);
+                    let inv_dw = FastF32::new(sw_f) / FastF32::new(dst.width);
+                    let inv_dh = FastF32::new(sh_f) / FastF32::new(dst.height);
+                    let dst_xf = FastF32::new(dst.x);
+                    let dst_yf = FastF32::new(dst.y);
+                    let f_half = FastF32::new(0.5f32);
+                    let f_256 = FastF32::new(256.0f32);
+                    let f_zero = FastF32::zero();
 
                     let max_r = fmax(0.0f32, radius);
                     let solid_top = fceil(dst.y + max_r);
@@ -501,12 +584,12 @@ impl Canvas {
                         let dst_row = y * c.stride;
                         let interior_row = fy >= solid_top and { fy + 1.0f32 <= solid_bot }
                             and { fy >= dst.y } and { fy + 1.0f32 <= dst.y + dst.height };
-                        let v_raw = ((fy + 0.5f32) - dst.y) * inv_dh - 0.5f32;
-                        let v = fclamp(v_raw, 0.0f32, max_sy_f);
-                        let y0f = ffloor(v);
+                        let v_raw = (FastF32::new(fy) + f_half - dst_yf) * inv_dh - f_half;
+                        let v = v_raw.clamp(f_zero, max_sy_f);
+                        let y0f = ffloor(v.get());
                         let y0 = y0f as usize;
                         let y1 = if(y0 < max_sy) { y0 + 1usize } else { max_sy };
-                        let wy = ((v - y0f) * 256.0f32 + 0.5f32) as u32;
+                        let wy = (v - FastF32::new(y0f)).fma(f_256, f_half).get() as u32;
                         let iy = 256u32 - wy;
                         let row0 = y0 * sw_u;
                         let row1 = y1 * sw_u;
@@ -520,12 +603,12 @@ impl Canvas {
                                 rounded_coverage(dst, rad, fx, fy)
                             };
                             if(cov > 0.0f32) {
-                                let u_raw = ((fx + 0.5f32) - dst.x) * inv_dw - 0.5f32;
-                                let u = fclamp(u_raw, 0.0f32, max_sx_f);
-                                let x0f = ffloor(u);
+                                let u_raw = (FastF32::new(fx) + f_half - dst_xf) * inv_dw - f_half;
+                                let u = u_raw.clamp(f_zero, max_sx_f);
+                                let x0f = ffloor(u.get());
                                 let x0 = x0f as usize;
                                 let x1 = if(x0 < max_sx) { x0 + 1usize } else { max_sx };
-                                let wx = ((u - x0f) * 256.0f32 + 0.5f32) as u32;
+                                let wx = (u - FastF32::new(x0f)).fma(f_256, f_half).get() as u32;
                                 let ix = 256u32 - wx;
 
                                 let w00 = ix * iy;
@@ -607,10 +690,17 @@ impl Canvas {
         if(c0.a == 0u8 and { c1.a == 0u8 }) { () } else {
             let sp = Canvas::span(c, r, clip);
             if(Span::is_empty(sp)) { () } else {
-                let dx = x1 - x0;
-                let dy = y1 - y0;
-                let len2 = dx * dx + dy * dy;
-                let inv_len2 = if(len2 > 0.000001f32) { 1.0f32 / len2 } else { 0.0f32 };
+                let dx = FastF32::new(x1) - FastF32::new(x0);
+                let dy = FastF32::new(y1) - FastF32::new(y0);
+                let len2 = dx.fma(dx, dy * dy);
+                let inv_len2 = if(len2.get() > 0.000001f32) {
+                    FastF32::one() / len2
+                } else {
+                    FastF32::zero()
+                };
+                let fx0 = FastF32::new(x0);
+                let fy0 = FastF32::new(y0);
+                let f_half = FastF32::new(0.5f32);
                 let max_r = fmax(
                     fmax(rad.top_left, rad.top_right),
                     fmax(rad.bottom_left, rad.bottom_right)
@@ -623,20 +713,20 @@ impl Canvas {
                 let solid_top = fceil(r.y + max_r);
                 let solid_bot = ffloor(r.y + r.height - max_r);
 
-                let is_vert = dx > -0.0001f32 and { dx < 0.0001f32 };
+                let is_vert = dx.get() > -0.0001f32 and { dx.get() < 0.0001f32 };
 
                 let mut y = sp.y0;
                 while({ y < sp.y1 }) {
                     let row = y * c.stride;
                     let fy = y as f32;
-                    let py = fy + 0.5f32;
-                    let y_term = (py - y0) * dy;
+                    let py = FastF32::new(fy) + f_half;
+                    let y_term = (py - fy0) * dy;
                     let interior_row = fy >= solid_top and { fy + 1.0f32 <= solid_bot }
                         and { fy >= r.y } and { fy + 1.0f32 <= r.y + r.height };
                     if(is_vert) {
-                        // Fast 4-wide SIMD vertical-gradient path: color is constant across the entire scanline!
-                        let ty = if(inv_len2 == 0.0f32) { 0.0f32 } else {
-                            fclamp(y_term * inv_len2, 0.0f32, 1.0f32)
+                        // Fast 8-wide AVX2 SIMD vertical-gradient path: color is constant across the scanline!
+                        let ty = if(inv_len2.get() == 0.0f32) { 0.0f32 } else {
+                            (y_term * inv_len2).clamp(FastF32::zero(), FastF32::one()).get()
                         };
                         let col = lerp_color(c0, c1, ty);
                         let alpha_u = col.a as u32;
@@ -688,11 +778,13 @@ impl Canvas {
                                 rounded_coverage(r, rad, fx, fy)
                             };
                             if(cov > 0.0f32) {
-                                let px = fx + 0.5f32;
-                                let t = if(inv_len2 == 0.0f32) {
+                                let px = FastF32::new(fx) + f_half;
+                                let t = if(inv_len2.get() == 0.0f32) {
                                     0.0f32
                                 } else {
-                                    fclamp(((px - x0) * dx + y_term) * inv_len2, 0.0f32, 1.0f32)
+                                    (((px - fx0).fma(dx, y_term)) * inv_len2)
+                                        .clamp(FastF32::zero(), FastF32::one())
+                                        .get()
                                 };
                                 let col = lerp_color(c0, c1, t);
                                 let a = (cov * (col.a as f32) + 0.5f32) as u32;
@@ -800,11 +892,14 @@ fn overlap_1d(p: f32, a: f32, b: f32) -> f32 {
     fclamp(fmin(p + 1.0f32, b) - fmax(p, a), 0.0f32, 1.0f32)
 }
 
+#[inline(always)]
 fn corner_cov(r: f32, cx: f32, cy: f32, ox: f32, oy: f32) -> f32 {
-    let dx = cx - ox;
-    let dy = cy - oy;
-    let d = fsqrt(dx * dx + dy * dy);
-    fclamp(r - d + 0.5f32, 0.0f32, 1.0f32)
+    let dx = FastF32::new(cx) - FastF32::new(ox);
+    let dy = FastF32::new(cy) - FastF32::new(oy);
+    let d = dx.fma(dx, dy * dy).sqrt();
+    (FastF32::new(r) - d + FastF32::new(0.5f32))
+        .clamp(FastF32::zero(), FastF32::one())
+        .get()
 }
 
 fn rounded_coverage(rect: Rect, rad: CornerRadius, px: f32, py: f32) -> f32 {
