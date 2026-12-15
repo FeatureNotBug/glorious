@@ -1,0 +1,1962 @@
+// `nexus_script::gbc_jit` — Pure-Glorious, Zero-`unsafe`, Native x86_64 (SysV AMD64)
+// JIT Compiler Tier for `GbcVm` (`GBC1` SSA & Superinstruction Bytecode).
+//
+// Design:
+//   - 100% pure Glorious with ZERO `unsafe` and ZERO native link dependencies:
+//     compiles cleanly on BOTH Native (LLVM) and WebAssembly targets!
+//   - Emits executable x86_64 machine code adhering to the SysV AMD64 ABI:
+//       `int64_t jit_fn(uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots)`
+//       * `rdi` -> `r12` = `regs` base pointer (`regs[ret_out_reg]` holds return value)
+//       * `rsi` -> `r13` = `fuel_ptr` (in/out remaining fuel counter)
+//       * `rdx` -> `r14` = `slots` base pointer
+//       * `r15`          = cached live fuel counter (exact block-level metering)
+//       * `rbx, r8, r9, r10` = pinned hot stack slots (zero-memory inner loops)
+//       * `rsi, rdi`         = pinned hot SSA registers (loop bounds / accumulators)
+//   - Deterministic safety parity with `GbcVm`:
+//       * Exact per-block fuel decrement (`sub r15, cost; jl fuel_exhausted`)
+//       * Integer div/rem zero & `INT64_MIN / -1` guards -> `JIT_STATUS_TRAP` (no SIGFPE)
+//       * Graceful bailout (`is_jit_eligible` / `compile_fn_x86_64 -> Err`) for functions
+//         using host callbacks, strings, or sandbox heap pointers so `GbcVm` handles them.
+
+use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr};
+use std::vec::{Vec};
+use super::gbc_vm::{GbcFn, GbcInst, GbcTerm, GbcModule, GBC_NONE_U32, TY_VOID, TY_I1, TY_I8, TY_I16,
+    TY_I32, TY_I64, TY_F32, TY_F64, TY_PTR, OP_ADD_IMM_I64, OP_SUB_IMM_I64, OP_MUL_IMM_I64,
+    OP_ADD_I64, OP_SUB_I64, OP_ADD_F32, OP_SUB_F32, OP_MUL_F32, OP_SLOT_ADD_IMM_I64,
+    OP_SREM_IMM_I64, OP_ADD_IMM_F32, TERM_CMP_BR_LT_I64, TERM_CMP_BR_LE_I64, TERM_CMP_BR_EQ_I64,
+    TERM_CMP_BR_NE_I64, TERM_CMP_BR_ULT_I64, u64_of_i64, i64_of_u64};
+
+// =========================================================================
+// Public JIT Status Codes & ABI Metadata
+// =========================================================================
+
+pub const JIT_ABI_VERSION: u32 = 1u32;
+
+pub const JIT_STATUS_OK: i64 = 0i64;
+pub const JIT_STATUS_FUEL_EXHAUSTED: i64 = 1i64;
+pub const JIT_STATUS_TRAP: i64 = 2i64;
+pub const JIT_STATUS_TRAP_DIV_ZERO: i64 = 2i64;
+pub const JIT_STATUS_TRAP_UNREACHABLE: i64 = 3i64;
+
+// x86_64 General-Purpose Register Encodings
+pub const RAX: u8 = 0u8;
+pub const RCX: u8 = 1u8;
+pub const RDX: u8 = 2u8;
+pub const RBX: u8 = 3u8;
+pub const RSP: u8 = 4u8;
+pub const RBP: u8 = 5u8;
+pub const RSI: u8 = 6u8;
+pub const RDI: u8 = 7u8;
+pub const R8: u8 = 8u8;
+pub const R9: u8 = 9u8;
+pub const R10: u8 = 10u8;
+pub const R11: u8 = 11u8;
+pub const R12: u8 = 12u8;
+pub const R13: u8 = 13u8;
+pub const R14: u8 = 14u8;
+pub const R15: u8 = 15u8;
+
+// x86_64 SSE2 XMM Register Encodings
+pub const XMM0: u8 = 0u8;
+pub const XMM1: u8 = 1u8;
+pub const XMM2: u8 = 2u8;
+pub const XMM3: u8 = 3u8;
+
+// x86_64 Condition Codes (low 4 bits for Jcc 0x0F 0x80+cc, SETcc 0x0F 0x90+cc, CMOVcc 0x0F 0x40+cc)
+pub const CC_B: u8 = 2u8; // unsigned <  (CF=1)
+pub const CC_AE: u8 = 3u8; // unsigned >= (CF=0)
+pub const CC_E: u8 = 4u8; // ==          (ZF=1)
+pub const CC_NE: u8 = 5u8; // !=          (ZF=0)
+pub const CC_BE: u8 = 6u8; // unsigned <= (CF=1 | ZF=1)
+pub const CC_A: u8 = 7u8; // unsigned >  (CF=0 & ZF=0)
+pub const CC_S: u8 = 8u8; // sign        (SF=1)
+pub const CC_NS: u8 = 9u8; // not sign    (SF=0)
+pub const CC_P: u8 = 10u8; // parity      (PF=1)
+pub const CC_NP: u8 = 11u8; // not parity  (PF=0)
+pub const CC_L: u8 = 12u8; // signed <    (SF!=OF)
+pub const CC_GE: u8 = 13u8; // signed >=   (SF==OF)
+pub const CC_LE: u8 = 14u8; // signed <=   (ZF=1 | SF!=OF)
+pub const CC_G: u8 = 15u8; // signed >    (ZF=0 & SF==OF)
+
+pub struct JitEligibility {
+    pub eligible: Bool,
+    pub reason: String
+}
+
+pub struct JitCode {
+    pub fn_name: String,
+    pub code: Vec<u8>,
+    pub reg_count: usize,
+    pub ret_out_reg: usize,
+    pub slot_count: usize,
+    pub param_regs: Vec<u32>,
+    pub ret_ty: u8,
+    pub block_count: usize,
+    pub inst_count: usize,
+    pub pinned_slots: usize,
+    pub pinned_regs: usize
+}
+
+// =========================================================================
+// Pure-Glorious x86_64 Machine-Code Assembler (`X64Buf`)
+// =========================================================================
+
+struct Rel32Fixup {
+    pos: usize,
+    label: usize
+}
+impl Use<[0, *]> for Rel32Fixup {}
+
+pub struct X64Buf {
+    pub bytes: Vec<u8>,
+    labels: Vec<i64>,
+    fixups: Vec<Rel32Fixup>
+}
+
+fn fits_i8(v: i64) -> Bool { v >= -128i64 and { v <= 127i64 } }
+
+fn fits_i32(v: i64) -> Bool { v >= -2147483648i64 and { v <= 2147483647i64 } }
+
+fn rex_byte(w: Bool, r: u8, x: u8, b: u8) -> u8 {
+    let wb = if(w) { 8u64 } else { 0u64 };
+    let rb = int_shl(int_and(int_shr(r as u64, 3u64), 1u64), 2u64);
+    let xb = int_shl(int_and(int_shr(x as u64, 3u64), 1u64), 1u64);
+    let bb = int_and(int_shr(b as u64, 3u64), 1u64);
+    int_or(64u64, int_or(wb, int_or(rb, int_or(xb, bb)))) as u8
+}
+
+fn modrm_byte(md: u8, reg: u8, rm: u8) -> u8 {
+    let m = int_shl(int_and(md as u64, 3u64), 6u64);
+    let r = int_shl(int_and(reg as u64, 7u64), 3u64);
+    let b = int_and(rm as u64, 7u64);
+    int_or(m, int_or(r, b)) as u8
+}
+
+impl X64Buf {
+    pub fn new() -> X64Buf {
+        X64Buf { bytes: Vec::with_capacity(512usize), labels: Vec::new(), fixups: Vec::new() }
+    }
+
+    pub fn len(self: &Self) -> usize { self.bytes.len() }
+
+    pub fn emit_u8(self: &mut Self, b: u8) { Vec::push(&mut self.bytes, b); }
+
+    pub fn emit_i8(self: &mut Self, v: i64) {
+        Vec::push(&mut self.bytes, int_and(u64_of_i64(v), 255u64) as u8);
+    }
+
+    pub fn emit_u32(self: &mut Self, v: u32) {
+        let x = v as u64;
+        Vec::push(&mut self.bytes, int_and(x, 255u64) as u8);
+        Vec::push(&mut self.bytes, int_and(int_shr(x, 8u64), 255u64) as u8);
+        Vec::push(&mut self.bytes, int_and(int_shr(x, 16u64), 255u64) as u8);
+        Vec::push(&mut self.bytes, int_and(int_shr(x, 24u64), 255u64) as u8);
+    }
+
+    pub fn emit_i32(self: &mut Self, v: i64) {
+        let x = u64_of_i64(v);
+        Vec::push(&mut self.bytes, int_and(x, 255u64) as u8);
+        Vec::push(&mut self.bytes, int_and(int_shr(x, 8u64), 255u64) as u8);
+        Vec::push(&mut self.bytes, int_and(int_shr(x, 16u64), 255u64) as u8);
+        Vec::push(&mut self.bytes, int_and(int_shr(x, 24u64), 255u64) as u8);
+    }
+
+    pub fn emit_u64(self: &mut Self, x: u64) {
+        for(0usize..8usize) {
+            i => Vec::push(&mut self.bytes, int_and(int_shr(x, (i * 8usize) as u64), 255u64) as u8);
+        };
+    }
+
+    fn emit_opt_rex(self: &mut Self, r: u8, b: u8) {
+        if(r >= 8u8 or { b >= 8u8 }) { self.emit_u8(rex_byte(false, r, 0u8, b)); };
+    }
+
+    fn emit_mem_operand(self: &mut Self, reg_field: u8, base: u8, disp: i64) {
+        let base_lo = int_and(base as u64, 7u64) as u8;
+        let need_sib = base_lo == 4u8;
+        if(disp == 0i64 and { base_lo != 5u8 }) {
+            self.emit_u8(modrm_byte(0u8, reg_field, base));
+            if(need_sib) { self.emit_u8(36u8); }; // SIB 0x24: scale=0, index=none, base=rsp/r12
+        } else if(fits_i8(disp)) {
+            self.emit_u8(modrm_byte(1u8, reg_field, base));
+            if(need_sib) { self.emit_u8(36u8); };
+            self.emit_i8(disp);
+        } else {
+            self.emit_u8(modrm_byte(2u8, reg_field, base));
+            if(need_sib) { self.emit_u8(36u8); };
+            self.emit_i32(disp);
+        };
+    }
+
+    // ---- Label Management & Rel32 Fixup Resolution ----
+
+    pub fn new_label(self: &mut Self) -> usize {
+        let id = self.labels.len();
+        Vec::push(&mut self.labels, -1i64);
+        id
+    }
+
+    pub fn bind_label(self: &mut Self, lbl: usize) {
+        if(lbl < self.labels.len()) { self.labels[lbl] = self.bytes.len() as i64; };
+    }
+
+    pub fn finalize(self: &mut Self) -> Result<(), String> {
+        let mut err_msg = String::new();
+        let mut ok = true;
+        for(0usize..self.fixups.len()) {
+            i => {
+                if(ok) {
+                    let fx = self.fixups[i];
+                    if(fx.label >= self.labels.len() or { self.labels[fx.label] < 0i64 }) {
+                        ok = false;
+                        err_msg = String::from("x64_jit: unbound jump label");
+                    } else {
+                        let target = self.labels[fx.label];
+                        let rel = target - ((fx.pos as i64) + 4i64);
+                        if(not(fits_i32(rel))) {
+                            ok = false;
+                            err_msg = String::from("x64_jit: jump target out of rel32 range");
+                        } else {
+                            let x = u64_of_i64(rel);
+                            self.bytes[fx.pos] = int_and(x, 255u64) as u8;
+                            self.bytes[fx.pos + 1usize] = int_and(int_shr(x, 8u64), 255u64) as u8;
+                            self.bytes[fx.pos + 2usize] = int_and(int_shr(x, 16u64), 255u64) as u8;
+                            self.bytes[fx.pos + 3usize] = int_and(int_shr(x, 24u64), 255u64) as u8;
+                        };
+                    };
+                };
+            }
+        };
+        if(ok) { Ok(()) } else { Err(err_msg) }
+    }
+
+    // ---- Stack & Control Flow ----
+
+    pub fn nop(self: &mut Self) { self.emit_u8(144u8); } // 0x90
+
+    pub fn ret(self: &mut Self) { self.emit_u8(195u8); } // 0xC3
+
+    pub fn push_r(self: &mut Self, r: u8) {
+        if(r >= 8u8) { self.emit_u8(65u8); }; // 0x41 REX.B
+        self.emit_u8((80u64 + int_and(r as u64, 7u64)) as u8); // 0x50 + rd
+    }
+
+    pub fn pop_r(self: &mut Self, r: u8) {
+        if(r >= 8u8) { self.emit_u8(65u8); }; // 0x41 REX.B
+        self.emit_u8((88u64 + int_and(r as u64, 7u64)) as u8); // 0x58 + rd
+    }
+
+    pub fn jmp_rel32(self: &mut Self, lbl: usize) {
+        self.emit_u8(233u8); // 0xE9
+        let pos = self.bytes.len();
+        self.emit_u32(0u32);
+        Vec::push(&mut self.fixups, Rel32Fixup { pos: pos, label: lbl });
+    }
+
+    pub fn jcc_rel32(self: &mut Self, cc: u8, lbl: usize) {
+        self.emit_u8(15u8); // 0x0F
+        self.emit_u8((128u64 + int_and(cc as u64, 15u64)) as u8); // 0x80 + cc
+        let pos = self.bytes.len();
+        self.emit_u32(0u32);
+        Vec::push(&mut self.fixups, Rel32Fixup { pos: pos, label: lbl });
+    }
+
+    // ---- Data Movement ----
+
+    pub fn mov_rr(self: &mut Self, dst: u8, src: u8) {
+        if(dst != src) {
+            self.emit_u8(rex_byte(true, src, 0u8, dst));
+            self.emit_u8(137u8); // 0x89
+            self.emit_u8(modrm_byte(3u8, src, dst));
+        };
+    }
+
+    pub fn mov_rr32(self: &mut Self, dst: u8, src: u8) {
+        self.emit_opt_rex(src, dst);
+        self.emit_u8(137u8); // 0x89 (32-bit zero-extends to 64-bit)
+        self.emit_u8(modrm_byte(3u8, src, dst));
+    }
+
+    pub fn mov_ri32(self: &mut Self, dst: u8, imm: u32) {
+        if(dst >= 8u8) { self.emit_u8(65u8); };
+        self.emit_u8((184u64 + int_and(dst as u64, 7u64)) as u8); // 0xB8 + rd
+        self.emit_u32(imm);
+    }
+
+    pub fn mov_ri64(self: &mut Self, dst: u8, imm: u64) {
+        if(imm == 0u64) {
+            self.xor_rr32(dst, dst);
+        } else if(imm <= 4294967295u64) {
+            self.mov_ri32(dst, imm as u32);
+        } else {
+            let si = i64_of_u64(imm);
+            if(fits_i32(si)) {
+                self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+                self.emit_u8(199u8); // 0xC7 /0 imm32 sign-extended
+                self.emit_u8(modrm_byte(3u8, 0u8, dst));
+                self.emit_i32(si);
+            } else {
+                self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+                self.emit_u8((184u64 + int_and(dst as u64, 7u64)) as u8); // 0xB8 + rd
+                self.emit_u64(imm);
+            };
+        };
+    }
+
+    pub fn mov_rm(self: &mut Self, dst: u8, base: u8, disp: i64) {
+        self.emit_u8(rex_byte(true, dst, 0u8, base));
+        self.emit_u8(139u8); // 0x8B
+        self.emit_mem_operand(dst, base, disp);
+    }
+
+    pub fn mov_mr(self: &mut Self, base: u8, disp: i64, src: u8) {
+        self.emit_u8(rex_byte(true, src, 0u8, base));
+        self.emit_u8(137u8); // 0x89
+        self.emit_mem_operand(src, base, disp);
+    }
+
+    pub fn movzx_r64_r8(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, dst, 0u8, src));
+        self.emit_u8(15u8);
+        self.emit_u8(182u8); // 0x0F 0xB6
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn movzx_r64_r16(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, dst, 0u8, src));
+        self.emit_u8(15u8);
+        self.emit_u8(183u8); // 0x0F 0xB7
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn movsx_r64_r8(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, dst, 0u8, src));
+        self.emit_u8(15u8);
+        self.emit_u8(190u8); // 0x0F 0xBE
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn movsx_r64_r16(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, dst, 0u8, src));
+        self.emit_u8(15u8);
+        self.emit_u8(191u8); // 0x0F 0xBF
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn movsx_r64_r32(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, dst, 0u8, src));
+        self.emit_u8(99u8); // 0x63 MOVSXD
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn cmovcc_rr(self: &mut Self, cc: u8, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, dst, 0u8, src));
+        self.emit_u8(15u8);
+        self.emit_u8((64u64 + int_and(cc as u64, 15u64)) as u8); // 0x40 + cc
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    // ---- Integer Arithmetic & Bitwise ----
+
+    pub fn add_rr(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, src, 0u8, dst));
+        self.emit_u8(1u8); // 0x01
+        self.emit_u8(modrm_byte(3u8, src, dst));
+    }
+
+    pub fn add_ri32(self: &mut Self, dst: u8, imm: i64) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+        if(fits_i8(imm)) {
+            self.emit_u8(131u8); // 0x83 /0 ib
+            self.emit_u8(modrm_byte(3u8, 0u8, dst));
+            self.emit_i8(imm);
+        } else {
+            self.emit_u8(129u8); // 0x81 /0 id
+            self.emit_u8(modrm_byte(3u8, 0u8, dst));
+            self.emit_i32(imm);
+        };
+    }
+
+    pub fn sub_rr(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, src, 0u8, dst));
+        self.emit_u8(41u8); // 0x29
+        self.emit_u8(modrm_byte(3u8, src, dst));
+    }
+
+    pub fn sub_ri32(self: &mut Self, dst: u8, imm: i64) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+        if(fits_i8(imm)) {
+            self.emit_u8(131u8); // 0x83 /5 ib
+            self.emit_u8(modrm_byte(3u8, 5u8, dst));
+            self.emit_i8(imm);
+        } else {
+            self.emit_u8(129u8); // 0x81 /5 id
+            self.emit_u8(modrm_byte(3u8, 5u8, dst));
+            self.emit_i32(imm);
+        };
+    }
+
+    pub fn imul_rr(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, dst, 0u8, src));
+        self.emit_u8(15u8);
+        self.emit_u8(175u8); // 0x0F 0xAF
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn imul_rri32(self: &mut Self, dst: u8, src: u8, imm: i64) {
+        self.emit_u8(rex_byte(true, dst, 0u8, src));
+        if(fits_i8(imm)) {
+            self.emit_u8(107u8); // 0x6B /r ib
+            self.emit_u8(modrm_byte(3u8, dst, src));
+            self.emit_i8(imm);
+        } else {
+            self.emit_u8(105u8); // 0x69 /r id
+            self.emit_u8(modrm_byte(3u8, dst, src));
+            self.emit_i32(imm);
+        };
+    }
+
+    pub fn neg_r(self: &mut Self, dst: u8) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+        self.emit_u8(247u8); // 0xF7 /3
+        self.emit_u8(modrm_byte(3u8, 3u8, dst));
+    }
+
+    pub fn cqo(self: &mut Self) {
+        self.emit_u8(72u8); // 0x48 REX.W
+        self.emit_u8(153u8); // 0x99 CQO
+    }
+
+    pub fn idiv_r(self: &mut Self, divisor: u8) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, divisor));
+        self.emit_u8(247u8); // 0xF7 /7
+        self.emit_u8(modrm_byte(3u8, 7u8, divisor));
+    }
+
+    pub fn div_r(self: &mut Self, divisor: u8) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, divisor));
+        self.emit_u8(247u8); // 0xF7 /6
+        self.emit_u8(modrm_byte(3u8, 6u8, divisor));
+    }
+
+    pub fn and_rr(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, src, 0u8, dst));
+        self.emit_u8(33u8); // 0x21
+        self.emit_u8(modrm_byte(3u8, src, dst));
+    }
+
+    pub fn and_ri32(self: &mut Self, dst: u8, imm: i64) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+        if(fits_i8(imm)) {
+            self.emit_u8(131u8); // 0x83 /4 ib
+            self.emit_u8(modrm_byte(3u8, 4u8, dst));
+            self.emit_i8(imm);
+        } else {
+            self.emit_u8(129u8); // 0x81 /4 id
+            self.emit_u8(modrm_byte(3u8, 4u8, dst));
+            self.emit_i32(imm);
+        };
+    }
+
+    pub fn or_rr(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, src, 0u8, dst));
+        self.emit_u8(9u8); // 0x09
+        self.emit_u8(modrm_byte(3u8, src, dst));
+    }
+
+    pub fn xor_rr(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(rex_byte(true, src, 0u8, dst));
+        self.emit_u8(49u8); // 0x31
+        self.emit_u8(modrm_byte(3u8, src, dst));
+    }
+
+    pub fn xor_rr32(self: &mut Self, dst: u8, src: u8) {
+        self.emit_opt_rex(src, dst);
+        self.emit_u8(49u8); // 0x31 (32-bit zero-extends to 64-bit)
+        self.emit_u8(modrm_byte(3u8, src, dst));
+    }
+
+    pub fn shl_cl(self: &mut Self, dst: u8) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+        self.emit_u8(211u8); // 0xD3 /4
+        self.emit_u8(modrm_byte(3u8, 4u8, dst));
+    }
+
+    pub fn shr_cl(self: &mut Self, dst: u8) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+        self.emit_u8(211u8); // 0xD3 /5
+        self.emit_u8(modrm_byte(3u8, 5u8, dst));
+    }
+
+    pub fn sar_cl(self: &mut Self, dst: u8) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+        self.emit_u8(211u8); // 0xD3 /7
+        self.emit_u8(modrm_byte(3u8, 7u8, dst));
+    }
+
+    pub fn shr_ri8(self: &mut Self, dst: u8, sh: u8) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, dst));
+        self.emit_u8(193u8); // 0xC1 /5 ib
+        self.emit_u8(modrm_byte(3u8, 5u8, dst));
+        self.emit_u8(int_and(sh as u64, 63u64) as u8);
+    }
+
+    // ---- Comparisons & Flags ----
+
+    pub fn cmp_rr(self: &mut Self, lhs: u8, rhs: u8) {
+        self.emit_u8(rex_byte(true, rhs, 0u8, lhs));
+        self.emit_u8(57u8); // 0x39 CMP r/m64, r64
+        self.emit_u8(modrm_byte(3u8, rhs, lhs));
+    }
+
+    pub fn cmp_ri32(self: &mut Self, lhs: u8, imm: i64) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, lhs));
+        if(fits_i8(imm)) {
+            self.emit_u8(131u8); // 0x83 /7 ib
+            self.emit_u8(modrm_byte(3u8, 7u8, lhs));
+            self.emit_i8(imm);
+        } else {
+            self.emit_u8(129u8); // 0x81 /7 id
+            self.emit_u8(modrm_byte(3u8, 7u8, lhs));
+            self.emit_i32(imm);
+        };
+    }
+
+    pub fn test_rr(self: &mut Self, a: u8, b: u8) {
+        self.emit_u8(rex_byte(true, b, 0u8, a));
+        self.emit_u8(133u8); // 0x85 TEST r/m64, r64
+        self.emit_u8(modrm_byte(3u8, b, a));
+    }
+
+    pub fn test_ri32(self: &mut Self, a: u8, imm: i64) {
+        self.emit_u8(rex_byte(true, 0u8, 0u8, a));
+        self.emit_u8(247u8); // 0xF7 /0 id
+        self.emit_u8(modrm_byte(3u8, 0u8, a));
+        self.emit_i32(imm);
+    }
+
+    pub fn setcc(self: &mut Self, cc: u8, dst: u8) {
+        if(dst >= 4u8) { self.emit_u8(rex_byte(false, 0u8, 0u8, dst)); };
+        self.emit_u8(15u8);
+        self.emit_u8((144u64 + int_and(cc as u64, 15u64)) as u8); // 0x0F 0x90 + cc
+        self.emit_u8(modrm_byte(3u8, 0u8, dst));
+    }
+
+    // ---- SSE2 Scalar Float (`f32` / `f64`) Instructions ----
+
+    pub fn movd_xr(self: &mut Self, xmm: u8, gpr: u8) {
+        self.emit_u8(102u8); // 0x66
+        self.emit_opt_rex(xmm, gpr);
+        self.emit_u8(15u8);
+        self.emit_u8(110u8); // 0x6E MOVD xmm, r32
+        self.emit_u8(modrm_byte(3u8, xmm, gpr));
+    }
+
+    pub fn movd_rx(self: &mut Self, gpr: u8, xmm: u8) {
+        self.emit_u8(102u8); // 0x66
+        self.emit_opt_rex(xmm, gpr);
+        self.emit_u8(15u8);
+        self.emit_u8(126u8); // 0x7E MOVD r32, xmm (zero-extends to 64-bit)
+        self.emit_u8(modrm_byte(3u8, xmm, gpr));
+    }
+
+    pub fn movq_xr(self: &mut Self, xmm: u8, gpr: u8) {
+        self.emit_u8(102u8); // 0x66
+        self.emit_u8(rex_byte(true, xmm, 0u8, gpr));
+        self.emit_u8(15u8);
+        self.emit_u8(110u8); // 0x6E MOVQ xmm, r64
+        self.emit_u8(modrm_byte(3u8, xmm, gpr));
+    }
+
+    pub fn movq_rx(self: &mut Self, gpr: u8, xmm: u8) {
+        self.emit_u8(102u8); // 0x66
+        self.emit_u8(rex_byte(true, xmm, 0u8, gpr));
+        self.emit_u8(15u8);
+        self.emit_u8(126u8); // 0x7E MOVQ r64, xmm
+        self.emit_u8(modrm_byte(3u8, xmm, gpr));
+    }
+
+    pub fn movss_xx(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(16u8); // 0x10
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn movss_xm(self: &mut Self, xmm: u8, base: u8, disp: i64) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_opt_rex(xmm, base);
+        self.emit_u8(15u8);
+        self.emit_u8(16u8); // 0x10
+        self.emit_mem_operand(xmm, base, disp);
+    }
+
+    pub fn movss_mx(self: &mut Self, base: u8, disp: i64, xmm: u8) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_opt_rex(xmm, base);
+        self.emit_u8(15u8);
+        self.emit_u8(17u8); // 0x11
+        self.emit_mem_operand(xmm, base, disp);
+    }
+
+    pub fn addss(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(88u8); // 0x58
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn subss(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(92u8); // 0x5C
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn mulss(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(89u8); // 0x59
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn divss(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(94u8); // 0x5E
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn ucomiss(self: &mut Self, a: u8, b: u8) {
+        self.emit_opt_rex(a, b);
+        self.emit_u8(15u8);
+        self.emit_u8(46u8); // 0x2E
+        self.emit_u8(modrm_byte(3u8, a, b));
+    }
+
+    pub fn xorps(self: &mut Self, a: u8, b: u8) {
+        self.emit_opt_rex(a, b);
+        self.emit_u8(15u8);
+        self.emit_u8(87u8); // 0x57
+        self.emit_u8(modrm_byte(3u8, a, b));
+    }
+
+    pub fn addsd(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(242u8); // 0xF2
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(88u8); // 0x58
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn subsd(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(242u8); // 0xF2
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(92u8); // 0x5C
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn mulsd(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(242u8); // 0xF2
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(89u8); // 0x59
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn divsd(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(242u8); // 0xF2
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(94u8); // 0x5E
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn sqrtsd(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(242u8); // 0xF2
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(81u8); // 0x51
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn ucomisd(self: &mut Self, a: u8, b: u8) {
+        self.emit_u8(102u8); // 0x66
+        self.emit_opt_rex(a, b);
+        self.emit_u8(15u8);
+        self.emit_u8(46u8); // 0x2E
+        self.emit_u8(modrm_byte(3u8, a, b));
+    }
+
+    pub fn cvtsi2ss_r64(self: &mut Self, xmm: u8, gpr: u8) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_u8(rex_byte(true, xmm, 0u8, gpr));
+        self.emit_u8(15u8);
+        self.emit_u8(42u8); // 0x2A
+        self.emit_u8(modrm_byte(3u8, xmm, gpr));
+    }
+
+    pub fn cvttss2si_r64(self: &mut Self, gpr: u8, xmm: u8) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_u8(rex_byte(true, gpr, 0u8, xmm));
+        self.emit_u8(15u8);
+        self.emit_u8(44u8); // 0x2C
+        self.emit_u8(modrm_byte(3u8, gpr, xmm));
+    }
+
+    pub fn cvtsi2sd_r64(self: &mut Self, xmm: u8, gpr: u8) {
+        self.emit_u8(242u8); // 0xF2
+        self.emit_u8(rex_byte(true, xmm, 0u8, gpr));
+        self.emit_u8(15u8);
+        self.emit_u8(42u8); // 0x2A
+        self.emit_u8(modrm_byte(3u8, xmm, gpr));
+    }
+
+    pub fn cvttsd2si_r64(self: &mut Self, gpr: u8, xmm: u8) {
+        self.emit_u8(242u8); // 0xF2
+        self.emit_u8(rex_byte(true, gpr, 0u8, xmm));
+        self.emit_u8(15u8);
+        self.emit_u8(44u8); // 0x2C
+        self.emit_u8(modrm_byte(3u8, gpr, xmm));
+    }
+
+    pub fn cvtss2sd(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(243u8); // 0xF3
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(90u8); // 0x5A
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+
+    pub fn cvtsd2ss(self: &mut Self, dst: u8, src: u8) {
+        self.emit_u8(242u8); // 0xF2
+        self.emit_opt_rex(dst, src);
+        self.emit_u8(15u8);
+        self.emit_u8(90u8); // 0x5A
+        self.emit_u8(modrm_byte(3u8, dst, src));
+    }
+}
+
+// =========================================================================
+// JIT Eligibility Analysis (Graceful Bailout to `GbcVm` Interpreter)
+// =========================================================================
+
+fn inst_is_jit_supported(f: &GbcFn, inst: &GbcInst) -> Bool {
+    if(inst.dead) {
+        true
+    } else {
+        let op = inst.op;
+        let nregs = f.val_tys.len();
+        let nslots = f.slot_tys.len();
+        let res_ok = inst.res == GBC_NONE_U32 or { (inst.res as usize) < nregs };
+        if(not(res_ok)) {
+            false
+        } else if(op == 0u8 or { op == 2u8 } or { op == 3u8 } or { op == 4u8 } or { op == 32u8 }) {
+            true
+        } else if(op == 1u8 or { op == 22u8 } or { op == 23u8 }) {
+            (inst.a as usize) < nregs
+        } else if(op == 5u8) {
+            (inst.a as usize) < nregs and { (inst.b as usize) < nregs } and { inst.sub <= 16u32 }
+        } else if(op == 6u8) {
+            (inst.a as usize) < nregs and { (inst.b as usize) < nregs } and { inst.sub <= 5u32 }
+        } else if(op == 7u8) {
+            (inst.a as usize) < nregs and { (inst.b as usize) < nregs } and { inst.sub <= 15u32 }
+        } else if(op == 8u8) {
+            (inst.a as usize) < nregs and { inst.sub <= 9u32 }
+        } else if(op == 9u8 or { op == 10u8 }) {
+            (inst.a as usize) < nregs and { (inst.b as usize) < nregs }
+                and { (inst.c as usize) < nregs }
+        } else if(op == 11u8) {
+            (inst.a as usize) < nslots
+        } else if(op == 12u8) {
+            (inst.a as usize) < nslots and { (inst.b as usize) < nregs }
+        } else if(op == OP_ADD_IMM_I64 or { op == OP_SUB_IMM_I64 } or { op == OP_MUL_IMM_I64 }
+            or { op == OP_SREM_IMM_I64 } or { op == OP_ADD_IMM_F32 }) {
+            (inst.a as usize) < nregs
+        } else if(op == OP_ADD_I64 or { op == OP_SUB_I64 } or { op == OP_ADD_F32 }
+            or { op == OP_SUB_F32 } or { op == OP_MUL_F32 }) {
+            (inst.a as usize) < nregs and { (inst.b as usize) < nregs }
+        } else if(op == OP_SLOT_ADD_IMM_I64) {
+            (inst.a as usize) < nslots
+        } else {
+            false
+        }
+    }
+}
+
+fn term_is_jit_supported(f: &GbcFn, term: &GbcTerm) -> Bool {
+    let nblks = f.blocks.len();
+    let nregs = f.val_tys.len();
+    let tag = term.tag;
+    if(tag == 0u8) {
+        true
+    } else if(tag == 1u8) {
+        term.a == GBC_NONE_U32 or { (term.a as usize) < nregs }
+    } else if(tag == 2u8) {
+        (term.a as usize) < nblks and { (term.b as usize) + (term.c as usize) <= f.args.len() }
+    } else if(tag == 3u8) {
+        (term.a as usize) < nregs and { (term.b as usize) < nblks }
+            and { (term.e as usize) < nblks }
+            and { (term.c as usize) + (term.d as usize) <= f.args.len() }
+            and { (term.f as usize) + (term.g as usize) <= f.args.len() }
+    } else if(tag == 4u8) {
+        (term.a as usize) < nregs and { (term.b as usize) < nblks }
+            and { (term.c as usize) + (term.d as usize) <= f.args.len() }
+            and { (term.e as usize) + (term.f as usize) <= f.sw_vals.len() }
+            and { (term.e as usize) + (term.f as usize) <= f.sw_blks.len() }
+    } else if(tag >= TERM_CMP_BR_LT_I64 and { tag <= TERM_CMP_BR_ULT_I64 }) {
+        (term.a as usize) < nregs and { (term.d as usize) < nregs }
+            and { (term.b as usize) < nblks } and { (term.e as usize) < nblks }
+    } else {
+        false
+    }
+}
+
+pub fn check_jit_eligibility(f: &GbcFn) -> JitEligibility {
+    if(f.blocks.len() == 0usize) {
+        JitEligibility { eligible: false, reason: String::from("function has no basic blocks") }
+    } else if(f.frame_sizes.len() > 0usize) {
+        JitEligibility {
+            eligible: false,
+            reason: String::from("function uses sandbox frame buffers (fallback to GbcVm)")
+        }
+    } else {
+        let mut ok = true;
+        let mut reason = String::new();
+        for(0usize..f.blocks.len()) {
+            bi => {
+                if(ok) {
+                    let blk = &f.blocks[bi];
+                    for(0usize..blk.insts.len()) {
+                        ii => {
+                            if(ok) {
+                                let iid = blk.insts[ii] as usize;
+                                if(iid >= f.insts.len()) {
+                                    ok = false;
+                                    reason = String::from("instruction index out of bounds");
+                                } else {
+                                    let inst = &f.insts[iid];
+                                    if(not(inst_is_jit_supported(f, inst))) {
+                                        ok = false;
+                                        reason = String::from(
+                                            "unsupported opcode (fallback to GbcVm): op="
+                                        ) + (inst.op as i64).to_string().as_str();
+                                    };
+                                };
+                            };
+                        }
+                    };
+                    if(ok and { not(term_is_jit_supported(f, &blk.term)) }) {
+                        ok = false;
+                        reason = String::from("unsupported terminator (fallback to GbcVm): tag=")
+                            + (blk.term.tag as i64).to_string().as_str();
+                    };
+                };
+            }
+        };
+        JitEligibility { eligible: ok, reason: reason }
+    }
+}
+
+pub fn is_jit_eligible(f: &GbcFn) -> Bool {
+    let elig = check_jit_eligibility(f);
+    elig.eligible
+}
+
+// =========================================================================
+// Register Pinning & Code Generation Context
+// =========================================================================
+
+const NO_PIN: u8 = 255u8;
+
+struct JitCtx {
+    buf: X64Buf,
+    slot_pin: Vec<u8>,
+    reg_pin: Vec<u8>,
+    pinned_slot_ids: Vec<usize>,
+    pinned_slot_gprs: Vec<u8>,
+    pinned_reg_ids: Vec<usize>,
+    pinned_reg_gprs: Vec<u8>,
+    ret_out_offset: i64,
+    lbl_ok: usize,
+    lbl_fuel: usize,
+    lbl_trap_div: usize,
+    lbl_trap_unreach: usize
+}
+
+fn select_pinned_slots(f: &GbcFn) -> (Vec<u8>, Vec<usize>, Vec<u8>) {
+    let nslots = f.slot_tys.len();
+    let mut counts: Vec<u32> = Vec::with_capacity(nslots);
+    let mut pin: Vec<u8> = Vec::with_capacity(nslots);
+    for(0usize..nslots) {
+        _ => {
+            Vec::push(&mut counts, 0u32);
+            Vec::push(&mut pin, NO_PIN);
+        }
+    };
+    for(0usize..f.blocks.len()) {
+        bi => {
+            let blk = &f.blocks[bi];
+            for(0usize..blk.insts.len()) {
+                ii => {
+                    let inst = &f.insts[blk.insts[ii] as usize];
+                    if(not(inst.dead)) {
+                        let op = inst.op;
+                        if((op == 11u8 or { op == 12u8 } or { op == OP_SLOT_ADD_IMM_I64 })
+                            and { (inst.a as usize) < nslots }) {
+                            counts[inst.a as usize] = counts[inst.a as usize] + 1u32;
+                        };
+                    };
+                }
+            };
+        }
+    };
+    let mut pool: Vec<u8> = Vec::with_capacity(4usize);
+    Vec::push(&mut pool, RBX);
+    Vec::push(&mut pool, R8);
+    Vec::push(&mut pool, R9);
+    Vec::push(&mut pool, R10);
+
+    let mut chosen_ids: Vec<usize> = Vec::with_capacity(4usize);
+    let mut chosen_gprs: Vec<u8> = Vec::with_capacity(4usize);
+    for(0usize..pool.len()) {
+        pi => {
+            let mut best_cnt = 0u32;
+            let mut best_si = nslots;
+            for(0usize..nslots) {
+                si => {
+                    if(pin[si] == NO_PIN and { counts[si] > best_cnt }) {
+                        best_cnt = counts[si];
+                        best_si = si;
+                    };
+                }
+            };
+            if(best_si < nslots) {
+                let gpr = pool[pi];
+                pin[best_si] = gpr;
+                Vec::push(&mut chosen_ids, best_si);
+                Vec::push(&mut chosen_gprs, gpr);
+            };
+        }
+    };
+    (pin, chosen_ids, chosen_gprs)
+}
+
+fn bump_reg_score(scores: &mut Vec<u32>, r: u32, weight: u32) {
+    if(r != GBC_NONE_U32 and { (r as usize) < scores.len() }) {
+        scores[r as usize] = scores[r as usize] + weight;
+    };
+}
+
+fn select_pinned_regs(f: &GbcFn) -> (Vec<u8>, Vec<usize>, Vec<u8>) {
+    let nregs = f.val_tys.len();
+    let mut scores: Vec<u32> = Vec::with_capacity(nregs);
+    let mut pin: Vec<u8> = Vec::with_capacity(nregs);
+    for(0usize..nregs) {
+        _ => {
+            Vec::push(&mut scores, 0u32);
+            Vec::push(&mut pin, NO_PIN);
+        }
+    };
+    for(0usize..f.params.len()) { i => bump_reg_score(&mut scores, f.params[i], 2u32); };
+    for(0usize..f.blocks.len()) {
+        bi => {
+            let blk = &f.blocks[bi];
+            // Weight non-entry blocks higher since loop bodies usually sit at bi > 0.
+            let w = if(bi > 0usize) { 4u32 } else { 1u32 };
+            for(0usize..blk.insts.len()) {
+                ii => {
+                    let inst = &f.insts[blk.insts[ii] as usize];
+                    if(not(inst.dead)) {
+                        bump_reg_score(&mut scores, inst.res, w);
+                        let op = inst.op;
+                        if(op == 1u8 or { op == 8u8 } or { op == 22u8 } or { op == 23u8 }
+                            or { op == OP_ADD_IMM_I64 } or { op == OP_SUB_IMM_I64 }
+                            or { op == OP_MUL_IMM_I64 } or { op == OP_SREM_IMM_I64 }
+                            or { op == OP_ADD_IMM_F32 }) {
+                            bump_reg_score(&mut scores, inst.a, w);
+                        } else if(op == 5u8 or { op == 6u8 } or { op == 7u8 }
+                            or { op == OP_ADD_I64 } or { op == OP_SUB_I64 } or { op == OP_ADD_F32 }
+                            or { op == OP_SUB_F32 } or { op == OP_MUL_F32 }) {
+                            bump_reg_score(&mut scores, inst.a, w);
+                            bump_reg_score(&mut scores, inst.b, w);
+                        } else if(op == 9u8 or { op == 10u8 }) {
+                            bump_reg_score(&mut scores, inst.a, w);
+                            bump_reg_score(&mut scores, inst.b, w);
+                            bump_reg_score(&mut scores, inst.c, w);
+                        } else if(op == 12u8) {
+                            bump_reg_score(&mut scores, inst.b, w);
+                        } else {};
+                    };
+                }
+            };
+            let t = &blk.term;
+            if(t.tag == 1u8 or { t.tag == 3u8 } or { t.tag == 4u8 }) {
+                bump_reg_score(&mut scores, t.a, w);
+            } else if(t.tag >= TERM_CMP_BR_LT_I64 and { t.tag <= TERM_CMP_BR_ULT_I64 }) {
+                bump_reg_score(&mut scores, t.a, w * 2u32);
+                bump_reg_score(&mut scores, t.d, w * 2u32);
+            } else {};
+        }
+    };
+    let mut pool: Vec<u8> = Vec::with_capacity(2usize);
+    Vec::push(&mut pool, RSI);
+    Vec::push(&mut pool, RDI);
+
+    let mut chosen_ids: Vec<usize> = Vec::with_capacity(2usize);
+    let mut chosen_gprs: Vec<u8> = Vec::with_capacity(2usize);
+    for(0usize..pool.len()) {
+        pi => {
+            let mut best_sc = 0u32;
+            let mut best_ri = nregs;
+            for(0usize..nregs) {
+                ri => {
+                    if(pin[ri] == NO_PIN and { scores[ri] > best_sc }) {
+                        best_sc = scores[ri];
+                        best_ri = ri;
+                    };
+                }
+            };
+            if(best_ri < nregs) {
+                let gpr = pool[pi];
+                pin[best_ri] = gpr;
+                Vec::push(&mut chosen_ids, best_ri);
+                Vec::push(&mut chosen_gprs, gpr);
+            };
+        }
+    };
+    (pin, chosen_ids, chosen_gprs)
+}
+
+impl JitCtx {
+    fn reg_gpr(self: &Self, r: u32) -> u8 {
+        let idx = r as usize;
+        if(idx < self.reg_pin.len()) { self.reg_pin[idx] } else { NO_PIN }
+    }
+
+    fn slot_gpr(self: &Self, s: u32) -> u8 {
+        let idx = s as usize;
+        if(idx < self.slot_pin.len()) { self.slot_pin[idx] } else { NO_PIN }
+    }
+
+    fn load_reg(self: &mut Self, dst: u8, r: u32) {
+        if(r == GBC_NONE_U32) {
+            self.buf.xor_rr32(dst, dst);
+        } else {
+            let pg = self.reg_gpr(r);
+            if(pg != NO_PIN) {
+                self.buf.mov_rr(dst, pg);
+            } else {
+                self.buf.mov_rm(dst, R12, (r as i64) * 8i64);
+            };
+        };
+    }
+
+    fn store_reg(self: &mut Self, r: u32, src: u8) {
+        if(r != GBC_NONE_U32) {
+            let pg = self.reg_gpr(r);
+            if(pg != NO_PIN) {
+                self.buf.mov_rr(pg, src);
+            } else {
+                self.buf.mov_mr(R12, (r as i64) * 8i64, src);
+            };
+        };
+    }
+
+    fn load_slot(self: &mut Self, dst: u8, s: u32) {
+        let sg = self.slot_gpr(s);
+        if(sg != NO_PIN) {
+            self.buf.mov_rr(dst, sg);
+        } else {
+            self.buf.mov_rm(dst, R14, (s as i64) * 8i64);
+        };
+    }
+
+    fn store_slot(self: &mut Self, s: u32, src: u8) {
+        let sg = self.slot_gpr(s);
+        if(sg != NO_PIN) {
+            self.buf.mov_rr(sg, src);
+        } else {
+            self.buf.mov_mr(R14, (s as i64) * 8i64, src);
+        };
+    }
+
+    fn emit_mask_ty(self: &mut Self, dst: u8, ty: u8) {
+        if(ty == TY_I1) {
+            self.buf.and_ri32(dst, 1i64);
+        } else if(ty == TY_I8) {
+            self.buf.movzx_r64_r8(dst, dst);
+        } else if(ty == TY_I16) {
+            self.buf.movzx_r64_r16(dst, dst);
+        } else if(ty == TY_I32 or { ty == TY_F32 }) {
+            self.buf.mov_rr32(dst, dst);
+        } else {};
+    }
+
+    fn emit_sext_ty(self: &mut Self, dst: u8, ty: u8) {
+        if(ty == TY_I1) {
+            self.buf.and_ri32(dst, 1i64);
+            self.buf.neg_r(dst);
+        } else if(ty == TY_I8) {
+            self.buf.movsx_r64_r8(dst, dst);
+        } else if(ty == TY_I16) {
+            self.buf.movsx_r64_r16(dst, dst);
+        } else if(ty == TY_I32) {
+            self.buf.movsx_r64_r32(dst, dst);
+        } else {};
+    }
+
+    fn emit_spill_pinned_slots(self: &mut Self) {
+        for(0usize..self.pinned_slot_ids.len()) {
+            i => {
+                let sid = self.pinned_slot_ids[i];
+                let gpr = self.pinned_slot_gprs[i];
+                self.buf.mov_mr(R14, (sid as i64) * 8i64, gpr);
+            }
+        };
+    }
+
+    fn emit_block_args(self: &mut Self, f: &GbcFn, dst_blk: usize, start: usize, len: usize) {
+        if(len > 0usize and { dst_blk < f.blocks.len() }) {
+            let bparams = &f.blocks[dst_blk].params;
+            let n = if(len < bparams.len()) { len } else { bparams.len() };
+            if(n == 1usize) {
+                let src_r = f.args[start];
+                let dst_r = bparams[0];
+                if(src_r != dst_r) {
+                    self.load_reg(RAX, src_r);
+                    self.store_reg(dst_r, RAX);
+                };
+            } else if(n > 1usize) {
+                // Parallel stack copy handles arbitrary SSA phi permutation cycles safely.
+                for(0usize..n) {
+                    i => {
+                        self.load_reg(RAX, f.args[start + i]);
+                        self.buf.push_r(RAX);
+                    }
+                };
+                for(0usize..n) {
+                    k => {
+                        let idx = (n - 1usize) - k;
+                        self.buf.pop_r(RAX);
+                        self.store_reg(bparams[idx], RAX);
+                    }
+                };
+            } else {};
+        };
+    }
+
+    fn emit_bin(self: &mut Self, sub: u32, ty: u8, reg_a: u32, reg_b: u32, res: u32) {
+        self.load_reg(RAX, reg_a);
+        self.load_reg(RCX, reg_b);
+        if(sub >= 13u32) {
+            if(ty == TY_F64) {
+                self.buf.movq_xr(XMM0, RAX);
+                self.buf.movq_xr(XMM1, RCX);
+                if(sub == 13u32) { self.buf.addsd(XMM0, XMM1); }
+                else if(sub == 14u32) { self.buf.subsd(XMM0, XMM1); }
+                else if(sub == 15u32) { self.buf.mulsd(XMM0, XMM1); }
+                else { self.buf.divsd(XMM0, XMM1); };
+                self.buf.movq_rx(RAX, XMM0);
+            } else {
+                self.buf.movd_xr(XMM0, RAX);
+                self.buf.movd_xr(XMM1, RCX);
+                if(sub == 13u32) { self.buf.addss(XMM0, XMM1); }
+                else if(sub == 14u32) { self.buf.subss(XMM0, XMM1); }
+                else if(sub == 15u32) { self.buf.mulss(XMM0, XMM1); }
+                else { self.buf.divss(XMM0, XMM1); };
+                self.buf.movd_rx(RAX, XMM0);
+            };
+            self.store_reg(res, RAX);
+        } else if(sub == 0u32) {
+            self.buf.add_rr(RAX, RCX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 1u32) {
+            self.buf.sub_rr(RAX, RCX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 2u32) {
+            self.buf.imul_rr(RAX, RCX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 3u32) {
+            // Signed division with zero & INT64_MIN / -1 guards.
+            self.emit_sext_ty(RAX, ty);
+            self.emit_sext_ty(RCX, ty);
+            self.buf.test_rr(RCX, RCX);
+            self.buf.jcc_rel32(CC_E, self.lbl_trap_div);
+            let lbl_div = self.buf.new_label();
+            self.buf.cmp_ri32(RCX, -1i64);
+            self.buf.jcc_rel32(CC_NE, lbl_div);
+            self.buf.mov_ri64(R11, 9223372036854775808u64);
+            self.buf.cmp_rr(RAX, R11);
+            self.buf.jcc_rel32(CC_E, self.lbl_trap_div);
+            self.buf.bind_label(lbl_div);
+            self.buf.cqo();
+            self.buf.idiv_r(RCX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 4u32) {
+            // Unsigned division with zero guard.
+            self.emit_mask_ty(RAX, ty);
+            self.emit_mask_ty(RCX, ty);
+            self.buf.test_rr(RCX, RCX);
+            self.buf.jcc_rel32(CC_E, self.lbl_trap_div);
+            self.buf.xor_rr32(RDX, RDX);
+            self.buf.div_r(RCX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 5u32) {
+            // Signed remainder with zero & INT64_MIN % -1 == 0 guard.
+            self.emit_sext_ty(RAX, ty);
+            self.emit_sext_ty(RCX, ty);
+            self.buf.test_rr(RCX, RCX);
+            self.buf.jcc_rel32(CC_E, self.lbl_trap_div);
+            let lbl_rem = self.buf.new_label();
+            let lbl_done = self.buf.new_label();
+            self.buf.cmp_ri32(RCX, -1i64);
+            self.buf.jcc_rel32(CC_NE, lbl_rem);
+            self.buf.mov_ri64(R11, 9223372036854775808u64);
+            self.buf.cmp_rr(RAX, R11);
+            self.buf.jcc_rel32(CC_NE, lbl_rem);
+            self.buf.xor_rr32(RAX, RAX);
+            self.buf.jmp_rel32(lbl_done);
+            self.buf.bind_label(lbl_rem);
+            self.buf.cqo();
+            self.buf.idiv_r(RCX);
+            self.buf.mov_rr(RAX, RDX);
+            self.buf.bind_label(lbl_done);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 6u32) {
+            // Unsigned remainder with zero guard.
+            self.emit_mask_ty(RAX, ty);
+            self.emit_mask_ty(RCX, ty);
+            self.buf.test_rr(RCX, RCX);
+            self.buf.jcc_rel32(CC_E, self.lbl_trap_div);
+            self.buf.xor_rr32(RDX, RDX);
+            self.buf.div_r(RCX);
+            self.buf.mov_rr(RAX, RDX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 7u32) {
+            self.buf.and_rr(RAX, RCX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 8u32) {
+            self.buf.or_rr(RAX, RCX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 9u32) {
+            self.buf.xor_rr(RAX, RCX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 10u32) {
+            self.emit_mask_ty(RAX, ty);
+            self.buf.shl_cl(RAX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 11u32) {
+            self.emit_mask_ty(RAX, ty);
+            self.buf.shr_cl(RAX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else if(sub == 12u32) {
+            self.emit_sext_ty(RAX, ty);
+            self.buf.sar_cl(RAX);
+            self.emit_mask_ty(RAX, ty);
+            self.store_reg(res, RAX);
+        } else {};
+    }
+
+    fn emit_cmp(self: &mut Self, sub: u32, aty: u8, reg_a: u32, reg_b: u32, res: u32) {
+        self.load_reg(RAX, reg_a);
+        self.load_reg(RCX, reg_b);
+        if(sub >= 10u32) {
+            let is_f64 = aty == TY_F64;
+            if(is_f64) {
+                self.buf.movq_xr(XMM0, RAX);
+                self.buf.movq_xr(XMM1, RCX);
+            } else {
+                self.buf.movd_xr(XMM0, RAX);
+                self.buf.movd_xr(XMM1, RCX);
+            };
+            if(sub == 10u32) {
+                // Ordered == : ZF=1 && PF=0
+                if(is_f64) { self.buf.ucomisd(XMM0, XMM1); }
+                else { self.buf.ucomiss(XMM0, XMM1); };
+                self.buf.setcc(CC_E, RAX);
+                self.buf.setcc(CC_NP, RDX);
+                self.buf.and_rr(RAX, RDX);
+                self.buf.movzx_r64_r8(RAX, RAX);
+            } else if(sub == 11u32) {
+                // Unordered != : ZF=0 || PF=1
+                if(is_f64) { self.buf.ucomisd(XMM0, XMM1); }
+                else { self.buf.ucomiss(XMM0, XMM1); };
+                self.buf.setcc(CC_NE, RAX);
+                self.buf.setcc(CC_P, RDX);
+                self.buf.or_rr(RAX, RDX);
+                self.buf.movzx_r64_r8(RAX, RAX);
+            } else if(sub == 12u32) {
+                // Ordered < : compare (b, a) and check > (CC_A, false on NaN)
+                if(is_f64) { self.buf.ucomisd(XMM1, XMM0); }
+                else { self.buf.ucomiss(XMM1, XMM0); };
+                self.buf.setcc(CC_A, RAX);
+                self.buf.movzx_r64_r8(RAX, RAX);
+            } else if(sub == 13u32) {
+                // Ordered <= : compare (b, a) and check >= (CC_AE, false on NaN)
+                if(is_f64) { self.buf.ucomisd(XMM1, XMM0); }
+                else { self.buf.ucomiss(XMM1, XMM0); };
+                self.buf.setcc(CC_AE, RAX);
+                self.buf.movzx_r64_r8(RAX, RAX);
+            } else if(sub == 14u32) {
+                // Ordered > : CC_A (false on NaN)
+                if(is_f64) { self.buf.ucomisd(XMM0, XMM1); }
+                else { self.buf.ucomiss(XMM0, XMM1); };
+                self.buf.setcc(CC_A, RAX);
+                self.buf.movzx_r64_r8(RAX, RAX);
+            } else {
+                // Ordered >= : CC_AE (false on NaN)
+                if(is_f64) { self.buf.ucomisd(XMM0, XMM1); }
+                else { self.buf.ucomiss(XMM0, XMM1); };
+                self.buf.setcc(CC_AE, RAX);
+                self.buf.movzx_r64_r8(RAX, RAX);
+            };
+            self.store_reg(res, RAX);
+        } else {
+            let signed = sub >= 2u32 and { sub <= 5u32 };
+            if(signed) {
+                self.emit_sext_ty(RAX, aty);
+                self.emit_sext_ty(RCX, aty);
+            } else {
+                self.emit_mask_ty(RAX, aty);
+                self.emit_mask_ty(RCX, aty);
+            };
+            self.buf.cmp_rr(RAX, RCX);
+            let cc = if(sub == 0u32) { CC_E }
+            else if(sub == 1u32) { CC_NE }
+            else if(sub == 2u32) { CC_L }
+            else if(sub == 3u32) { CC_LE }
+            else if(sub == 4u32) { CC_G }
+            else if(sub == 5u32) { CC_GE }
+            else if(sub == 6u32) { CC_B }
+            else if(sub == 7u32) { CC_BE }
+            else if(sub == 8u32) { CC_A }
+            else { CC_AE };
+            self.buf.setcc(cc, RAX);
+            self.buf.movzx_r64_r8(RAX, RAX);
+            self.store_reg(res, RAX);
+        };
+    }
+
+    fn emit_cast(self: &mut Self, sub: u32, src_ty: u8, dst_ty: u8, reg_a: u32, res: u32) {
+        self.load_reg(RAX, reg_a);
+        if(sub == 0u32) {
+            self.emit_mask_ty(RAX, src_ty);
+            self.emit_mask_ty(RAX, dst_ty);
+        } else if(sub == 1u32) {
+            self.emit_sext_ty(RAX, src_ty);
+            self.emit_mask_ty(RAX, dst_ty);
+        } else if(sub == 2u32 or { sub == 3u32 }) {
+            self.emit_mask_ty(RAX, dst_ty);
+        } else if(sub == 4u32) {
+            // SIToFP
+            self.emit_sext_ty(RAX, src_ty);
+            if(dst_ty == TY_F64) {
+                self.buf.cvtsi2sd_r64(XMM0, RAX);
+                self.buf.movq_rx(RAX, XMM0);
+            } else {
+                self.buf.cvtsi2ss_r64(XMM0, RAX);
+                self.buf.movd_rx(RAX, XMM0);
+            };
+        } else if(sub == 5u32) {
+            // UIToFP
+            self.emit_mask_ty(RAX, src_ty);
+            if(dst_ty == TY_F64) {
+                self.buf.cvtsi2sd_r64(XMM0, RAX);
+                self.buf.movq_rx(RAX, XMM0);
+            } else if(src_ty == TY_I64) {
+                let lbl_hi = self.buf.new_label();
+                let lbl_done = self.buf.new_label();
+                self.buf.test_rr(RAX, RAX);
+                self.buf.jcc_rel32(CC_S, lbl_hi);
+                self.buf.cvtsi2ss_r64(XMM0, RAX);
+                self.buf.jmp_rel32(lbl_done);
+                self.buf.bind_label(lbl_hi);
+                self.buf.mov_rr(RCX, RAX);
+                self.buf.shr_ri8(RAX, 1u8);
+                self.buf.and_ri32(RCX, 1i64);
+                self.buf.or_rr(RAX, RCX);
+                self.buf.cvtsi2ss_r64(XMM0, RAX);
+                self.buf.addss(XMM0, XMM0);
+                self.buf.bind_label(lbl_done);
+                self.buf.movd_rx(RAX, XMM0);
+            } else {
+                self.buf.cvtsi2ss_r64(XMM0, RAX);
+                self.buf.movd_rx(RAX, XMM0);
+            };
+        } else if(sub == 6u32) {
+            // FPToSI
+            if(src_ty == TY_F64) {
+                self.buf.movq_xr(XMM0, RAX);
+                self.buf.cvttsd2si_r64(RAX, XMM0);
+            } else {
+                self.buf.movd_xr(XMM0, RAX);
+                self.buf.cvttss2si_r64(RAX, XMM0);
+            };
+            self.emit_mask_ty(RAX, dst_ty);
+        } else if(sub == 7u32) {
+            // FPToUI
+            if(src_ty == TY_F64) {
+                self.buf.movq_xr(XMM0, RAX);
+                self.buf.cvttsd2si_r64(RAX, XMM0);
+            } else {
+                let lbl_pos = self.buf.new_label();
+                let lbl_done = self.buf.new_label();
+                self.buf.movd_xr(XMM0, RAX);
+                self.buf.xorps(XMM1, XMM1);
+                self.buf.ucomiss(XMM0, XMM1);
+                self.buf.jcc_rel32(CC_AE, lbl_pos);
+                self.buf.xor_rr32(RAX, RAX);
+                self.buf.jmp_rel32(lbl_done);
+                self.buf.bind_label(lbl_pos);
+                self.buf.cvttss2si_r64(RAX, XMM0);
+                self.buf.bind_label(lbl_done);
+            };
+            self.emit_mask_ty(RAX, dst_ty);
+        } else if(sub == 8u32) {
+            // FPExt f32 -> f64
+            self.buf.movd_xr(XMM0, RAX);
+            self.buf.cvtss2sd(XMM0, XMM0);
+            self.buf.movq_rx(RAX, XMM0);
+        } else if(sub == 9u32) {
+            // FPTrunc f64 -> f32
+            self.buf.movq_xr(XMM0, RAX);
+            self.buf.cvtsd2ss(XMM0, XMM0);
+            self.buf.movd_rx(RAX, XMM0);
+        } else {};
+        self.store_reg(res, RAX);
+    }
+
+    fn emit_inst(self: &mut Self, f: &GbcFn, inst: &GbcInst) {
+        let op = inst.op;
+        if(op == 0u8) {
+            // Nop
+        } else if(op == 32u8) {
+            self.buf.xor_rr32(RAX, RAX);
+            self.store_reg(inst.res, RAX);
+        } else if(op == 1u8) {
+            // Copy
+            let pg_src = self.reg_gpr(inst.a);
+            let pg_dst = self.reg_gpr(inst.res);
+            if(pg_src != NO_PIN and { pg_dst != NO_PIN }) {
+                self.buf.mov_rr(pg_dst, pg_src);
+            } else if(pg_src != NO_PIN) {
+                self.store_reg(inst.res, pg_src);
+            } else if(pg_dst != NO_PIN) {
+                self.load_reg(pg_dst, inst.a);
+            } else {
+                self.load_reg(RAX, inst.a);
+                self.store_reg(inst.res, RAX);
+            };
+        } else if(op == 2u8 or { op == 3u8 } or { op == 4u8 }) {
+            // ConstI64 / ConstF32 / ConstBool / ConstF64
+            let pg_dst = self.reg_gpr(inst.res);
+            if(pg_dst != NO_PIN) {
+                self.buf.mov_ri64(pg_dst, inst.imm);
+            } else {
+                self.buf.mov_ri64(RAX, inst.imm);
+                self.store_reg(inst.res, RAX);
+            };
+        } else if(op == 5u8) {
+            self.emit_bin(inst.sub, inst.ty, inst.a, inst.b, inst.res);
+        } else if(op == 6u8) {
+            let csub = if(inst.sub <= 1u32) { 0u32 }
+            else if(inst.sub <= 3u32) { 1u32 }
+            else { 2u32 };
+            self.emit_bin(csub, inst.ty, inst.a, inst.b, inst.res);
+        } else if(op == 7u8) {
+            self.emit_cmp(inst.sub, f.val_tys[inst.a as usize], inst.a, inst.b, inst.res);
+        } else if(op == 8u8) {
+            self.emit_cast(inst.sub, f.val_tys[inst.a as usize], inst.ty, inst.a, inst.res);
+        } else if(op == 9u8) {
+            // Branchless Select: (regs[a] & 1) != 0 ? regs[b] : regs[c]
+            self.load_reg(RCX, inst.a);
+            self.load_reg(RDX, inst.b);
+            self.load_reg(RAX, inst.c);
+            self.buf.test_ri32(RCX, 1i64);
+            self.buf.cmovcc_rr(CC_NE, RAX, RDX);
+            self.store_reg(inst.res, RAX);
+        } else if(op == 10u8) {
+            // FmaF32: a * b + c
+            self.load_reg(RAX, inst.a);
+            self.load_reg(RCX, inst.b);
+            self.load_reg(RDX, inst.c);
+            self.buf.movd_xr(XMM0, RAX);
+            self.buf.movd_xr(XMM1, RCX);
+            self.buf.movd_xr(XMM2, RDX);
+            self.buf.mulss(XMM0, XMM1);
+            self.buf.addss(XMM0, XMM2);
+            self.buf.movd_rx(RAX, XMM0);
+            self.store_reg(inst.res, RAX);
+        } else if(op == 11u8) {
+            // SlotLoad
+            let sg = self.slot_gpr(inst.a);
+            let rg = self.reg_gpr(inst.res);
+            if(sg != NO_PIN and { rg != NO_PIN }) {
+                self.buf.mov_rr(rg, sg);
+            } else if(sg != NO_PIN) {
+                self.store_reg(inst.res, sg);
+            } else if(rg != NO_PIN) {
+                self.load_slot(rg, inst.a);
+            } else {
+                self.load_slot(RAX, inst.a);
+                self.store_reg(inst.res, RAX);
+            };
+        } else if(op == 12u8) {
+            // SlotStore
+            let sg = self.slot_gpr(inst.a);
+            let rg = self.reg_gpr(inst.b);
+            if(sg != NO_PIN and { rg != NO_PIN }) {
+                self.buf.mov_rr(sg, rg);
+            } else if(sg != NO_PIN) {
+                self.load_reg(sg, inst.b);
+            } else if(rg != NO_PIN) {
+                self.store_slot(inst.a, rg);
+            } else {
+                self.load_reg(RAX, inst.b);
+                self.store_slot(inst.a, RAX);
+            };
+        } else if(op == 22u8) {
+            // SqrtF64
+            self.load_reg(RAX, inst.a);
+            self.buf.movq_xr(XMM0, RAX);
+            self.buf.sqrtsd(XMM0, XMM0);
+            self.buf.movq_rx(RAX, XMM0);
+            self.store_reg(inst.res, RAX);
+        } else if(op == 23u8) {
+            // Portable 64-bit Popcnt (Kernighan loop, works on all x86_64 CPUs)
+            self.load_reg(RAX, inst.a);
+            self.buf.xor_rr32(RCX, RCX);
+            let lbl_loop = self.buf.new_label();
+            let lbl_done = self.buf.new_label();
+            self.buf.test_rr(RAX, RAX);
+            self.buf.jcc_rel32(CC_E, lbl_done);
+            self.buf.bind_label(lbl_loop);
+            self.buf.add_ri32(RCX, 1i64);
+            self.buf.mov_rr(RDX, RAX);
+            self.buf.sub_ri32(RDX, 1i64);
+            self.buf.and_rr(RAX, RDX);
+            self.buf.jcc_rel32(CC_NE, lbl_loop);
+            self.buf.bind_label(lbl_done);
+            self.store_reg(inst.res, RCX);
+        } else if(op == OP_ADD_IMM_I64) {
+            self.load_reg(RAX, inst.a);
+            let si = i64_of_u64(inst.imm);
+            if(fits_i32(si)) {
+                self.buf.add_ri32(RAX, si);
+            } else {
+                self.buf.mov_ri64(RCX, inst.imm);
+                self.buf.add_rr(RAX, RCX);
+            };
+            self.store_reg(inst.res, RAX);
+        } else if(op == OP_SUB_IMM_I64) {
+            self.load_reg(RAX, inst.a);
+            let si = i64_of_u64(inst.imm);
+            if(fits_i32(si)) {
+                self.buf.sub_ri32(RAX, si);
+            } else {
+                self.buf.mov_ri64(RCX, inst.imm);
+                self.buf.sub_rr(RAX, RCX);
+            };
+            self.store_reg(inst.res, RAX);
+        } else if(op == OP_MUL_IMM_I64) {
+            self.load_reg(RAX, inst.a);
+            let si = i64_of_u64(inst.imm);
+            if(fits_i32(si)) {
+                self.buf.imul_rri32(RAX, RAX, si);
+            } else {
+                self.buf.mov_ri64(RCX, inst.imm);
+                self.buf.imul_rr(RAX, RCX);
+            };
+            self.store_reg(inst.res, RAX);
+        } else if(op == OP_ADD_I64) {
+            self.load_reg(RAX, inst.a);
+            let pb = self.reg_gpr(inst.b);
+            if(pb != NO_PIN) {
+                self.buf.add_rr(RAX, pb);
+            } else {
+                self.load_reg(RCX, inst.b);
+                self.buf.add_rr(RAX, RCX);
+            };
+            self.store_reg(inst.res, RAX);
+        } else if(op == OP_SUB_I64) {
+            self.load_reg(RAX, inst.a);
+            let pb = self.reg_gpr(inst.b);
+            if(pb != NO_PIN) {
+                self.buf.sub_rr(RAX, pb);
+            } else {
+                self.load_reg(RCX, inst.b);
+                self.buf.sub_rr(RAX, RCX);
+            };
+            self.store_reg(inst.res, RAX);
+        } else if(op == OP_ADD_F32) {
+            self.load_reg(RAX, inst.a);
+            self.load_reg(RCX, inst.b);
+            self.buf.movd_xr(XMM0, RAX);
+            self.buf.movd_xr(XMM1, RCX);
+            self.buf.addss(XMM0, XMM1);
+            self.buf.movd_rx(RAX, XMM0);
+            self.store_reg(inst.res, RAX);
+        } else if(op == OP_SUB_F32) {
+            self.load_reg(RAX, inst.a);
+            self.load_reg(RCX, inst.b);
+            self.buf.movd_xr(XMM0, RAX);
+            self.buf.movd_xr(XMM1, RCX);
+            self.buf.subss(XMM0, XMM1);
+            self.buf.movd_rx(RAX, XMM0);
+            self.store_reg(inst.res, RAX);
+        } else if(op == OP_MUL_F32) {
+            self.load_reg(RAX, inst.a);
+            self.load_reg(RCX, inst.b);
+            self.buf.movd_xr(XMM0, RAX);
+            self.buf.movd_xr(XMM1, RCX);
+            self.buf.mulss(XMM0, XMM1);
+            self.buf.movd_rx(RAX, XMM0);
+            self.store_reg(inst.res, RAX);
+        } else if(op == OP_ADD_IMM_F32) {
+            self.load_reg(RAX, inst.a);
+            self.buf.movd_xr(XMM0, RAX);
+            self.buf.mov_ri32(RCX, inst.imm as u32);
+            self.buf.movd_xr(XMM1, RCX);
+            self.buf.addss(XMM0, XMM1);
+            self.buf.movd_rx(RAX, XMM0);
+            self.store_reg(inst.res, RAX);
+        } else if(op == OP_SLOT_ADD_IMM_I64) {
+            let sg = self.slot_gpr(inst.a);
+            let si = i64_of_u64(inst.imm);
+            if(sg != NO_PIN) {
+                if(fits_i32(si)) {
+                    self.buf.add_ri32(sg, si);
+                } else {
+                    self.buf.mov_ri64(RAX, inst.imm);
+                    self.buf.add_rr(sg, RAX);
+                };
+            } else {
+                self.load_slot(RAX, inst.a);
+                if(fits_i32(si)) {
+                    self.buf.add_ri32(RAX, si);
+                } else {
+                    self.buf.mov_ri64(RCX, inst.imm);
+                    self.buf.add_rr(RAX, RCX);
+                };
+                self.store_slot(inst.a, RAX);
+            };
+        } else if(op == OP_SREM_IMM_I64) {
+            if(inst.imm == 0u64) {
+                self.buf.jmp_rel32(self.lbl_trap_div);
+            } else {
+                self.load_reg(RAX, inst.a);
+                self.buf.mov_ri64(RCX, inst.imm);
+                let lbl_rem = self.buf.new_label();
+                let lbl_done = self.buf.new_label();
+                if(i64_of_u64(inst.imm) == -1i64) {
+                    self.buf.mov_ri64(R11, 9223372036854775808u64);
+                    self.buf.cmp_rr(RAX, R11);
+                    self.buf.jcc_rel32(CC_NE, lbl_rem);
+                    self.buf.xor_rr32(RAX, RAX);
+                    self.buf.jmp_rel32(lbl_done);
+                };
+                self.buf.bind_label(lbl_rem);
+                self.buf.cqo();
+                self.buf.idiv_r(RCX);
+                self.buf.mov_rr(RAX, RDX);
+                self.buf.bind_label(lbl_done);
+                self.store_reg(inst.res, RAX);
+            };
+        } else {};
+    }
+
+    fn emit_term(self: &mut Self, f: &GbcFn, bi: usize, blk_lbls: &Vec<usize>, term: &GbcTerm) {
+        let tag = term.tag;
+        let next_bi = bi + 1usize;
+        if(tag == 0u8) {
+            self.buf.jmp_rel32(self.lbl_trap_unreach);
+        } else if(tag == 1u8) {
+            if(term.a != GBC_NONE_U32) {
+                self.load_reg(RAX, term.a);
+            } else {
+                self.buf.xor_rr32(RAX, RAX);
+            };
+            self.buf.mov_mr(R12, self.ret_out_offset, RAX);
+            self.buf.jmp_rel32(self.lbl_ok);
+        } else if(tag == 2u8) {
+            let dst = term.a as usize;
+            self.emit_block_args(f, dst, term.b as usize, term.c as usize);
+            if(dst != next_bi) { self.buf.jmp_rel32(blk_lbls[dst]); };
+        } else if(tag == 3u8) {
+            let tb = term.b as usize;
+            let fb = term.e as usize;
+            self.load_reg(RAX, term.a);
+            self.buf.test_ri32(RAX, 1i64);
+            if(term.d == 0u32 and { term.g == 0u32 }) {
+                if(fb == next_bi) {
+                    self.buf.jcc_rel32(CC_NE, blk_lbls[tb]);
+                } else if(tb == next_bi) {
+                    self.buf.jcc_rel32(CC_E, blk_lbls[fb]);
+                } else {
+                    self.buf.jcc_rel32(CC_NE, blk_lbls[tb]);
+                    self.buf.jmp_rel32(blk_lbls[fb]);
+                };
+            } else {
+                let lbl_false = self.buf.new_label();
+                self.buf.jcc_rel32(CC_E, lbl_false);
+                self.emit_block_args(f, tb, term.c as usize, term.d as usize);
+                self.buf.jmp_rel32(blk_lbls[tb]);
+                self.buf.bind_label(lbl_false);
+                self.emit_block_args(f, fb, term.f as usize, term.g as usize);
+                if(fb != next_bi) { self.buf.jmp_rel32(blk_lbls[fb]); };
+            };
+        } else if(tag == 4u8) {
+            self.load_reg(RAX, term.a);
+            let cstart = term.e as usize;
+            let clen = term.f as usize;
+            for(0usize..clen) {
+                ci => {
+                    let k = cstart + ci;
+                    let sv = f.sw_vals[k];
+                    let si = i64_of_u64(sv);
+                    if(fits_i32(si)) {
+                        self.buf.cmp_ri32(RAX, si);
+                    } else {
+                        self.buf.mov_ri64(RCX, sv);
+                        self.buf.cmp_rr(RAX, RCX);
+                    };
+                    self.buf.jcc_rel32(CC_E, blk_lbls[f.sw_blks[k] as usize]);
+                }
+            };
+            let def_dst = term.b as usize;
+            self.emit_block_args(f, def_dst, term.c as usize, term.d as usize);
+            if(def_dst != next_bi) { self.buf.jmp_rel32(blk_lbls[def_dst]); };
+        } else if(tag >= TERM_CMP_BR_LT_I64 and { tag <= TERM_CMP_BR_ULT_I64 }) {
+            let tb = term.b as usize;
+            let fb = term.e as usize;
+            let pa = self.reg_gpr(term.a);
+            let pb = self.reg_gpr(term.d);
+            let lhs = if(pa != NO_PIN) { pa } else {
+                self.load_reg(RAX, term.a);
+                RAX
+            };
+            let rhs = if(pb != NO_PIN) { pb } else {
+                self.load_reg(RCX, term.d);
+                RCX
+            };
+            self.buf.cmp_rr(lhs, rhs);
+            let cc = if(tag == TERM_CMP_BR_LT_I64) { CC_L }
+            else if(tag == TERM_CMP_BR_LE_I64) { CC_LE }
+            else if(tag == TERM_CMP_BR_EQ_I64) { CC_E }
+            else if(tag == TERM_CMP_BR_NE_I64) { CC_NE }
+            else { CC_B };
+            let inv_cc = int_xor(cc as u64, 1u64) as u8;
+            if(fb == next_bi) {
+                self.buf.jcc_rel32(cc, blk_lbls[tb]);
+            } else if(tb == next_bi) {
+                self.buf.jcc_rel32(inv_cc, blk_lbls[fb]);
+            } else {
+                self.buf.jcc_rel32(cc, blk_lbls[tb]);
+                self.buf.jmp_rel32(blk_lbls[fb]);
+            };
+        } else {};
+    }
+}
+
+fn block_fuel_cost(f: &GbcFn, bi: usize) -> i64 {
+    let blk = &f.blocks[bi];
+    let mut cost = 0i64;
+    for(0usize..blk.insts.len()) {
+        ii => {
+            if(not(f.insts[blk.insts[ii] as usize].dead)) { cost = cost + 1i64; };
+        }
+    };
+    let tag = blk.term.tag;
+    if(tag >= TERM_CMP_BR_LT_I64 and { tag <= TERM_CMP_BR_ULT_I64 }) {
+        cost = cost + 1i64;
+    } else if(tag == 2u8 and { (blk.term.a as usize) <= bi } and { blk.insts.len() == 0usize }) {
+        cost = cost + 1i64;
+    } else {};
+    // Safety net: ensure no zero-cost back-edge cycle can bypass fuel metering.
+    if(cost == 0i64) {
+        let has_back = if(tag == 2u8) { (blk.term.a as usize) <= bi }
+        else if(tag == 3u8) { (blk.term.b as usize) <= bi or { (blk.term.e as usize) <= bi } }
+        else if(tag == 4u8) { true }
+        else { false };
+        if(has_back) { cost = 1i64; };
+    };
+    cost
+}
+
+// =========================================================================
+// Public JIT Compiler Entry Points
+// =========================================================================
+
+pub fn compile_fn_x86_64(f: &GbcFn) -> Result<JitCode, String> {
+    let elig = check_jit_eligibility(f);
+    if(not(elig.eligible)) {
+        Err(elig.reason)
+    } else {
+        let (slot_pin, pinned_slot_ids, pinned_slot_gprs) = select_pinned_slots(f);
+        let (reg_pin, pinned_reg_ids, pinned_reg_gprs) = select_pinned_regs(f);
+        let nregs = f.val_tys.len();
+        let ret_out_reg = nregs;
+
+        let mut buf = X64Buf::new();
+        let lbl_ok = buf.new_label();
+        let lbl_fuel = buf.new_label();
+        let lbl_trap_div = buf.new_label();
+        let lbl_trap_unreach = buf.new_label();
+        let lbl_ret_common = buf.new_label();
+
+        let mut blk_lbls: Vec<usize> = Vec::with_capacity(f.blocks.len());
+        for(0usize..f.blocks.len()) { _ => Vec::push(&mut blk_lbls, buf.new_label()); };
+
+        let mut ctx = JitCtx {
+            buf: buf,
+            slot_pin: slot_pin,
+            reg_pin: reg_pin,
+            pinned_slot_ids: pinned_slot_ids,
+            pinned_slot_gprs: pinned_slot_gprs,
+            pinned_reg_ids: pinned_reg_ids,
+            pinned_reg_gprs: pinned_reg_gprs,
+            ret_out_offset: (ret_out_reg as i64) * 8i64,
+            lbl_ok: lbl_ok,
+            lbl_fuel: lbl_fuel,
+            lbl_trap_div: lbl_trap_div,
+            lbl_trap_unreach: lbl_trap_unreach
+        };
+
+        // ---- SysV AMD64 Prologue ----
+        // Signature: int64_t jit_fn(uint64_t *regs [rdi], int64_t *fuel_ptr [rsi], uint64_t *slots [rdx])
+        ctx.buf.push_r(RBX);
+        ctx.buf.push_r(R12);
+        ctx.buf.push_r(R13);
+        ctx.buf.push_r(R14);
+        ctx.buf.push_r(R15);
+        ctx.buf.mov_rr(R12, RDI); // r12 = regs
+        ctx.buf.mov_rr(R13, RSI); // r13 = fuel_ptr
+        ctx.buf.mov_rr(R14, RDX); // r14 = slots
+        ctx.buf.mov_rm(R15, R13, 0i64); // r15 = *fuel_ptr
+
+        // Load pinned slots & pinned SSA regs (captures function params automatically).
+        for(0usize..ctx.pinned_slot_ids.len()) {
+            i => {
+                let sid = ctx.pinned_slot_ids[i];
+                let gpr = ctx.pinned_slot_gprs[i];
+                ctx.buf.mov_rm(gpr, R14, (sid as i64) * 8i64);
+            }
+        };
+        for(0usize..ctx.pinned_reg_ids.len()) {
+            i => {
+                let rid = ctx.pinned_reg_ids[i];
+                let gpr = ctx.pinned_reg_gprs[i];
+                ctx.buf.mov_rm(gpr, R12, (rid as i64) * 8i64);
+            }
+        };
+
+        // ---- Emit All Basic Blocks ----
+        let mut live_inst_total = 0usize;
+        for(0usize..f.blocks.len()) {
+            bi => {
+                ctx.buf.bind_label(blk_lbls[bi]);
+                let cost = block_fuel_cost(f, bi);
+                if(cost > 0i64) {
+                    if(fits_i32(cost)) {
+                        ctx.buf.sub_ri32(R15, cost);
+                    } else {
+                        ctx.buf.mov_ri64(R11, u64_of_i64(cost));
+                        ctx.buf.sub_rr(R15, R11);
+                    };
+                    ctx.buf.jcc_rel32(CC_L, ctx.lbl_fuel);
+                };
+                let blk = &f.blocks[bi];
+                for(0usize..blk.insts.len()) {
+                    ii => {
+                        let inst = &f.insts[blk.insts[ii] as usize];
+                        if(not(inst.dead)) {
+                            live_inst_total = live_inst_total + 1usize;
+                            ctx.emit_inst(f, inst);
+                        };
+                    }
+                };
+                ctx.emit_term(f, bi, &blk_lbls, &blk.term);
+            }
+        };
+
+        // ---- Epilogues (Success, Fuel Exhausted, Div-Zero Trap, Unreachable Trap) ----
+        ctx.buf.bind_label(lbl_ok);
+        ctx.emit_spill_pinned_slots();
+        ctx.buf.mov_mr(R13, 0i64, R15);
+        ctx.buf.xor_rr32(RAX, RAX); // JIT_STATUS_OK = 0
+        ctx.buf.jmp_rel32(lbl_ret_common);
+
+        ctx.buf.bind_label(lbl_fuel);
+        ctx.emit_spill_pinned_slots();
+        ctx.buf.xor_rr32(R11, R11);
+        ctx.buf.mov_mr(R13, 0i64, R11); // *fuel_ptr = 0
+        ctx.buf.mov_ri64(RAX, u64_of_i64(JIT_STATUS_FUEL_EXHAUSTED));
+        ctx.buf.jmp_rel32(lbl_ret_common);
+
+        ctx.buf.bind_label(lbl_trap_div);
+        ctx.emit_spill_pinned_slots();
+        ctx.buf.mov_mr(R13, 0i64, R15);
+        ctx.buf.mov_ri64(RAX, u64_of_i64(JIT_STATUS_TRAP_DIV_ZERO));
+        ctx.buf.jmp_rel32(lbl_ret_common);
+
+        ctx.buf.bind_label(lbl_trap_unreach);
+        ctx.emit_spill_pinned_slots();
+        ctx.buf.mov_mr(R13, 0i64, R15);
+        ctx.buf.mov_ri64(RAX, u64_of_i64(JIT_STATUS_TRAP_UNREACHABLE));
+
+        ctx.buf.bind_label(lbl_ret_common);
+        ctx.buf.pop_r(R15);
+        ctx.buf.pop_r(R14);
+        ctx.buf.pop_r(R13);
+        ctx.buf.pop_r(R12);
+        ctx.buf.pop_r(RBX);
+        ctx.buf.ret();
+
+        match(ctx.buf.finalize()) {
+            Ok(_) => {
+                let mut pregs: Vec<u32> = Vec::with_capacity(f.params.len());
+                for(0usize..f.params.len()) { i => Vec::push(&mut pregs, f.params[i]); };
+                Ok(JitCode {
+                    fn_name: String::from(String::as_str(&f.name)),
+                    code: ctx.buf.bytes,
+                    reg_count: nregs + 1usize,
+                    ret_out_reg: ret_out_reg,
+                    slot_count: f.slot_tys.len(),
+                    param_regs: pregs,
+                    ret_ty: f.ret_ty,
+                    block_count: f.blocks.len(),
+                    inst_count: live_inst_total,
+                    pinned_slots: ctx.pinned_slot_ids.len(),
+                    pinned_regs: ctx.pinned_reg_ids.len()
+                })
+            },
+            Err(e) => Err(e)
+        }
+    }
+}
+
+pub fn compile_module_export_x86_64(module: &GbcModule, sym: &str) -> Result<JitCode, String> {
+    match(module.find_export(sym)) {
+        Some(fid) => compile_fn_x86_64(&module.fns[fid]),
+        None => Err(String::from("x64_jit: exported function not found: ") + sym)
+    }
+}

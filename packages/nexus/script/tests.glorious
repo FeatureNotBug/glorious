@@ -19,7 +19,10 @@ use nexus_script::{DEFAULT_FUEL_LIMIT, MAX_PENDING_SIGNALS, ScriptVal, ScriptCon
     SCRIPT_RAINBOW_BEACON, SCRIPT_BASKETBALL_SCOREBOARD, SCRIPT_MUSICAL_SYNTH_PAD,
     SCRIPT_AUTO_ELEVATOR, SCRIPT_ORBITAL_FLEET, SCRIPT_DB_PHYSICS_BEACON, MAX_CONSOLE_LINES,
     LOG_INFO, LOG_ERROR, ScriptConsole, ConsoleLine, HOOK_COLLISION, parse_script_graph, GbcModule,
-    GbcVm, GbcStatus};
+    GbcVm, GbcStatus, JIT_ABI_VERSION, JIT_STATUS_OK, JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_TRAP,
+    X64Buf, check_jit_eligibility, is_jit_eligible, compile_fn_x86_64,
+    compile_module_export_x86_64};
+use nexus_script::gbc_jit::{RAX, RCX, RBX, RDI, R12, R13, R15, XMM0, XMM1, CC_L};
 
 fn check(cond: Bool, label: &str) / Console + Process {
     if(not(cond)) {
@@ -1304,6 +1307,164 @@ fn test_zero_marshaling_nexus_db_and_structs() / Console + Process {
     };
 }
 
+fn test_x86_64_jit_assembler_and_compiler() / Console + Process {
+    check(JIT_ABI_VERSION == 1u32, "JIT ABI version == 1");
+    check(
+        JIT_STATUS_OK == 0i64 and { JIT_STATUS_FUEL_EXHAUSTED == 1i64 }
+            and { JIT_STATUS_TRAP == 2i64 },
+        "JIT status constants"
+    );
+
+    // 1. Verify exact x86_64 instruction byte encodings in X64Buf
+    let mut asm = X64Buf::new();
+    asm.push_r(RBX); // 53
+    asm.push_r(R12); // 41 54
+    asm.mov_rr(R12, RDI); // 49 89 FC
+    asm.mov_rm(RAX, R12, 0i64); // 49 8B 04 24 (mandatory SIB for r12 base!)
+    asm.mov_rm(R15, R13, 0i64); // 4D 8B 7D 00 (mandatory disp8=0 for r13 base!)
+    asm.addss(XMM0, XMM1); // F3 0F 58 C1
+    asm.cvtsi2ss_r64(XMM0, RAX); // F3 48 0F 2A C0
+    asm.cvttss2si_r64(RAX, XMM0); // F3 48 0F 2C C0
+    asm.cqo(); // 48 99
+    asm.idiv_r(RCX); // 48 F7 F9
+    asm.ret(); // C3
+    check(asm.finalize().is_ok(), "X64Buf basic finalize ok");
+    let bs = &asm.bytes;
+    check(bs.len() == 34usize, "X64Buf exact byte length == 34");
+    check(bs[0] == 83u8, "push rbx == 0x53");
+    check(bs[1] == 65u8 and { bs[2] == 84u8 }, "push r12 == 41 54");
+    check(bs[3] == 73u8 and { bs[4] == 137u8 } and { bs[5] == 252u8 }, "mov r12, rdi == 49 89 FC");
+    check(
+        bs[6] == 73u8 and { bs[7] == 139u8 } and { bs[8] == 4u8 } and { bs[9] == 36u8 },
+        "mov rax, [r12] emits SIB 0x24"
+    );
+    check(
+        bs[10] == 77u8 and { bs[11] == 139u8 } and { bs[12] == 125u8 } and { bs[13] == 0u8 },
+        "mov r15, [r13] emits disp8=0"
+    );
+    check(
+        bs[14] == 243u8 and { bs[15] == 15u8 } and { bs[16] == 88u8 } and { bs[17] == 193u8 },
+        "addss xmm0, xmm1 == F3 0F 58 C1"
+    );
+    check(
+        bs[18] == 243u8 and { bs[19] == 72u8 } and { bs[20] == 15u8 } and { bs[21] == 42u8 }
+            and { bs[22] == 192u8 },
+        "cvtsi2ss xmm0, rax == F3 48 0F 2A C0"
+    );
+    check(
+        bs[23] == 243u8 and { bs[24] == 72u8 } and { bs[25] == 15u8 } and { bs[26] == 44u8 }
+            and { bs[27] == 192u8 },
+        "cvttss2si rax, xmm0 == F3 48 0F 2C C0"
+    );
+    check(bs[28] == 72u8 and { bs[29] == 153u8 }, "cqo == 48 99");
+    check(bs[30] == 72u8 and { bs[31] == 247u8 } and { bs[32] == 249u8 }, "idiv rcx == 48 F7 F9");
+    check(bs[33] == 195u8, "ret == C3");
+
+    // 2. Forward + backward rel32 label patching & unbound-label error check
+    let mut jasm = X64Buf::new();
+    let l_top = jasm.new_label();
+    let l_end = jasm.new_label();
+    jasm.bind_label(l_top);
+    jasm.sub_ri32(R15, 1i64);
+    jasm.jcc_rel32(CC_L, l_end);
+    jasm.jmp_rel32(l_top);
+    jasm.bind_label(l_end);
+    jasm.ret();
+    check(jasm.finalize().is_ok(), "forward+backward rel32 fixups resolve");
+    // `sub r15, 1` is 4 bytes, `jl l_end` is 6 bytes (at 4..10), `jmp l_top` is 5 bytes (at 10..15)
+    // l_end is at 15 => jl rel32 = 15 - 10 = 5; jmp rel32 = 0 - 15 = -15 (0xF1 FF FF FF)
+    check(jasm.bytes[6] == 5u8 and { jasm.bytes[7] == 0u8 }, "forward jcc rel32 == +5");
+    check(
+        jasm.bytes[11] == 241u8 and { jasm.bytes[12] == 255u8 } and { jasm.bytes[13] == 255u8 }
+            and { jasm.bytes[14] == 255u8 },
+        "backward jmp rel32 == -15"
+    );
+
+    let mut bad_asm = X64Buf::new();
+    let l_missing = bad_asm.new_label();
+    bad_asm.jmp_rel32(l_missing);
+    check(bad_asm.finalize().is_err(), "unbound label fails finalize cleanly");
+
+    // 3. Compile real Glorious numeric loop -> optimize -> x86_64 JIT code & determinism
+    let sum_src = "fn sum_jit(n: i64) -> i64 {\n    let mut acc: i64 = 0;\n"
+        + "    for(1..n) {\n        i => { acc = acc + i; }\n    }\n    return acc;\n}\n";
+    match(compile_script(sum_src.as_str())) {
+        Ok(mut sum_c) => {
+            let _ = sum_c.module.optimize();
+            match(compile_module_export_x86_64(&sum_c.module, "sum_jit")) {
+                Ok(jc1) => {
+                    match(compile_module_export_x86_64(&sum_c.module, "sum_jit")) {
+                        Ok(jc2) => {
+                            check(jc1.code.len() >= 64usize, "JIT emitted non-trivial x86_64 code");
+                            check(jc1.code[0] == 83u8, "JIT starts with SysV prologue push rbx");
+                            check(
+                                jc1.code[jc1.code.len() - 1usize] == 195u8,
+                                "JIT ends with ret (0xC3)"
+                            );
+                            check(jc1.pinned_slots >= 2usize, "JIT pinned hot loop slots");
+                            check(jc1.pinned_regs >= 1usize, "JIT pinned hot SSA regs");
+                            check(
+                                jc1.code.len() == jc2.code.len(),
+                                "JIT compilation is deterministic (length)"
+                            );
+                            let mut same = true;
+                            for(0usize..jc1.code.len()) {
+                                i => if(jc1.code[i] != jc2.code[i]) { same = false; };
+                            };
+                            check(same, "JIT compilation is bit-for-bit deterministic");
+                        },
+                        Err(_) => check(false, "second compile_module_export_x86_64 sum_jit")
+                    };
+                },
+                Err(_) => check(false, "compile_module_export_x86_64 sum_jit")
+            };
+        },
+        Err(_) => check(false, "compile sum_jit script")
+    };
+
+    // 4. Float f32 physics loop compiles cleanly to x86_64 SSE2 code
+    let phys_src = "fn phys_jit(n: i64) -> f32 {\n    let mut y: f32 = 5.0;\n"
+        + "    let mut v: f32 = 0.0;\n    for(0..n) {\n        _ => {\n"
+        + "            v = v - 9.81 * 0.016;\n            y = y + v * 0.016;\n"
+        + "            if (y < 0.0) { y = 0.0; v = (0.0 - v) * 0.8; }\n"
+        + "        }\n    }\n    return y;\n}\n";
+    match(compile_script(phys_src.as_str())) {
+        Ok(mut phys_c) => {
+            let _ = phys_c.module.optimize();
+            check(
+                compile_module_export_x86_64(&phys_c.module, "phys_jit").is_ok(),
+                "f32 physics JIT ok"
+            );
+        },
+        Err(_) => check(false, "compile phys_jit script")
+    };
+
+    // 5. Graceful bailout on host callbacks / strings / sandbox structs (fallback to GbcVm!)
+    let bail_src = "fn with_host(x: i64) -> i64 {\n    log(\"hello\");\n    return x + 1;\n}\n";
+    match(compile_script(bail_src.as_str())) {
+        Ok(mut bail_c) => {
+            let _ = bail_c.module.optimize();
+            match(bail_c.module.find_export("with_host")) {
+                Some(bfid) => {
+                    let elig = check_jit_eligibility(&bail_c.module.fns[bfid]);
+                    check(not(elig.eligible), "host callback function is not JIT-eligible");
+                    check(elig.reason.len() > 0usize, "ineligible reason explains fallback");
+                    check(
+                        not(is_jit_eligible(&bail_c.module.fns[bfid])),
+                        "is_jit_eligible returns false"
+                    );
+                    check(
+                        compile_fn_x86_64(&bail_c.module.fns[bfid]).is_err(),
+                        "compile_fn_x86_64 returns Err on host callback for GbcVm fallback"
+                    );
+                },
+                None => check(false, "find with_host export")
+            };
+        },
+        Err(_) => check(false, "compile with_host script")
+    };
+}
+
 fn main() {
     run_host({
         test_builtin_examples();
@@ -1324,6 +1485,7 @@ fn main() {
         test_sandbox_enforcement_extended();
         test_optimizer_and_vm_benchmark();
         test_zero_marshaling_nexus_db_and_structs();
+        test_x86_64_jit_assembler_and_compiler();
         println("nexus_script tests: ALL PASSED");
         ()
     })
