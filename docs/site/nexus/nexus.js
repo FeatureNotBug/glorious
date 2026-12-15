@@ -403,6 +403,24 @@ export class NexusWasmHost {
     return ok ? this.readOutJson() : null;
   }
 
+  encodeArchipelagoPkarr(tsUs, ttlSec = 60, extraPeers = []) {
+    if (typeof this.ex.nexus_encode_archipelago_pkarr !== "function") return new Uint8Array(0);
+    const big = BigInt(Math.max(0, Math.floor(tsUs)));
+    const lo = Number(big & 0xffffffffn) | 0;
+    const hi = Number((big >> 32n) & 0xffffffffn) | 0;
+    const csv = Array.isArray(extraPeers) && extraPeers.length > 0 ? extraPeers.slice(0, 3).join(",") : "";
+    const n = csv
+      ? this.withUtf8(csv, (p, len) => this.ex.nexus_encode_archipelago_pkarr(lo, hi, ttlSec | 0, p, len))
+      : this.ex.nexus_encode_archipelago_pkarr(lo, hi, ttlSec | 0, 0, 0);
+    return n > 0 ? this.readOutBytes() : new Uint8Array(0);
+  }
+
+  verifyArchipelagoPkarr(bytes) {
+    if (typeof this.ex.nexus_verify_archipelago_pkarr !== "function" || !bytes || bytes.byteLength === 0) return null;
+    const ok = this.withBytes(bytes, (p, n) => this.ex.nexus_verify_archipelago_pkarr(p, n));
+    return ok ? this.readOutJson() : null;
+  }
+
   inventoryImport(bytes) {
     if (typeof this.ex.nexus_inventory_import !== "function" || !bytes || bytes.byteLength === 0) return "";
     const ok = this.withBytes(bytes, (p, n) => this.ex.nexus_inventory_import(p, n));
@@ -4723,6 +4741,8 @@ async function bootBrowserApp() {
   let pkarrPollTimer = null;
   let lastPkarrPublishMs = 0;
   let lastSeenPkarrTsUs = 0;
+  let lastArchPkarrSyncMs = 0;
+  let lastSeenArchPkarrTsUs = 0;
   let lastFrameMs = performance.now();
   let discoveryInFlight = false;
   let discoveryGen = 0;
@@ -5035,6 +5055,60 @@ async function bootBrowserApp() {
     return false;
   }
 
+  // Global Public Archipelago PKARR directory (`nexus-archipelago-v1`): allows strangers
+  // hosting different public rooms to automatically discover and mount each other's islands
+  // across the sky-bridge with zero `--join` / `?join=` link required!
+  async function syncGlobalArchipelagoPkarr(myNodeHex) {
+    if (typeof navigator !== "undefined" && navigator.onLine === false) return;
+    if (!relayWs || relayWs.readyState !== WebSocket.OPEN) return;
+    const now = Date.now();
+    if (lastArchPkarrSyncMs > 0 && now - lastArchPkarrSyncMs < 8000) return;
+    const archUrl = resolvePkarrUrl("nexus-archipelago-v1");
+    if (!archUrl) return;
+    lastArchPkarrSyncMs = now;
+    const discovered = [];
+    try {
+      const resp = await fetch(archUrl, { cache: "no-store" });
+      if (resp.ok) {
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        const rec = wasm.verifyArchipelagoPkarr(bytes);
+        if (rec && rec.ok) {
+          if (rec.timestampUs > lastSeenArchPkarrTsUs) lastSeenArchPkarrTsUs = rec.timestampUs;
+          const recAgeMs = Math.abs(now - (rec.timestampUs / 1000));
+          if (recAgeMs < 120000) {
+            const cands = [];
+            if (rec.hostNodeId && rec.hostNodeId.length === 64) cands.push(rec.hostNodeId);
+            if (Array.isArray(rec.peers)) {
+              for (const p of rec.peers) {
+                if (typeof p === "string" && p.length === 64 && !cands.includes(p)) cands.push(p);
+              }
+            }
+            for (const cid of cands) {
+              if (cid === myNodeHex || isPeerDead(cid)) continue;
+              discovered.push(cid);
+              if (!rec.relayUrl || rec.relayUrl === activeRelayUrl) {
+                wasm.relayDialHost(cid);
+              }
+            }
+            if (discovered.length > 0) flushRelayTxQueue();
+          }
+        }
+      }
+    } catch (_err) {
+      // Offline / sandboxed — gracefully ignore
+    }
+    try {
+      const tsUs = Math.max(Date.now() * 1000, lastSeenArchPkarrTsUs + 1000);
+      lastSeenArchPkarrTsUs = tsUs;
+      const payload = wasm.encodeArchipelagoPkarr(tsUs, 60, discovered.slice(0, 3));
+      if (payload.byteLength > 0) {
+        await fetch(archUrl, { method: "PUT", body: payload, cache: "no-store" });
+      }
+    } catch (_err) {
+      // Gracefully ignore
+    }
+  }
+
   function scheduleDiscoveryStep(gen, slug, explicitHostHex, delayMs) {
     if (gen !== discoveryGen) return;
     clearDiscoveryTimers();
@@ -5076,6 +5150,10 @@ async function bootBrowserApp() {
         deadPeerUntil.delete(pid);
         dialedSince.delete(pid);
       }
+
+      // Sync global public Archipelago directory (`nexus-archipelago-v1`) so different public
+      // rooms automatically discover and mount each other's islands!
+      await syncGlobalArchipelagoPkarr(myNodeHex);
 
       if (explicitHostHex) {
         if (gossipPeers === 0) {

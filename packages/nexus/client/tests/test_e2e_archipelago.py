@@ -364,6 +364,12 @@ class NexusArchipelagoBridgeCrossingE2ETest(unittest.TestCase):
             since_idx=pkt_mark,
         )
         self.assertGreaterEqual(delta_pkts, 1, "Expected live NX_MSG_ISLAND_DB_DELTA packets from PeerB -> PeerA")
+        # Verify real GbcVm scripts are ticking LIVE on LOD-1 neighbor islands across the water!
+        self.assertGreater(
+            after_state_a.get("neighborScriptTicks", 0),
+            0,
+            f"Expected live LOD-1 neighbor script ticks > 0, got {after_state_a.get('neighborScriptTicks')}",
+        )
         self._assert_clean_clients()
 
     # -------------------------------------------------------------------------
@@ -382,12 +388,18 @@ class NexusArchipelagoBridgeCrossingE2ETest(unittest.TestCase):
         face_beta_yaw = math.atan2(ux, uz)
 
         # 1. Step onto mid-bridge (~50% across) -> still on `island-alpha` (hysteresis prevents premature flip!)
+        #    AND verify avatar feet stay solidly supported ON the elevated floating sky-bridge deck!
         mid_x, mid_z = ux * (dist_total * 0.50), uz * (dist_total * 0.50)
         self.peer_a.eval_js(
             f"window.__testNet.teleport({mid_x:.2f}, 2.0, {mid_z:.2f}, {face_beta_yaw:.4f}, 0.05, {face_beta_yaw:.4f})"
         )
-        self._step_both(6)
+        self._step_both(10)
         st_mid = self.peer_a.state()
+        self.assertGreaterEqual(
+            float(st_mid["charPos"][1]),
+            0.45,
+            f"Avatar fell underneath floating sky-bridge deck at mid-bridge: charPos={st_mid['charPos']}",
+        )
         self.assertEqual(
             st_mid["activeWorldId"],
             "island-alpha",
@@ -463,6 +475,26 @@ class NexusArchipelagoBridgeCrossingE2ETest(unittest.TestCase):
         self.assertEqual(st_after["crossingCount"], 1, f"Flicker detected after crossing: {st_after['crossingCount']}")
         self.assertEqual(st_after["activeWorldId"], "island-beta")
         self.assertEqual(st_after["activeRoomSlug"], "island-beta")
+        # Verify active NexusDb anchor promoted cleanly onto island-beta!
+        anc_after = st_after.get("activeIslandAnchor", [0.0, 0.0, 0.0])
+        self.assertLess(
+            math.hypot(float(anc_after[0]) - bx, float(anc_after[2]) - bz),
+            2.0,
+            f"Expected activeIslandAnchor to promote to island-beta ({bx}, {bz}), got {anc_after}",
+        )
+        # Spawn a prop while standing on island-beta -> verify it writes into island-beta's DB!
+        beta_rows_before_edit = (_find_island(self.peer_a.mounted_worlds(), "island-beta") or {}).get("rows", 0)
+        self.peer_a.press_key("KeyP", "p", hold_frames=2)
+        ok_edit_beta = _wait_until(
+            lambda: (_find_island(self.peer_a.mounted_worlds(), "island-beta") or {}).get("rows", 0) > beta_rows_before_edit,
+            lambda: self._step_both(3),
+            timeout_s=10.0,
+        )
+        self.assertTrue(
+            ok_edit_beta,
+            f"Spawning prop after bridge handover did not update island-beta DB: before={beta_rows_before_edit}, "
+            f"after={_find_island(self.peer_a.mounted_worlds(), 'island-beta')}",
+        )
 
         # Verify PKARR topic was re-published for `island-beta` on the loopback PKARR server!
         ok_pkarr = _wait_until(
@@ -552,6 +584,12 @@ class NexusArchipelagoBridgeCrossingE2ETest(unittest.TestCase):
         )
         self.assertEqual(st_final["activeWorldId"], "island-alpha")
         self.assertEqual(st_final["activeRoomSlug"], "island-alpha")
+        anc_home = st_final.get("activeIslandAnchor", [99.0, 99.0, 99.0])
+        self.assertLess(
+            math.hypot(float(anc_home[0]), float(anc_home[2])),
+            0.5,
+            f"Expected activeIslandAnchor reset to home (0,0) after return, got {anc_home}",
+        )
 
         # Verify PKARR re-published for `island-alpha` on return as well!
         ok_pkarr_home = _wait_until(
@@ -629,10 +667,94 @@ class NexusArchipelagoBridgeCrossingE2ETest(unittest.TestCase):
             cpos = st_after["charPos"]
             self.assertTrue(vec_finite(cpos), f"Desktop pos not finite after bridge crossing: {cpos}")
             self.assertGreater(math.hypot(cpos[0], cpos[2]), 35.0, f"Desktop unexpectedly reset to origin: {cpos}")
+            # Step 20 frames (~0.33s) so 4 Hz LOD-1 neighbor scripts tick on Desktop GL!
+            step_desk_and_web(20)
+            st_after = desk.state()
+            self.assertGreater(
+                st_after.get("neighborScriptTicks", 0),
+                0,
+                f"Expected live LOD-1 neighbor script ticks on Desktop GL: {st_after.get('neighborScriptTicks')}",
+            )
+            anc_desk = st_after.get("activeIslandAnchor", [0.0, 0.0, 0.0])
+            self.assertLess(
+                math.hypot(float(anc_desk[0]) - bx, float(anc_desk[2]) - bz),
+                2.0,
+                f"Expected Desktop activeIslandAnchor at island-beta ({bx}, {bz}), got {anc_desk}",
+            )
             self.assertEqual(st_after.get("glError", 0), 0, "Zero GL errors expected during Desktop->Web Archipelago crossing")
             self.assertEqual(desk.gl_errors, [], f"Desktop GL errors: {desk.gl_errors}")
         finally:
             desk.close()
+
+    # -------------------------------------------------------------------------
+    # Test 6: Zero-Config Cross-Room Public Archipelago Discovery via PKARR
+    # -------------------------------------------------------------------------
+    def test_06_zero_join_global_pkarr_archipelago_discovery(self):
+        # Launch TWO fresh clients in DIFFERENT public rooms (`island-north` and `island-south`)
+        # with ZERO `?join=` / `--join` link — they must discover each other purely via the
+        # global `nexus-archipelago-v1` PKARR directory and mount each other's islands!
+        north = ArchipelagoBrowserClient(
+            name="PeerNorth",
+            http_port=self.http_port,
+            relay_ws_url=self.relay.ws_url,
+            pkarr_base_url=self.relay.pkarr_base_url,
+            room_slug="island-north",
+            join_host_hex="",
+        )
+        south = None
+        try:
+            ok_n = _wait_until(
+                lambda: bool((north.hud() or {}).get("relayConnected")),
+                lambda: north.step(2),
+                timeout_s=20.0,
+            )
+            self.assertTrue(ok_n, "PeerNorth failed to connect to loopback relay")
+            # Let PeerNorth publish itself to `nexus-archipelago-v1` PKARR first
+            north.step(6)
+            time.sleep(0.5)
+
+            south = ArchipelagoBrowserClient(
+                name="PeerSouth",
+                http_port=self.http_port,
+                relay_ws_url=self.relay.ws_url,
+                pkarr_base_url=self.relay.pkarr_base_url,
+                room_slug="island-south",
+                join_host_hex="",
+            )
+            ok_s = _wait_until(
+                lambda: bool((south.hud() or {}).get("relayConnected")),
+                lambda: (north.step(2), south.step(2)),
+                timeout_s=20.0,
+            )
+            self.assertTrue(ok_s, "PeerSouth failed to connect to loopback relay")
+
+            # Wait for zero-config discovery via `nexus-archipelago-v1` PKARR -> NXAD -> mount!
+            def mutually_mounted():
+                mn = north.mounted_worlds()
+                ms = south.mounted_worlds()
+                s_on_n = _find_island(mn, "island-south")
+                n_on_s = _find_island(ms, "island-north")
+                return (
+                    s_on_n is not None
+                    and s_on_n.get("live") is True
+                    and n_on_s is not None
+                    and n_on_s.get("live") is True
+                )
+
+            ok_disc = _wait_until(
+                mutually_mounted,
+                lambda: (north.step(3), south.step(3)),
+                timeout_s=25.0,
+            )
+            self.assertTrue(
+                ok_disc,
+                f"Zero-config global PKARR Archipelago discovery failed: "
+                f"north={north.mounted_worlds()}, south={south.mounted_worlds()}",
+            )
+        finally:
+            if south is not None:
+                south.close()
+            north.close()
 
 
 if __name__ == "__main__":

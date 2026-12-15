@@ -869,7 +869,7 @@ class MultiplayerBrowserClient:
                 resp = p.get("response", {})
                 status = resp.get("status", 200)
                 rurl = resp.get("url", "")
-                if status >= 400 and "127.0.0.1" in rurl:
+                if status >= 400 and "127.0.0.1" in rurl and not (status == 404 and "/pkarr/" in rurl):
                     self.http_errors.append(f"{status} {rurl}")
         self.cdp.events.clear()
 

@@ -149,6 +149,9 @@ extern size_t    nexus_native_room_pkarr_url(uintptr_t ctx, uintptr_t ptr, size_
 extern size_t    nexus_native_encode_pkarr_payload(uintptr_t ctx, uint64_t ts_us, uint32_t ttl,
                                                    uintptr_t peers_ptr, size_t peers_len);
 extern int32_t   nexus_native_verify_pkarr_payload(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern size_t    nexus_native_encode_archipelago_pkarr(uintptr_t ctx, uint64_t ts_us, uint32_t ttl,
+                                                       uintptr_t peers_ptr, size_t peers_len);
+extern int32_t   nexus_native_verify_archipelago_pkarr(uintptr_t ctx, uintptr_t ptr, size_t len);
 
 // Disk Persistence (`NexusDb`)
 extern size_t    nexus_native_db_export_snapshot(uintptr_t ctx);
@@ -2184,11 +2187,14 @@ typedef struct {
 
     NexusWsClient ws;
     NexusPkarrJob pkarr;
+    NexusPkarrJob arch_pkarr;
     int relay_fallback_idx;
     uint64_t last_keepalive_ms;
     uint64_t last_pkarr_step_ms;
     uint64_t last_pkarr_publish_ms;
     uint64_t last_seen_pkarr_ts_us;
+    uint64_t last_arch_pkarr_step_ms;
+    uint64_t last_seen_arch_ts_us;
 
     uint64_t last_autosave_ms;
     uint64_t last_saved_merkle;
@@ -2332,6 +2338,111 @@ static void host_connect_relay(NexusHostState *h, const char *url) {
     }
 }
 
+static int host_resolve_pkarr_url(uintptr_t ctx, const char *slug, char *out, size_t out_cap) {
+    if (!ctx || !slug || !out || out_cap < 32) return 0;
+    out[0] = '\0';
+    size_t ulen = nexus_native_room_pkarr_url(ctx, (uintptr_t)slug, strlen(slug));
+    if (ulen == 0 || ulen >= out_cap) return 0;
+    const char *raw = (const char *)nexus_native_out_buf_ptr(ctx);
+    if (!raw) return 0;
+    const char *ov = getenv("NEXUS_PKARR_BASE");
+    if (ov && ov[0]) {
+        const char *marker = strstr(raw, "/pkarr/");
+        if (marker && (size_t)(marker - raw) < ulen) {
+            size_t tail_off = (size_t)(marker - raw) + 7u;
+            size_t tail_len = (ulen > tail_off) ? (ulen - tail_off) : 0u;
+            size_t ov_len = strlen(ov);
+            while (ov_len > 0 && ov[ov_len - 1] == '/') ov_len--;
+            if (ov_len + 1u + tail_len < out_cap) {
+                memcpy(out, ov, ov_len);
+                out[ov_len] = '/';
+                memcpy(out + ov_len + 1u, raw + tail_off, tail_len);
+                out[ov_len + 1u + tail_len] = '\0';
+                return 1;
+            }
+        }
+    }
+    memcpy(out, raw, ulen);
+    out[ulen] = '\0';
+    return 1;
+}
+
+static void host_handle_arch_pkarr_done(NexusHostState *h) {
+    if (!h || !h->ctx) return;
+    if (h->arch_pkarr.is_put) return;
+    char csv[256] = {0};
+    size_t csv_len = 0;
+    int dialed_any = 0;
+
+    if (h->arch_pkarr.ok && h->arch_pkarr.resp_len > 0) {
+        int ok = nexus_native_verify_archipelago_pkarr(
+            h->ctx, (uintptr_t)h->arch_pkarr.resp_body, h->arch_pkarr.resp_len
+        );
+        if (ok) {
+            size_t olen = nexus_native_out_buf_len(h->ctx);
+            const char *optr = (const char *)nexus_native_out_buf_ptr(h->ctx);
+            if (optr && olen > 0) {
+                char *copy = (char *)malloc(olen + 1);
+                if (copy) {
+                    memcpy(copy, optr, olen);
+                    copy[olen] = '\0';
+                    size_t mlen = nexus_native_relay_my_node_id(h->ctx);
+                    char my_id[128] = {0};
+                    if (mlen > 0 && mlen < sizeof(my_id)) {
+                        memcpy(my_id, (const char *)nexus_native_out_buf_ptr(h->ctx), mlen);
+                        my_id[mlen] = '\0';
+                    }
+                    char *savep = NULL;
+                    char *line0 = strtok_r(copy, "\n", &savep);
+                    char *line1 = strtok_r(NULL, "\n", &savep);
+                    uint64_t ts_us = line0 ? (uint64_t)strtoull(line0, NULL, 10) : 0ULL;
+                    if (ts_us > h->last_seen_arch_ts_us) h->last_seen_arch_ts_us = ts_us;
+                    uint64_t now_ms = host_now_ms();
+                    uint64_t rec_ms = ts_us / 1000ULL;
+                    int fresh = (ts_us > 0 &&
+                                 ((now_ms >= rec_ms ? (now_ms - rec_ms) : (rec_ms - now_ms)) < 120000ULL));
+                    if (fresh) {
+                        int added = 0;
+                        char *peer = NULL;
+                        while ((peer = strtok_r(NULL, "\n", &savep)) != NULL) {
+                            if (strlen(peer) == 64 && strcmp(peer, my_id) != 0) {
+                                if (!line1 || !line1[0] || strcmp(line1, h->relay_url) == 0) {
+                                    if (nexus_native_relay_dial_host(h->ctx, (uintptr_t)peer, 64)) {
+                                        dialed_any = 1;
+                                    }
+                                }
+                                if (added < 3 && csv_len + 66 < sizeof(csv)) {
+                                    if (added > 0) csv[csv_len++] = ',';
+                                    memcpy(csv + csv_len, peer, 64);
+                                    csv_len += 64;
+                                    csv[csv_len] = '\0';
+                                    added++;
+                                }
+                            }
+                        }
+                    }
+                    free(copy);
+                }
+            }
+        }
+    }
+    if (dialed_any) host_flush_relay_tx(h);
+
+    // Publish ourselves + up to 3 active public world hosts to `nexus-archipelago-v1`.
+    char pkurl[512] = {0};
+    if (!host_resolve_pkarr_url(h->ctx, "nexus-archipelago-v1", pkurl, sizeof(pkurl))) return;
+    uint64_t pub_us = host_now_ms() * 1000ULL;
+    if (pub_us <= h->last_seen_arch_ts_us) pub_us = h->last_seen_arch_ts_us + 1000ULL;
+    h->last_seen_arch_ts_us = pub_us;
+    size_t plen = nexus_native_encode_archipelago_pkarr(
+        h->ctx, pub_us, 60u, csv_len > 0 ? (uintptr_t)csv : 0, csv_len
+    );
+    const uint8_t *pbuf = (const uint8_t *)nexus_native_out_buf_ptr(h->ctx);
+    if (pbuf && plen > 0) {
+        nexus_pkarr_start(&h->arch_pkarr, pkurl, 1, pbuf, plen);
+    }
+}
+
 static void host_handle_pkarr_done(NexusHostState *h) {
     if (!h || !h->ctx) return;
     if (h->pkarr.is_put) {
@@ -2343,12 +2454,8 @@ static void host_handle_pkarr_done(NexusHostState *h) {
         uint64_t now_us = host_now_ms() * 1000ULL;
         if (now_us <= h->last_seen_pkarr_ts_us) now_us = h->last_seen_pkarr_ts_us + 1000ULL;
         h->last_seen_pkarr_ts_us = now_us;
-        size_t ulen = nexus_native_room_pkarr_url(h->ctx, (uintptr_t)h->room_slug, strlen(h->room_slug));
         char pkurl[512] = {0};
-        if (ulen > 0 && ulen < sizeof(pkurl)) {
-            memcpy(pkurl, (const char *)nexus_native_out_buf_ptr(h->ctx), ulen);
-            pkurl[ulen] = '\0';
-        }
+        host_resolve_pkarr_url(h->ctx, h->room_slug, pkurl, sizeof(pkurl));
         size_t plen = nexus_native_encode_pkarr_payload(h->ctx, now_us, 60u, 0, 0);
         const uint8_t *pbuf = (const uint8_t *)nexus_native_out_buf_ptr(h->ctx);
         if (pkurl[0] && pbuf && plen > 0) {
@@ -2411,12 +2518,8 @@ static void host_handle_pkarr_done(NexusHostState *h) {
         uint64_t pub_us = host_now_ms() * 1000ULL;
         if (pub_us <= h->last_seen_pkarr_ts_us) pub_us = h->last_seen_pkarr_ts_us + 1000ULL;
         h->last_seen_pkarr_ts_us = pub_us;
-        size_t ulen = nexus_native_room_pkarr_url(h->ctx, (uintptr_t)h->room_slug, strlen(h->room_slug));
         char pkurl[512] = {0};
-        if (ulen > 0 && ulen < sizeof(pkurl)) {
-            memcpy(pkurl, (const char *)nexus_native_out_buf_ptr(h->ctx), ulen);
-            pkurl[ulen] = '\0';
-        }
+        host_resolve_pkarr_url(h->ctx, h->room_slug, pkurl, sizeof(pkurl));
         size_t plen = nexus_native_encode_pkarr_payload(h->ctx, pub_us, 60u, 0, 0);
         const uint8_t *pbuf = (const uint8_t *)nexus_native_out_buf_ptr(h->ctx);
         if (pkurl[0] && pbuf && plen > 0) {
@@ -2456,8 +2559,21 @@ static void host_pump_network(NexusHostState *h) {
         if (nexus_pkarr_poll_done(&h->pkarr)) {
             host_handle_pkarr_done(h);
         }
+        if (nexus_pkarr_poll_done(&h->arch_pkarr)) {
+            host_handle_arch_pkarr_done(h);
+        }
         int allow_pkarr = (!host_is_loopback_relay(h->relay_url)) ||
-                          (getenv("NEXUS_PKARR_ENABLE") && atoi(getenv("NEXUS_PKARR_ENABLE")) != 0);
+                          (getenv("NEXUS_PKARR_ENABLE") && atoi(getenv("NEXUS_PKARR_ENABLE")) != 0) ||
+                          (getenv("NEXUS_PKARR_BASE") && getenv("NEXUS_PKARR_BASE")[0] != '\0');
+        if (allow_pkarr && !h->arch_pkarr.busy && nexus_native_relay_connected(h->ctx)) {
+            if (h->last_arch_pkarr_step_ms == 0 || now >= h->last_arch_pkarr_step_ms + 8000ULL) {
+                h->last_arch_pkarr_step_ms = now;
+                char arch_url[512] = {0};
+                if (host_resolve_pkarr_url(h->ctx, "nexus-archipelago-v1", arch_url, sizeof(arch_url))) {
+                    nexus_pkarr_start(&h->arch_pkarr, arch_url, 0, NULL, 0);
+                }
+            }
+        }
         if (allow_pkarr && !h->pkarr.busy && nexus_native_relay_connected(h->ctx)) {
             uint32_t gpeers = nexus_native_relay_gossip_peer_count(h->ctx);
             uint64_t interval = gpeers > 0 ? 25000ULL : 3000ULL;
@@ -2477,13 +2593,8 @@ static void host_pump_network(NexusHostState *h) {
                             memcpy(csv, (const char *)nexus_native_out_buf_ptr(h->ctx), clen);
                             csv[clen] = '\0';
                         }
-                        size_t ulen = nexus_native_room_pkarr_url(h->ctx, (uintptr_t)h->room_slug,
-                                                                  strlen(h->room_slug));
                         char pkurl[512] = {0};
-                        if (ulen > 0 && ulen < sizeof(pkurl)) {
-                            memcpy(pkurl, (const char *)nexus_native_out_buf_ptr(h->ctx), ulen);
-                            pkurl[ulen] = '\0';
-                        }
+                        host_resolve_pkarr_url(h->ctx, h->room_slug, pkurl, sizeof(pkurl));
                         uint64_t ts_us = now * 1000ULL;
                         if (ts_us <= h->last_seen_pkarr_ts_us) ts_us = h->last_seen_pkarr_ts_us + 1000ULL;
                         h->last_seen_pkarr_ts_us = ts_us;
@@ -2495,13 +2606,8 @@ static void host_pump_network(NexusHostState *h) {
                         }
                     }
                 } else {
-                    size_t ulen = nexus_native_room_pkarr_url(h->ctx, (uintptr_t)h->room_slug,
-                                                              strlen(h->room_slug));
                     char pkurl[512] = {0};
-                    if (ulen > 0 && ulen < sizeof(pkurl)) {
-                        memcpy(pkurl, (const char *)nexus_native_out_buf_ptr(h->ctx), ulen);
-                        pkurl[ulen] = '\0';
-                    }
+                    host_resolve_pkarr_url(h->ctx, h->room_slug, pkurl, sizeof(pkurl));
                     if (pkurl[0]) {
                         nexus_pkarr_start(&h->pkarr, pkurl, 0, NULL, 0);
                     }
