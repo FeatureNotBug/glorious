@@ -5,18 +5,27 @@
 //   - 100% pure Glorious with ZERO `unsafe` and ZERO native link dependencies:
 //     compiles cleanly on BOTH Native (LLVM) and WebAssembly targets!
 //   - Emits executable x86_64 machine code adhering to the SysV AMD64 ABI:
-//       `int64_t jit_fn(uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots)`
+//       `int64_t jit_fn(uint64_t *regs [rdi], int64_t *fuel_ptr [rsi], uint64_t *slots [rdx],`
+//       `                JitHostCallFn host_fn [rcx], void *host_ctx [r8])`
 //       * `rdi` -> `r12` = `regs` base pointer (`regs[ret_out_reg]` holds return value)
 //       * `rsi` -> `r13` = `fuel_ptr` (in/out remaining fuel counter)
 //       * `rdx` -> `r14` = `slots` base pointer
-//       * `r15`          = cached live fuel counter (exact block-level metering)
+//       * `rcx` -> `[rsp + off_host_fn]`  = optional `CallExt` trampoline (NULL if pure compute)
+//       * `r8`  -> `[rsp + off_host_ctx]` = opaque host context pointer for `host_fn`
+//       * `r15`          = cached live fuel counter (exact block/segment-level metering)
 //       * `rbx, r8, r9, r10` = pinned hot stack slots (zero-memory inner loops)
 //       * `rsi, rdi`         = pinned hot SSA registers (loop bounds / accumulators)
+//   - Real x86_64 Host-Call Trampoline for `CallExt` (op=34):
+//       `int64_t host_fn(void *host_ctx [rdi], uint32_t ext_id [rsi], const uint64_t *args [rdx],`
+//       `                 uint32_t argc [rcx], uint64_t *ret_out [r8], int64_t *fuel_ptr [r9])`
+//       Maintains strict 16-byte SysV AMD64 stack alignment before every `call`, spills/reloads
+//       pinned slots & regs, synchronizes `*fuel_ptr`, guards `host_fn == NULL`, and propagates
+//       non-zero host/fuel statuses immediately to the epilogue!
 //   - Deterministic safety parity with `GbcVm`:
-//       * Exact per-block fuel decrement (`sub r15, cost; jl fuel_exhausted`)
+//       * Exact per-block/per-segment fuel decrement (`sub r15, cost; jl fuel_exhausted`)
 //       * Integer div/rem zero & `INT64_MIN / -1` guards -> `JIT_STATUS_TRAP` (no SIGFPE)
 //       * Graceful bailout (`is_jit_eligible` / `compile_fn_x86_64 -> Err`) for functions
-//         using host callbacks, strings, or sandbox heap pointers so `GbcVm` handles them.
+//         using unsupported sandbox heap/memory/closure opcodes so `GbcVm` handles them.
 
 use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr};
 use std::vec::{Vec};
@@ -37,6 +46,8 @@ pub const JIT_STATUS_FUEL_EXHAUSTED: i64 = 1i64;
 pub const JIT_STATUS_TRAP: i64 = 2i64;
 pub const JIT_STATUS_TRAP_DIV_ZERO: i64 = 2i64;
 pub const JIT_STATUS_TRAP_UNREACHABLE: i64 = 3i64;
+pub const JIT_STATUS_TRAP_HOST: i64 = 4i64;
+pub const JIT_MAX_HOST_ARGS: usize = 16usize;
 
 // x86_64 General-Purpose Register Encodings
 pub const RAX: u8 = 0u8;
@@ -80,6 +91,7 @@ pub const CC_G: u8 = 15u8; // signed >    (ZF=0 & SF==OF)
 
 pub struct JitEligibility {
     pub eligible: Bool,
+    pub allows_host_calls: Bool,
     pub reason: String
 }
 
@@ -94,7 +106,9 @@ pub struct JitCode {
     pub block_count: usize,
     pub inst_count: usize,
     pub pinned_slots: usize,
-    pub pinned_regs: usize
+    pub pinned_regs: usize,
+    pub allows_host_calls: Bool,
+    pub host_call_count: usize
 }
 
 // =========================================================================
@@ -236,6 +250,12 @@ impl X64Buf {
 
     pub fn ret(self: &mut Self) { self.emit_u8(195u8); } // 0xC3
 
+    pub fn call_r(self: &mut Self, target: u8) {
+        if(target >= 8u8) { self.emit_u8(65u8); }; // 0x41 REX.B
+        self.emit_u8(255u8); // 0xFF /2 CALL r/m64
+        self.emit_u8(modrm_byte(3u8, 2u8, target));
+    }
+
     pub fn push_r(self: &mut Self, r: u8) {
         if(r >= 8u8) { self.emit_u8(65u8); }; // 0x41 REX.B
         self.emit_u8((80u64 + int_and(r as u64, 7u64)) as u8); // 0x50 + rd
@@ -313,6 +333,12 @@ impl X64Buf {
         self.emit_u8(rex_byte(true, src, 0u8, base));
         self.emit_u8(137u8); // 0x89
         self.emit_mem_operand(src, base, disp);
+    }
+
+    pub fn lea_rm(self: &mut Self, dst: u8, base: u8, disp: i64) {
+        self.emit_u8(rex_byte(true, dst, 0u8, base));
+        self.emit_u8(141u8); // 0x8D LEA r64, m
+        self.emit_mem_operand(dst, base, disp);
     }
 
     pub fn movzx_r64_r8(self: &mut Self, dst: u8, src: u8) {
@@ -784,6 +810,19 @@ fn inst_is_jit_supported(f: &GbcFn, inst: &GbcInst) -> Bool {
             (inst.a as usize) < nregs and { (inst.b as usize) < nregs }
         } else if(op == OP_SLOT_ADD_IMM_I64) {
             (inst.a as usize) < nslots
+        } else if(op == 34u8) {
+            // CallExt host trampoline: allow up to JIT_MAX_HOST_ARGS valid register args.
+            let start = inst.b as usize;
+            let argc = inst.c as usize;
+            if(argc > JIT_MAX_HOST_ARGS or { start + argc > f.args.len() }) {
+                false
+            } else {
+                let mut args_ok = true;
+                for(0usize..argc) {
+                    k => if((f.args[start + k] as usize) >= nregs) { args_ok = false; };
+                };
+                args_ok
+            }
         } else {
             false
         }
@@ -820,14 +859,20 @@ fn term_is_jit_supported(f: &GbcFn, term: &GbcTerm) -> Bool {
 
 pub fn check_jit_eligibility(f: &GbcFn) -> JitEligibility {
     if(f.blocks.len() == 0usize) {
-        JitEligibility { eligible: false, reason: String::from("function has no basic blocks") }
+        JitEligibility {
+            eligible: false,
+            allows_host_calls: false,
+            reason: String::from("function has no basic blocks")
+        }
     } else if(f.frame_sizes.len() > 0usize) {
         JitEligibility {
             eligible: false,
+            allows_host_calls: false,
             reason: String::from("function uses sandbox frame buffers (fallback to GbcVm)")
         }
     } else {
         let mut ok = true;
+        let mut has_host = false;
         let mut reason = String::new();
         for(0usize..f.blocks.len()) {
             bi => {
@@ -842,6 +887,9 @@ pub fn check_jit_eligibility(f: &GbcFn) -> JitEligibility {
                                     reason = String::from("instruction index out of bounds");
                                 } else {
                                     let inst = &f.insts[iid];
+                                    if(not(inst.dead) and { inst.op == 34u8 }) {
+                                        has_host = true;
+                                    };
                                     if(not(inst_is_jit_supported(f, inst))) {
                                         ok = false;
                                         reason = String::from(
@@ -860,7 +908,7 @@ pub fn check_jit_eligibility(f: &GbcFn) -> JitEligibility {
                 };
             }
         };
-        JitEligibility { eligible: ok, reason: reason }
+        JitEligibility { eligible: ok, allows_host_calls: ok and { has_host }, reason: reason }
     }
 }
 
@@ -884,10 +932,18 @@ struct JitCtx {
     pinned_reg_ids: Vec<usize>,
     pinned_reg_gprs: Vec<u8>,
     ret_out_offset: i64,
+    has_host_calls: Bool,
+    frame_size: i64,
+    off_ret_out: i64,
+    off_host_fn: i64,
+    off_host_ctx: i64,
     lbl_ok: usize,
     lbl_fuel: usize,
     lbl_trap_div: usize,
-    lbl_trap_unreach: usize
+    lbl_trap_unreach: usize,
+    lbl_trap_host: usize,
+    lbl_fuel_post_host: usize,
+    lbl_ret_common: usize
 }
 
 fn select_pinned_slots(f: &GbcFn) -> (Vec<u8>, Vec<usize>, Vec<u8>) {
@@ -992,6 +1048,12 @@ fn select_pinned_regs(f: &GbcFn) -> (Vec<u8>, Vec<usize>, Vec<u8>) {
                             bump_reg_score(&mut scores, inst.c, w);
                         } else if(op == 12u8) {
                             bump_reg_score(&mut scores, inst.b, w);
+                        } else if(op == 34u8) {
+                            let start = inst.b as usize;
+                            let argc = inst.c as usize;
+                            for(0usize..argc) {
+                                k => bump_reg_score(&mut scores, f.args[start + k], w);
+                            };
                         } else {};
                     };
                 }
@@ -1119,6 +1181,94 @@ impl JitCtx {
                 let gpr = self.pinned_slot_gprs[i];
                 self.buf.mov_mr(R14, (sid as i64) * 8i64, gpr);
             }
+        };
+    }
+
+    fn emit_spill_pinned_regs(self: &mut Self) {
+        for(0usize..self.pinned_reg_ids.len()) {
+            i => {
+                let rid = self.pinned_reg_ids[i];
+                let gpr = self.pinned_reg_gprs[i];
+                self.buf.mov_mr(R12, (rid as i64) * 8i64, gpr);
+            }
+        };
+    }
+
+    fn emit_reload_pinned_slots(self: &mut Self) {
+        for(0usize..self.pinned_slot_ids.len()) {
+            i => {
+                let sid = self.pinned_slot_ids[i];
+                let gpr = self.pinned_slot_gprs[i];
+                self.buf.mov_rm(gpr, R14, (sid as i64) * 8i64);
+            }
+        };
+    }
+
+    fn emit_reload_pinned_regs(self: &mut Self) {
+        for(0usize..self.pinned_reg_ids.len()) {
+            i => {
+                let rid = self.pinned_reg_ids[i];
+                let gpr = self.pinned_reg_gprs[i];
+                self.buf.mov_rm(gpr, R12, (rid as i64) * 8i64);
+            }
+        };
+    }
+
+    fn emit_call_ext(self: &mut Self, f: &GbcFn, inst: &GbcInst) {
+        // 1. Spill pinned slots & SSA regs so host sees consistent state and caller-saved
+        //    pinned registers (r8, r9, r10, rsi, rdi) survive across the SysV call.
+        self.emit_spill_pinned_slots();
+        self.emit_spill_pinned_regs();
+
+        // 2. Pack call arguments into the stack buffer `[rsp + 0 .. argc*8]`.
+        let start = inst.b as usize;
+        let argc = inst.c as usize;
+        for(0usize..argc) {
+            k => {
+                self.load_reg(RAX, f.args[start + k]);
+                self.buf.mov_mr(RSP, (k as i64) * 8i64, RAX);
+            }
+        };
+
+        // 3. Flush live fuel to `*fuel_ptr` and zero-initialize `*ret_out_ptr`.
+        self.buf.mov_mr(R13, 0i64, R15);
+        self.buf.xor_rr32(RAX, RAX);
+        self.buf.mov_mr(RSP, self.off_ret_out, RAX);
+
+        // 4. Guard against NULL `host_fn` trampoline (returns JIT_STATUS_TRAP_HOST safely).
+        self.buf.mov_rm(RAX, RSP, self.off_host_fn);
+        self.buf.test_rr(RAX, RAX);
+        self.buf.jcc_rel32(CC_E, self.lbl_trap_host);
+
+        // 5. Marshal SysV AMD64 arguments for:
+        //    int64_t host_fn(void *host_ctx [rdi], uint32_t ext_id [rsi],
+        //                    const uint64_t *args [rdx], uint32_t argc [rcx],
+        //                    uint64_t *ret_out [r8], int64_t *fuel_ptr [r9])
+        //    RSP is strictly 16-byte aligned before `call rax`.
+        self.buf.mov_rm(RDI, RSP, self.off_host_ctx);
+        self.buf.mov_ri64(RSI, inst.a as u64);
+        self.buf.mov_rr(RDX, RSP);
+        self.buf.mov_ri64(RCX, argc as u64);
+        self.buf.lea_rm(R8, RSP, self.off_ret_out);
+        self.buf.mov_rr(R9, R13);
+        self.buf.call_r(RAX);
+
+        // 6. Non-zero status -> return immediately preserving host status & updated fuel.
+        self.buf.test_rr(RAX, RAX);
+        self.buf.jcc_rel32(CC_NE, self.lbl_ret_common);
+
+        // 7. Reload remaining fuel from `*fuel_ptr` and guard negative fuel exhaustion.
+        self.buf.mov_rm(R15, R13, 0i64);
+        self.buf.test_rr(R15, R15);
+        self.buf.jcc_rel32(CC_S, self.lbl_fuel_post_host);
+
+        // 8. Reload pinned slots & SSA regs, then store masked `*ret_out_ptr` into `inst.res`.
+        self.emit_reload_pinned_slots();
+        self.emit_reload_pinned_regs();
+        if(inst.res != GBC_NONE_U32) {
+            self.buf.mov_rm(RAX, RSP, self.off_ret_out);
+            self.emit_mask_ty(RAX, inst.ty);
+            self.store_reg(inst.res, RAX);
         };
     }
 
@@ -1681,6 +1831,8 @@ impl JitCtx {
                 self.buf.bind_label(lbl_done);
                 self.store_reg(inst.res, RAX);
             };
+        } else if(op == 34u8) {
+            self.emit_call_ext(f, inst);
         } else {};
     }
 
@@ -1777,6 +1929,18 @@ impl JitCtx {
     }
 }
 
+fn term_fuel_cost(f: &GbcFn, bi: usize) -> i64 {
+    let blk = &f.blocks[bi];
+    let tag = blk.term.tag;
+    if(tag >= TERM_CMP_BR_LT_I64 and { tag <= TERM_CMP_BR_ULT_I64 }) {
+        1i64
+    } else if(tag == 2u8 and { (blk.term.a as usize) <= bi } and { blk.insts.len() == 0usize }) {
+        1i64
+    } else {
+        0i64
+    }
+}
+
 fn block_fuel_cost(f: &GbcFn, bi: usize) -> i64 {
     let blk = &f.blocks[bi];
     let mut cost = 0i64;
@@ -1785,14 +1949,10 @@ fn block_fuel_cost(f: &GbcFn, bi: usize) -> i64 {
             if(not(f.insts[blk.insts[ii] as usize].dead)) { cost = cost + 1i64; };
         }
     };
-    let tag = blk.term.tag;
-    if(tag >= TERM_CMP_BR_LT_I64 and { tag <= TERM_CMP_BR_ULT_I64 }) {
-        cost = cost + 1i64;
-    } else if(tag == 2u8 and { (blk.term.a as usize) <= bi } and { blk.insts.len() == 0usize }) {
-        cost = cost + 1i64;
-    } else {};
+    cost = cost + term_fuel_cost(f, bi);
     // Safety net: ensure no zero-cost back-edge cycle can bypass fuel metering.
     if(cost == 0i64) {
+        let tag = blk.term.tag;
         let has_back = if(tag == 2u8) { (blk.term.a as usize) <= bi }
         else if(tag == 3u8) { (blk.term.b as usize) <= bi or { (blk.term.e as usize) <= bi } }
         else if(tag == 4u8) { true }
@@ -1800,6 +1960,18 @@ fn block_fuel_cost(f: &GbcFn, bi: usize) -> i64 {
         if(has_back) { cost = 1i64; };
     };
     cost
+}
+
+fn emit_fuel_sub(buf: &mut X64Buf, cost: i64, lbl_fuel: usize) {
+    if(cost > 0i64) {
+        if(fits_i32(cost)) {
+            buf.sub_ri32(R15, cost);
+        } else {
+            buf.mov_ri64(R11, u64_of_i64(cost));
+            buf.sub_rr(R15, R11);
+        };
+        buf.jcc_rel32(CC_L, lbl_fuel);
+    };
 }
 
 // =========================================================================
@@ -1816,11 +1988,42 @@ pub fn compile_fn_x86_64(f: &GbcFn) -> Result<JitCode, String> {
         let nregs = f.val_tys.len();
         let ret_out_reg = nregs;
 
+        // Scan live `CallExt` instructions to compute host-call metadata and stack frame size.
+        let mut host_call_count = 0usize;
+        let mut max_host_args = 0usize;
+        for(0usize..f.blocks.len()) {
+            bi => {
+                let blk = &f.blocks[bi];
+                for(0usize..blk.insts.len()) {
+                    ii => {
+                        let inst = &f.insts[blk.insts[ii] as usize];
+                        if(not(inst.dead) and { inst.op == 34u8 }) {
+                            host_call_count = host_call_count + 1usize;
+                            if((inst.c as usize) > max_host_args) {
+                                max_host_args = inst.c as usize;
+                            };
+                        };
+                    }
+                };
+            }
+        };
+        let has_host_calls = host_call_count > 0usize;
+        // Stack frame layout (strictly 16-byte aligned since 5 pushes + return addr = 48B % 16 == 0):
+        //   max_host_args <= 8  -> 96B:  [rsp+0..56]=args[8],  [rsp+64]=ret_out, [rsp+72]=host_fn, [rsp+80]=host_ctx
+        //   max_host_args >  8  -> 160B: [rsp+0..120]=args[16],[rsp+128]=ret_out,[rsp+136]=host_fn,[rsp+144]=host_ctx
+        let arg_slots_bytes = if(max_host_args > 8usize) { 128i64 } else { 64i64 };
+        let frame_size = if(has_host_calls) { arg_slots_bytes + 32i64 } else { 0i64 };
+        let off_ret_out = arg_slots_bytes;
+        let off_host_fn = arg_slots_bytes + 8i64;
+        let off_host_ctx = arg_slots_bytes + 16i64;
+
         let mut buf = X64Buf::new();
         let lbl_ok = buf.new_label();
         let lbl_fuel = buf.new_label();
         let lbl_trap_div = buf.new_label();
         let lbl_trap_unreach = buf.new_label();
+        let lbl_trap_host = buf.new_label();
+        let lbl_fuel_post_host = buf.new_label();
         let lbl_ret_common = buf.new_label();
 
         let mut blk_lbls: Vec<usize> = Vec::with_capacity(f.blocks.len());
@@ -1835,19 +2038,34 @@ pub fn compile_fn_x86_64(f: &GbcFn) -> Result<JitCode, String> {
             pinned_reg_ids: pinned_reg_ids,
             pinned_reg_gprs: pinned_reg_gprs,
             ret_out_offset: (ret_out_reg as i64) * 8i64,
+            has_host_calls: has_host_calls,
+            frame_size: frame_size,
+            off_ret_out: off_ret_out,
+            off_host_fn: off_host_fn,
+            off_host_ctx: off_host_ctx,
             lbl_ok: lbl_ok,
             lbl_fuel: lbl_fuel,
             lbl_trap_div: lbl_trap_div,
-            lbl_trap_unreach: lbl_trap_unreach
+            lbl_trap_unreach: lbl_trap_unreach,
+            lbl_trap_host: lbl_trap_host,
+            lbl_fuel_post_host: lbl_fuel_post_host,
+            lbl_ret_common: lbl_ret_common
         };
 
         // ---- SysV AMD64 Prologue ----
-        // Signature: int64_t jit_fn(uint64_t *regs [rdi], int64_t *fuel_ptr [rsi], uint64_t *slots [rdx])
+        // Signature:
+        //   int64_t jit_fn(uint64_t *regs [rdi], int64_t *fuel_ptr [rsi], uint64_t *slots [rdx],
+        //                  JitHostCallFn host_fn [rcx], void *host_ctx [r8])
         ctx.buf.push_r(RBX);
         ctx.buf.push_r(R12);
         ctx.buf.push_r(R13);
         ctx.buf.push_r(R14);
         ctx.buf.push_r(R15);
+        if(ctx.frame_size > 0i64) {
+            ctx.buf.sub_ri32(RSP, ctx.frame_size);
+            ctx.buf.mov_mr(RSP, ctx.off_host_fn, RCX);
+            ctx.buf.mov_mr(RSP, ctx.off_host_ctx, R8);
+        };
         ctx.buf.mov_rr(R12, RDI); // r12 = regs
         ctx.buf.mov_rr(R13, RSI); // r13 = fuel_ptr
         ctx.buf.mov_rr(R14, RDX); // r14 = slots
@@ -1874,31 +2092,74 @@ pub fn compile_fn_x86_64(f: &GbcFn) -> Result<JitCode, String> {
         for(0usize..f.blocks.len()) {
             bi => {
                 ctx.buf.bind_label(blk_lbls[bi]);
-                let cost = block_fuel_cost(f, bi);
-                if(cost > 0i64) {
-                    if(fits_i32(cost)) {
-                        ctx.buf.sub_ri32(R15, cost);
-                    } else {
-                        ctx.buf.mov_ri64(R11, u64_of_i64(cost));
-                        ctx.buf.sub_rr(R15, R11);
-                    };
-                    ctx.buf.jcc_rel32(CC_L, ctx.lbl_fuel);
-                };
                 let blk = &f.blocks[bi];
-                for(0usize..blk.insts.len()) {
-                    ii => {
-                        let inst = &f.insts[blk.insts[ii] as usize];
-                        if(not(inst.dead)) {
-                            live_inst_total = live_inst_total + 1usize;
-                            ctx.emit_inst(f, inst);
+                let mut blk_has_host = false;
+                if(ctx.has_host_calls) {
+                    for(0usize..blk.insts.len()) {
+                        ii => {
+                            let inst = &f.insts[blk.insts[ii] as usize];
+                            if(not(inst.dead) and { inst.op == 34u8 }) { blk_has_host = true; };
+                        }
+                    };
+                };
+
+                if(not(blk_has_host)) {
+                    emit_fuel_sub(&mut ctx.buf, block_fuel_cost(f, bi), ctx.lbl_fuel);
+                    for(0usize..blk.insts.len()) {
+                        ii => {
+                            let inst = &f.insts[blk.insts[ii] as usize];
+                            if(not(inst.dead)) {
+                                live_inst_total = live_inst_total + 1usize;
+                                ctx.emit_inst(f, inst);
+                            };
+                        }
+                    };
+                } else {
+                    // Segmented fuel metering across `CallExt` boundaries guarantees exact
+                    // `*fuel_ptr` visibility at every host call and exact trap parity with GbcVm.
+                    let blen = blk.insts.len();
+                    let tcost = term_fuel_cost(f, bi);
+                    let mut pos = 0usize;
+                    let mut term_charged = false;
+                    while({ pos < blen }) {
+                        let seg_start = pos;
+                        let mut seg_cost = 0i64;
+                        let mut ends_with_host = false;
+                        while({ pos < blen }) {
+                            let inst = &f.insts[blk.insts[pos] as usize];
+                            pos = pos + 1usize;
+                            if(not(inst.dead)) {
+                                seg_cost = seg_cost + 1i64;
+                                if(inst.op == 34u8) {
+                                    ends_with_host = true;
+                                    break(())
+                                };
+                            };
                         };
-                    }
+                        if(pos == blen and { not(ends_with_host) }) {
+                            seg_cost = seg_cost + tcost;
+                            term_charged = true;
+                        };
+                        emit_fuel_sub(&mut ctx.buf, seg_cost, ctx.lbl_fuel);
+                        for(seg_start..pos) {
+                            ii => {
+                                let inst = &f.insts[blk.insts[ii] as usize];
+                                if(not(inst.dead)) {
+                                    live_inst_total = live_inst_total + 1usize;
+                                    ctx.emit_inst(f, inst);
+                                };
+                            }
+                        };
+                    };
+                    if(not(term_charged) and { tcost > 0i64 }) {
+                        emit_fuel_sub(&mut ctx.buf, tcost, ctx.lbl_fuel);
+                    };
                 };
                 ctx.emit_term(f, bi, &blk_lbls, &blk.term);
             }
         };
 
-        // ---- Epilogues (Success, Fuel Exhausted, Div-Zero Trap, Unreachable Trap) ----
+        // ---- Epilogues (Success, Fuel Exhausted, Div-Zero Trap, Unreachable, Host Traps) ----
         ctx.buf.bind_label(lbl_ok);
         ctx.emit_spill_pinned_slots();
         ctx.buf.mov_mr(R13, 0i64, R15);
@@ -1922,8 +2183,23 @@ pub fn compile_fn_x86_64(f: &GbcFn) -> Result<JitCode, String> {
         ctx.emit_spill_pinned_slots();
         ctx.buf.mov_mr(R13, 0i64, R15);
         ctx.buf.mov_ri64(RAX, u64_of_i64(JIT_STATUS_TRAP_UNREACHABLE));
+        if(ctx.has_host_calls) {
+            ctx.buf.jmp_rel32(lbl_ret_common);
+
+            // Reached from `CallExt` when `host_fn == NULL` (slots/regs & fuel already flushed).
+            ctx.buf.bind_label(lbl_trap_host);
+            ctx.buf.mov_ri64(RAX, u64_of_i64(JIT_STATUS_TRAP_HOST));
+            ctx.buf.jmp_rel32(lbl_ret_common);
+
+            // Reached if `host_fn` left `*fuel_ptr < 0` (slots/regs already flushed before call).
+            ctx.buf.bind_label(lbl_fuel_post_host);
+            ctx.buf.xor_rr32(R11, R11);
+            ctx.buf.mov_mr(R13, 0i64, R11);
+            ctx.buf.mov_ri64(RAX, u64_of_i64(JIT_STATUS_FUEL_EXHAUSTED));
+        };
 
         ctx.buf.bind_label(lbl_ret_common);
+        if(ctx.frame_size > 0i64) { ctx.buf.add_ri32(RSP, ctx.frame_size); };
         ctx.buf.pop_r(R15);
         ctx.buf.pop_r(R14);
         ctx.buf.pop_r(R13);
@@ -1946,7 +2222,9 @@ pub fn compile_fn_x86_64(f: &GbcFn) -> Result<JitCode, String> {
                     block_count: f.blocks.len(),
                     inst_count: live_inst_total,
                     pinned_slots: ctx.pinned_slot_ids.len(),
-                    pinned_regs: ctx.pinned_reg_ids.len()
+                    pinned_regs: ctx.pinned_reg_ids.len(),
+                    allows_host_calls: has_host_calls,
+                    host_call_count: host_call_count
                 })
             },
             Err(e) => Err(e)

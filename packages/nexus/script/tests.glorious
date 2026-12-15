@@ -22,7 +22,8 @@ use nexus_script::{DEFAULT_FUEL_LIMIT, MAX_PENDING_SIGNALS, ScriptVal, ScriptCon
     GbcVm, GbcStatus, JIT_ABI_VERSION, JIT_STATUS_OK, JIT_STATUS_FUEL_EXHAUSTED, JIT_STATUS_TRAP,
     X64Buf, check_jit_eligibility, is_jit_eligible, compile_fn_x86_64,
     compile_module_export_x86_64};
-use nexus_script::gbc_jit::{RAX, RCX, RBX, RDI, R12, R13, R15, XMM0, XMM1, CC_L};
+use nexus_script::gbc_jit::{RAX, RCX, RBX, RSP, RDI, R8, R11, R12, R13, R15, XMM0, XMM1, CC_L,
+    JIT_STATUS_TRAP_HOST, JIT_MAX_HOST_ARGS};
 
 fn check(cond: Bool, label: &str) / Console + Process {
     if(not(cond)) {
@@ -1311,8 +1312,9 @@ fn test_x86_64_jit_assembler_and_compiler() / Console + Process {
     check(JIT_ABI_VERSION == 1u32, "JIT ABI version == 1");
     check(
         JIT_STATUS_OK == 0i64 and { JIT_STATUS_FUEL_EXHAUSTED == 1i64 }
-            and { JIT_STATUS_TRAP == 2i64 },
-        "JIT status constants"
+            and { JIT_STATUS_TRAP == 2i64 } and { JIT_STATUS_TRAP_HOST == 4i64 }
+            and { JIT_MAX_HOST_ARGS == 16usize },
+        "JIT status & host trampoline constants"
     );
 
     // 1. Verify exact x86_64 instruction byte encodings in X64Buf
@@ -1327,10 +1329,13 @@ fn test_x86_64_jit_assembler_and_compiler() / Console + Process {
     asm.cvttss2si_r64(RAX, XMM0); // F3 48 0F 2C C0
     asm.cqo(); // 48 99
     asm.idiv_r(RCX); // 48 F7 F9
+    asm.call_r(RAX); // FF D0
+    asm.call_r(R11); // 41 FF D3
+    asm.lea_rm(R8, RSP, 64i64); // 4C 8D 44 24 40
     asm.ret(); // C3
     check(asm.finalize().is_ok(), "X64Buf basic finalize ok");
     let bs = &asm.bytes;
-    check(bs.len() == 34usize, "X64Buf exact byte length == 34");
+    check(bs.len() == 44usize, "X64Buf exact byte length == 44");
     check(bs[0] == 83u8, "push rbx == 0x53");
     check(bs[1] == 65u8 and { bs[2] == 84u8 }, "push r12 == 41 54");
     check(bs[3] == 73u8 and { bs[4] == 137u8 } and { bs[5] == 252u8 }, "mov r12, rdi == 49 89 FC");
@@ -1358,7 +1363,17 @@ fn test_x86_64_jit_assembler_and_compiler() / Console + Process {
     );
     check(bs[28] == 72u8 and { bs[29] == 153u8 }, "cqo == 48 99");
     check(bs[30] == 72u8 and { bs[31] == 247u8 } and { bs[32] == 249u8 }, "idiv rcx == 48 F7 F9");
-    check(bs[33] == 195u8, "ret == C3");
+    check(bs[33] == 255u8 and { bs[34] == 208u8 }, "call rax == FF D0");
+    check(
+        bs[35] == 65u8 and { bs[36] == 255u8 } and { bs[37] == 211u8 },
+        "call r11 == 41 FF D3"
+    );
+    check(
+        bs[38] == 76u8 and { bs[39] == 141u8 } and { bs[40] == 68u8 } and { bs[41] == 36u8 }
+            and { bs[42] == 64u8 },
+        "lea r8, [rsp + 64] == 4C 8D 44 24 40"
+    );
+    check(bs[43] == 195u8, "ret == C3");
 
     // 2. Forward + backward rel32 label patching & unbound-label error check
     let mut jasm = X64Buf::new();
@@ -1404,6 +1419,14 @@ fn test_x86_64_jit_assembler_and_compiler() / Console + Process {
                             check(jc1.pinned_slots >= 2usize, "JIT pinned hot loop slots");
                             check(jc1.pinned_regs >= 1usize, "JIT pinned hot SSA regs");
                             check(
+                                not(jc1.allows_host_calls),
+                                "pure compute JIT allows_host_calls == false"
+                            );
+                            check(
+                                jc1.host_call_count == 0usize,
+                                "pure compute JIT host_call_count == 0"
+                            );
+                            check(
                                 jc1.code.len() == jc2.code.len(),
                                 "JIT compilation is deterministic (length)"
                             );
@@ -1439,29 +1462,70 @@ fn test_x86_64_jit_assembler_and_compiler() / Console + Process {
         Err(_) => check(false, "compile phys_jit script")
     };
 
-    // 5. Graceful bailout on host callbacks / strings / sandbox structs (fallback to GbcVm!)
-    let bail_src = "fn with_host(x: i64) -> i64 {\n    log(\"hello\");\n    return x + 1;\n}\n";
+    // 5. Real world `on_update` script calling host intrinsics IS JIT-eligible via host trampoline!
+    let world_src = "fn on_update(dt: f32) {\n    let t = time();\n"
+        + "    let y = 1.25 + sin(t * 2.2) * 0.35;\n" + "    let sway = cos(t * 1.1) * 0.15;\n"
+        + "    let glow = clamp(0.4 + 0.35 * sin(t * 2.0 + dt), 0.1, 1.0);\n"
+        + "    set_position(pos_x(), y, pos_z());\n" + "    set_rotation(sway, t * 0.4, 0.0);\n"
+        + "    set_color(0.25, glow, 0.95, 1.0);\n}\n";
+    match(compile_script(world_src.as_str())) {
+        Ok(mut wc) => {
+            let _ = wc.module.optimize();
+            match(wc.module.find_export("on_update")) {
+                Some(wfid) => {
+                    let welig = check_jit_eligibility(&wc.module.fns[wfid]);
+                    check(welig.eligible, "world on_update with CallExt is JIT-eligible");
+                    check(welig.allows_host_calls, "world on_update sets allows_host_calls=true");
+                    check(
+                        is_jit_eligible(&wc.module.fns[wfid]),
+                        "is_jit_eligible true for on_update"
+                    );
+                    match(compile_fn_x86_64(&wc.module.fns[wfid])) {
+                        Ok(wjc) => {
+                            check(wjc.allows_host_calls, "JitCode.allows_host_calls == true");
+                            check(
+                                wjc.host_call_count >= 9usize,
+                                "JitCode tracks all CallExt calls"
+                            );
+                            check(wjc.code[0] == 83u8, "host-call JIT starts with push rbx");
+                            check(
+                                wjc.code[wjc.code.len() - 1usize] == 195u8,
+                                "host-call JIT ends with ret"
+                            );
+                        },
+                        Err(_) => check(false, "compile_fn_x86_64 world on_update")
+                    };
+                },
+                None => check(false, "find world on_update export")
+            };
+        },
+        Err(_) => check(false, "compile world on_update script")
+    };
+
+    // 6. Graceful bailout on unsupported sandbox heap/struct memory opcodes (fallback to GbcVm!)
+    let bail_src = "struct Point { x: f32, y: f32 }\nfn with_struct(a: f32) -> f32 {\n"
+        + "    let p = Point { x: a, y: 2.0 };\n    return p.x + p.y;\n}\n";
     match(compile_script(bail_src.as_str())) {
         Ok(mut bail_c) => {
             let _ = bail_c.module.optimize();
-            match(bail_c.module.find_export("with_host")) {
+            match(bail_c.module.find_export("with_struct")) {
                 Some(bfid) => {
                     let elig = check_jit_eligibility(&bail_c.module.fns[bfid]);
-                    check(not(elig.eligible), "host callback function is not JIT-eligible");
+                    check(not(elig.eligible), "sandbox heap struct function is not JIT-eligible");
                     check(elig.reason.len() > 0usize, "ineligible reason explains fallback");
                     check(
                         not(is_jit_eligible(&bail_c.module.fns[bfid])),
-                        "is_jit_eligible returns false"
+                        "is_jit_eligible returns false on sandbox struct"
                     );
                     check(
                         compile_fn_x86_64(&bail_c.module.fns[bfid]).is_err(),
-                        "compile_fn_x86_64 returns Err on host callback for GbcVm fallback"
+                        "compile_fn_x86_64 returns Err on sandbox struct for GbcVm fallback"
                     );
                 },
-                None => check(false, "find with_host export")
+                None => check(false, "find with_struct export")
             };
         },
-        Err(_) => check(false, "compile with_host script")
+        Err(_) => check(false, "compile with_struct script")
     };
 }
 

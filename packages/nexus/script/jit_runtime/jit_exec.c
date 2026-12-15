@@ -6,7 +6,8 @@
  *   2. memcpy(mem, code, code_len)
  *   3. mprotect(mem, map_size, PROT_READ | PROT_EXEC)
  *   4. Call SysV AMD64 entrypoint:
- *        int64_t jit_fn(uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots)
+ *        int64_t jit_fn(uint64_t *regs [rdi], int64_t *fuel_ptr [rsi], uint64_t *slots [rdx],
+ *                       gbc_jit_host_call_fn_t host_fn [rcx], void *host_ctx [r8])
  *   5. munmap(mem, map_size)
  */
 
@@ -21,7 +22,22 @@
 
 #define GBC_JIT_MAX_CODE_BYTES (16u * 1024u * 1024u)
 
-typedef int64_t (*gbc_jit_entry_t)(uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots);
+typedef int64_t (*gbc_jit_host_call_fn_t)(
+    void *host_ctx,
+    uint32_t ext_id,
+    const uint64_t *args,
+    uint32_t argc,
+    uint64_t *ret_out,
+    int64_t *fuel_ptr
+);
+
+typedef int64_t (*gbc_jit_entry_t)(
+    uint64_t *regs,
+    int64_t *fuel_ptr,
+    uint64_t *slots,
+    gbc_jit_host_call_fn_t host_fn,
+    void *host_ctx
+);
 
 typedef struct GbcJitHandle {
     void *mem;
@@ -63,7 +79,14 @@ GbcJitHandle *gbc_jit_alloc_wx(const uint8_t *code, size_t code_len) {
     return h;
 }
 
-int64_t gbc_jit_call(const GbcJitHandle *h, uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots) {
+int64_t gbc_jit_call_host(
+    const GbcJitHandle *h,
+    uint64_t *regs,
+    int64_t *fuel_ptr,
+    uint64_t *slots,
+    gbc_jit_host_call_fn_t host_fn,
+    void *host_ctx
+) {
     if (h == NULL || h->mem == NULL || regs == NULL || fuel_ptr == NULL) {
         return -1;
     }
@@ -74,7 +97,11 @@ int64_t gbc_jit_call(const GbcJitHandle *h, uint64_t *regs, int64_t *fuel_ptr, u
         gbc_jit_entry_t fn;
     } u;
     u.ptr = h->mem;
-    return u.fn(regs, fuel_ptr, use_slots);
+    return u.fn(regs, fuel_ptr, use_slots, host_fn, host_ctx);
+}
+
+int64_t gbc_jit_call(const GbcJitHandle *h, uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots) {
+    return gbc_jit_call_host(h, regs, fuel_ptr, slots, NULL, NULL);
 }
 
 void gbc_jit_free(GbcJitHandle *h) {
@@ -87,15 +114,27 @@ void gbc_jit_free(GbcJitHandle *h) {
     free(h);
 }
 
-int64_t gbc_jit_exec_once(const uint8_t *code, size_t code_len,
-                          uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots) {
+int64_t gbc_jit_exec_once_host(
+    const uint8_t *code,
+    size_t code_len,
+    uint64_t *regs,
+    int64_t *fuel_ptr,
+    uint64_t *slots,
+    gbc_jit_host_call_fn_t host_fn,
+    void *host_ctx
+) {
     GbcJitHandle *h = gbc_jit_alloc_wx(code, code_len);
     if (h == NULL) {
         return -1;
     }
-    int64_t status = gbc_jit_call(h, regs, fuel_ptr, slots);
+    int64_t status = gbc_jit_call_host(h, regs, fuel_ptr, slots, host_fn, host_ctx);
     gbc_jit_free(h);
     return status;
+}
+
+int64_t gbc_jit_exec_once(const uint8_t *code, size_t code_len,
+                          uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots) {
+    return gbc_jit_exec_once_host(code, code_len, regs, fuel_ptr, slots, NULL, NULL);
 }
 
 /*
@@ -108,7 +147,20 @@ void *nexus_jit_alloc_exec(const uint8_t *code, size_t len) {
 }
 
 int64_t nexus_jit_call_handle(void *handle, uint64_t *regs, int64_t *fuel_ptr, uint64_t *slots) {
-    return gbc_jit_call((const GbcJitHandle *)handle, regs, fuel_ptr, slots);
+    return gbc_jit_call_host((const GbcJitHandle *)handle, regs, fuel_ptr, slots, NULL, NULL);
+}
+
+int64_t nexus_jit_call_handle_host(
+    void *handle,
+    uint64_t *regs,
+    int64_t *fuel_ptr,
+    uint64_t *slots,
+    gbc_jit_host_call_fn_t host_fn,
+    void *host_ctx
+) {
+    return gbc_jit_call_host(
+        (const GbcJitHandle *)handle, regs, fuel_ptr, slots, host_fn, host_ctx
+    );
 }
 
 void nexus_jit_free_exec(void *handle, size_t len) {
