@@ -39,6 +39,7 @@ use crate::stage2::core::{Program, Span, Tm, MemOp, tm_next, EXP_C, EXP_GPU_KERN
     GM_LDMATRIX_X2_TRANS, GM_LDMATRIX_X4, GM_LDMATRIX_X4_TRANS};
 use crate::stage2::ssa::{SNO, STy, SBin, SCmp, SCast, SOp, STerm, SFn, SProg, sty_eq, u64_bits,
     build_ssa_gpu};
+use crate::stage2::ssa::dataflow::{count_sfn_uses_reach};
 use crate::stage2::ssa::ir::{sfn_emit, sfn_push_args};
 use crate::stage2::ssa::opt::{fold_if_chains_to_switch, pass_fp_promote_gpu};
 use crate::stage2::native::analysis::{reached_fns, clause_at};
@@ -1861,7 +1862,7 @@ fn blk_is_empty(f: &SFn, bi: usize) -> Bool {
     all_of(f.blocks[bi].insts.len()) { k => f.insts[f.blocks[bi].insts[k]].dead }
 }
 
-fn resolve_br_target(f: &SFn, is_loop_hdr: &Vec<Bool>, mut tb: usize, asp: Span) -> (
+fn resolve_br_target(f: &SFn, can_bypass: &Vec<Bool>, mut tb: usize, asp: Span) -> (
     usize,
     Vec<usize>
 ) {
@@ -1869,8 +1870,8 @@ fn resolve_br_target(f: &SFn, is_loop_hdr: &Vec<Bool>, mut tb: usize, asp: Span)
     for(0..asp.len) { i => Vec::push(&mut cur_args, f.args[asp.start + i]) };
     let mut hops = 0usize;
     while({
-        hops < 64 and { tb < f.blocks.len() } and { not(is_loop_hdr[tb]) }
-            and { blk_is_empty(f, tb) }
+        hops < 64 and { tb < f.blocks.len() } and { can_bypass[tb] }
+            and { cur_args.len() >= f.blocks[tb].params.len() }
     }) {
         match(f.blocks[tb].term) {
             STerm::Br(ntb, nsp) =>
@@ -1881,9 +1882,7 @@ fn resolve_br_target(f: &SFn, is_loop_hdr: &Vec<Bool>, mut tb: usize, asp: Span)
                     for(0..nsp.len) {
                         k =>
                             let v = f.args[nsp.start + k];
-                            let mapped = match(find_idx(params.len()) {
-                                p => p < cur_args.len() and { params[p] == v }
-                            }) {
+                            let mapped = match(find_idx(params.len()) { p => params[p] == v }) {
                                 Some(p) => cur_args[p],
                                 None => v
                             };
@@ -2247,12 +2246,40 @@ fn emit_ptx_fn_body(
         } }; }
     };
 
+    // Only bypass empty pass-through `Br` blocks whose block params are never read outside their own `Br` args;
+    // otherwise skipping the block drops edge moves defining those params for downstream dominated uses.
+    let val_uses = count_sfn_uses_reach(f, &is_live_bb);
+    let can_bypass = map_n(nb) {
+        bi =>
+            if(bi > 0 and { is_live_bb[bi] } and { not(is_loop_hdr[bi]) }
+                and { blk_is_empty(f, bi) }) {
+                match(f.blocks[bi].term) {
+                    STerm::Br(ntb, nsp) =>
+                        ntb != bi and {
+                            all_of(f.blocks[bi].params.len()) {
+                                pi =>
+                                    let pv = f.blocks[bi].params[pi];
+                                    let mut br_uses = 0usize;
+                                    for(0..nsp.len) {
+                                        k =>
+                                            if(f.args[nsp.start + k] == pv) {
+                                                br_uses = br_uses + 1
+                                            };
+                                    };
+                                    pv >= val_uses.len() or { val_uses[pv] <= br_uses }
+                            }
+                        },
+                    _ => false
+                }
+            } else { false }
+    };
+
     // Prune empty pass-through `Br` blocks that have no resolved incoming references (eliminates join cascades).
     let mut bb_ref = Vec::filled(nb, false);
     if(nb > 0) { bb_ref[0] = true };
     for(0..nb) { bi => if(is_live_bb[bi]) { match(f.blocks[bi].term) {
         STerm::Br(tb, asp) =>
-            let (ftb, _) = resolve_br_target(f, &is_loop_hdr, tb, asp);
+            let (ftb, _) = resolve_br_target(f, &can_bypass, tb, asp);
             if(ftb < nb) { bb_ref[ftb] = true };,
         STerm::CondBr(_, tb, _, fb, _) =>
             if(tb < nb) { bb_ref[tb] = true }; if(fb < nb) { bb_ref[fb] = true };,
@@ -2265,8 +2292,7 @@ fn emit_ptx_fn_body(
     } }; };
     for(0..nb) {
         bi =>
-            if(bi > 0 and { is_live_bb[bi] } and { not(bb_ref[bi]) } and { blk_is_empty(f, bi) }
-                and { f.blocks[bi].term is STerm::Br(_, _) }) {
+            if(bi > 0 and { is_live_bb[bi] } and { not(bb_ref[bi]) } and { can_bypass[bi] }) {
                 is_live_bb[bi] = false
             };
     };
@@ -2295,7 +2321,7 @@ fn emit_ptx_fn_body(
         let mut back_cnt = Vec::filled(nb, 0usize);
         for(0..nb) { bi => if(is_live_bb[bi]) { match(f.blocks[bi].term) {
             STerm::Br(tb, asp) =>
-                let (ftb, _) = resolve_br_target(f, &is_loop_hdr, tb, asp);
+                let (ftb, _) = resolve_br_target(f, &can_bypass, tb, asp);
                 if(ftb < nb and { bi >= ftb }) { back_cnt[ftb] = back_cnt[ftb] + 1 };,
             _ => ()
         } }; };
@@ -2323,7 +2349,7 @@ fn emit_ptx_fn_body(
                                 and { f.blocks[cand].insts.len() <= max_arm_insts }) {
                                 match(f.blocks[cand].term) {
                                     STerm::Br(tb, asp) =>
-                                        let (ftb, _) = resolve_br_target(f, &is_loop_hdr, tb, asp);
+                                        let (ftb, _) = resolve_br_target(f, &can_bypass, tb, asp);
                                         if(ftb == bi) {
                                             can_thread_arm[cand] = true;
                                             chosen = chosen + 1
@@ -2418,7 +2444,7 @@ fn emit_ptx_fn_body(
                         };
                         ln(String::from("    ret;")),
                     STerm::Br(tb, asp) =>
-                        let (ftb, fargs) = resolve_br_target(f, &is_loop_hdr, tb, asp);
+                        let (ftb, fargs) = resolve_br_target(f, &can_bypass, tb, asp);
                         emit_edge_moves_vec(f, &def_i, ftb, &fargs);
                         if(is_threaded_hdr[ftb] and { can_thread_arm[bi] }) {
                             let hblk = &f.blocks[ftb];

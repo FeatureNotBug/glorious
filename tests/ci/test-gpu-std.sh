@@ -572,7 +572,7 @@ for f in kernels.glorious blackwell_megakernel.glorious spv_compute.glorious spv
     ok "check --lib tests/gpu/$f"
 done
 
-for f in run_cuda_live.glorious single_file_cuda.glorious single_file_vulkan.glorious rich_gpu_and_simd.glorious ptx_tuple_returns.glorious rtx3080_bench.glorious tensor_llm_3dgs.glorious; do
+for f in run_cuda_live.glorious single_file_cuda.glorious single_file_vulkan.glorious rich_gpu_and_simd.glorious ptx_tuple_returns.glorious ptx_exact_cap_block_param.glorious rtx3080_bench.glorious tensor_llm_3dgs.glorious; do
     "$G" check "$root/tests/gpu/$f" --library "$L"
     ok "check tests/gpu/$f"
 done
@@ -590,12 +590,63 @@ if grep -q "\.local" "$TMP/tuple_ret.ptx"; then
     echo "  FAIL: unexpected .local overhead in ptx_tuple_returns.ptx!" >&2
     exit 1
 fi
+"$G" ptx "$root/tests/gpu/ptx_exact_cap_block_param.glorious" --library "$L" --sm sm_86 -o "$TMP/exact_cap.ptx"
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "$TMP/exact_cap.ptx" << 'PYEOF'
+import re, sys
+with open(sys.argv[1]) as fh:
+    text = fh.read()
+for fn in re.split(r"(?=\.(?:visible\s+)?(?:entry|func)\b)", text)[1:]:
+    bi = fn.find("{")
+    if bi == -1:
+        continue
+    m = re.search(r"(?:\.(?:visible\s+)?(?:entry|func)\s+(?:\([^)]*\)\s*)?(\w+))", fn)
+    name = m.group(1) if m else "?"
+    defined = set(re.findall(r"%(?:r|rd|f|fd|p|rs|rh)\d+", fn[:bi]))
+    used = set()
+    for line in re.sub(r"//.*", "", fn[bi:]).splitlines():
+        s = line.strip()
+        if not s or s.startswith((".reg", ".local", ".shared", ".param", ".pragma", ".branchtargets")) or s.endswith(":") or s in ("{", "}"):
+            continue
+        mp = re.match(r"@!?(\%p\d+)\s+(.*)", s)
+        if mp:
+            used.add(mp.group(1))
+            s = mp.group(2)
+        if s.startswith("call"):
+            mc = re.match(r"call\s+(?:\(([^)]*)\)\s*,\s*)?[^,(]+(?:,\s*\(([^)]*)\))?", s)
+            if mc:
+                if mc.group(1):
+                    defined.update(re.findall(r"%(?:r|rd|f|fd|p|rs|rh)\d+", mc.group(1)))
+                if mc.group(2):
+                    used.update(re.findall(r"%(?:r|rd|f|fd|p|rs|rh)\d+", mc.group(2)))
+            continue
+        if s.startswith(("st.", "bra", "brx", "ret", "bar.", "membar", "exit", "trap")):
+            used.update(re.findall(r"%(?:r|rd|f|fd|p|rs|rh)\d+", s))
+            continue
+        parts = s.split(None, 1)
+        if len(parts) == 2:
+            ops = parts[1].rstrip(";")
+            if ops.startswith("{"):
+                end = ops.find("}")
+                dest, rest = ops[:end + 1], ops[end + 1:]
+            else:
+                idx = ops.find(",")
+                dest = ops[:idx] if idx != -1 else ops
+                rest = ops[idx + 1:] if idx != -1 else ""
+            defined.update(re.findall(r"%(?:r|rd|f|fd|p|rs|rh)\d+", dest))
+            used.update(re.findall(r"%(?:r|rd|f|fd|p|rs|rh)\d+", rest))
+    undef = sorted(used - defined)
+    if undef:
+        sys.stderr.write(f"  FAIL: undefined PTX registers in {name}: {undef}\n")
+        sys.exit(1)
+PYEOF
+fi
 "$G" ptx "$root/tests/gpu/rtx3080_bench.glorious" --library "$L" --sm sm_86 -o "$TMP/bench.ptx"
 "$G" ptx "$root/tests/gpu/tensor_llm_3dgs.glorious" --library "$L" --sm sm_86 -o "$TMP/tensor.ptx"
 for tok in ".version 8.7" ".target sm_100a" "setmaxnreg.dec" "setmaxnreg.inc" "elect.sync" "cp.async.bulk" "tcgen05.alloc" "tcgen05.mma" "tcgen05.commit" "tcgen05.dealloc"; do
     grep -q "$tok" "$TMP/bw100a.ptx" || { echo "  FAIL: missing Blackwell token: $tok" >&2; exit 1; }
 done
-ok "all 8 PTX targets compiled cleanly (sm_86, sm_100a, sm_120a, incl. multi-value tuple returns)"
+ok "all 9 PTX targets compiled cleanly (sm_86, sm_100a, sm_120a, incl. tuple returns & exact-cap block params)"
 
 for f in spv_compute.glorious spv_graphics.glorious single_file_cuda.glorious single_file_vulkan.glorious; do
     "$G" spirv "$root/tests/gpu/$f" --library "$L" -o "$TMP/$f.spv"

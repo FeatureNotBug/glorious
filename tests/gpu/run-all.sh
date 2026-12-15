@@ -47,6 +47,8 @@ if [ -e /usr/lib/libcuda.so.1 ] || [ -e /usr/lib64/libcuda.so.1 ]; then
     timeout 15 "$TMP/rich_gpu_simd_x86"
     XDG_CACHE_HOME="$TMP/cache" "$GLORIOUS" native tests/gpu/ptx_tuple_returns.glorious -o "$TMP/ptx_tuple_returns"
     timeout 15 "$TMP/ptx_tuple_returns"
+    XDG_CACHE_HOME="$TMP/cache" "$GLORIOUS" native tests/gpu/ptx_exact_cap_block_param.glorious -o "$TMP/ptx_exact_cap_block_param"
+    timeout 15 "$TMP/ptx_exact_cap_block_param"
     XDG_CACHE_HOME="$TMP/cache" "$GLORIOUS" native tests/gpu/tensor_llm_3dgs.glorious -o "$TMP/tensor_llm_3dgs"
     timeout 15 "$TMP/tensor_llm_3dgs"
     GLORIOUS_BACKEND=x86 "$GLORIOUS" native tests/gpu/tensor_llm_3dgs.glorious -o "$TMP/tensor_llm_3dgs_x86"
