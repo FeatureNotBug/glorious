@@ -18,8 +18,8 @@ use std::vec::{Vec};
 use covey_math::{Vec3, Quat, Color, sin, cos, tan, abs_f32, sqrt_f32, min_f32, max_f32, clamp_f32};
 use nexus_db::{NexusDb, RefId, FieldDrive, FieldVal, MoveOp, FT_BOOL, FT_I64, FT_F32, FT_VEC3,
     FT_STRING, table_id_from_name};
-use super::api::{ScriptContext, ScriptCommand, ScriptConsole, ScriptWorld, SlotCommand,
-    PendingSignal, MAX_COMMANDS_PER_TICK, MAX_SLOT_OUTBOX, MAX_PENDING_SIGNALS, LOG_INFO};
+use super::api::{ScriptContext, ScriptCommand, ScriptConsole, PendingSignal, MAX_COMMANDS_PER_TICK,
+    MAX_PENDING_SIGNALS, LOG_INFO};
 
 pub enum GbcStatus {
     Success,
@@ -2116,6 +2116,191 @@ impl GbcMem {
 }
 
 // =========================================================================
+// Direct NexusDb Cross-Slot Helpers (Zero Shadow-World Copy!)
+// =========================================================================
+
+fn db_find_slot_by_name(db: &NexusDb, name: &str) -> Option<u64> {
+    let tid = table_id_from_name(&String::from("Slots"));
+    let ti = db.table_index(tid) else { return(None, @db_find_slot_by_name) };
+    let ci = db.tables[ti].schema.find_col("name") else { return(None, @db_find_slot_by_name) };
+    let t = &db.tables[ti];
+    for(0usize..t.refs.len()) {
+        r => {
+            let rref = t.refs[r];
+            match(t.get_cell(rref, ci)) {
+                Some(FieldVal::String(s)) => {
+                    if(String::as_str(&s) == name) {
+                        return(Some(rref.raw), @db_find_slot_by_name)
+                    };
+                },
+                _ => {}
+            };
+        }
+    };
+    None
+}
+
+fn db_slot_exists(db: &NexusDb, slot_id: u64) -> Bool {
+    let tid = table_id_from_name(&String::from("Slots"));
+    let ti = db.table_index(tid) else { return(false, @db_slot_exists) };
+    db.tables[ti].row_of(RefId::new(slot_id)).is_some()
+}
+
+fn db_get_slot_pos(db: &NexusDb, slot_id: u64) -> Vec3 {
+    let rref = RefId::new(slot_id);
+    let b_tid = table_id_from_name(&String::from("DynamicBody"));
+    if(db.table_index(b_tid)) {
+        ti => if(db.tables[ti].schema.find_col("pos")) {
+            ci => match(db.tables[ti].get_cell(rref, ci)) {
+                Some(FieldVal::Vec3(v)) => return(v, @db_get_slot_pos),
+                _ => {}
+            };
+        };
+    };
+    let t_tid = table_id_from_name(&String::from("Transform"));
+    if(db.table_index(t_tid)) {
+        ti => if(db.tables[ti].schema.find_col("pos")) {
+            ci => match(db.tables[ti].get_cell(rref, ci)) {
+                Some(FieldVal::Vec3(v)) => return(v, @db_get_slot_pos),
+                _ => {}
+            };
+        };
+    };
+    if(db.tree.ref_to_node.get(slot_id)) {
+        ni => {
+            let n = &db.tree.nodes[ni];
+            return(if(n.dirty) { n.local_pos } else { n.world_pos }, @db_get_slot_pos)
+        }
+    };
+    Vec3::ZERO
+}
+
+fn db_set_slot_pos(db: &mut NexusDb, slot_id: u64, p: Vec3) {
+    let rref = RefId::new(slot_id);
+    let mut wrote = false;
+    let b_tid = table_id_from_name(&String::from("DynamicBody"));
+    if(db.table_index(b_tid)) {
+        ti => if(db.tables[ti].row_of(rref).is_some()) {
+            if(db.tables[ti].schema.find_col("pos")) {
+                ci => {
+                    let _ = db.set_cell_local(b_tid, rref, ci, FieldVal::Vec3(p));
+                    wrote = true;
+                }
+            };
+        };
+    };
+    let t_tid = table_id_from_name(&String::from("Transform"));
+    if(db.table_index(t_tid)) {
+        ti => if(db.tables[ti].row_of(rref).is_some()) {
+            if(db.tables[ti].schema.find_col("pos")) {
+                ci => {
+                    let _ = db.set_cell_local(t_tid, rref, ci, FieldVal::Vec3(p));
+                    wrote = true;
+                }
+            };
+        };
+    };
+    if(not(wrote) and { db_slot_exists(db, slot_id) }) {
+        if(db.table_index(t_tid)) {
+            ti => if(db.tables[ti].schema.find_col("pos")) {
+                ci => {
+                    let _ = db.insert_row(t_tid, rref);
+                    let _ = db.set_cell_local(t_tid, rref, ci, FieldVal::Vec3(p));
+                    wrote = true;
+                }
+            };
+        };
+        if(not(wrote)) {
+            if(db.table_index(b_tid)) {
+                ti => if(db.tables[ti].schema.find_col("pos")) {
+                    ci => {
+                        let _ = db.insert_row(b_tid, rref);
+                        let _ = db.set_cell_local(b_tid, rref, ci, FieldVal::Vec3(p));
+                    }
+                };
+            };
+        };
+    };
+    if(db.tree.ref_to_node.get(slot_id)) {
+        ni => {
+            let rot = db.tree.nodes[ni].local_rot;
+            let sc = db.tree.nodes[ni].local_scale;
+            db.tree.set_local_transform(rref, p, rot, sc);
+        }
+    };
+}
+
+fn db_find_color_col(db: &NexusDb, ti: usize) -> Option<u16> {
+    if(db.tables[ti].schema.find_col("color")) {
+        ci => return(Some(ci), @db_find_color_col)
+    };
+    db.tables[ti].schema.find_col("base_color")
+}
+
+fn db_set_slot_color(db: &mut NexusDb, slot_id: u64, c: Color) {
+    let rref = RefId::new(slot_id);
+    let mut wrote = false;
+    let pl_tid = table_id_from_name(&String::from("PointLight"));
+    if(db.table_index(pl_tid)) {
+        ti => if(db.tables[ti].row_of(rref).is_some()) {
+            if(db_find_color_col(db, ti)) {
+                ci => {
+                    let _ = db.set_cell_local(pl_tid, rref, ci, FieldVal::Color(c));
+                    wrote = true;
+                }
+            };
+        };
+    };
+    let mat_tid = table_id_from_name(&String::from("Material"));
+    if(db.table_index(mat_tid)) {
+        ti => if(db.tables[ti].row_of(rref).is_some()) {
+            if(db_find_color_col(db, ti)) {
+                ci => {
+                    let _ = db.set_cell_local(mat_tid, rref, ci, FieldVal::Color(c));
+                    wrote = true;
+                }
+            };
+        };
+    };
+    if(not(wrote) and { db_slot_exists(db, slot_id) }) {
+        if(db.table_index(mat_tid)) {
+            ti => if(db_find_color_col(db, ti)) {
+                ci => {
+                    let _ = db.insert_row(mat_tid, rref);
+                    let _ = db.set_cell_local(mat_tid, rref, ci, FieldVal::Color(c));
+                    wrote = true;
+                }
+            };
+        };
+        if(not(wrote)) {
+            if(db.table_index(pl_tid)) {
+                ti => if(db_find_color_col(db, ti)) {
+                    ci => {
+                        let _ = db.insert_row(pl_tid, rref);
+                        let _ = db.set_cell_local(pl_tid, rref, ci, FieldVal::Color(c));
+                    }
+                };
+            };
+        };
+    };
+}
+
+fn db_set_slot_active(db: &mut NexusDb, slot_id: u64, active: Bool) {
+    let rref = RefId::new(slot_id);
+    let tid = table_id_from_name(&String::from("Slots"));
+    if(db.table_index(tid)) {
+        ti => if(db.tables[ti].schema.find_col("active")) {
+            ci => {
+                let _ = db.set_cell_local(tid, rref, ci, FieldVal::Bool(active));
+            }
+        };
+    };
+    if(db.tree.ref_to_node.get(rref.raw).is_some()) {
+        db.tree.set_local_active(rref, active);
+    };
+}
+
+// =========================================================================
 // Fuel-Metered ABI-3 Register VM Engine
 // =========================================================================
 
@@ -2243,7 +2428,7 @@ impl GbcVm {
         db: &mut NexusDb,
         fuel_limit: u64
     ) -> GbcRunResult {
-        let mut dummy_world = ScriptWorld::new();
+        let mut dummy_signals: Vec<PendingSignal> = Vec::new();
         let mut dummy_console = ScriptConsole::new();
         let dctx = ScriptContext::default_ctx();
         let sid = self.slot_id;
@@ -2253,7 +2438,7 @@ impl GbcVm {
             args,
             sid,
             &dctx,
-            &mut dummy_world,
+            &mut dummy_signals,
             &mut dummy_console,
             db,
             fuel_limit
@@ -2267,7 +2452,7 @@ impl GbcVm {
         args: &Vec<u64>,
         slot_id: u64,
         ctx: &ScriptContext,
-        world: &mut ScriptWorld,
+        signals: &mut Vec<PendingSignal>,
         console: &mut ScriptConsole,
         db: &mut NexusDb,
         fuel_limit: u64
@@ -2282,7 +2467,7 @@ impl GbcVm {
         if(self.str_pool.len() > 2048usize) {
             Vec::truncate(&mut self.str_pool, module.statics.len() + 64usize);
         };
-        let r = self.exec_fn(module, fid, args, world, console, db);
+        let r = self.exec_fn(module, fid, args, signals, console, db);
         let used = self.fuel_limit - self.fuel_remaining;
         let mut out_logs: Vec<String> = Vec::with_capacity(self.logs.len());
         for(0usize..self.logs.len()) {
@@ -2311,7 +2496,7 @@ impl GbcVm {
         module: &GbcModule,
         fid: usize,
         args: &Vec<u64>,
-        world: &mut ScriptWorld,
+        signals: &mut Vec<PendingSignal>,
         console: &mut ScriptConsole,
         db: &mut NexusDb
     ) -> Result<u64, (GbcStatus, String)> {
@@ -2498,7 +2683,7 @@ impl GbcVm {
                     } else if(op == 0u8) {} else {
                         self.fuel_remaining = fuel;
                         match(self.exec_inst(
-                            module, f, inst, &mut regs, &mut slots, &fbufs, world, console, db
+                            module, f, inst, &mut regs, &mut slots, &fbufs, signals, console, db
                         )) {
                             Ok(val) => {
                                 fuel = self.fuel_remaining;
@@ -2629,7 +2814,7 @@ impl GbcVm {
         regs: &mut Vec<u64>,
         slots: &mut Vec<u64>,
         fbufs: &Vec<u64>,
-        world: &mut ScriptWorld,
+        signals: &mut Vec<PendingSignal>,
         console: &mut ScriptConsole,
         db: &mut NexusDb
     ) -> Result<u64, (GbcStatus, String)> {
@@ -2793,12 +2978,12 @@ impl GbcVm {
         if(op == 32u8) { return(Ok(0u64), @exec_inst) };
         if(op == 33u8) {
             let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
-            return(self.exec_fn(module, inst.a as usize, &cargs, world, console, db), @exec_inst)
+            return(self.exec_fn(module, inst.a as usize, &cargs, signals, console, db), @exec_inst)
         };
         if(op == 34u8) {
             let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
             let ename = String::as_str(&module.ext_names[inst.a as usize]);
-            return(self.exec_ext(module, ename, &cargs, world, console, db), @exec_inst)
+            return(self.exec_ext(module, ename, &cargs, signals, console, db), @exec_inst)
         };
         if(op == 35u8) {
             let fptr = regs[inst.a as usize];
@@ -2810,7 +2995,7 @@ impl GbcVm {
             };
             let fid = int_and(fptr, 4294967295u64) as usize;
             let cargs = collect_call_args(f, inst.b as usize, inst.c as usize, regs);
-            return(self.exec_fn(module, fid, &cargs, world, console, db), @exec_inst)
+            return(self.exec_fn(module, fid, &cargs, signals, console, db), @exec_inst)
         };
         Err((GbcStatus::RuntimeError, String::from("unsupported GBC1 opcode")))
     }
@@ -2826,13 +3011,13 @@ impl GbcVm {
         Ok(0u64)
     }
 
-    // Zero-marshaling allowlisted host capability dispatch directly into `&mut NexusDb` + World!
+    // Zero-marshaling allowlisted host capability dispatch directly into `&mut NexusDb`!
     fn exec_ext(
         self: &mut Self,
         module: &GbcModule,
         ename: &str,
         args: &Vec<u64>,
-        world: &mut ScriptWorld,
+        signals: &mut Vec<PendingSignal>,
         console: &mut ScriptConsole,
         db: &mut NexusDb
     ) -> Result<u64, (GbcStatus, String)> {
@@ -3236,7 +3421,7 @@ impl GbcVm {
         if(ename == "sc_user_id") { return(Ok(self.ctx.user_id), @exec_ext) };
         if(ename == "sc_slot_exists" and { args.len() >= 1usize }) {
             let sid = i64_of_u64(args[0]);
-            let ok = sid >= 0i64 and { ScriptWorld::index_of(world, sid as u64).is_some() };
+            let ok = sid >= 0i64 and { db_slot_exists(db, sid as u64) };
             return(Ok(if(ok) { 1u64 } else { 0u64 }), @exec_ext)
         };
         if(ename == "sc_clamp" and { args.len() >= 3usize }) {
@@ -3381,7 +3566,7 @@ impl GbcVm {
         };
         if(ename == "sc_find_slot" and { args.len() >= 1usize }) {
             let name = self.resolve_str(args[0]);
-            let res = match(ScriptWorld::find_by_name(world, name.as_str())) {
+            let res = match(db_find_slot_by_name(db, name.as_str())) {
                 Some(id) => u64_of_i64(id as i64),
                 None => u64_of_i64(-1i64)
             };
@@ -3389,86 +3574,72 @@ impl GbcVm {
         };
         if(ename == "sc_set_slot_color" and { args.len() >= 4usize }) {
             let sid = i64_of_u64(args[0]);
-            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
-            let r = f32_from_u64(args[1]);
-            let g = f32_from_u64(args[2]);
-            let b = f32_from_u64(args[3]);
-            if(ScriptWorld::index_of(world, su)) {
-                wi => world.slots[wi].color = Color::rgb(r, g, b);
+            if(sid >= 0i64) {
+                let c = Color::rgb(
+                    f32_from_u64(args[1]), f32_from_u64(args[2]), f32_from_u64(args[3])
+                );
+                db_set_slot_color(db, sid as u64, c);
             };
-            if(world.outbox.len() >= MAX_SLOT_OUTBOX) {
-                return(
-                    Err((GbcStatus::CommandLimitExceeded, String::from("slot outbox limit"))),
-                    @exec_ext
-                )
-            };
-            Vec::push(&mut world.outbox, SlotCommand::SetSlotColor(su, r, g, b));
             return(Ok(0u64), @exec_ext)
         };
         if(ename == "sc_set_slot_pos" and { args.len() >= 4usize }) {
             let sid = i64_of_u64(args[0]);
-            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
-            let p = Vec3::new(f32_from_u64(args[1]), f32_from_u64(args[2]), f32_from_u64(args[3]));
-            let _ = ScriptWorld::set_position(world, su, p);
-            if(world.outbox.len() >= MAX_SLOT_OUTBOX) {
-                return(
-                    Err((GbcStatus::CommandLimitExceeded, String::from("slot outbox limit"))),
-                    @exec_ext
-                )
+            if(sid >= 0i64) {
+                let p = Vec3::new(
+                    f32_from_u64(args[1]), f32_from_u64(args[2]), f32_from_u64(args[3])
+                );
+                db_set_slot_pos(db, sid as u64, p);
             };
-            Vec::push(&mut world.outbox, SlotCommand::SetSlotPos(su, p));
             return(Ok(0u64), @exec_ext)
+        };
+        if(ename == "sc_get_slot_pos" and { args.len() >= 1usize }) {
+            let sid = i64_of_u64(args[0]);
+            let v = if(sid < 0i64) { Vec3::ZERO } else { db_get_slot_pos(db, sid as u64) };
+            let ptr = self.mem.alloc_buf(12usize, true) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            self.mem.write_vec3(ptr, v) else {
+                e => return(Err((GbcStatus::RuntimeError, e)), @exec_ext)
+            };
+            return(Ok(ptr), @exec_ext)
         };
         if(ename == "sc_get_slot_pos_x" and { args.len() >= 1usize }) {
             let sid = i64_of_u64(args[0]);
-            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
-            let v = ScriptWorld::position(world, su).x;
+            let v = if(sid < 0i64) { 0.0f32 } else { db_get_slot_pos(db, sid as u64).x };
             return(Ok(u64_from_f32(v)), @exec_ext)
         };
         if(ename == "sc_get_slot_pos_y" and { args.len() >= 1usize }) {
             let sid = i64_of_u64(args[0]);
-            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
-            let v = ScriptWorld::position(world, su).y;
+            let v = if(sid < 0i64) { 0.0f32 } else { db_get_slot_pos(db, sid as u64).y };
             return(Ok(u64_from_f32(v)), @exec_ext)
         };
         if(ename == "sc_get_slot_pos_z" and { args.len() >= 1usize }) {
             let sid = i64_of_u64(args[0]);
-            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
-            let v = ScriptWorld::position(world, su).z;
+            let v = if(sid < 0i64) { 0.0f32 } else { db_get_slot_pos(db, sid as u64).z };
             return(Ok(u64_from_f32(v)), @exec_ext)
         };
         if(ename == "sc_set_slot_active" and { args.len() >= 2usize }) {
             let sid = i64_of_u64(args[0]);
-            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
-            let act = int_and(args[1], 1u64) != 0u64;
-            if(ScriptWorld::index_of(world, su)) {
-                wi => world.slots[wi].active = act;
+            if(sid >= 0i64) {
+                let act = int_and(args[1], 1u64) != 0u64;
+                db_set_slot_active(db, sid as u64, act);
             };
-            if(world.outbox.len() >= MAX_SLOT_OUTBOX) {
-                return(
-                    Err((GbcStatus::CommandLimitExceeded, String::from("slot outbox limit"))),
-                    @exec_ext
-                )
-            };
-            Vec::push(&mut world.outbox, SlotCommand::SetSlotActive(su, act));
             return(Ok(0u64), @exec_ext)
         };
         if(ename == "sc_send_signal" and { args.len() >= 2usize }) {
             let sid = i64_of_u64(args[0]);
-            let su = if(sid < 0i64) { 0u64 } else { sid as u64 };
-            let val = f32_from_u64(args[1]);
-            if(world.signals.len() < MAX_PENDING_SIGNALS) {
-                Vec::push(&mut world.signals, PendingSignal {
-                    to_slot: su, from_slot: self.slot_id, value: val
+            if(sid >= 0i64) {
+                if(signals.len() >= MAX_PENDING_SIGNALS) {
+                    return(
+                        Err((GbcStatus::CommandLimitExceeded, String::from("signal queue limit"))),
+                        @exec_ext
+                    )
+                };
+                let val = f32_from_u64(args[1]);
+                Vec::push(signals, PendingSignal {
+                    to_slot: sid as u64, from_slot: self.slot_id, value: val
                 });
             };
-            if(world.outbox.len() >= MAX_SLOT_OUTBOX) {
-                return(
-                    Err((GbcStatus::CommandLimitExceeded, String::from("slot outbox limit"))),
-                    @exec_ext
-                )
-            };
-            Vec::push(&mut world.outbox, SlotCommand::SendSignal(su, self.slot_id, val));
             return(Ok(0u64), @exec_ext)
         };
 

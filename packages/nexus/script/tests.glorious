@@ -10,15 +10,16 @@
 // - Upgraded Glorious starter scripts (`OrbitalFleet` & `DbPhysicsBeacon`)
 
 use std::host::{run_host, println, eprintln, exit, Console, Process, Clock, monotonic};
-use covey_math::{Vec3, abs_f32};
-use nexus_db::{NexusDb, RefId, FieldVal, table_id_from_name, register_builtin_schemas};
-use nexus_script::{DEFAULT_FUEL_LIMIT, ScriptVal, ScriptContext, ScriptCommand, ScriptStatus,
-    ScriptEngine, compile_script, compile_script_unoptimized, builtin_examples, example_by_name,
-    SCRIPT_SPINNER, SCRIPT_HOVER_BOB, SCRIPT_INTERACTIVE_LAMP, SCRIPT_BOUNCE_PAD,
+use covey_math::{Vec3, Color, abs_f32};
+use nexus_db::{NexusDb, RefId, FieldVal, ColDef, TableSchema, TablePolicy, FT_VEC3, FT_COLOR,
+    table_id_from_name, register_builtin_schemas};
+use nexus_script::{DEFAULT_FUEL_LIMIT, MAX_PENDING_SIGNALS, ScriptVal, ScriptContext, ScriptCommand,
+    ScriptStatus, ScriptEngine, compile_script, compile_script_unoptimized, builtin_examples,
+    example_by_name, SCRIPT_SPINNER, SCRIPT_HOVER_BOB, SCRIPT_INTERACTIVE_LAMP, SCRIPT_BOUNCE_PAD,
     SCRIPT_RAINBOW_BEACON, SCRIPT_BASKETBALL_SCOREBOARD, SCRIPT_MUSICAL_SYNTH_PAD,
     SCRIPT_AUTO_ELEVATOR, SCRIPT_ORBITAL_FLEET, SCRIPT_DB_PHYSICS_BEACON, MAX_CONSOLE_LINES,
-    LOG_INFO, LOG_ERROR, ScriptConsole, ConsoleLine, SlotCommand, HOOK_COLLISION,
-    parse_script_graph, GbcModule, GbcVm, GbcStatus};
+    LOG_INFO, LOG_ERROR, ScriptConsole, ConsoleLine, HOOK_COLLISION, parse_script_graph, GbcModule,
+    GbcVm, GbcStatus};
 
 fn check(cond: Bool, label: &str) / Console + Process {
     if(not(cond)) {
@@ -435,116 +436,237 @@ fn test_upgraded_starter_examples() / Console + Process {
     };
 }
 
-fn count_slot_cmds(cmds: &Vec<SlotCommand>, target: u64, kind: u32) -> usize {
-    let mut n = 0usize;
-    for(0..cmds.len()) {
-        i =>
-            let hit = match(&cmds[i]) {
-                SlotCommand::SetSlotPos(id, _) => kind == 0u32 and { *id == target },
-                SlotCommand::SetSlotColor(id, _, _, _) => kind == 1u32 and { *id == target },
-                SlotCommand::SetSlotActive(id, _) => kind == 2u32 and { *id == target },
-                SlotCommand::SendSignal(id, _, _) => kind == 3u32 and { *id == target }
-            };
-            if(hit) { n = n + 1 };
-    };
-    n
+fn seed_db_slot(db: &mut NexusDb, slot_id: u64, name: &str, pos: Vec3) {
+    let rref = RefId::new(slot_id);
+    let slots_tid = table_id_from_name(&String::from("Slots"));
+    let _ = db.insert_row(slots_tid, rref);
+    let _ = db.set_cell_local(slots_tid, rref, 0u16, FieldVal::String(String::from(name)));
+    let _ = db.set_cell_local(slots_tid, rref, 1u16, FieldVal::Bool(true));
+
+    let body_tid = table_id_from_name(&String::from("DynamicBody"));
+    let _ = db.insert_row(body_tid, rref);
+    let _ = db.set_cell_local(body_tid, rref, 0u16, FieldVal::Vec3(pos));
+
+    let light_tid = table_id_from_name(&String::from("PointLight"));
+    let _ = db.insert_row(light_tid, rref);
+    let _ = db.set_cell_local(light_tid, rref, 0u16, FieldVal::Color(Color::WHITE));
+}
+
+fn read_db_pos(db: &NexusDb, slot_id: u64) -> Option<Vec3> {
+    let tid = table_id_from_name(&String::from("DynamicBody"));
+    let ti = db.table_index(tid) else { return(None, @read_db_pos) };
+    match(db.tables[ti].get_cell(RefId::new(slot_id), 0u16)) {
+        Some(FieldVal::Vec3(v)) => Some(v),
+        _ => None
+    }
+}
+
+fn read_db_light_color(db: &NexusDb, slot_id: u64) -> Option<Color> {
+    let tid = table_id_from_name(&String::from("PointLight"));
+    let ti = db.table_index(tid) else { return(None, @read_db_light_color) };
+    match(db.tables[ti].get_cell(RefId::new(slot_id), 0u16)) {
+        Some(FieldVal::Color(c)) => Some(c),
+        _ => None
+    }
+}
+
+fn read_db_slot_active(db: &NexusDb, slot_id: u64) -> Option<Bool> {
+    let tid = table_id_from_name(&String::from("Slots"));
+    let ti = db.table_index(tid) else { return(None, @read_db_slot_active) };
+    match(db.tables[ti].get_cell(RefId::new(slot_id), 1u16)) {
+        Some(FieldVal::Bool(b)) => Some(b),
+        _ => None
+    }
 }
 
 fn test_cross_slot_api() / Console + Process {
+    let mut db = NexusDb::new(1u32, [0u8; 32]);
+    register_builtin_schemas(&mut db);
+    seed_db_slot(&mut db, 100u64, "Lamp", Vec3::new(1.0f32, 2.0f32, 3.0f32));
+    seed_db_slot(&mut db, 101u64, "Door", Vec3::ZERO);
+
     let mut eng = ScriptEngine::new();
     let ctx = ScriptContext::default_ctx();
-    check(
-        eng.register_world_slot(100u64, "Lamp", Vec3::new(1.0f32, 2.0f32, 3.0f32)),
-        "register Lamp"
-    );
-    check(eng.register_world_slot(101u64, "Door", Vec3::ZERO), "register Door");
-    let src = "let mut lamp: i64 = -1;\nlet mut lx: f32 = 0.0;\nlet mut grabs: i64 = 0;\n"
+    let src = "let mut lamp: i64 = -1;\nlet mut lamp2: i64 = -1;\nlet mut lx: f32 = 0.0;\n"
+        + "let mut ly: f32 = 0.0;\nlet mut lz: f32 = 0.0;\nlet mut ex_lamp: bool = false;\n"
+        + "let mut ex_none: bool = true;\nlet mut grabs: i64 = 0;\n"
         + "let mut hit_by: i64 = 0;\nlet mut hit_speed: f32 = 0.0;\nlet mut near: f32 = 99.0;\n"
-        + "let mut got: f32 = 0.0;\nlet mut me: i64 = 0;\nlet mut missing: i64 = 0;\n"
-        + "fn on_start() {\n    lamp = find_slot(\"Lamp\");\n    missing = find_slot(\"Nope\");\n"
-        + "    lx = get_slot_pos_x(lamp);\n    me = self_slot();\n}\n"
-        + "fn on_grab(user_id: u64) {\n    grabs = grabs + 1;\n    set_slot_color(lamp, 1.0, 0.0, 0.0);\n"
-        + "    set_slot_pos(lamp, 5.0, get_slot_pos_y(lamp), 0.0);\n    log(\"grabbed by \" + user_id);\n}\n"
+        + "let mut me: i64 = 0;\nlet mut missing: i64 = 0;\n"
+        + "fn on_start() {\n    lamp = find_slot(\"Lamp\");\n"
+        + "    lamp2 = find_slot_by_name(\"Lamp\");\n    missing = find_slot(\"Nope\");\n"
+        + "    ex_lamp = slot_exists(lamp);\n    ex_none = slot_exists(999);\n"
+        + "    let p = get_slot_pos(lamp);\n    lx = p.x;\n    ly = get_slot_pos_y(lamp);\n"
+        + "    lz = p.z;\n    me = self_slot();\n}\n"
+        + "fn on_grab(user_id: u64) {\n    grabs = grabs + 1;\n    set_slot_color(lamp, 1.0, 0.25, 0.0);\n"
+        + "    set_slot_pos(lamp, 5.0, get_slot_pos_y(lamp), 7.5);\n    log(\"grabbed by \" + user_id);\n}\n"
         + "fn on_release(user_id: u64) {\n    set_slot_active(lamp, false);\n}\n"
         + "fn on_collision(other: i64, speed: f32) {\n    hit_by = other;\n    hit_speed = speed;\n"
         + "    send_signal(find_slot(\"Door\"), speed * 2.0);\n}\n"
         + "fn on_proximity(user_id: u64, dist: f32) {\n    near = dist;\n}\n";
     check(eng.load_script(7u64, src.as_str()).is_ok(), "load cross-slot script");
-    let rs = eng.trigger_start(7u64, &ctx);
-    check(ScriptStatus::is_ok(&rs.status), "cross-slot on_start ok");
+    check(eng.slot_source(7u64).is_some(), "slot_source returns source");
+    check(eng.fuel_limit() == DEFAULT_FUEL_LIMIT, "fuel_limit accessor");
+
+    let rs = eng.trigger_start_db(7u64, &ctx, &mut db);
+    check(ScriptStatus::is_ok(&rs.status), "cross-slot on_start_db ok");
     let lamp = eng.get_state_var(7u64, "lamp") else { ScriptVal::Int(0i64) };
-    check(ScriptVal::as_i64(&lamp) == 100i64, "find_slot(Lamp) == 100");
+    check(ScriptVal::as_i64(&lamp) == 100i64, "find_slot(Lamp) == 100 from NexusDb Slots");
+    let lamp2 = eng.get_state_var(7u64, "lamp2") else { ScriptVal::Int(0i64) };
+    check(ScriptVal::as_i64(&lamp2) == 100i64, "find_slot_by_name(Lamp) == 100");
     let miss = eng.get_state_var(7u64, "missing") else { ScriptVal::Int(0i64) };
     check(ScriptVal::as_i64(&miss) == -1i64, "find_slot(missing) == -1");
+    let ex_l = eng.get_state_var(7u64, "ex_lamp") else { ScriptVal::Bool(false) };
+    check(ScriptVal::as_bool(&ex_l), "slot_exists(100) == true");
+    let ex_n = eng.get_state_var(7u64, "ex_none") else { ScriptVal::Bool(true) };
+    check(not(ScriptVal::as_bool(&ex_n)), "slot_exists(999) == false");
     let lx = eng.get_state_var(7u64, "lx") else { ScriptVal::Float(0.0f32) };
-    check_near(ScriptVal::as_f32(&lx), 1.0f32, 0.0001f32, "get_slot_pos_x(Lamp) == 1");
+    let ly = eng.get_state_var(7u64, "ly") else { ScriptVal::Float(0.0f32) };
+    let lz = eng.get_state_var(7u64, "lz") else { ScriptVal::Float(0.0f32) };
+    check_near(ScriptVal::as_f32(&lx), 1.0f32, 0.0001f32, "get_slot_pos(Lamp).x == 1");
+    check_near(ScriptVal::as_f32(&ly), 2.0f32, 0.0001f32, "get_slot_pos_y(Lamp) == 2");
+    check_near(ScriptVal::as_f32(&lz), 3.0f32, 0.0001f32, "get_slot_pos(Lamp).z == 3");
     let me = eng.get_state_var(7u64, "me") else { ScriptVal::Int(0i64) };
     check(ScriptVal::as_i64(&me) == 7i64, "self_slot() == 7");
 
-    let rg = eng.trigger_grab(7u64, 42u64, &ctx);
-    check(ScriptStatus::is_ok(&rg.status), "on_grab ok");
+    // Direct NexusDb mutations via on_grab (zero shadow-world copy!)
+    let rg = eng.trigger_grab_db(7u64, 42u64, &ctx, &mut db);
+    check(ScriptStatus::is_ok(&rg.status), "on_grab_db ok");
     let g = eng.get_state_var(7u64, "grabs") else { ScriptVal::Int(0i64) };
     check(ScriptVal::as_i64(&g) == 1i64, "on_grab fired once");
-    match(eng.world_slot(100u64)) {
-        Some(info) =>
-            check_near(info.color.r, 1.0f32, 0.0001f32, "set_slot_color mirrored r");
-            check_near(info.color.g, 0.0f32, 0.0001f32, "set_slot_color mirrored g");
-            check_near(info.position.x, 5.0f32, 0.0001f32, "set_slot_pos mirrored x");
-            check_near(info.position.y, 2.0f32, 0.0001f32, "set_slot_pos kept y"),
-        None => check(false, "Lamp still registered")
+    match(read_db_light_color(&db, 100u64)) {
+        Some(c) => {
+            check_near(c.r, 1.0f32, 0.0001f32, "NexusDb PointLight.color.r mutated directly");
+            check_near(c.g, 0.25f32, 0.0001f32, "NexusDb PointLight.color.g mutated directly");
+            check_near(c.b, 0.0f32, 0.0001f32, "NexusDb PointLight.color.b mutated directly");
+        },
+        None => check(false, "Lamp PointLight row present in NexusDb")
     };
-    let _ = eng.trigger_release(7u64, 42u64, &ctx);
-    match(eng.world_slot(100u64)) {
-        Some(info) => check(not(info.active), "on_release set_slot_active(false)"),
-        None => check(false, "Lamp registered")
+    match(read_db_pos(&db, 100u64)) {
+        Some(p) => {
+            check_near(p.x, 5.0f32, 0.0001f32, "NexusDb DynamicBody.pos.x mutated directly");
+            check_near(p.y, 2.0f32, 0.0001f32, "NexusDb DynamicBody.pos.y preserved");
+            check_near(p.z, 7.5f32, 0.0001f32, "NexusDb DynamicBody.pos.z mutated directly");
+        },
+        None => check(false, "Lamp DynamicBody row present in NexusDb")
     };
-    let rc = eng.trigger_collision(7u64, 555u64, 3.5f32, &ctx);
-    check(ScriptStatus::is_ok(&rc.status), "on_collision ok");
+
+    // Direct NexusDb Slots.active mutation via on_release
+    let _ = eng.trigger_release_db(7u64, 42u64, &ctx, &mut db);
+    match(read_db_slot_active(&db, 100u64)) {
+        Some(act) => check(not(act), "NexusDb Slots.active mutated to false directly"),
+        None => check(false, "Lamp Slots row present in NexusDb")
+    };
+
+    let rc = eng.trigger_collision_db(7u64, 555u64, 3.5f32, &ctx, &mut db);
+    check(ScriptStatus::is_ok(&rc.status), "on_collision_db ok");
     let hb = eng.get_state_var(7u64, "hit_by") else { ScriptVal::Int(0i64) };
     check(ScriptVal::as_i64(&hb) == 555i64, "on_collision other id");
     let hs = eng.get_state_var(7u64, "hit_speed") else { ScriptVal::Float(0.0f32) };
     check_near(ScriptVal::as_f32(&hs), 3.5f32, 0.0001f32, "on_collision speed");
-    let _ = eng.trigger_proximity(7u64, 9u64, 1.25f32, &ctx);
+    let _ = eng.trigger_proximity_db(7u64, 9u64, 1.25f32, &ctx, &mut db);
     let nr = eng.get_state_var(7u64, "near") else { ScriptVal::Float(0.0f32) };
     check_near(ScriptVal::as_f32(&nr), 1.25f32, 0.0001f32, "on_proximity dist");
     check(eng.pending_signal_count() == 1, "send_signal queued one signal");
 
-    let out = eng.drain_slot_commands();
-    check(count_slot_cmds(&out, 100u64, 1u32) == 1, "outbox SetSlotColor(Lamp)");
-    check(count_slot_cmds(&out, 100u64, 0u32) == 1, "outbox SetSlotPos(Lamp)");
-    check(count_slot_cmds(&out, 100u64, 2u32) == 1, "outbox SetSlotActive(Lamp)");
-    check(count_slot_cmds(&out, 101u64, 3u32) == 1, "outbox SendSignal(Door)");
-    check(eng.drain_slot_commands().len() == 0, "outbox drained");
     // Hook absent on this script -> no-op Ok; unknown slot -> NotFound.
-    let none = eng.trigger_interact(7u64, 1u64, &ctx);
+    let none = eng.trigger_interact_db(7u64, 1u64, &ctx, &mut db);
     check(
         ScriptStatus::is_ok(&none.status) and { none.fuel_used == 0u32 },
         "missing hook is no-op"
     );
-    let nf = eng.trigger_grab(999u64, 1u64, &ctx);
+    let nf = eng.trigger_grab_db(999u64, 1u64, &ctx, &mut db);
     check(
         match(&nf.status) { ScriptStatus::NotFound => true, _ => false },
         "grab on unknown slot NotFound"
     );
 
-    // on_signal delivery between two scripted slots.
+    // on_signal delivery between two scripted slots directly over NexusDb.
     let recv = "let mut last: f32 = 0.0;\nlet mut from: i64 = 0;\n"
-        + "fn on_signal(src: i64, v: f32) {\n    last = v;\n    from = src;\n}\n";
+        + "fn on_signal(src: i64, v: f32) {\n    last = v;\n    from = src;\n"
+        + "    set_slot_active(find_slot(\"Lamp\"), true);\n}\n";
     check(eng.load_script(101u64, recv.as_str()).is_ok(), "load receiver");
-    let delivered = eng.dispatch_signals(&ctx);
-    check(delivered.len() == 1, "dispatch delivered 1 signal");
+    let delivered = eng.dispatch_signals_db(&ctx, &mut db);
+    check(delivered.len() == 1, "dispatch_signals_db delivered 1 signal");
     let lv = eng.get_state_var(101u64, "last") else { ScriptVal::Float(0.0f32) };
     check_near(ScriptVal::as_f32(&lv), 7.0f32, 0.0001f32, "on_signal value == speed*2");
     let fr = eng.get_state_var(101u64, "from") else { ScriptVal::Int(0i64) };
     check(ScriptVal::as_i64(&fr) == 7i64, "on_signal from == sender slot");
     check(eng.pending_signal_count() == 0, "signals consumed");
+    match(read_db_slot_active(&db, 100u64)) {
+        Some(act) => check(act, "on_signal re-activated Lamp directly in NexusDb"),
+        None => check(false, "Lamp Slots row present after signal")
+    };
+
+    // Also verify Transform & Material tables work directly when registered in NexusDb.
+    let mut tr_schema = TableSchema::new("Transform", TablePolicy::Standard);
+    let _ = tr_schema.add_col(ColDef::crdt("pos", FT_VEC3, FieldVal::Vec3(Vec3::ZERO)));
+    let tr_tid = db.register_table(tr_schema);
+    let mut mat_schema = TableSchema::new("Material", TablePolicy::Standard);
+    let _ = mat_schema.add_col(ColDef::crdt("color", FT_COLOR, FieldVal::Color(Color::WHITE)));
+    let mat_tid = db.register_table(mat_schema);
+    let slots_tid = table_id_from_name(&String::from("Slots"));
+    let s200 = RefId::new(200u64);
+    let _ = db.insert_row(slots_tid, s200);
+    let _ = db.set_cell_local(slots_tid, s200, 0u16, FieldVal::String(String::from("Panel")));
+    let _ = db.insert_row(tr_tid, s200);
+    let _ = db.set_cell_local(
+        tr_tid,
+        s200,
+        0u16,
+        FieldVal::Vec3(Vec3::new(9.0f32, 8.0f32, 7.0f32))
+    );
+    let _ = db.insert_row(mat_tid, s200);
+    let tm_src = "let mut got_x: f32 = 0.0;\nfn on_start() {\n    let id = find_slot(\"Panel\");\n"
+        + "    got_x = get_slot_pos(id).x;\n    set_slot_pos(id, 3.0, 4.0, 5.0);\n"
+        + "    set_slot_color(id, 0.2, 0.6, 0.9);\n}\n";
+    check(eng.load_script(8u64, tm_src.as_str()).is_ok(), "load Transform/Material script");
+    let rtm = eng.trigger_start_db(8u64, &ctx, &mut db);
+    check(ScriptStatus::is_ok(&rtm.status), "Transform/Material script ok");
+    let gx = eng.get_state_var(8u64, "got_x") else { ScriptVal::Float(0.0f32) };
+    check_near(ScriptVal::as_f32(&gx), 9.0f32, 0.0001f32, "get_slot_pos reads Transform table");
+    match(db.table_index(tr_tid)) {
+        Some(ti) => match(db.tables[ti].get_cell(s200, 0u16)) {
+            Some(FieldVal::Vec3(p)) =>
+                check_near(p.x, 3.0f32, 0.0001f32, "set_slot_pos writes Transform table"),
+            _ => check(false, "Transform.pos cell present")
+        },
+        None => check(false, "Transform table present")
+    };
+    match(db.table_index(mat_tid)) {
+        Some(ti) => match(db.tables[ti].get_cell(s200, 0u16)) {
+            Some(FieldVal::Color(c)) =>
+                check_near(c.b, 0.9f32, 0.0001f32, "set_slot_color writes Material table"),
+            _ => check(false, "Material.color cell present")
+        },
+        None => check(false, "Material table present")
+    };
+    // Exercise call_slot_fn_db directly on an exported function; second call reads updated x=3.0!
+    let fid_opt = eng.slots[eng.slots.len() - 1usize].compiled.module.find_export("on_start");
+    check(fid_opt.is_some(), "find_export on_start for call_slot_fn_db");
+    if(fid_opt) {
+        fid => {
+            let empty_u64: Vec<u64> = Vec::new();
+            let cres = eng.call_slot_fn_db(8u64, fid, &empty_u64, &ctx, &mut db, 4096u64);
+            check(cres.is_some(), "call_slot_fn_db returns Some(GbcRunResult)");
+            if(cres) {
+                r => check(
+                    match(r.status) { GbcStatus::Success => true, _ => false },
+                    "call_slot_fn_db succeeded"
+                );
+            };
+            let gx2 = eng.get_state_var(8u64, "got_x") else { ScriptVal::Float(0.0f32) };
+            check_near(
+                ScriptVal::as_f32(&gx2), 3.0f32, 0.0001f32, "call_slot_fn_db reads updated pos.x"
+            );
+        }
+    };
 }
 
 fn test_event_fuel_trap() / Console + Process {
     let mut eng = ScriptEngine::new();
     let ctx = ScriptContext::default_ctx();
     let src = "let mut n: i64 = 0;\nfn on_collision(o: i64, s: f32) {\n    while true { n = n + 1; }\n}\n"
-        + "fn on_grab(u: u64) {\n    while true { set_slot_color(0, 1.0, 1.0, 1.0); }\n}\n";
+        + "fn on_grab(u: u64) {\n    while true { send_signal(0, 1.0); }\n}\n";
     check(eng.load_script(3u64, src.as_str()).is_ok(), "load runaway hooks");
     let r = eng.trigger_collision(3u64, 1u64, 9.0f32, &ctx);
     check(ScriptStatus::is_fuel_exhausted(&r.status), "on_collision runaway traps FuelExhausted");
@@ -555,8 +677,8 @@ fn test_event_fuel_trap() / Console + Process {
         ScriptStatus::CommandLimitExceeded => true,
         _ => false
     };
-    check(bounded, "on_grab command spam is bounded");
-    check(eng.drain_slot_commands().len() <= 256, "outbox bounded");
+    check(bounded, "on_grab signal spam is bounded");
+    check(eng.drain_pending_signals().len() <= MAX_PENDING_SIGNALS, "signal queue bounded");
     check(eng.console.count_level(LOG_ERROR) >= 2, "runtime traps logged as errors");
     let generic = eng.run_hook(3u64, HOOK_COLLISION, &Vec::new(), &ctx);
     check(ScriptStatus::is_fuel_exhausted(&generic.status), "run_hook generic dispatch traps too");
@@ -612,6 +734,12 @@ fn test_console_ring() / Console + Process {
 }
 
 fn test_showcase_gadget_scripts() / Console + Process {
+    let mut db = NexusDb::new(2u32, [0u8; 32]);
+    register_builtin_schemas(&mut db);
+    seed_db_slot(&mut db, 200u64, "Scoreboard", Vec3::new(0.0f32, 4.0f32, -2.0f32));
+    seed_db_slot(&mut db, 201u64, "SynthLight", Vec3::new(2.0f32, 1.0f32, 0.0f32));
+    seed_db_slot(&mut db, 202u64, "ElevatorPlatform", Vec3::new(5.0f32, 0.0f32, 5.0f32));
+
     let mut eng = ScriptEngine::new();
     let ctx = ScriptContext::new(
         1.0f32,
@@ -621,21 +749,18 @@ fn test_showcase_gadget_scripts() / Console + Process {
         false,
         0u64
     );
-    eng.register_world_slot(200u64, "Scoreboard", Vec3::new(0.0f32, 4.0f32, -2.0f32));
-    eng.register_world_slot(201u64, "SynthLight", Vec3::new(2.0f32, 1.0f32, 0.0f32));
-    eng.register_world_slot(202u64, "ElevatorPlatform", Vec3::new(5.0f32, 0.0f32, 5.0f32));
 
-    // BasketballScoreboard: fast collision scores + recolors remote scoreboard.
+    // BasketballScoreboard: fast collision scores + recolors remote scoreboard directly in NexusDb.
     check(
         eng.load_script(50u64, SCRIPT_BASKETBALL_SCOREBOARD).is_ok(),
         "load BasketballScoreboard"
     );
-    let _ = eng.trigger_start(50u64, &ctx);
-    let slow = eng.trigger_collision(50u64, 9u64, 0.5f32, &ctx);
+    let _ = eng.trigger_start_db(50u64, &ctx, &mut db);
+    let slow = eng.trigger_collision_db(50u64, 9u64, 0.5f32, &ctx, &mut db);
     check(ScriptStatus::is_ok(&slow.status), "slow collision ok");
     let s0 = eng.get_state_var(50u64, "score") else { ScriptVal::Int(-1i64) };
     check(ScriptVal::as_i64(&s0) == 0i64, "slow bounce does not score");
-    let fast = eng.trigger_collision(50u64, 9u64, 6.0f32, &ctx);
+    let fast = eng.trigger_collision_db(50u64, 9u64, 6.0f32, &ctx, &mut db);
     check(ScriptStatus::is_ok(&fast.status), "fast collision ok");
     let s1 = eng.get_state_var(50u64, "score") else { ScriptVal::Int(-1i64) };
     check(ScriptVal::as_i64(&s1) == 2i64, "swish scores 2");
@@ -647,55 +772,70 @@ fn test_showcase_gadget_scripts() / Console + Process {
         }
     };
     check(saw_text, "scoreboard text updated");
-    let _ = eng.tick_slot(50u64, &ctx);
-    let bout = eng.drain_slot_commands();
+    match(read_db_light_color(&db, 200u64)) {
+        Some(c) => check_near(c.r, 1.0f32, 0.01f32, "scoreboard flashed orange in NexusDb"),
+        None => check(false, "scoreboard PointLight row exists")
+    };
+    let _ = eng.tick_slot_db(50u64, &ctx, &mut db);
+    match(read_db_light_color(&db, 200u64)) {
+        Some(c) => check(c.r < 0.95f32, "scoreboard faded in NexusDb after tick"),
+        None => check(false, "scoreboard PointLight row exists after tick")
+    };
+    let bsigs = eng.drain_pending_signals();
     check(
-        count_slot_cmds(&bout, 200u64, 1u32) >= 2,
-        "scoreboard flashed + faded via set_slot_color"
+        bsigs.len() == 1 and { bsigs[0].to_slot == 200u64 },
+        "scoreboard signalled remote slot 200"
     );
-    check(count_slot_cmds(&bout, 200u64, 3u32) == 1, "scoreboard signalled score");
 
-    // MusicalSynthPad: grab + interact cycle notes, tint remote SynthLight.
+    // MusicalSynthPad: grab + interact cycle notes, tint remote SynthLight directly in NexusDb.
     check(eng.load_script(51u64, SCRIPT_MUSICAL_SYNTH_PAD).is_ok(), "load MusicalSynthPad");
-    let _ = eng.trigger_start(51u64, &ctx);
-    let g1 = eng.trigger_grab(51u64, 3u64, &ctx);
+    let _ = eng.trigger_start_db(51u64, &ctx, &mut db);
+    let g1 = eng.trigger_grab_db(51u64, 3u64, &ctx, &mut db);
     check(ScriptStatus::is_ok(&g1.status), "synth on_grab ok");
     let mut freq = 0.0f32;
     for(0..g1.commands.len()) {
         i => match(&g1.commands[i]) { ScriptCommand::PlayTone(f, _, _) => freq = *f;, _ => () }
     };
     check_near(freq, 261.63f32, 0.01f32, "first note is C4");
-    let _ = eng.trigger_interact(51u64, 3u64, &ctx);
+    let _ = eng.trigger_interact_db(51u64, 3u64, &ctx, &mut db);
     let n = eng.get_state_var(51u64, "note") else { ScriptVal::Int(0i64) };
     check(ScriptVal::as_i64(&n) == 2i64, "note index advanced twice");
-    let pr = eng.trigger_proximity(51u64, 3u64, 1.5f32, &ctx);
+    let pr = eng.trigger_proximity_db(51u64, 3u64, 1.5f32, &ctx, &mut db);
     check(ScriptStatus::is_ok(&pr.status) and { pr.commands.len() == 1 }, "synth proximity glow");
-    let sout = eng.drain_slot_commands();
-    check(count_slot_cmds(&sout, 201u64, 1u32) == 2, "SynthLight tinted per note");
+    match(read_db_light_color(&db, 201u64)) {
+        Some(c) => {
+            check_near(c.r, 0.55f32, 0.01f32, "SynthLight tinted in NexusDb on note 1");
+            check_near(c.b, 1.0f32, 0.01f32, "SynthLight blue channel set in NexusDb");
+        },
+        None => check(false, "SynthLight PointLight row exists")
+    };
+    let ssigs = eng.drain_pending_signals();
+    check(ssigs.len() == 2, "SynthPad emitted 2 note signals");
 
-    // AutoElevator: proximity call drives remote platform up 4m over ticks.
+    // AutoElevator: proximity call drives remote platform up 4m directly in NexusDb DynamicBody.
     check(eng.load_script(52u64, SCRIPT_AUTO_ELEVATOR).is_ok(), "load AutoElevator");
-    let _ = eng.trigger_start(52u64, &ctx);
-    let _ = eng.trigger_proximity(52u64, 1u64, 1.0f32, &ctx);
+    let _ = eng.trigger_start_db(52u64, &ctx, &mut db);
+    let _ = eng.trigger_proximity_db(52u64, 1u64, 1.0f32, &ctx, &mut db);
     let mv = eng.get_state_var(52u64, "moving") else { ScriptVal::Bool(false) };
     check(ScriptVal::as_bool(&mv), "elevator called by proximity");
-    for(0..40) { _ => let _ = eng.tick_slot(52u64, &ctx); };
-    match(eng.world_slot(202u64)) {
-        Some(info) =>
-            check_near(info.position.y, 4.0f32, 0.001f32, "platform reached top floor");
-            check_near(info.position.x, 5.0f32, 0.001f32, "platform x preserved"),
-        None => check(false, "platform registered")
+    for(0..40) { _ => let _ = eng.tick_slot_db(52u64, &ctx, &mut db); };
+    match(read_db_pos(&db, 202u64)) {
+        Some(pos) => {
+            check_near(pos.y, 4.0f32, 0.001f32, "platform reached top floor in NexusDb");
+            check_near(pos.x, 5.0f32, 0.001f32, "platform x preserved in NexusDb");
+        },
+        None => check(false, "platform DynamicBody row exists")
     };
     let trips = eng.get_state_var(52u64, "trips") else { ScriptVal::Int(0i64) };
     check(ScriptVal::as_i64(&trips) == 1i64, "elevator completed one trip");
-    let _ = eng.trigger_interact(52u64, 1u64, &ctx);
-    for(0..40) { _ => let _ = eng.tick_slot(52u64, &ctx); };
-    match(eng.world_slot(202u64)) {
-        Some(info) => check_near(info.position.y, 0.0f32, 0.001f32, "platform returned down"),
-        None => check(false, "platform registered")
+    let _ = eng.trigger_interact_db(52u64, 1u64, &ctx, &mut db);
+    for(0..40) { _ => let _ = eng.tick_slot_db(52u64, &ctx, &mut db); };
+    match(read_db_pos(&db, 202u64)) {
+        Some(pos) => check_near(pos.y, 0.0f32, 0.001f32, "platform returned down in NexusDb"),
+        None => check(false, "platform DynamicBody row exists after return")
     };
-    let eout = eng.drain_slot_commands();
-    check(count_slot_cmds(&eout, 202u64, 0u32) > 20, "elevator streamed SetSlotPos commands");
+    let esigs = eng.drain_pending_signals();
+    check(esigs.len() == 2, "elevator emitted arrival signals for both trips");
 }
 
 fn test_script_graph_tiles_and_wires() / Console + Process {

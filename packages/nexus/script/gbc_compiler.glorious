@@ -7,11 +7,10 @@
 // `.gbc` binaries — with direct zero-marshaling `&mut NexusDb` interop!
 
 use std::vec::{Vec};
-use covey_math::{Vec3};
 use nexus_db::{NexusDb, FT_BOOL, FT_I64, FT_F32, FT_VEC3, FT_STRING, register_builtin_schemas};
-use super::api::{DEFAULT_FUEL_LIMIT, MAX_LOCALS, LOG_INFO, LOG_ERROR, ScriptDiagnostic, ScriptVal,
-    ScriptContext, ScriptCommand, ScriptStatus, TickResult, ScriptConsole, ScriptWorld, SlotCommand,
-    WorldSlotInfo, status_text};
+use super::api::{DEFAULT_FUEL_LIMIT, MAX_LOCALS, LOG_ERROR, ScriptDiagnostic, ScriptVal,
+    ScriptContext, ScriptCommand, ScriptStatus, TickResult, ScriptConsole, PendingSignal,
+    status_text};
 use super::gbc_vm::{GBC_NONE_U32, TY_VOID, TY_I1, TY_I64, TY_F32, TY_PTR, GbcInst, GbcTerm,
     GbcBlock, GbcFn, GbcFieldLayout, GbcStructLayout, GbcModule, GbcVm, GbcStatus, GbcRunResult,
     u64_of_i64, i64_of_u64, f32_from_u64, u64_from_f32};
@@ -1245,7 +1244,10 @@ fn lookup_gbc_builtin(name: &str) -> Option<(&str, usize, u8, u8)> {
     else if(name == "emit_particles") { Some(("sc_emit_particles", 4usize, VK_UNIT, 2u8)) }
     else if(name == "set_ui_text") { Some(("sc_set_ui_text", 1usize, VK_UNIT, 1u8)) }
     else if(name == "log") { Some(("sc_log", 1usize, VK_UNIT, 1u8)) }
-    else if(name == "find_slot") { Some(("sc_find_slot", 1usize, VK_I64, 1u8)) }
+    else if(name == "find_slot" or { name == "find_slot_by_name" }) {
+        Some(("sc_find_slot", 1usize, VK_I64, 1u8))
+    }
+    else if(name == "get_slot_pos") { Some(("sc_get_slot_pos", 1usize, VK_STRUCT, 2u8)) }
     else if(name == "get_slot_pos_x") { Some(("sc_get_slot_pos_x", 1usize, VK_F32, 2u8)) }
     else if(name == "get_slot_pos_y") { Some(("sc_get_slot_pos_y", 1usize, VK_F32, 2u8)) }
     else if(name == "get_slot_pos_z") { Some(("sc_get_slot_pos_z", 1usize, VK_F32, 2u8)) }
@@ -3624,9 +3626,8 @@ pub struct ScriptSlot {
 pub struct ScriptEngine {
     pub slots: Vec<ScriptSlot>,
     pub fuel_limit: u32,
-    pub world: ScriptWorld,
-    pub console: ScriptConsole,
-    pub scratch_db: NexusDb
+    pub signals: Vec<PendingSignal>,
+    pub console: ScriptConsole
 }
 
 fn diag_text(d: &ScriptDiagnostic) -> String {
@@ -3636,16 +3637,15 @@ fn diag_text(d: &ScriptDiagnostic) -> String {
 
 impl ScriptEngine {
     pub fn new() -> Self {
-        let mut sdb = NexusDb::new(0u32, [0u8; 32]);
-        register_builtin_schemas(&mut sdb);
         ScriptEngine {
             slots: Vec::new(),
             fuel_limit: DEFAULT_FUEL_LIMIT,
-            world: ScriptWorld::new(),
-            console: ScriptConsole::new(),
-            scratch_db: sdb
+            signals: Vec::new(),
+            console: ScriptConsole::new()
         }
     }
+
+    pub fn fuel_limit(eng: &Self) -> u32 { eng.fuel_limit }
 
     pub fn set_fuel_limit(eng: &mut Self, max_fuel: u32) {
         eng.fuel_limit = if(max_fuel < 16u32) { 16u32 } else { max_fuel };
@@ -3660,36 +3660,16 @@ impl ScriptEngine {
         None
     }
 
-    pub fn register_world_slot(eng: &mut Self, slot_id: u64, name: &str, position: Vec3) -> Bool {
-        ScriptWorld::upsert(&mut eng.world, slot_id, name, position)
+    pub fn slot_source(eng: &Self, slot_id: u64) -> Option<String> {
+        let idx = ScriptEngine::find_slot_idx(eng, slot_id) else { return(None, @slot_source) };
+        Some(String::from(eng.slots[idx].compiled.source.as_str()))
     }
 
-    pub fn update_world_slot_pos(eng: &mut Self, slot_id: u64, position: Vec3) -> Bool {
-        ScriptWorld::set_position(&mut eng.world, slot_id, position)
-    }
+    pub fn pending_signal_count(eng: &Self) -> usize { eng.signals.len() }
 
-    pub fn unregister_world_slot(eng: &mut Self, slot_id: u64) -> Bool {
-        ScriptWorld::remove(&mut eng.world, slot_id)
+    pub fn drain_pending_signals(eng: &mut Self) -> Vec<PendingSignal> {
+        replace(&mut eng.signals, Vec::new())
     }
-
-    pub fn world_slot(eng: &Self, slot_id: u64) -> Option<WorldSlotInfo> {
-        let i = ScriptWorld::index_of(&eng.world, slot_id) else { return(None, @world_slot) };
-        let w = &eng.world.slots[i];
-        Some(WorldSlotInfo {
-            slot_id: w.slot_id,
-            name: String::from(w.name.as_str()),
-            position: w.position,
-            color: w.color,
-            active: w.active,
-            last_signal: w.last_signal
-        })
-    }
-
-    pub fn drain_slot_commands(eng: &mut Self) -> Vec<SlotCommand> {
-        ScriptWorld::drain_outbox(&mut eng.world)
-    }
-
-    pub fn pending_signal_count(eng: &Self) -> usize { eng.world.signals.len() }
 
     pub fn console_log(eng: &mut Self, slot_id: u64, level: u8, text: String) {
         eng.console.push(slot_id, level, 0.0f32, text);
@@ -3717,15 +3697,16 @@ impl ScriptEngine {
             ifid => {
                 let empty_args: Vec<u64> = Vec::new();
                 let dctx = ScriptContext::default_ctx();
+                let mut init_db = NexusDb::new(0u32, [0u8; 32]);
                 let _ = vm.call_script_fn(
                     &compiled.module,
                     ifid,
                     &empty_args,
                     slot_id,
                     &dctx,
-                    &mut eng.world,
+                    &mut eng.signals,
                     &mut eng.console,
-                    &mut eng.scratch_db,
+                    &mut init_db,
                     eng.fuel_limit as u64
                 );
             }
@@ -3804,15 +3785,16 @@ impl ScriptEngine {
             ifid => {
                 let empty_args: Vec<u64> = Vec::new();
                 let dctx = ScriptContext::default_ctx();
+                let mut init_db = NexusDb::new(0u32, [0u8; 32]);
                 let _ = vm.call_script_fn(
                     &compiled.module,
                     ifid,
                     &empty_args,
                     slot_id,
                     &dctx,
-                    &mut eng.world,
+                    &mut eng.signals,
                     &mut eng.console,
-                    &mut eng.scratch_db,
+                    &mut init_db,
                     eng.fuel_limit as u64
                 );
             }
@@ -3867,6 +3849,34 @@ impl ScriptEngine {
         }
     }
 
+    pub fn call_slot_fn_db(
+        eng: &mut Self,
+        slot_id: u64,
+        fid: usize,
+        args: &Vec<u64>,
+        ctx: &ScriptContext,
+        db: &mut NexusDb,
+        fuel_limit: u64
+    ) -> Option<GbcRunResult> {
+        let idx = ScriptEngine::find_slot_idx(eng, slot_id) else {
+            return(None, @call_slot_fn_db)
+        };
+        let slot = &mut eng.slots[idx];
+        let res = slot.vm.call_script_fn(
+            &slot.compiled.module,
+            fid,
+            args,
+            slot_id,
+            ctx,
+            &mut eng.signals,
+            &mut eng.console,
+            db,
+            fuel_limit
+        );
+        slot.last_fuel_used = res.fuel_used as u32;
+        Some(res)
+    }
+
     fn exec_hook_on_idx(
         eng: &mut Self,
         idx: usize,
@@ -3899,7 +3909,7 @@ impl ScriptEngine {
             &gargs,
             sid,
             ctx,
-            &mut eng.world,
+            &mut eng.signals,
             &mut eng.console,
             db,
             eng.fuel_limit as u64
@@ -3949,6 +3959,16 @@ impl ScriptEngine {
         let mut tmp = NexusDb::new(0u32, [0u8; 32]);
         register_builtin_schemas(&mut tmp);
         ScriptEngine::run_hook_db(eng, slot_id, hook, args, ctx, &mut tmp)
+    }
+
+    pub fn trigger_start_db(
+        eng: &mut Self,
+        slot_id: u64,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
+        let args: Vec<ScriptVal> = Vec::new();
+        ScriptEngine::run_hook_db(eng, slot_id, HOOK_START, &args, ctx, db)
     }
 
     pub fn trigger_start(eng: &mut Self, slot_id: u64, ctx: &ScriptContext) -> TickResult {
@@ -4032,15 +4052,39 @@ impl ScriptEngine {
         ScriptEngine::trigger_interact_db(eng, slot_id, user_id, ctx, &mut tmp)
     }
 
+    pub fn trigger_grab_db(
+        eng: &mut Self,
+        slot_id: u64,
+        user_id: u64,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
+        let mut args: Vec<ScriptVal> = Vec::with_capacity(1);
+        Vec::push(&mut args, ScriptVal::Int(user_id as i64));
+        ScriptEngine::run_hook_db(eng, slot_id, HOOK_GRAB, &args, ctx, db)
+    }
+
     pub fn trigger_grab(
         eng: &mut Self,
         slot_id: u64,
         user_id: u64,
         ctx: &ScriptContext
     ) -> TickResult {
+        let mut tmp = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut tmp);
+        ScriptEngine::trigger_grab_db(eng, slot_id, user_id, ctx, &mut tmp)
+    }
+
+    pub fn trigger_release_db(
+        eng: &mut Self,
+        slot_id: u64,
+        user_id: u64,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
         let mut args: Vec<ScriptVal> = Vec::with_capacity(1);
         Vec::push(&mut args, ScriptVal::Int(user_id as i64));
-        ScriptEngine::run_hook(eng, slot_id, HOOK_GRAB, &args, ctx)
+        ScriptEngine::run_hook_db(eng, slot_id, HOOK_RELEASE, &args, ctx, db)
     }
 
     pub fn trigger_release(
@@ -4049,9 +4093,23 @@ impl ScriptEngine {
         user_id: u64,
         ctx: &ScriptContext
     ) -> TickResult {
-        let mut args: Vec<ScriptVal> = Vec::with_capacity(1);
-        Vec::push(&mut args, ScriptVal::Int(user_id as i64));
-        ScriptEngine::run_hook(eng, slot_id, HOOK_RELEASE, &args, ctx)
+        let mut tmp = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut tmp);
+        ScriptEngine::trigger_release_db(eng, slot_id, user_id, ctx, &mut tmp)
+    }
+
+    pub fn trigger_collision_db(
+        eng: &mut Self,
+        slot_id: u64,
+        other_slot_id: u64,
+        impact_speed: f32,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
+        let mut args: Vec<ScriptVal> = Vec::with_capacity(2);
+        Vec::push(&mut args, ScriptVal::Int(other_slot_id as i64));
+        Vec::push(&mut args, ScriptVal::Float(impact_speed));
+        ScriptEngine::run_hook_db(eng, slot_id, HOOK_COLLISION, &args, ctx, db)
     }
 
     pub fn trigger_collision(
@@ -4061,10 +4119,23 @@ impl ScriptEngine {
         impact_speed: f32,
         ctx: &ScriptContext
     ) -> TickResult {
+        let mut tmp = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut tmp);
+        ScriptEngine::trigger_collision_db(eng, slot_id, other_slot_id, impact_speed, ctx, &mut tmp)
+    }
+
+    pub fn trigger_proximity_db(
+        eng: &mut Self,
+        slot_id: u64,
+        user_id: u64,
+        dist: f32,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
         let mut args: Vec<ScriptVal> = Vec::with_capacity(2);
-        Vec::push(&mut args, ScriptVal::Int(other_slot_id as i64));
-        Vec::push(&mut args, ScriptVal::Float(impact_speed));
-        ScriptEngine::run_hook(eng, slot_id, HOOK_COLLISION, &args, ctx)
+        Vec::push(&mut args, ScriptVal::Int(user_id as i64));
+        Vec::push(&mut args, ScriptVal::Float(dist));
+        ScriptEngine::run_hook_db(eng, slot_id, HOOK_PROXIMITY, &args, ctx, db)
     }
 
     pub fn trigger_proximity(
@@ -4074,39 +4145,67 @@ impl ScriptEngine {
         dist: f32,
         ctx: &ScriptContext
     ) -> TickResult {
-        let mut args: Vec<ScriptVal> = Vec::with_capacity(2);
-        Vec::push(&mut args, ScriptVal::Int(user_id as i64));
-        Vec::push(&mut args, ScriptVal::Float(dist));
-        ScriptEngine::run_hook(eng, slot_id, HOOK_PROXIMITY, &args, ctx)
+        let mut tmp = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut tmp);
+        ScriptEngine::trigger_proximity_db(eng, slot_id, user_id, dist, ctx, &mut tmp)
     }
 
-    pub fn dispatch_signals(eng: &mut Self, ctx: &ScriptContext) -> Vec<(u64, TickResult)> {
-        let sigs = replace(&mut eng.world.signals, Vec::new());
+    pub fn dispatch_signal_db(
+        eng: &mut Self,
+        sig: PendingSignal,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> TickResult {
+        let mut args: Vec<ScriptVal> = Vec::with_capacity(2);
+        Vec::push(&mut args, ScriptVal::Int(sig.from_slot as i64));
+        Vec::push(&mut args, ScriptVal::Float(sig.value));
+        ScriptEngine::run_hook_db(eng, sig.to_slot, HOOK_SIGNAL, &args, ctx, db)
+    }
+
+    pub fn dispatch_signals_db(
+        eng: &mut Self,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> Vec<(u64, TickResult)> {
+        let sigs = replace(&mut eng.signals, Vec::new());
         let mut out: Vec<(u64, TickResult)> = Vec::with_capacity(sigs.len());
         for(0usize..sigs.len()) {
             i => {
                 let sg = sigs[i];
-                let mut args: Vec<ScriptVal> = Vec::with_capacity(2);
-                Vec::push(&mut args, ScriptVal::Int(sg.from_slot as i64));
-                Vec::push(&mut args, ScriptVal::Float(sg.value));
-                let r = ScriptEngine::run_hook(eng, sg.to_slot, HOOK_SIGNAL, &args, ctx);
+                let r = ScriptEngine::dispatch_signal_db(eng, sg, ctx, db);
                 Vec::push(&mut out, (sg.to_slot, r));
             }
         };
         out
     }
 
-    pub fn tick_all(eng: &mut Self, ctx: &ScriptContext) -> Vec<(u64, TickResult)> {
+    pub fn dispatch_signals(eng: &mut Self, ctx: &ScriptContext) -> Vec<(u64, TickResult)> {
+        let mut tmp = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut tmp);
+        ScriptEngine::dispatch_signals_db(eng, ctx, &mut tmp)
+    }
+
+    pub fn tick_all_db(
+        eng: &mut Self,
+        ctx: &ScriptContext,
+        db: &mut NexusDb
+    ) -> Vec<(u64, TickResult)> {
         let mut ids: Vec<u64> = Vec::with_capacity(eng.slots.len());
         for(0usize..eng.slots.len()) { i => Vec::push(&mut ids, eng.slots[i].slot_id); };
         let mut out: Vec<(u64, TickResult)> = Vec::with_capacity(ids.len());
         for(0usize..ids.len()) {
             i => {
-                let r = ScriptEngine::tick_slot(eng, ids[i], ctx);
+                let r = ScriptEngine::tick_slot_db(eng, ids[i], ctx, db);
                 Vec::push(&mut out, (ids[i], r));
             }
         };
         out
+    }
+
+    pub fn tick_all(eng: &mut Self, ctx: &ScriptContext) -> Vec<(u64, TickResult)> {
+        let mut tmp = NexusDb::new(0u32, [0u8; 32]);
+        register_builtin_schemas(&mut tmp);
+        ScriptEngine::tick_all_db(eng, ctx, &mut tmp)
     }
 
     pub fn get_state_var(eng: &Self, slot_id: u64, name: &str) -> Option<ScriptVal> {
