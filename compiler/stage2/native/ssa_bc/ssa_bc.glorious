@@ -15,7 +15,9 @@ use std::hash::{HashMap};
 use std::host::{Clock, monotonic, run_host, env};
 use crate::stage2::core::{Program, Span, Atom, IntOp, Prim, Rhs, MemOp, Pat, Laid, Lay, Tm, Clause,
     Sig, CExport, EXP_C, INLINE_ALWAYS, INLINE_NEVER, tm_next, GPU_F32_SQRT, GPU_F32_RSQRT,
-    GPU_F32_RCP, GPU_F32_ABS, GPU_F32_MIN, GPU_F32_MAX, GPU_POPC_U32};
+    GPU_F32_RCP, GPU_F32_ABS, GPU_F32_MIN, GPU_F32_MAX, GPU_POPC_U32, GPU_PACK_F16X2,
+    GPU_UNPACK_F16X2_LO, GPU_UNPACK_F16X2_HI, GPU_F16X2_ADD, GPU_F16X2_SUB, GPU_F16X2_MUL,
+    GPU_F16X2_FMA};
 use crate::stage2::native::analysis::{NO, bm2_has, sig_of, drop_of, clause_at, get_bool, walk_anf,
     fn_size, refs, laids_vec, caps_of};
 use crate::stage2::ssa::{SNO, STy, SBin, SCmp, SCast, SOp, SInst, STerm, SFn, SProg, MemEffect,
@@ -2575,6 +2577,72 @@ fn emit_sfn_gpu_simd_op(f: &SFn, inst: SInst, st: &mut SfnEmitState) -> IrVal {
                     Vec::from_array([va])
                 );
                 bb_coerce(&mut st.b, r, STy::I32, inst.ty, false)
+            } else if((k == GPU_F16X2_ADD or { k == GPU_F16X2_SUB } or { k == GPU_F16X2_MUL })
+                and { asp.len == 2 }) {
+                let (va, vb) = (
+                    gva(&mut st.b, &st.vmap, f, f.args[asp.start], STy::I32, false),
+                    gva(&mut st.b, &st.vmap, f, f.args[asp.start + 1], STy::I32, false)
+                );
+                let (ha, hb) = (
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, va, IrTy::V2F16)),
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, vb, IrTy::V2F16))
+                );
+                let bop = if(k == GPU_F16X2_ADD) { BIN_ADD }
+                else if(k == GPU_F16X2_SUB) { BIN_SUB } else { BIN_MUL };
+                let hr = bb_emit(
+                    &mut st.b,
+                    IrInst::BinOp(bop, if(inst.fast) { 254usize } else { 0usize }, ha, hb)
+                );
+                let r = bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, hr, IrTy::I32));
+                bb_coerce(&mut st.b, r, STy::I32, inst.ty, false)
+            } else if(k == GPU_F16X2_FMA and { asp.len == 3 }) {
+                let (va, vb, vc) = (
+                    gva(&mut st.b, &st.vmap, f, f.args[asp.start], STy::I32, false),
+                    gva(&mut st.b, &st.vmap, f, f.args[asp.start + 1], STy::I32, false),
+                    gva(&mut st.b, &st.vmap, f, f.args[asp.start + 2], STy::I32, false)
+                );
+                let (ha, hb, hc) = (
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, va, IrTy::V2F16)),
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, vb, IrTy::V2F16)),
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, vc, IrTy::V2F16))
+                );
+                let fl = if(inst.fast) { 254usize } else { 0usize };
+                let prod = bb_emit(&mut st.b, IrInst::BinOp(BIN_MUL, fl, ha, hb));
+                let hr = bb_emit(&mut st.b, IrInst::BinOp(BIN_ADD, fl, prod, hc));
+                let r = bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, hr, IrTy::I32));
+                bb_coerce(&mut st.b, r, STy::I32, inst.ty, false)
+            } else if(k == GPU_PACK_F16X2 and { asp.len == 2 }) {
+                let (va, vb) = (
+                    gva(&mut st.b, &st.vmap, f, f.args[asp.start], STy::F32, false),
+                    gva(&mut st.b, &st.vmap, f, f.args[asp.start + 1], STy::F32, false)
+                );
+                let (ha, hb) = (
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_FPTRUNC, va, IrTy::F16)),
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_FPTRUNC, vb, IrTy::F16))
+                );
+                let (ia, ib) = (
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, ha, IrTy::I16)),
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, hb, IrTy::I16))
+                );
+                let (la, lb) = (
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_ZEXT, ia, IrTy::I32)),
+                    bb_emit(&mut st.b, IrInst::Cast(CAST_ZEXT, ib, IrTy::I32))
+                );
+                let c16 = bb_const(&mut st.b, IrConst::Int(IrTy::I32, 16i64));
+                let hi = bb_emit(&mut st.b, IrInst::BinOp(BIN_SHL, 0usize, lb, c16));
+                let r = bb_emit(&mut st.b, IrInst::BinOp(BIN_OR, 0usize, la, hi));
+                bb_coerce(&mut st.b, r, STy::I32, inst.ty, false)
+            } else if((k == GPU_UNPACK_F16X2_LO or { k == GPU_UNPACK_F16X2_HI })
+                and { asp.len == 1 }) {
+                let va = gva(&mut st.b, &st.vmap, f, f.args[asp.start], STy::I32, false);
+                let shifted = if(k == GPU_UNPACK_F16X2_HI) {
+                    let c16 = bb_const(&mut st.b, IrConst::Int(IrTy::I32, 16i64));
+                    bb_emit(&mut st.b, IrInst::BinOp(BIN_LSHR, 0usize, va, c16))
+                } else { va };
+                let i16v = bb_emit(&mut st.b, IrInst::Cast(CAST_TRUNC, shifted, IrTy::I16));
+                let hv = bb_emit(&mut st.b, IrInst::Cast(CAST_BITCAST, i16v, IrTy::F16));
+                let r = bb_emit(&mut st.b, IrInst::Cast(CAST_FPEXT, hv, IrTy::F32));
+                bb_coerce(&mut st.b, r, STy::F32, inst.ty, false)
             } else { IrVal::Empty },
         SOp::GpuMem(k, asp) =>
             // CPU SIMD intrinsics (`f32x4` add/sub/mul/fma/dot, `f32x8` fma): emit true LLVM `<4 x float>` / `<8 x float>` vector ops!
