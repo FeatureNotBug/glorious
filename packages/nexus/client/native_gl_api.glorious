@@ -11,15 +11,18 @@ use std::vec::{Vec};
 use std::intrinsics::{mem_alloc, mem_free, mem_copy, ptr_mut_at, ptr_ref, ptr_mut_ref,
     ptr_mut_address};
 use std::host::{run_host, console, read_file, println, FileRead};
-use covey_math::{Vec3, Vec4, Mat4, clamp_f32};
-use nexus_render::{GpuMeshBuffers, CameraUniforms, UNIFORM_STRIDE, BONE_MATRIX_SIZE,
-    POINT_LIGHT_SIZE, LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE,
-    SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, pack_vertex};
-use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32, put_u32};
+use covey_math::{Vec3, Quat, Mat4, clamp_f32};
+use nexus_vrm::{VisemeWeights};
+use nexus_render::{GpuMeshBuffers, UNIFORM_STRIDE, BONE_MATRIX_SIZE, POINT_LIGHT_SIZE,
+    LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE, SHADOW_UNIFORM_SIZE};
 use nexus_net::{parse_node_id_hex, room_pkarr_url};
 use nexus_tools::{GizmoMode};
-use nexus_creative::{shader_preset_by_name, GroundMaterial, synth_footstep_pcm, synth_chime_pcm};
+use nexus_creative::{shader_preset_by_name, GroundMaterial, synth_footstep_pcm, synth_chime_pcm,
+    XrFrameInput, XrHandState, xr_eye_pos_from_view};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
+use nexus_client::gpu_pack::{pack_cam_into, pack_sky_into, pack_shadow_into, pack_lights_into,
+    pack_bones_into, pack_draws_and_packets_into, pack_lines_into, sync_static_assets_into,
+    sync_dirty_materials_into};
 use nexus_client::world::{bytes_to_hex, ground_material_id, LIVE_PEER_TIMEOUT_S};
 
 mod mcp_server;
@@ -202,116 +205,19 @@ fn apply_avatar_request(st: &mut NativeState, fname: &str) {
 }
 
 // =========================================================================
-// Zero-allocation in-place GPU Buffer Packers (identical to `web.glorious`)
+// Shared Zero-Allocation GPU Buffer Packing (`nexus_client::gpu_pack`)
 // =========================================================================
 
-fn pack_cam_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &nexus_render::SceneDrawList) {
-    Vec::truncate(out, 0usize);
-    put_mat4(out, cam.view_proj);
-    put_mat4(out, cam.view);
-    put_vec3_w(out, cam.eye, 1.0f32);
-    put_vec3_w(out, scene.sun.to_light_dir(), scene.sun.intensity);
-    put_color(out, scene.sun.color);
-    let amb = scene.sky.ambient_color;
-    put_vec4(out, Vec4::new(amb.r, amb.g, amb.b, scene.sky.ambient_intensity));
-    put_color(out, scene.sky.ground_color);
-    put_uvec4(out, Vec::len(&scene.point_lights) as u32, Vec::len(&scene.draws) as u32, 0u32, 0u32);
-    put_vec4(out, cam.clip_plane);
-    let fc = scene.sky.fog_color;
-    put_vec4(out, Vec4::new(fc.r, fc.g, fc.b, scene.sky.fog_density));
-    put_vec4(out, Vec4::new(scene.sky.fog_start, scene.sky.time_of_day, 1.0f32, 1.0f32))
-}
-
-fn pack_sky_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &nexus_render::SceneDrawList) {
-    Vec::truncate(out, 0usize);
-    let inv = cam.view_proj.inverse() else { Mat4::IDENTITY };
-    put_mat4(out, inv);
-    put_color(out, scene.sky.zenith_color);
-    put_color(out, scene.sky.horizon_color);
-    put_color(out, scene.sky.ground_color);
-    put_vec3_w(out, scene.sun.to_light_dir(), scene.sky.sun_size);
-    put_vec4(
-        out,
-        Vec4::new(scene.sun.color.r, scene.sun.color.g, scene.sun.color.b, scene.sky.time_of_day)
-    );
-    put_vec4(
-        out,
-        Vec4::new(
-            scene.sky.cloud_coverage,
-            scene.sky.cloud_time,
-            scene.sky.fog_density,
-            scene.sky.fog_start
-        )
-    )
-}
-
-fn pack_shadow_into(out: &mut Vec<u8>, shadow: nexus_render::ShadowUniforms) {
-    Vec::truncate(out, 0usize);
-    put_mat4(out, shadow.light_view_proj);
-    put_vec4(
-        out,
-        Vec4::new(
-            shadow.bias,
-            shadow.texel_size,
-            shadow.strength,
-            if(shadow.enabled) { 1.0f32 } else { 0.0f32 }
-        )
-    )
-}
-
-fn pack_mesh_into(dst: &mut GpuMeshBuffers, mesh: &nexus_render::MeshData) {
-    Vec::truncate(&mut dst.vertices, 0usize);
-    Vec::truncate(&mut dst.indices, 0usize);
-    let vc = Vec::len(&mesh.vertices);
-    let ic = Vec::len(&mesh.indices);
-    for(0usize..vc) { i => pack_vertex(&mut dst.vertices, mesh.vertices[i]) };
-    for(0usize..ic) { i => put_u32(&mut dst.indices, mesh.indices[i]) };
-    dst.vertex_count = vc as u32;
-    dst.index_count = ic as u32
-}
-
 fn sync_static_assets(st: &mut NativeState) {
-    let mut changed = false;
-    let scene = &st.app.scene;
-    let mesh_total = scene.meshes.len();
-    let cur_meshes = st.packed_meshes.len();
-    if(mesh_total > cur_meshes) {
-        for(cur_meshes..mesh_total) {
-            i => Vec::push(&mut st.packed_meshes, pack_mesh(&scene.meshes[i]))
-        };
-        changed = true
-    };
     let dirty_mc = st.app.dirty_meshes.len();
-    if(dirty_mc > 0usize) {
-        for(0usize..dirty_mc) {
-            di =>
-                let mid_u32 = st.app.dirty_meshes[di];
-                let mid = mid_u32 as usize;
-                if(mid < st.packed_meshes.len() and { mid < scene.meshes.len() }) {
-                    pack_mesh_into(&mut st.packed_meshes[mid], &scene.meshes[mid]);
-                    let mut dup = false;
-                    for(0usize..st.pending_gpu_dirty_meshes.len()) {
-                        k => if(st.pending_gpu_dirty_meshes[k] == mid_u32) { dup = true };
-                    };
-                    if(not(dup)) { Vec::push(&mut st.pending_gpu_dirty_meshes, mid_u32) };
-                };
-        };
-    };
-    let mat_total = scene.materials.len();
-    let cur_mats = st.material_tex_ids.len();
-    if(mat_total > cur_mats) {
-        for(cur_mats..mat_total) {
-            i =>
-                let m = scene.materials[i];
-                pack_material(&mut st.packed_materials, m);
-                let tid = match(m.texture_id) {
-                    Some(t) => t as i32,
-                    None => -1i32
-                };
-                Vec::push(&mut st.material_tex_ids, tid)
-        };
-        changed = true
-    };
+    let changed = sync_static_assets_into(
+        &mut st.packed_meshes,
+        &mut st.pending_gpu_dirty_meshes,
+        &mut st.packed_materials,
+        &mut st.material_tex_ids,
+        &st.app.dirty_meshes,
+        &st.app.scene
+    );
     if(dirty_mc > 0usize) { Vec::truncate(&mut st.app.dirty_meshes, 0usize) };
     if(changed or { st.asset_epoch == 0u32 }) {
         st.asset_epoch = st.asset_epoch + 1u32
@@ -319,13 +225,13 @@ fn sync_static_assets(st: &mut NativeState) {
 }
 
 fn sync_dirty_materials(st: &mut NativeState) {
-    st.materials_dirty_frame = st.app.materials_dirty;
-    if(st.app.materials_dirty) {
-        st.app.materials_dirty = false;
-        Vec::truncate(&mut st.packed_materials, 0usize);
-        let mc = st.app.scene.materials.len();
-        for(0usize..mc) { i => pack_material(&mut st.packed_materials, st.app.scene.materials[i]) };
-    };
+    let dirty = st.app.materials_dirty;
+    if(dirty) { st.app.materials_dirty = false };
+    st.materials_dirty_frame = sync_dirty_materials_into(
+        &mut st.packed_materials,
+        dirty,
+        &st.app.scene
+    )
 }
 
 fn pack_dynamic_gpu(st: &mut NativeState) {
@@ -338,99 +244,20 @@ fn pack_dynamic_gpu(st: &mut NativeState) {
     pack_shadow_into(&mut st.shadow_buf, scene.shadow);
     pack_cam_into(&mut st.mirror_camera_buf, st.app.mirror_camera, scene);
     pack_sky_into(&mut st.mirror_sky_buf, st.app.mirror_camera, scene);
+    pack_lights_into(&mut st.lights_buf, scene);
+    pack_bones_into(&mut st.bones_buf, scene);
 
-    Vec::truncate(&mut st.lights_buf, 0usize);
-    let pc = scene.point_lights.len();
-    for(0usize..pc) {
-        i =>
-            let pl = scene.point_lights[i];
-            put_vec3_w(&mut st.lights_buf, pl.position, pl.range);
-            put_vec4(
-                &mut st.lights_buf,
-                Vec4::new(pl.color.r, pl.color.g, pl.color.b, pl.intensity)
-            )
-    };
-    if(pc == 0usize) {
-        for(0usize..POINT_LIGHT_SIZE) { _ => Vec::push(&mut st.lights_buf, 0u8) }
-    };
-
-    Vec::truncate(&mut st.bones_buf, 0usize);
-    let bc = scene.skin_matrices.len();
-    for(0usize..bc) { i => put_mat4(&mut st.bones_buf, scene.skin_matrices[i]) };
-    if(bc == 0usize) { put_mat4(&mut st.bones_buf, Mat4::IDENTITY) };
-
-    Vec::truncate(&mut st.draws_buf, 0usize);
-    Vec::truncate(&mut st.packets_buf, 0usize);
-    let mesh_count = st.packed_meshes.len();
-    let mat_count = scene.materials.len();
-    let dc = scene.draws.len();
-    let mut vis_count = 0u32;
     let mirror_dist_sq = (st.app.character.position - st.app.homeworld.mirror.origin).length_sq();
     let mirror_on = st.app.homeworld.mirror.enabled and { mirror_dist_sq < 32.0f32 * 32.0f32 };
-    for(0usize..dc) {
-        d =>
-            let cmd = scene.draws[d];
-            if(cmd.mesh_id < mesh_count and { cmd.material_id < mat_count }) {
-                let (ss, sc) = match(cmd.skin_offset) {
-                    Some((s, c)) => (s as u32, c as u32),
-                    None => (0u32, 0u32)
-                };
-                let world_bounds = scene.meshes[cmd.mesh_id].bounds.transformed(cmd.model);
-                let visible = sc > 0u32 or { scene.camera.frustum.intersects_aabb(world_bounds) }
-                    or {
-                        mirror_on and { st.app.mirror_camera.frustum.intersects_aabb(world_bounds) }
-                    };
-                if(visible) {
-                    let mat = scene.materials[cmd.material_id];
-                    let draw_off = st.draws_buf.len() as u32;
-                    pack_draw(
-                        &mut st.draws_buf,
-                        cmd.model,
-                        ss,
-                        sc,
-                        cmd.material_id as u32,
-                        d as u32
-                    );
-                    let (has_tex, tex_id) = match(mat.texture_id) {
-                        Some(t) => (1u32, t as u32),
-                        None => (0u32, 0u32)
-                    };
-                    let idx_cnt = st.packed_meshes[cmd.mesh_id].index_count;
-                    Vec::push(&mut st.packets_buf, cmd.mesh_id as u32);
-                    Vec::push(&mut st.packets_buf, cmd.material_id as u32);
-                    Vec::push(&mut st.packets_buf, idx_cnt);
-                    Vec::push(&mut st.packets_buf, draw_off);
-                    Vec::push(&mut st.packets_buf, (cmd.material_id * UNIFORM_STRIDE) as u32);
-                    Vec::push(&mut st.packets_buf, ss);
-                    Vec::push(&mut st.packets_buf, sc);
-                    Vec::push(&mut st.packets_buf, has_tex);
-                    Vec::push(&mut st.packets_buf, tex_id);
-                    Vec::push(&mut st.packets_buf, if(mat.double_sided) { 1u32 } else { 0u32 });
-                    Vec::push(&mut st.packets_buf, mat.material_flags);
-                    vis_count = vis_count + 1u32
-                };
-            };
-    };
-    if(st.draws_buf.len() == 0usize) {
-        for(0usize..UNIFORM_STRIDE) { _ => Vec::push(&mut st.draws_buf, 0u8) }
-    };
-    st.packet_count = vis_count;
-
-    Vec::truncate(&mut st.lines_buf, 0usize);
-    let lc = scene.debug_lines.len();
-    for(0usize..lc) {
-        i =>
-            let l = scene.debug_lines[i];
-            put_f32(&mut st.lines_buf, l.start.x);
-            put_f32(&mut st.lines_buf, l.start.y);
-            put_f32(&mut st.lines_buf, l.start.z);
-            put_color(&mut st.lines_buf, l.color);
-            put_f32(&mut st.lines_buf, l.end.x);
-            put_f32(&mut st.lines_buf, l.end.y);
-            put_f32(&mut st.lines_buf, l.end.z);
-            put_color(&mut st.lines_buf, l.color)
-    };
-    st.line_vertex_count = (lc * 2usize) as u32
+    st.packet_count = pack_draws_and_packets_into(
+        &mut st.draws_buf,
+        &mut st.packets_buf,
+        &st.packed_meshes,
+        scene,
+        st.app.mirror_camera,
+        mirror_on
+    );
+    st.line_vertex_count = pack_lines_into(&mut st.lines_buf, scene)
 }
 
 fn rebuild_world_preserving_vrms(st: &mut NativeState) {
@@ -1213,9 +1040,179 @@ pub extern "C" fn nexus_native_set_status_msg(ctx: usize, ptr: usize, len: usize
     if(state_mut(ctx)) {
         st => {
             let msg = copy_c_utf8(ptr, len);
+            st.app.hud.status_msg = clone(&msg);
             st.app.status_msg = msg
         }
     };
+}
+
+#[export_name = "nexus_native_set_mic_level"]
+pub extern "C" fn nexus_native_set_mic_level(ctx: usize, rms: f32) {
+    if(state_mut(ctx)) {
+        st => {
+            let lvl = clamp_f32(rms, 0.0f32, 1.0f32);
+            if(lvl > 0.02f32) {
+                let v_aa = clamp_f32(lvl * 1.6f32, 0.0f32, 1.0f32);
+                let v_oh = clamp_f32(lvl * 0.7f32, 0.0f32, 0.7f32);
+                st.app.latest_visemes = VisemeWeights {
+                    aa: v_aa,
+                    ih: v_aa * 0.35f32,
+                    ou: v_oh * 0.5f32,
+                    ee: v_aa * 0.25f32,
+                    oh: v_oh,
+                    rms: lvl,
+                    speaking: true
+                };
+                st.app.mic_hold_timer = 0.25f32
+            } else {
+                st.app.latest_visemes = VisemeWeights::SILENT;
+                st.app.mic_hold_timer = 0.0f32
+            }
+        }
+    };
+}
+
+// =========================================================================
+// OpenXR Stereo & 6DoF Hand Laser C-ABI (Parity with `web.glorious`)
+// =========================================================================
+
+fn read_mat4_from_c_ptr(ptr: usize) -> Mat4 {
+    if(ptr == 0usize) {
+        Mat4::IDENTITY
+    } else {
+        let bytes = copy_c_bytes(ptr, 64usize);
+        let mut m: [f32; 16] = [0.0f32; 16];
+        for(0usize..16usize) {
+            i =>
+                let off = i * 4usize;
+                let bits = (bytes[off] as u32) | ((bytes[off + 1usize] as u32) << 8u32)
+                    | ((bytes[off + 2usize] as u32) << 16u32)
+                    | ((bytes[off + 3usize] as u32) << 24u32);
+                m[i] = f32::from_bits(bits)
+        };
+        Mat4::from_cols_array(m)
+    }
+}
+
+#[export_name = "nexus_native_xr_set_active"]
+pub extern "C" fn nexus_native_xr_set_active(ctx: usize, active: i32) {
+    if(state_mut(ctx)) {
+        st =>
+            if(active == 0i32) { st.app.set_xr_input(XrFrameInput::inactive()) }
+            else { st.app.xr_input.active = true }
+    };
+}
+
+#[export_name = "nexus_native_xr_set_pose"]
+pub extern "C" fn nexus_native_xr_set_pose(
+    ctx: usize,
+    hx: f32,
+    hy: f32,
+    hz: f32,
+    hqx: f32,
+    hqy: f32,
+    hqz: f32,
+    hqw: f32,
+    lx: f32,
+    ly: f32,
+    lz: f32,
+    lqx: f32,
+    lqy: f32,
+    lqz: f32,
+    lqw: f32,
+    ltrig: f32,
+    lgrip: f32,
+    ltx: f32,
+    lty: f32,
+    rx: f32,
+    ry: f32,
+    rz: f32,
+    rqx: f32,
+    rqy: f32,
+    rqz: f32,
+    rqw: f32,
+    rtrig: f32,
+    rgrip: f32,
+    rtx: f32,
+    rty: f32,
+    rbtn: i32
+) {
+    if(state_mut(ctx)) {
+        st => {
+            let xr = XrFrameInput {
+                active: true,
+                head_pos: Vec3::new(hx, hy, hz),
+                head_rot: Quat::from_xyzw(hqx, hqy, hqz, hqw).normalize(),
+                left_eye_view: Mat4::IDENTITY,
+                left_eye_proj: Mat4::IDENTITY,
+                right_eye_view: Mat4::IDENTITY,
+                right_eye_proj: Mat4::IDENTITY,
+                left_hand: XrHandState {
+                    active: true,
+                    pos: Vec3::new(lx, ly, lz),
+                    rot: Quat::from_xyzw(lqx, lqy, lqz, lqw).normalize(),
+                    trigger: ltrig,
+                    grip: lgrip,
+                    thumbstick_x: ltx,
+                    thumbstick_y: lty,
+                    primary_btn: false
+                },
+                right_hand: XrHandState {
+                    active: true,
+                    pos: Vec3::new(rx, ry, rz),
+                    rot: Quat::from_xyzw(rqx, rqy, rqz, rqw).normalize(),
+                    trigger: rtrig,
+                    grip: rgrip,
+                    thumbstick_x: rtx,
+                    thumbstick_y: rty,
+                    primary_btn: rbtn != 0i32
+                }
+            };
+            st.app.set_xr_input(xr)
+        }
+    };
+}
+
+#[export_name = "nexus_native_xr_set_eye_view_proj"]
+pub extern "C" fn nexus_native_xr_set_eye_view_proj(
+    ctx: usize,
+    eye_idx: i32,
+    view_ptr: usize,
+    proj_ptr: usize
+) -> i32 {
+    if(view_ptr == 0usize or { proj_ptr == 0usize }) {
+        return(0i32, @nexus_native_xr_set_eye_view_proj)
+    };
+    if(state_mut(ctx)) {
+        st => {
+            let idx = if(eye_idx <= 0i32) { 0u32 } else { 1u32 };
+            let view = read_mat4_from_c_ptr(view_ptr);
+            let proj = read_mat4_from_c_ptr(proj_ptr);
+            let eye_pos = xr_eye_pos_from_view(view);
+            st.app.set_xr_eye_matrices(idx, view, proj, eye_pos);
+            1i32
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_xr_pack_eye_cam"]
+pub extern "C" fn nexus_native_xr_pack_eye_cam(ctx: usize, eye_idx: i32) -> i32 {
+    if(state_mut(ctx)) {
+        st => {
+            let idx = if(eye_idx <= 0i32) { 0u32 } else { 1u32 };
+            let eye_cam = st.app.camera_uniforms_for_xr_eye(idx);
+            pack_cam_into(&mut st.camera_buf, eye_cam, &st.app.scene);
+            pack_sky_into(&mut st.sky_buf, eye_cam, &st.app.scene);
+            st.camera_buf.len() as i32
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_xr_step_hand_lasers"]
+pub extern "C" fn nexus_native_xr_step_hand_lasers(ctx: usize) -> i32 {
+    if(state_mut(ctx)) {
+        st => if(st.app.step_xr_hand_lasers()) { 1i32 } else { 0i32 }
+    } else { 0i32 }
 }
 
 #[export_name = "nexus_native_relay_set_url"]

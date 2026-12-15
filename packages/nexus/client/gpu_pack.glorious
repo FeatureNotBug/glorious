@@ -1,0 +1,277 @@
+// Shared zero-allocation GPU buffer packers (`gpu_pack.glorious`) — ZERO `unsafe`!
+//
+// Single source of truth for packing `nexus_render::SceneDrawList` uniforms, meshes,
+// materials, point lights, bone skinning palettes, frustum-culled draw packets,
+// debug/laser lines, and GPU particle billboards into flat byte/word buffers for BOTH:
+//   - Native Desktop GL (`packages/nexus/client/native_gl_api.glorious` -> `desktop_gl/main.c`)
+//   - Web WASM (`packages/nexus/client/web.glorious` -> WebGPU/WebGL2 `nexus.js`)
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Vec4, Mat4};
+use nexus_render::{SceneDrawList, CameraUniforms, ShadowUniforms, Material, MeshData, DebugLine,
+    GpuMeshBuffers, ParticlePool, UNIFORM_STRIDE, POINT_LIGHT_SIZE, pack_material, pack_draw,
+    pack_mesh, pack_vertex, pack_particle_billboards_into};
+use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32, put_u32};
+
+// Pack `CameraUniforms` + directional sun + sky ambient/fog into `out` (272 bytes, zero alloc).
+pub fn pack_cam_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &SceneDrawList) {
+    Vec::truncate(out, 0usize);
+    put_mat4(out, cam.view_proj);
+    put_mat4(out, cam.view);
+    put_vec3_w(out, cam.eye, 1.0f32);
+    put_vec3_w(out, scene.sun.to_light_dir(), scene.sun.intensity);
+    put_color(out, scene.sun.color);
+    let amb = scene.sky.ambient_color;
+    put_vec4(out, Vec4::new(amb.r, amb.g, amb.b, scene.sky.ambient_intensity));
+    put_color(out, scene.sky.ground_color);
+    put_uvec4(out, Vec::len(&scene.point_lights) as u32, Vec::len(&scene.draws) as u32, 0u32, 0u32);
+    put_vec4(out, cam.clip_plane);
+    let fc = scene.sky.fog_color;
+    put_vec4(out, Vec4::new(fc.r, fc.g, fc.b, scene.sky.fog_density));
+    put_vec4(out, Vec4::new(scene.sky.fog_start, scene.sky.time_of_day, 1.0f32, 1.0f32))
+}
+
+// Pack procedural sky + cloud + inverse view-proj uniforms into `out` (160 bytes, zero alloc).
+pub fn pack_sky_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &SceneDrawList) {
+    Vec::truncate(out, 0usize);
+    let inv = cam.view_proj.inverse() else { Mat4::IDENTITY };
+    put_mat4(out, inv);
+    put_color(out, scene.sky.zenith_color);
+    put_color(out, scene.sky.horizon_color);
+    put_color(out, scene.sky.ground_color);
+    put_vec3_w(out, scene.sun.to_light_dir(), scene.sky.sun_size);
+    put_vec4(
+        out,
+        Vec4::new(scene.sun.color.r, scene.sun.color.g, scene.sun.color.b, scene.sky.time_of_day)
+    );
+    put_vec4(
+        out,
+        Vec4::new(
+            scene.sky.cloud_coverage,
+            scene.sky.cloud_time,
+            scene.sky.fog_density,
+            scene.sky.fog_start
+        )
+    )
+}
+
+// Pack directional shadow map uniforms into `out` (80 bytes, zero alloc).
+pub fn pack_shadow_into(out: &mut Vec<u8>, shadow: ShadowUniforms) {
+    Vec::truncate(out, 0usize);
+    put_mat4(out, shadow.light_view_proj);
+    put_vec4(
+        out,
+        Vec4::new(
+            shadow.bias,
+            shadow.texel_size,
+            shadow.strength,
+            if(shadow.enabled) { 1.0f32 } else { 0.0f32 }
+        )
+    )
+}
+
+// Append one 256-byte-strided `MaterialUniforms` block into `out`.
+pub fn pack_material_into(out: &mut Vec<u8>, m: Material) { pack_material(out, m) }
+
+// Re-pack all `scene.materials` into `out` in-place (zero reallocation).
+pub fn pack_materials_into(out: &mut Vec<u8>, scene: &SceneDrawList) {
+    Vec::truncate(out, 0usize);
+    let mc = scene.materials.len();
+    for(0usize..mc) { i => pack_material(out, scene.materials[i]) }
+}
+
+// Re-pack a mutated mesh into an existing `GpuMeshBuffers` slot in-place (zero alloc).
+pub fn pack_mesh_into(dst: &mut GpuMeshBuffers, mesh: &MeshData) {
+    Vec::truncate(&mut dst.vertices, 0usize);
+    Vec::truncate(&mut dst.indices, 0usize);
+    let vc = Vec::len(&mesh.vertices);
+    let ic = Vec::len(&mesh.indices);
+    for(0usize..vc) { i => pack_vertex(&mut dst.vertices, mesh.vertices[i]) };
+    for(0usize..ic) { i => put_u32(&mut dst.indices, mesh.indices[i]) };
+    dst.vertex_count = vc as u32;
+    dst.index_count = ic as u32
+}
+
+// Append one 256-byte-strided `DrawUniforms` block into `out`.
+pub fn pack_draw_into(
+    out: &mut Vec<u8>,
+    model: Mat4,
+    skin_start: u32,
+    skin_count: u32,
+    material_id: u32,
+    draw_id: u32
+) {
+    pack_draw(out, model, skin_start, skin_count, material_id, draw_id)
+}
+
+// Pack point lights into `out` (32 bytes per light, padded to at least 1 entry).
+pub fn pack_lights_into(out: &mut Vec<u8>, scene: &SceneDrawList) {
+    Vec::truncate(out, 0usize);
+    let pc = scene.point_lights.len();
+    for(0usize..pc) {
+        i =>
+            let pl = scene.point_lights[i];
+            put_vec3_w(out, pl.position, pl.range);
+            put_vec4(out, Vec4::new(pl.color.r, pl.color.g, pl.color.b, pl.intensity))
+    };
+    if(pc == 0usize) {
+        for(0usize..POINT_LIGHT_SIZE) { _ => Vec::push(out, 0u8) }
+    };
+}
+
+// Pack bone skinning palette into `out` (64 bytes per matrix, padded to at least 1 identity).
+pub fn pack_bones_into(out: &mut Vec<u8>, scene: &SceneDrawList) {
+    Vec::truncate(out, 0usize);
+    let bc = scene.skin_matrices.len();
+    for(0usize..bc) { i => put_mat4(out, scene.skin_matrices[i]) };
+    if(bc == 0usize) { put_mat4(out, Mat4::IDENTITY) };
+}
+
+// Pack frustum-culled `DrawUniforms` (`draws_out`) and 11-word flat draw packets (`packets_out`)
+// for main + optional planar mirror visibility. Returns the visible draw packet count.
+pub fn pack_draws_and_packets_into(
+    draws_out: &mut Vec<u8>,
+    packets_out: &mut Vec<u32>,
+    packed_meshes: &Vec<GpuMeshBuffers>,
+    scene: &SceneDrawList,
+    mirror_camera: CameraUniforms,
+    mirror_on: Bool
+) -> u32 {
+    Vec::truncate(draws_out, 0usize);
+    Vec::truncate(packets_out, 0usize);
+    let mesh_count = packed_meshes.len();
+    let mat_count = scene.materials.len();
+    let dc = scene.draws.len();
+    let mut vis_count = 0u32;
+    for(0usize..dc) {
+        d =>
+            let cmd = scene.draws[d];
+            if(cmd.mesh_id < mesh_count and { cmd.material_id < mat_count }) {
+                let (ss, sc) = match(cmd.skin_offset) {
+                    Some((s, c)) => (s as u32, c as u32),
+                    None => (0u32, 0u32)
+                };
+                let world_bounds = scene.meshes[cmd.mesh_id].bounds.transformed(cmd.model);
+                let visible = sc > 0u32 or { scene.camera.frustum.intersects_aabb(world_bounds) }
+                    or { mirror_on and { mirror_camera.frustum.intersects_aabb(world_bounds) } };
+                if(visible) {
+                    let mat = scene.materials[cmd.material_id];
+                    let draw_off = draws_out.len() as u32;
+                    pack_draw_into(draws_out, cmd.model, ss, sc, cmd.material_id as u32, d as u32);
+                    let (has_tex, tex_id) = match(mat.texture_id) {
+                        Some(t) => (1u32, t as u32),
+                        None => (0u32, 0u32)
+                    };
+                    let idx_cnt = packed_meshes[cmd.mesh_id].index_count;
+                    Vec::push(packets_out, cmd.mesh_id as u32);
+                    Vec::push(packets_out, cmd.material_id as u32);
+                    Vec::push(packets_out, idx_cnt);
+                    Vec::push(packets_out, draw_off);
+                    Vec::push(packets_out, (cmd.material_id * UNIFORM_STRIDE) as u32);
+                    Vec::push(packets_out, ss);
+                    Vec::push(packets_out, sc);
+                    Vec::push(packets_out, has_tex);
+                    Vec::push(packets_out, tex_id);
+                    Vec::push(packets_out, if(mat.double_sided) { 1u32 } else { 0u32 });
+                    Vec::push(packets_out, mat.material_flags);
+                    vis_count = vis_count + 1u32
+                };
+            };
+    };
+    if(draws_out.len() == 0usize) {
+        for(0usize..UNIFORM_STRIDE) { _ => Vec::push(draws_out, 0u8) }
+    };
+    vis_count
+}
+
+// Append one 3D debug/laser line segment (2 vertices x 28 bytes = 56 bytes) into `out`.
+pub fn pack_line_into(out: &mut Vec<u8>, line: DebugLine) {
+    put_f32(out, line.start.x);
+    put_f32(out, line.start.y);
+    put_f32(out, line.start.z);
+    put_color(out, line.color);
+    put_f32(out, line.end.x);
+    put_f32(out, line.end.y);
+    put_f32(out, line.end.z);
+    put_color(out, line.color)
+}
+
+// Pack all `scene.debug_lines` into `out` (zero alloc). Returns vertex count (`lines * 2`).
+pub fn pack_lines_into(out: &mut Vec<u8>, scene: &SceneDrawList) -> u32 {
+    Vec::truncate(out, 0usize);
+    let lc = scene.debug_lines.len();
+    for(0usize..lc) { i => pack_line_into(out, scene.debug_lines[i]) };
+    (lc * 2usize) as u32
+}
+
+// Pack camera-facing GPU particle billboards in-place. Returns `(active, vertex_count, index_count)`.
+pub fn pack_particle_into(
+    verts_out: &mut Vec<u8>,
+    indices_out: &mut Vec<u8>,
+    pool: &ParticlePool,
+    cam_right: Vec3,
+    cam_up: Vec3
+) -> (u32, u32, u32) {
+    pack_particle_billboards_into(pool, cam_right, cam_up, verts_out, indices_out)
+}
+
+// Incrementally pack newly added static meshes & materials and re-pack mutated meshes in-place.
+// Caller truncates `dirty_meshes` afterwards. Returns `true` if new meshes or materials were added.
+pub fn sync_static_assets_into(
+    packed_meshes: &mut Vec<GpuMeshBuffers>,
+    pending_gpu_dirty_meshes: &mut Vec<u32>,
+    packed_materials: &mut Vec<u8>,
+    material_tex_ids: &mut Vec<i32>,
+    dirty_meshes: &Vec<u32>,
+    scene: &SceneDrawList
+) -> Bool {
+    let mut changed = false;
+    let mesh_total = scene.meshes.len();
+    let cur_meshes = packed_meshes.len();
+    if(mesh_total > cur_meshes) {
+        for(cur_meshes..mesh_total) { i => Vec::push(packed_meshes, pack_mesh(&scene.meshes[i])) };
+        changed = true
+    };
+    let dirty_mc = dirty_meshes.len();
+    if(dirty_mc > 0usize) {
+        for(0usize..dirty_mc) {
+            di =>
+                let mid_u32 = dirty_meshes[di];
+                let mid = mid_u32 as usize;
+                if(mid < packed_meshes.len() and { mid < scene.meshes.len() }) {
+                    pack_mesh_into(&mut packed_meshes[mid], &scene.meshes[mid]);
+                    let mut dup = false;
+                    for(0usize..pending_gpu_dirty_meshes.len()) {
+                        k => if(pending_gpu_dirty_meshes[k] == mid_u32) { dup = true };
+                    };
+                    if(not(dup)) { Vec::push(pending_gpu_dirty_meshes, mid_u32) };
+                };
+        };
+    };
+    let mat_total = scene.materials.len();
+    let cur_mats = material_tex_ids.len();
+    if(mat_total > cur_mats) {
+        for(cur_mats..mat_total) {
+            i =>
+                let m = scene.materials[i];
+                pack_material_into(packed_materials, m);
+                let tid = match(m.texture_id) {
+                    Some(t) => t as i32,
+                    None => -1i32
+                };
+                Vec::push(material_tex_ids, tid)
+        };
+        changed = true
+    };
+    changed
+}
+
+// Re-pack materials in-place when `was_dirty` is true. Returns `was_dirty`.
+pub fn sync_dirty_materials_into(
+    packed_materials: &mut Vec<u8>,
+    was_dirty: Bool,
+    scene: &SceneDrawList
+) -> Bool {
+    if(was_dirty) { pack_materials_into(packed_materials, scene) };
+    was_dirty
+}

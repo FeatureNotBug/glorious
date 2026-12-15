@@ -18,6 +18,7 @@
 #include <string.h>
 
 #define NEXUS_AUDIO_SR         44100
+#define NEXUS_MIC_SR           16000
 #define NEXUS_AUDIO_MAX_VOICES 16
 #define NEXUS_FOOTSTEP_MATS    5
 
@@ -52,7 +53,29 @@ typedef struct {
     size_t footstep_len[NEXUS_FOOTSTEP_MATS];
 
     NexusAudioVoice voices[NEXUS_AUDIO_MAX_VOICES];
+
+    // Live microphone capture for 3D VRM avatar lip-sync (strictly disabled when muted/hidden/dummy)
+    int mic_enabled;
+    SDL_AudioDeviceID mic_dev;
+    float mic_rms;
 } NexusNativeAudio;
+
+static void nexus_audio_mic_callback(void *userdata, Uint8 *stream, int len_bytes) {
+    NexusNativeAudio *a = (NexusNativeAudio *)userdata;
+    if (!a || a->muted || !a->mic_enabled || !stream || len_bytes < (int)sizeof(float)) return;
+    const float *samples = (const float *)stream;
+    int count = len_bytes / (int)sizeof(float);
+    double sum_sq = 0.0;
+    for (int i = 0; i < count; i++) {
+        double s = (double)samples[i];
+        sum_sq += s * s;
+    }
+    float rms = (count > 0) ? sqrtf((float)(sum_sq / (double)count)) : 0.0f;
+    // Apply gentle noise gate and boost to [0, 1] range for VRM viseme weights
+    float lvl = (rms > 0.008f) ? (rms * 4.5f) : 0.0f;
+    if (lvl > 1.0f) lvl = 1.0f;
+    a->mic_rms = a->mic_rms * 0.45f + lvl * 0.55f;
+}
 
 static float nexus_audio_noise(uint32_t *st) {
     uint32_t x = *st;
@@ -281,8 +304,68 @@ static void nexus_audio_update(
     clear_fn(ctx);
 }
 
+// Toggle SDL2 microphone capture for live 3D avatar lip-sync.
+// Returns: 1 = mic active, 0 = mic off/muted, -1 = capture device unavailable.
+// Strictly never opens a capture device when `NEXUS_HIDDEN=1`, `NEXUS_MUTE=1`, or `SDL_AUDIODRIVER=dummy`.
+static int nexus_audio_toggle_mic(NexusNativeAudio *a) {
+    if (!a) return -1;
+    if (a->muted) {
+        a->mic_enabled = 0;
+        a->mic_rms = 0.0f;
+        return 0;
+    }
+    if (a->mic_enabled && a->mic_dev != 0) {
+        SDL_LockAudioDevice(a->mic_dev);
+        a->mic_enabled = 0;
+        a->mic_rms = 0.0f;
+        SDL_UnlockAudioDevice(a->mic_dev);
+        SDL_CloseAudioDevice(a->mic_dev);
+        a->mic_dev = 0;
+        return 0;
+    }
+    if ((SDL_WasInit(SDL_INIT_AUDIO) & SDL_INIT_AUDIO) == 0) {
+        if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) {
+            return -1;
+        }
+    }
+    SDL_AudioSpec want, have;
+    memset(&want, 0, sizeof(want));
+    want.freq = NEXUS_MIC_SR;
+    want.format = AUDIO_F32SYS;
+    want.channels = 1;
+    want.samples = 512;
+    want.callback = nexus_audio_mic_callback;
+    want.userdata = a;
+
+    a->mic_rms = 0.0f;
+    a->mic_dev = SDL_OpenAudioDevice(NULL, 1, &want, &have, 0);
+    if (a->mic_dev == 0) {
+        a->mic_enabled = 0;
+        return -1;
+    }
+    a->mic_enabled = 1;
+    SDL_PauseAudioDevice(a->mic_dev, 0);
+    return 1;
+}
+
+static float nexus_audio_get_mic_level(NexusNativeAudio *a) {
+    if (!a || a->muted || !a->mic_enabled || a->mic_dev == 0) return 0.0f;
+    SDL_LockAudioDevice(a->mic_dev);
+    float lvl = a->mic_rms;
+    SDL_UnlockAudioDevice(a->mic_dev);
+    return lvl;
+}
+
 static void nexus_audio_shutdown(NexusNativeAudio *a) {
     if (!a) return;
+    if (a->mic_dev != 0) {
+        SDL_LockAudioDevice(a->mic_dev);
+        a->mic_enabled = 0;
+        a->mic_rms = 0.0f;
+        SDL_UnlockAudioDevice(a->mic_dev);
+        SDL_CloseAudioDevice(a->mic_dev);
+        a->mic_dev = 0;
+    }
     if (a->dev != 0) {
         SDL_LockAudioDevice(a->dev);
         a->muted = 1;

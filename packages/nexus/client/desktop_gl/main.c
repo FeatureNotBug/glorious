@@ -23,6 +23,10 @@
 #include "native_persist.h"
 #include "native_audio.h"
 #include "native_ws.h"
+#ifdef NEXUS_ENABLE_OPENXR
+#include <SDL2/SDL_syswm.h>
+#include "openxr_bridge.h"
+#endif
 
 // =========================================================================
 // 64-bit C-ABI from `packages/nexus/client/native_gl_api.glorious`
@@ -165,7 +169,7 @@ extern int32_t   nexus_native_poll_remote_shader(uintptr_t ctx);
 extern int32_t   nexus_native_last_shader_mat_id(uintptr_t ctx);
 extern int32_t   nexus_native_last_shader_has_alpha(uintptr_t ctx);
 
-// Procedural Ambient & Spatial Audio
+// Procedural Ambient, Spatial Audio & Mic Capture
 extern float     nexus_native_audio_ambient(uintptr_t ctx, uint32_t field);
 extern uint32_t  nexus_native_audio_tone_count(uintptr_t ctx);
 extern float     nexus_native_audio_tone_field(uintptr_t ctx, uint32_t idx, uint32_t field);
@@ -173,6 +177,21 @@ extern void      nexus_native_audio_clear_tones(uintptr_t ctx);
 extern size_t    nexus_native_synth_footstep_pcm(uintptr_t ctx, uint32_t mat_id, uint32_t sr);
 extern size_t    nexus_native_synth_chime_pcm(uintptr_t ctx, float freq_hz, uint32_t sr);
 extern uintptr_t nexus_native_audio_buf_ptr(uintptr_t ctx);
+extern void      nexus_native_set_mic_level(uintptr_t ctx, float rms);
+
+// OpenXR Stereo & 6DoF Hand Laser C-ABI
+extern void      nexus_native_xr_set_active(uintptr_t ctx, int32_t active);
+extern void      nexus_native_xr_set_pose(
+                     uintptr_t ctx,
+                     float hx, float hy, float hz, float hqx, float hqy, float hqz, float hqw,
+                     float lx, float ly, float lz, float lqx, float lqy, float lqz, float lqw,
+                     float ltrig, float lgrip, float ltx, float lty,
+                     float rx, float ry, float rz, float rqx, float rqy, float rqz, float rqw,
+                     float rtrig, float rgrip, float rtx, float rty, int32_t rbtn);
+extern int32_t   nexus_native_xr_set_eye_view_proj(uintptr_t ctx, int32_t eye_idx,
+                                                   uintptr_t view_ptr, uintptr_t proj_ptr);
+extern int32_t   nexus_native_xr_pack_eye_cam(uintptr_t ctx, int32_t eye_idx);
+extern int32_t   nexus_native_xr_step_hand_lasers(uintptr_t ctx);
 
 // =========================================================================
 // Constants (matching `native_gl_api.glorious` and `worldspace_ui.glorious`)
@@ -1545,7 +1564,8 @@ static void draw_scene_meshes(GlRenderer *r, const uint32_t *packets, uint32_t p
     glDepthMask(GL_TRUE);
 }
 
-static void gl_renderer_render(GlRenderer *r, uintptr_t ctx, uint32_t epoch, int w, int h) {
+static void gl_renderer_render_to_fbo(GlRenderer *r, uintptr_t ctx, uint32_t epoch, int w, int h,
+                                      GLuint target_fbo) {
     if (w < 2 || h < 2) return;
     ensure_post_targets(r, w, h);
     sync_static_assets(r, ctx, epoch);
@@ -1743,7 +1763,7 @@ static void gl_renderer_render(GlRenderer *r, uintptr_t ctx, uint32_t epoch, int
     glBindTexture(GL_TEXTURE_2D, r->bloom_tex_b);
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
-    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    p_glBindFramebuffer(GL_FRAMEBUFFER, target_fbo);
     glViewport(0, 0, w, h);
     p_glUseProgram(r->bloom_comp_prog);
     p_glUniform4f(r->bloom_comp_params_loc, b_thresh, b_intens, 1.06f, 0.14f);
@@ -1754,6 +1774,10 @@ static void gl_renderer_render(GlRenderer *r, uintptr_t ctx, uint32_t epoch, int
     glDrawArrays(GL_TRIANGLES, 0, 3);
 
     p_glBindVertexArray(0);
+}
+
+static void gl_renderer_render(GlRenderer *r, uintptr_t ctx, uint32_t epoch, int w, int h) {
+    gl_renderer_render_to_fbo(r, ctx, epoch, w, h, 0);
 }
 
 // =========================================================================
@@ -1872,6 +1896,8 @@ static void drive_log_telemetry(FILE *logf, uintptr_t ctx, const char *tag,
 typedef struct {
     uintptr_t ctx;
     GlRenderer *renderer;
+    SDL_Window *win;
+    SDL_GLContext gl_ctx;
     char exe_dir[1024];
     char data_dir[1024];
     char room_slug[128];
@@ -1900,6 +1926,13 @@ typedef struct {
     int dropped_file_count;
 
     NexusNativeAudio audio;
+
+#ifdef NEXUS_ENABLE_OPENXR
+    NexusOpenXrContext xr;
+    NexusOpenXrFrame xr_frame;
+    GLuint xr_eye_fbo;
+    int xr_active;
+#endif
 
     // Non-blocking native file dialog child process (`zenity`/`kdialog`)
     pid_t picker_pid;
@@ -2436,6 +2469,55 @@ static void drain_host_actions(NexusHostState *h) {
             memcpy(msg, act_ptr + 6, n);
             msg[n] = '\0';
             host_set_status(h, msg);
+        } else if (act_len == 10 && memcmp(act_ptr, "toggle_mic", 10) == 0) {
+            if (h->audio.muted) {
+                nexus_native_set_mic_level(ctx, 0.0f);
+                host_set_status(h, "Mic muted (hidden/mute mode)");
+            } else {
+                int st = nexus_audio_toggle_mic(&h->audio);
+                if (st > 0) {
+                    host_set_status(h, "Mic ON (live lip-sync)");
+                } else if (st == 0) {
+                    nexus_native_set_mic_level(ctx, 0.0f);
+                    host_set_status(h, "Mic OFF");
+                } else {
+                    nexus_native_set_mic_level(ctx, 0.0f);
+                    host_set_status(h, "Mic capture unavailable");
+                }
+            }
+        } else if (act_len == 8 && memcmp(act_ptr, "enter_vr", 8) == 0) {
+#ifdef NEXUS_ENABLE_OPENXR
+            if (h->xr_active) {
+                nexus_openxr_shutdown(&h->xr);
+                h->xr_active = 0;
+                nexus_native_xr_set_active(ctx, 0);
+                host_set_status(h, "Exited OpenXR VR session");
+            } else {
+                SDL_SysWMinfo wm;
+                SDL_VERSION(&wm.version);
+                void *disp = NULL;
+                void *drawable = NULL;
+                void *glc = NULL;
+                if (h->win && SDL_GetWindowWMInfo(h->win, &wm) && wm.subsystem == SDL_SYSWM_X11) {
+                    disp = (void *)wm.info.x11.display;
+                    drawable = (void *)(uintptr_t)glXGetCurrentDrawable();
+                    glc = (void *)glXGetCurrentContext();
+                }
+                if (disp && glc &&
+                    nexus_openxr_init(&h->xr, "Nexus Desktop XR", disp, drawable, glc)) {
+                    if (h->xr_eye_fbo == 0) {
+                        p_glGenFramebuffers(1, &h->xr_eye_fbo);
+                    }
+                    h->xr_active = 1;
+                    nexus_native_xr_set_active(ctx, 1);
+                    host_set_status(h, "OpenXR VR session started");
+                } else {
+                    host_set_status(h, "OpenXR: no VR headset/runtime active");
+                }
+            }
+#else
+            host_set_status(h, "OpenXR disabled (rebuild with NEXUS_ENABLE_OPENXR=1)");
+#endif
         }
     }
 }
@@ -2453,6 +2535,9 @@ static void host_tick_after_step(NexusHostState *h) {
                        nexus_native_audio_clear_tones,
                        nexus_native_synth_chime_pcm,
                        nexus_native_audio_buf_ptr);
+    if (h->audio.mic_enabled && !h->audio.muted) {
+        nexus_native_set_mic_level(h->ctx, nexus_audio_get_mic_level(&h->audio));
+    }
     host_check_room_switch(h);
 
     // Periodic dirty-Merkle autosave (15s, matching Web IndexedDB cadence)
@@ -3210,6 +3295,8 @@ int nexus_gl_host_main(void) {
     NexusHostState host;
     memset(&host, 0, sizeof(host));
     host.renderer = &renderer;
+    host.win = win;
+    host.gl_ctx = gl_ctx;
     host.offline_mode = offline_mode;
     host.explicit_relay = explicit_relay;
     host.is_hidden = is_hidden;
@@ -3414,6 +3501,51 @@ int nexus_gl_host_main(void) {
         uint32_t epoch = nexus_native_step(ctx, dt, keys, mouse_dx, mouse_dy, wheel_delta, actions);
         host_tick_after_step(&host);
 
+#ifdef NEXUS_ENABLE_OPENXR
+        if (host.xr_active) {
+            nexus_openxr_poll_events(&host.xr);
+            if (nexus_openxr_begin_frame(&host.xr, 0.05f, 320.0f, &host.xr_frame)) {
+                const NexusOpenXrFrame *xf = &host.xr_frame;
+                nexus_native_xr_set_pose(
+                    ctx,
+                    xf->head_pos[0], xf->head_pos[1], xf->head_pos[2],
+                    xf->head_rot[0], xf->head_rot[1], xf->head_rot[2], xf->head_rot[3],
+                    xf->left_hand.pos[0], xf->left_hand.pos[1], xf->left_hand.pos[2],
+                    xf->left_hand.rot[0], xf->left_hand.rot[1], xf->left_hand.rot[2],
+                    xf->left_hand.rot[3], xf->left_hand.trigger, xf->left_hand.grip,
+                    xf->left_hand.thumbstick_x, xf->left_hand.thumbstick_y,
+                    xf->right_hand.pos[0], xf->right_hand.pos[1], xf->right_hand.pos[2],
+                    xf->right_hand.rot[0], xf->right_hand.rot[1], xf->right_hand.rot[2],
+                    xf->right_hand.rot[3], xf->right_hand.trigger, xf->right_hand.grip,
+                    xf->right_hand.thumbstick_x, xf->right_hand.thumbstick_y,
+                    xf->right_hand.primary_btn ? 1 : 0
+                );
+                nexus_native_xr_step_hand_lasers(ctx);
+                if (xf->should_render && host.xr_eye_fbo != 0) {
+                    uint32_t ecnt = xf->eye_count <= 2 ? xf->eye_count : 2;
+                    for (uint32_t ei = 0; ei < ecnt; ei++) {
+                        const NexusOpenXrEye *eye = &xf->eyes[ei];
+                        if (eye->gl_swapchain_tex == 0 || eye->viewport_w <= 0 || eye->viewport_h <= 0) {
+                            continue;
+                        }
+                        nexus_native_xr_set_eye_view_proj(ctx, (int32_t)ei,
+                                                          (uintptr_t)eye->view,
+                                                          (uintptr_t)eye->proj);
+                        nexus_native_xr_pack_eye_cam(ctx, (int32_t)ei);
+                        p_glBindFramebuffer(GL_FRAMEBUFFER, host.xr_eye_fbo);
+                        p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0,
+                                                 GL_TEXTURE_2D, eye->gl_swapchain_tex, 0);
+                        gl_renderer_render_to_fbo(&renderer, ctx, epoch,
+                                                  eye->viewport_w, eye->viewport_h,
+                                                  host.xr_eye_fbo);
+                    }
+                    p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                }
+                nexus_openxr_end_frame(&host.xr, &host.xr_frame);
+            }
+        }
+#endif
+
         gl_renderer_render(&renderer, ctx, epoch, draw_w, draw_h);
 
         // Drive assertions & screenshot captures BEFORE SDL_GL_SwapWindow so GL_BACK
@@ -3554,6 +3686,16 @@ int nexus_gl_host_main(void) {
     if (drive_log) fclose(drive_log);
     set_pointer_lock(win, &pointer_locked, 0, is_hidden);
     host_save_snapshot(&host, 1);
+#ifdef NEXUS_ENABLE_OPENXR
+    if (host.xr_active) {
+        nexus_openxr_shutdown(&host.xr);
+        host.xr_active = 0;
+    }
+    if (host.xr_eye_fbo != 0) {
+        p_glDeleteFramebuffers(1, &host.xr_eye_fbo);
+        host.xr_eye_fbo = 0;
+    }
+#endif
     nexus_audio_shutdown(&host.audio);
     nexus_ws_destroy(&host.ws);
     nexus_pkarr_destroy(&host.pkarr);
