@@ -1,0 +1,1324 @@
+// Nexus 3D Worldspace UI Integration, 3D Script-Graph Wires, XR Stereo/Hand Lasers,
+// and E2E Telemetry (`nexus_client::world_ui`), 100% safe (zero `unsafe`).
+
+use std::vec::{Vec};
+use covey_math::{Vec2, Vec3, Vec4, Color, Quat, Mat4, AABB, Ray, abs_f32, min_f32, max_f32,
+    clamp_f32, to_radians};
+use nexus_vrm::{AvatarPoseTarget};
+use nexus_render::{RenderVertex, MeshData, CameraUniforms};
+
+use nexus_tools::{GizmoMode};
+use nexus_creative::{XrFrameInput, DEFAULT_IPD_M, xr_build_stereo_frame, xr_controller_ray};
+
+use nexus_homeworld::{UiAction, tool_mode_from_id};
+use nexus_script::{parse_script_graph, json_esc};
+use super::db_bridge::{NexusDbBridge};
+use super::worldspace_ui::{WsDashSnapshot, WsIslandInfo, WsSlotInfo, WsActionResult,
+    blit_canvas_to_texture};
+use super::world_types::{WS_UI_PANEL_COUNT, tool_mode_id, tool_mode_from_u32, time_of_day_id,
+    time_of_day_from_u32, copy_mesh_into, eval_cubic_bezier, fmt_f32_milli, copy_verts, copy_u32s};
+use super::world::{NexusApp};
+
+impl NexusApp {
+    pub fn set_xr_input(self: &mut Self, xr: XrFrameInput) {
+        let mut next = xr;
+        if(next.active and { self.xr_has_eye_matrices }) {
+            if(next.left_eye_view == Mat4::IDENTITY and { next.left_eye_proj == Mat4::IDENTITY }) {
+                next.left_eye_view = self.xr_stereo.left.view;
+                next.left_eye_proj = self.xr_stereo.left.proj;
+            };
+            if(next.right_eye_view == Mat4::IDENTITY
+                and { next.right_eye_proj == Mat4::IDENTITY }) {
+                next.right_eye_view = self.xr_stereo.right.view;
+                next.right_eye_proj = self.xr_stereo.right.proj;
+            };
+        };
+        self.xr_input = next;
+        if(not(self.xr_input.active)) {
+            self.local_avatar.vr_target = AvatarPoseTarget::none();
+            self.xr_has_eye_matrices = false;
+            self.xr_prev_trigger_pressed = false;
+            self.xr_prev_grip_pressed = false;
+            self.xr_laser_active = false;
+        };
+    }
+
+    pub fn set_xr_eye_matrices(
+        self: &mut Self,
+        eye_idx: u32,
+        view: Mat4,
+        proj: Mat4,
+        eye_pos: Vec3
+    ) {
+        self.xr_has_eye_matrices = true;
+        if(eye_idx == 0u32) {
+            self.xr_stereo.left.view = view;
+            self.xr_stereo.left.proj = proj;
+            self.xr_stereo.left.eye_pos = eye_pos;
+            self.xr_input.left_eye_view = view;
+            self.xr_input.left_eye_proj = proj;
+        } else {
+            self.xr_stereo.right.view = view;
+            self.xr_stereo.right.proj = proj;
+            self.xr_stereo.right.eye_pos = eye_pos;
+            self.xr_input.right_eye_view = view;
+            self.xr_input.right_eye_proj = proj;
+        };
+        let sep = (self.xr_stereo.right.eye_pos - self.xr_stereo.left.eye_pos).length();
+        if(sep > 0.005f32 and { sep < 0.25f32 }) { self.xr_stereo.ipd_m = sep };
+    }
+
+    pub fn camera_uniforms_for_xr_eye(self: &Self, eye_idx: u32) -> CameraUniforms {
+        if(self.xr_has_eye_matrices) {
+            let ep = self.xr_stereo.eye(eye_idx);
+            CameraUniforms::from_matrices(ep.eye_pos, ep.view, ep.proj)
+        } else if(self.xr_input.active) {
+            let aspect = if(self.height > 0u32) {
+                (self.width as f32) / (self.height as f32)
+            } else { 1.0f32 };
+            let stereo = xr_build_stereo_frame(
+                self.xr_input.head_pos,
+                self.xr_input.head_rot,
+                DEFAULT_IPD_M,
+                to_radians(90.0f32),
+                aspect,
+                0.05f32,
+                320.0f32
+            );
+            let ep = stereo.eye(eye_idx);
+            CameraUniforms::from_matrices(ep.eye_pos, ep.view, ep.proj)
+        } else {
+            self.scene.camera
+        }
+    }
+
+    pub fn ws_ui_ray_interact(
+        self: &mut Self,
+        ray: Ray,
+        trigger_down: Bool,
+        prev_trigger: Bool,
+        grip_down: Bool,
+        prev_grip: Bool
+    ) -> Bool {
+        let snap = self.build_ws_dash_snapshot();
+        // Passing Mat4::ZERO routes (ray.origin, ray.dir) directly into WorldspaceUi's 3D raycast.
+        let hit = self.ws_ui.on_pointer_move(
+            Mat4::ZERO,
+            ray.origin,
+            ray.dir,
+            0.5f32,
+            0.5f32,
+            &snap
+        );
+        let mut trigger_handled = false;
+        if(trigger_down and { not(prev_trigger) }) {
+            let res = self.ws_ui.on_pointer_down(
+                Mat4::ZERO,
+                ray.origin,
+                ray.dir,
+                0.5f32,
+                0.5f32,
+                0u32,
+                &snap
+            );
+            if(res.handled) {
+                trigger_handled = true;
+                self.play_ui_tone(620.0f32, 0.03f32);
+                self.apply_ws_ui_action(res);
+            };
+        } else if(not(trigger_down) and { prev_trigger } and { not(grip_down) }) {
+            let _ = self.ws_ui.on_pointer_up();
+        } else {};
+
+        let mut grip_handled = false;
+        if(grip_down and { not(prev_grip) }) {
+            if(not(self.ws_ui.dragging) and { self.ws_ui.hovered_panel >= 0i32 }) {
+                let pi = self.ws_ui.hovered_panel as usize;
+                if(pi < self.ws_ui.panels.len() and { self.ws_ui.panels[pi].active }) {
+                    self.ws_ui.dragging = true;
+                    self.ws_ui.drag_panel_idx = pi;
+                    self.ws_ui.drag_tile_idx = -1i32;
+                    self.ws_ui.drag_plane_n = ray
+                        .dir
+                        .scale(-1.0f32)
+                        .normalize_or(self.ws_ui.panels[pi].normal);
+                    self.ws_ui.drag_plane_pt = self.ws_ui.laser_hit;
+                    self.ws_ui.drag_offset = self.ws_ui.panels[pi].pos - self.ws_ui.laser_hit;
+                    for(0usize..self.ws_ui.graph_tiles.len()) {
+                        ti =>
+                            if(self.ws_ui.graph_tiles[ti].panel_idx == pi) {
+                                self.ws_ui.drag_tile_idx = ti as i32;
+                                self.ws_ui.graph_tiles[ti].floating = true;
+                                self.ws_ui.graph_wires_dirty = true;
+                            };
+                    };
+                    self.play_ui_tone(480.0f32, 0.025f32);
+                    grip_handled = true;
+                };
+            };
+        } else if(not(grip_down) and { prev_grip } and { not(trigger_down) }) {
+            let _ = self.ws_ui.on_pointer_up();
+        } else {};
+
+        self.sync_ws_ui_to_scene();
+        hit or { trigger_handled } or { grip_handled } or { self.ws_ui.dragging }
+    }
+
+    pub fn step_xr_hand_lasers(self: &mut Self) -> Bool {
+        if(not(self.xr_input.active)) {
+            self.xr_laser_active = false;
+            self.xr_prev_trigger_pressed = false;
+            self.xr_prev_grip_pressed = false;
+            return(false, @step_xr_hand_lasers)
+        };
+        let rh = self.xr_input.right_hand;
+        let lh = self.xr_input.left_hand;
+        let use_right = if(rh.active and { lh.active }) {
+            let l_act = max_f32(lh.trigger, lh.grip);
+            let r_act = max_f32(rh.trigger, rh.grip);
+            not(l_act > r_act + 0.15f32)
+        } else {
+            rh.active
+        };
+        let has_dom = if(use_right) { rh.active } else { lh.active };
+        if(not(has_dom)) {
+            self.xr_laser_active = false;
+            self.xr_prev_trigger_pressed = false;
+            self.xr_prev_grip_pressed = false;
+            return(false, @step_xr_hand_lasers)
+        };
+
+        let dom = if(use_right) { rh } else { lh };
+        let ray = xr_controller_ray(&dom);
+        let trig_down = dom.trigger >= 0.55f32;
+        let grip_down = dom.grip >= 0.55f32;
+        let prev_trig = self.xr_prev_trigger_pressed;
+        let prev_grip = self.xr_prev_grip_pressed;
+        let ui_hit = self.ws_ui_ray_interact(ray, trig_down, prev_trig, grip_down, prev_grip);
+        self.xr_prev_trigger_pressed = trig_down;
+        self.xr_prev_grip_pressed = grip_down;
+        self.xr_laser_from_right = use_right;
+        self.xr_laser_active = true;
+        self.xr_laser_origin = ray.origin;
+        if(self.ws_ui.laser_active) {
+            let lc = self.ws_ui.laser_color;
+            self.xr_laser_hit = self.ws_ui.laser_hit;
+            self.xr_laser_color = if(trig_down or { grip_down }) {
+                Color::rgb(0.45f32, 0.98f32, 0.85f32)
+            } else {
+                Color::rgb(lc.x, lc.y, lc.z)
+            };
+        } else {
+            self.xr_laser_hit = ray.origin + ray.dir.scale(4.5f32);
+            self.xr_laser_color = if(trig_down or { grip_down }) {
+                Color::rgb(0.38f32, 0.95f32, 1.0f32)
+            } else if(use_right) {
+                Color::rgb(0.22f32, 0.78f32, 1.0f32)
+            } else {
+                Color::rgb(0.65f32, 0.52f32, 1.0f32)
+            };
+        };
+        self.local_laser_active = true;
+        self.local_laser_hit = self.xr_laser_hit;
+        self.local_laser_color = self.xr_laser_color;
+        ui_hit
+    }
+
+    pub fn script_graph_json(self: &mut Self) -> String {
+        let src = self.selected_script_source();
+        let g = parse_script_graph(src.as_str());
+        let sname = self.selected_slot_name();
+        let serr = self.selected_script_error();
+        let sfuel = self.selected_script_fuel();
+        let wp = match(self.slot_world_transform(self.selected_slot_id)) {
+            Some(tf) => tf.translation,
+            None => Vec3::new(0.0f32, 1.5f32, 0.0f32)
+        };
+        let clip = self.scene.camera.view_proj.mul_vec4(Vec4::new(wp.x, wp.y, wp.z, 1.0f32));
+        let vis = clip.w > 0.05f32;
+        let sx = if(vis) { clamp_f32(0.5f32 + 0.5f32 * (clip.x / clip.w), 0.02f32, 0.98f32) }
+        else { 0.5f32 };
+        let sy = if(vis) { clamp_f32(0.5f32 - 0.5f32 * (clip.y / clip.w), 0.02f32, 0.98f32) }
+        else { 0.5f32 };
+        let dbj = self.nexus_db_stats_json();
+        let mut s = String::with_capacity(1024);
+        s.push_str("{\"slotId\":");
+        s.push_str((self.selected_slot_id as i64).to_string().as_str());
+        s.push_str(",\"slotName\":\"");
+        s.push_str(json_esc(sname.as_str()).as_str());
+        s.push_str("\",\"fuel\":");
+        s.push_str((sfuel as i64).to_string().as_str());
+        s.push_str(",\"error\":\"");
+        s.push_str(json_esc(serr.as_str()).as_str());
+        s.push_str("\",\"anchor\":{\"x\":");
+        s.push_str(((sx * 1000.0f32) as i64).to_string().as_str());
+        s.push_str(",\"y\":");
+        s.push_str(((sy * 1000.0f32) as i64).to_string().as_str());
+        s.push_str(",\"visible\":");
+        s.push_str(if(vis) { "true" } else { "false" });
+        s.push_str(",\"wx\":");
+        s.push_str(((wp.x * 100.0f32) as i64).to_string().as_str());
+        s.push_str(",\"wy\":");
+        s.push_str(((wp.y * 100.0f32) as i64).to_string().as_str());
+        s.push_str(",\"wz\":");
+        s.push_str(((wp.z * 100.0f32) as i64).to_string().as_str());
+        s.push_str("},\"db\":");
+        s.push_str(dbj.as_str());
+        s.push_str(",\"graph\":");
+        s.push_str(g.to_json().as_str());
+        s.push('}');
+        s
+    }
+
+    pub fn ws_panel_tex_id(self: &Self, idx: usize) -> i32 {
+        if(idx < self.ws_panels.len()) { self.ws_panels[idx].tex_id as i32 } else { -1i32 }
+    }
+
+    pub fn ws_panel_set(
+        self: &mut Self,
+        idx: usize,
+        active: Bool,
+        pos: Vec3,
+        rot: Quat,
+        width: f32,
+        height: f32
+    ) -> Bool {
+        if(idx >= self.ws_panels.len()) { return(false, @ws_panel_set) };
+        self.ws_panels[idx].active = active;
+        self.ws_panels[idx].pos = pos;
+        self.ws_panels[idx].rot = rot;
+        self.ws_panels[idx].width = max_f32(0.05f32, width);
+        self.ws_panels[idx].height = max_f32(0.05f32, height);
+        true
+    }
+
+    pub fn ws_wires_clear(self: &mut Self) {
+        Vec::clear(&mut self.ws_wires_verts);
+        Vec::clear(&mut self.ws_wires_idxs);
+    }
+
+    pub fn ws_wires_add_cubic(
+        self: &mut Self,
+        p0: Vec3,
+        c1: Vec3,
+        c2: Vec3,
+        p1: Vec3,
+        col: Color,
+        half_w: f32
+    ) {
+        let segs = 16usize;
+        let hw = max_f32(0.004f32, half_w);
+        let base_h = self.ws_wires_verts.len() as u32;
+        let mut pts: Vec<Vec3> = Vec::with_capacity(segs + 1usize);
+        for(0usize..(segs + 1usize)) {
+            i => {
+                let t = (i as f32) / (segs as f32);
+                Vec::push(&mut pts, eval_cubic_bezier(p0, c1, c2, p1, t));
+            }
+        };
+        // Crossed 2-plane 3D ribbon so wires look crisp & volumetric from any viewing angle!
+        for(0usize..2usize) {
+            plane => {
+                let p_base = self.ws_wires_verts.len() as u32;
+                let _ = base_h;
+                for(0usize..(segs + 1usize)) {
+                    i => {
+                        let p = pts[i];
+                        let prev = if(i > 0usize) { pts[i - 1usize] } else { pts[0] };
+                        let next = if(i < segs) { pts[i + 1usize] } else { pts[segs] };
+                        let tang = (next - prev).normalize_or(Vec3::X);
+                        let ref_u = if(abs_f32(tang.y) > 0.92f32) { Vec3::Z } else { Vec3::UP };
+                        let side_a = tang.cross(ref_u).normalize_or(Vec3::X);
+                        let side_b = tang.cross(side_a).normalize_or(Vec3::UP);
+                        let side = if(plane == 0usize) { side_a } else { side_b };
+                        let norm = if(plane == 0usize) { side_b } else { side_a };
+                        let u = (i as f32) / (segs as f32);
+                        Vec::push(&mut self.ws_wires_verts, RenderVertex::new(
+                            p - side.scale(hw), norm, Vec2::new(u, 0.0f32), col
+                        ));
+                        Vec::push(&mut self.ws_wires_verts, RenderVertex::new(
+                            p + side.scale(hw), norm, Vec2::new(u, 1.0f32), col
+                        ));
+                    }
+                };
+                for(0usize..segs) {
+                    i => {
+                        let v0 = p_base + (i as u32) * 2u32;
+                        let v1 = v0 + 1u32;
+                        let v2 = v0 + 2u32;
+                        let v3 = v0 + 3u32;
+                        Vec::push(&mut self.ws_wires_idxs, v0);
+                        Vec::push(&mut self.ws_wires_idxs, v1);
+                        Vec::push(&mut self.ws_wires_idxs, v2);
+                        Vec::push(&mut self.ws_wires_idxs, v1);
+                        Vec::push(&mut self.ws_wires_idxs, v3);
+                        Vec::push(&mut self.ws_wires_idxs, v2);
+                    }
+                };
+            }
+        };
+    }
+
+    pub fn ws_wires_commit(self: &mut Self) {
+        let mut rebuilt = MeshData::new(
+            copy_verts(&self.ws_wires_verts),
+            copy_u32s(&self.ws_wires_idxs)
+        );
+        let mut b = AABB::EMPTY;
+        for(0usize..rebuilt.vertices.len()) {
+            i => b = b.expand_point(rebuilt.vertices[i].pos);
+        };
+        rebuilt.bounds = b;
+        let wmid = self.ws_wires_mesh_id;
+        copy_mesh_into(&mut self.scene.meshes[wmid], &rebuilt);
+        self.mark_mesh_dirty(wmid);
+    }
+
+    pub fn camera_pose_json(self: &Self) -> String {
+        let eye = self.camera_pose.eye;
+        let fwd = self.camera_pose.forward.normalize_or(Vec3::FORWARD);
+        let right = fwd.cross(Vec3::UP).normalize_or(Vec3::X);
+        let up = right.cross(fwd).normalize_or(Vec3::UP);
+        let cp = self.character.position;
+        let mut s = String::with_capacity(256);
+        s.push_str("{\"eye\":[");
+        s.push_str(fmt_f32_milli(eye.x).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(eye.y).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(eye.z).as_str());
+        s.push_str("],\"fwd\":[");
+        s.push_str(fmt_f32_milli(fwd.x).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(fwd.y).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(fwd.z).as_str());
+        s.push_str("],\"right\":[");
+        s.push_str(fmt_f32_milli(right.x).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(right.y).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(right.z).as_str());
+        s.push_str("],\"up\":[");
+        s.push_str(fmt_f32_milli(up.x).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(up.y).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(up.z).as_str());
+        s.push_str("],\"charPos\":[");
+        s.push_str(fmt_f32_milli(cp.x).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(cp.y).as_str());
+        s.push(',');
+        s.push_str(fmt_f32_milli(cp.z).as_str());
+        s.push_str("],\"yaw\":");
+        s.push_str(fmt_f32_milli(self.camera.yaw).as_str());
+        s.push_str(",\"pitch\":");
+        s.push_str(fmt_f32_milli(self.camera.pitch).as_str());
+        s.push('}');
+        s
+    }
+
+    pub fn play_ui_tone(self: &mut Self, freq: f32, dur: f32) {
+        let p = self.camera_pose.eye;
+        self.push_tone(
+            clamp_f32(freq, 180.0f32, 2400.0f32),
+            clamp_f32(dur, 0.02f32, 0.25f32),
+            0.14f32,
+            p
+        );
+    }
+
+    // =========================================================================
+
+    fn build_ws_dash_snapshot(self: &mut Self) -> WsDashSnapshot {
+        let root = self.nexus_db.db.world_merkle_root();
+        let mut db_rows = 0usize;
+        for(0usize..self.nexus_db.db.tables.len()) {
+            ti => db_rows = db_rows + self.nexus_db.db.tables[ti].len()
+        };
+        let mut merkle_hex = String::with_capacity(16);
+        let hex_c = "0123456789abcdef".as_bytes();
+        for(0usize..8usize) {
+            bi => {
+                let b = root[bi] as usize;
+                merkle_hex.push(hex_c[(b >> 4usize) & 15usize] as char);
+                merkle_hex.push(hex_c[b & 15usize] as char);
+            }
+        };
+        let mut islands: Vec<WsIslandInfo> = Vec::with_capacity(self.archipelago.mounted_dbs.len());
+        let icnt = self.archipelago.mounted_dbs.len();
+        for(0usize..icnt) {
+            i => {
+                if(self.archipelago.mounted_island_info(i)) {
+                    (
+                        id,
+                        title,
+                        lod,
+                        rows,
+                        mk,
+                        sx,
+                        sz,
+                        syaw
+                    ) => Vec::push(&mut islands, WsIslandInfo {
+                        id: id, title: title, lod: lod, rows: rows, merkle: mk,
+                        spawn_x: sx, spawn_z: sz, spawn_yaw: syaw
+                    })
+                };
+            }
+        };
+        let mut slots: Vec<WsSlotInfo> = Vec::with_capacity(self.script_bindings.len());
+        for(0usize..self.script_bindings.len()) {
+            bi => Vec::push(&mut slots, WsSlotInfo {
+                id: self.script_bindings[bi].slot_id,
+                name: String::from(self.script_bindings[bi].name.as_str())
+            })
+        };
+        let rec = self.social.chat_feed.recent(10usize);
+        let mut chat_lines: Vec<String> = Vec::with_capacity(rec.len());
+        for(0usize..rec.len()) {
+            ci => Vec::push(
+                &mut chat_lines,
+                String::from(rec[ci].sender_name.as_str()) + ": " + rec[ci].text.as_str()
+            )
+        };
+        let gmode = if(self.gizmo_enabled) {
+            match(self.gizmo.mode) {
+                GizmoMode::Translate => 0i32,
+                GizmoMode::Rotate => 1i32,
+                GizmoMode::Scale => 2i32
+            }
+        } else { -1i32 };
+        let live_peers_cnt = 1usize + self.live_peers.len()
+            + (if(self.bot_enabled) { 1usize } else { 0usize });
+        let active_tool_u = if(self.extra_tool_mode == 4u32) { 4u32 }
+        else if(self.extra_tool_mode == 5u32) { 5u32 }
+        else { tool_mode_id(self.active_tool) };
+        WsDashSnapshot {
+            room: String::from(self.room.slug.as_str()),
+            fps: self.hud.fps,
+            bodies: self.phys.bodies.len(),
+            scripts: self.script_bindings.len(),
+            peers: live_peers_cnt,
+            tod_id: time_of_day_id(self.homeworld.time_of_day),
+            tool_id: active_tool_u,
+            gizmo_mode: gmode,
+            first_person: self.camera_pose.is_first_person,
+            mirror: self.homeworld.mirror.enabled,
+            bot_enabled: self.bot_enabled,
+            relay_connected: self.public_relay.is_connected(),
+            quality: self.quality_level,
+            db_tables: self.nexus_db.db.tables.len(),
+            db_rows: db_rows,
+            db_move_nodes: self.nexus_db.db.slot_count(),
+            db_merkle: merkle_hex,
+            db_auth_events: self.nexus_db.db.auth.events.len(),
+            db_auth_rejected: self.nexus_db.auth_rejected as usize,
+            selected_slot_id: self.selected_slot_id,
+            selected_slot_name: self.selected_slot_name(),
+            selected_fuel: self.selected_script_fuel(),
+            selected_error: self.selected_script_error(),
+            active_world: String::from(self.archipelago.active_world_id.as_str()),
+            islands: islands,
+            slots: slots,
+            chat_lines: chat_lines
+        }
+    }
+
+    fn rebuild_ws_ui_3d_wires(self: &mut Self) {
+        self.ws_wires_clear();
+        if(not(self.ws_ui.graph_open)) {
+            self.ws_wires_commit();
+            return((), @rebuild_ws_ui_3d_wires)
+        };
+        let mut world_p_idx: i32 = -1i32;
+        for(0usize..self.ws_ui.graph_tiles.len()) {
+            i => {
+                if(self.ws_ui.graph_tiles[i].id.as_str() == "tile_world") {
+                    world_p_idx = self.ws_ui.graph_tiles[i].panel_idx as i32;
+                };
+            }
+        };
+        if(world_p_idx >= 0i32 and { self.ws_ui.panels[world_p_idx as usize].active }) {
+            let wp = &self.ws_ui.panels[world_p_idx as usize];
+            let obj_pos = self.ws_ui.graph_anchor_pos;
+            let p0 = wp.pos - wp.up.scale(wp.height * 0.5f32);
+            let c1 = p0 - wp.up.scale(0.45f32) - wp.normal.scale(0.25f32);
+            let c2 = obj_pos + Vec3::new(0.0f32, 0.55f32, 0.0f32);
+            self.ws_wires_add_cubic(
+                p0,
+                c1,
+                c2,
+                obj_pos,
+                Color::rgba(0.20f32, 0.94f32, 0.66f32, 0.88f32),
+                0.010f32
+            );
+        };
+        let foc_tid = if(self.ws_ui.focus_kind.as_str() == "tile") {
+            String::from(self.ws_ui.focus_tile_id.as_str())
+        } else { String::new() };
+        let mut hov_tid = String::new();
+        if(self.ws_ui.hovered_panel >= 4i32) {
+            let hp = self.ws_ui.hovered_panel as usize;
+            for(0usize..self.ws_ui.graph_tiles.len()) {
+                i => {
+                    if(self.ws_ui.graph_tiles[i].panel_idx == hp) {
+                        hov_tid = String::from(self.ws_ui.graph_tiles[i].id.as_str());
+                    };
+                }
+            };
+        };
+        let active_tid = if(foc_tid.as_bytes().len() > 0usize) { foc_tid } else { hov_tid };
+        let wcnt = self.ws_ui.graph_wires.len();
+        for(0usize..wcnt) {
+            wi => {
+                let w_src = String::from(self.ws_ui.graph_wires[wi].src_tile.as_str());
+                let w_dst = String::from(self.ws_ui.graph_wires[wi].dst_tile.as_str());
+                let w_sym = String::from(self.ws_ui.graph_wires[wi].symbol.as_str());
+                let w_kind = String::from(self.ws_ui.graph_wires[wi].kind.as_str());
+                let mut sp_i: i32 = -1i32;
+                let mut dp_i: i32 = -1i32;
+                for(0usize..self.ws_ui.graph_tiles.len()) {
+                    ti => {
+                        if(self.ws_ui.graph_tiles[ti].id.as_str() == w_src.as_str()) {
+                            sp_i = self.ws_ui.graph_tiles[ti].panel_idx as i32
+                        };
+                        if(self.ws_ui.graph_tiles[ti].id.as_str() == w_dst.as_str()) {
+                            dp_i = self.ws_ui.graph_tiles[ti].panel_idx as i32
+                        };
+                    }
+                };
+                if(sp_i >= 0i32 and { dp_i >= 0i32 }) {
+                    let spi = sp_i as usize;
+                    let dpi = dp_i as usize;
+                    if(self.ws_ui.panels[spi].active and { self.ws_ui.panels[dpi].active }) {
+                        let mut p_ord = 0usize;
+                        for(0usize..wi) {
+                            pj => {
+                                if(self.ws_ui.graph_wires[pj].src_tile.as_str() == w_src.as_str()
+                                    and {
+                                        self.ws_ui.graph_wires[pj].dst_tile.as_str()
+                                            == w_dst.as_str()
+                                    }) {
+                                    p_ord = p_ord + 1usize;
+                                };
+                            }
+                        };
+                        let sp_pos = self.ws_ui.panels[spi].pos;
+                        let sp_r = self.ws_ui.panels[spi].right;
+                        let sp_u = self.ws_ui.panels[spi].up;
+                        let sp_n = self.ws_ui.panels[spi].normal;
+                        let sp_w = self.ws_ui.panels[spi].width;
+                        let sp_h = self.ws_ui.panels[spi].height;
+                        let dp_pos = self.ws_ui.panels[dpi].pos;
+                        let dp_r = self.ws_ui.panels[dpi].right;
+                        let dp_u = self.ws_ui.panels[dpi].up;
+                        let dp_n = self.ws_ui.panels[dpi].normal;
+                        let dp_w = self.ws_ui.panels[dpi].width;
+                        let dp_h = self.ws_ui.panels[dpi].height;
+
+                        let go_right = (dp_pos - sp_pos).dot(sp_r) >= 0.0f32;
+                        let rs = if(go_right) { 0.5f32 } else { -0.5f32 };
+                        let p0 = sp_pos + sp_r.scale(rs * sp_w)
+                            + sp_u.scale(sp_h * 0.24f32 - (p_ord as f32) * 0.072f32)
+                            - sp_n.scale(0.015f32);
+                        let p1 = dp_pos + dp_r.scale((0.0f32 - rs) * dp_w)
+                            + dp_u.scale(dp_h * 0.26f32 - (p_ord as f32) * 0.062f32)
+                            - dp_n.scale(0.015f32);
+                        let dist = max_f32(0.25f32, (p1 - p0).length());
+                        let bow = min_f32(0.42f32, dist * 0.38f32);
+                        let z_lift = -0.14f32 - min_f32(0.42f32, dist * 0.14f32)
+                            - (p_ord as f32) * 0.022f32;
+                        let bs = if(go_right) { bow } else { 0.0f32 - bow };
+                        let c1 = p0 + sp_r.scale(bs) + sp_n.scale(z_lift);
+                        let c2 = p1 + dp_r.scale(0.0f32 - bs) + dp_n.scale(z_lift);
+
+                        let is_hi = self.ws_ui.graph_hi_src.as_str() == w_src.as_str()
+                            and { self.ws_ui.graph_hi_dst.as_str() == w_dst.as_str() }
+                            and { self.ws_ui.graph_hi_sym.as_str() == w_sym.as_str() };
+                        let is_act = active_tid.as_bytes().len() > 0usize
+                            and {
+                                w_src.as_str() == active_tid.as_str()
+                                    or { w_dst.as_str() == active_tid.as_str() }
+                            };
+                        let hw = if(is_hi) { 0.014f32 }
+                        else if(is_act) { 0.0095f32 } else { 0.0052f32 };
+                        let alpha = if(is_hi) { 1.0f32 }
+                        else if(is_act) { 0.92f32 } else { 0.52f32 };
+                        let col = if(w_kind.as_str() == "call") {
+                            Color::rgba(0.22f32, 0.84f32, 1.0f32, alpha)
+                        }
+                        else if(w_kind.as_str() == "state") {
+                            Color::rgba(1.0f32, 0.78f32, 0.24f32, alpha)
+                        }
+                        else { Color::rgba(0.20f32, 0.94f32, 0.66f32, alpha) };
+                        self.ws_wires_add_cubic(p0, c1, c2, p1, col, hw);
+                    };
+                };
+            }
+        };
+        self.ws_wires_commit();
+    }
+
+    pub fn sync_ws_ui_to_scene(self: &mut Self) {
+        if(self.ws_ui.panel_transforms_dirty) {
+            self.ws_ui.panel_transforms_dirty = false;
+            for(0usize..WS_UI_PANEL_COUNT) {
+                i => {
+                    let act = self.ws_ui.panels[i].active;
+                    let p = self.ws_ui.panels[i].pos;
+                    let r = self.ws_ui.panels[i].rot;
+                    let pw = self.ws_ui.panels[i].width;
+                    let ph = self.ws_ui.panels[i].height;
+                    let _ = self.ws_panel_set(i, act, p, r, pw, ph);
+                }
+            };
+        };
+        for(0usize..WS_UI_PANEL_COUNT) {
+            i => {
+                if(self.ws_ui.panels[i].active and { self.ws_ui.panels[i].dirty }) {
+                    let tid = self.ws_panels[i].tex_id;
+                    blit_canvas_to_texture(
+                        &self.ws_ui.panels[i].canvas,
+                        &mut self.scene.textures[tid]
+                    );
+                    self.mark_texture_dirty(tid);
+                    self.ws_ui.panels[i].dirty = false;
+                };
+            }
+        };
+        if(self.ws_ui.graph_wires_dirty) {
+            self.ws_ui.graph_wires_dirty = false;
+            self.rebuild_ws_ui_3d_wires();
+        };
+        self.local_laser_active = self.ws_ui.laser_active;
+        self.local_laser_hit = self.ws_ui.laser_hit;
+        let lc = self.ws_ui.laser_color;
+        self.local_laser_color = Color::rgb(lc.x, lc.y, lc.z);
+    }
+
+    fn current_script_anchor_pos(self: &Self) -> Vec3 {
+        if(self.find_script_binding_idx(self.selected_slot_id)) {
+            bi => self.script_bindings[bi].position
+        } else {
+            self.character.position + Vec3::new(0.0f32, 1.2f32, -2.0f32)
+        }
+    }
+
+    fn settle_camera_for_ws_ui(self: &mut Self) {
+        if(abs_f32(self.camera.distance - self.camera.target_distance) > 0.02f32) {
+            self.camera.distance = self.camera.target_distance;
+            self.camera_pose = self.camera.update(
+                self.character.position,
+                0.0f32,
+                &self.phys.statics
+            );
+            let ex = self.camera_pose.eye.x;
+            let ez = self.camera_pose.eye.z;
+            let g_y = max_f32(
+                self.phys.sample_terrain_height(ex, ez),
+                self.archipelago.sample_island_deck_height(ex, ez)
+            );
+            if(self.camera_pose.eye.y < g_y + 0.42f32) {
+                self.camera_pose.eye.y = g_y + 0.42f32;
+            };
+        };
+    }
+
+    fn open_ws_graph_now(self: &mut Self) {
+        self.settle_camera_for_ws_ui();
+        let snap = self.build_ws_dash_snapshot();
+        let src = self.selected_script_source();
+        let anc = self.current_script_anchor_pos();
+        self.ws_ui.open_graph(
+            self.camera_pose.eye,
+            self.camera_pose.forward,
+            self.character.position,
+            self.selected_slot_id,
+            snap.selected_slot_name.as_str(),
+            src.as_str(),
+            anc,
+            snap.selected_fuel,
+            snap.selected_error.as_str(),
+            snap.db_tables,
+            snap.db_rows,
+            snap.db_merkle.as_str()
+        );
+        self.play_ui_tone(587.0f32, 0.06f32);
+    }
+
+    fn rebuild_ws_graph_now(self: &mut Self, reset_float: Bool) {
+        let snap = self.build_ws_dash_snapshot();
+        let src = self.selected_script_source();
+        let anc = self.current_script_anchor_pos();
+        self.ws_ui.rebuild_graph(
+            reset_float,
+            self.selected_slot_id,
+            snap.selected_slot_name.as_str(),
+            src.as_str(),
+            anc,
+            snap.selected_fuel,
+            snap.selected_error.as_str(),
+            snap.db_tables,
+            snap.db_rows,
+            snap.db_merkle.as_str()
+        );
+    }
+
+    fn apply_ws_ui_action(self: &mut Self, res: WsActionResult) {
+        if(res.command.as_bytes().len() == 0usize) { return((), @apply_ws_ui_action) };
+        let cmd = res.command.as_str();
+        if(cmd == "toggle_dash") {
+            let next = not(self.ws_ui.dash_open);
+            if(next) { self.settle_camera_for_ws_ui() };
+            let snap = self.build_ws_dash_snapshot();
+            self.ws_ui.set_dash_open(
+                next,
+                "",
+                self.camera_pose.eye,
+                self.camera_pose.forward,
+                self.character.position,
+                &snap
+            );
+            if(next) { self.play_ui_tone(520.0f32, 0.05f32) };
+        } else if(cmd == "open_dash") {
+            self.settle_camera_for_ws_ui();
+            let snap = self.build_ws_dash_snapshot();
+            self.ws_ui.set_dash_open(
+                true,
+                res.arg_s.as_str(),
+                self.camera_pose.eye,
+                self.camera_pose.forward,
+                self.character.position,
+                &snap
+            );
+            self.play_ui_tone(520.0f32, 0.05f32);
+        } else if(cmd == "toggle_radial") {
+            let next = not(self.ws_ui.radial_open);
+            if(next) { self.settle_camera_for_ws_ui() };
+            let hlbl = String::from(self.builder.hover_target.label.as_str());
+            self.ws_ui.set_radial_open(
+                next,
+                "",
+                hlbl.as_str(),
+                self.camera_pose.eye,
+                self.camera_pose.forward,
+                self.character.position
+            );
+            if(next) { self.play_ui_tone(540.0f32, 0.05f32) };
+        } else if(cmd == "toggle_graph") {
+            if(self.ws_ui.graph_open) { self.ws_ui.close_graph_internal() }
+            else { self.open_ws_graph_now() };
+        } else if(cmd == "open_graph") {
+            self.open_ws_graph_now();
+        } else if(cmd == "toggle_chat") {
+            let next = not(self.ws_ui.chat_open);
+            if(next) { self.settle_camera_for_ws_ui() };
+            self.ws_ui.set_chat_open(
+                next,
+                self.camera_pose.eye,
+                self.camera_pose.forward,
+                self.character.position
+            );
+            if(next) { self.play_ui_tone(620.0f32, 0.04f32) };
+        } else if(cmd == "open_chat") {
+            self.settle_camera_for_ws_ui();
+            self.ws_ui.set_chat_open(
+                true,
+                self.camera_pose.eye,
+                self.camera_pose.forward,
+                self.character.position
+            );
+            self.play_ui_tone(620.0f32, 0.04f32);
+        } else if(cmd == "send_chat") {
+            if(res.arg_s.as_bytes().len() > 0usize) {
+                let _ = self.send_chat(res.arg_s.as_str());
+            };
+            if(res.arg_i == 1i64 and { self.ws_ui.dash_open }) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap);
+            };
+        } else if(cmd == "tool") {
+            let tid = res.arg_i as u32;
+            if(tid >= 4u32) { self.set_extra_tool(tid) } else {
+                self.set_tool(tool_mode_from_u32(tid))
+            };
+            let tnames = ["Grab", "Inspect", "Toolgun", "Glue", "3D Draw", "Wire"];
+            let lbl = String::from("toast:Tool: ") + tnames[(tid as usize) % 6usize];
+            self.ws_ui.push_host_action(lbl.as_str());
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "gadget") {
+            if(self.spawn_gadget(res.arg_i as i32)) {
+                self.ws_ui.push_host_action("toast:Spawned 3D gadget")
+            };
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "brush") {
+            let idx = (res.arg_i as usize) % 6usize;
+            let cols = [
+                Vec3::new(0.28f32, 0.88f32, 1.0f32), Vec3::new(1.0f32, 0.83f32, 0.30f32),
+                Vec3::new(0.98f32, 0.44f32, 0.52f32), Vec3::new(0.20f32, 0.83f32, 0.60f32),
+                Vec3::new(0.65f32, 0.55f32, 0.98f32), Vec3::new(0.97f32, 0.98f32, 0.99f32)
+            ];
+            let c = cols[idx];
+            self.brush_set_style(c.x, c.y, c.z, 0.055f32, 1.25f32);
+            self.set_extra_tool(4u32);
+            self.ws_ui.push_host_action("toast:Updated 3D brush color");
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "gizmo") {
+            self.set_gizmo_mode(res.arg_i as i32);
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "emote") {
+            self.set_emote(res.arg_i as u32);
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "tod") {
+            self.set_time_of_day(time_of_day_from_u32(res.arg_i as u32));
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "quality") {
+            self.set_quality(res.arg_i as u32);
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "spawn_prop") {
+            let _ = self.spawn_signed_prop();
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "undo") {
+            if(self.builder_undo()) { self.ws_ui.push_host_action("toast:Undo") };
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "redo") {
+            if(self.builder_redo()) { self.ws_ui.push_host_action("toast:Redo") };
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "dup_slot") {
+            if(self.builder_duplicate_selected()) {
+                self.ws_ui.push_host_action("toast:Duplicated slot")
+            };
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "del_slot") {
+            if(self.builder_delete_selected()) {
+                self.ws_ui.push_host_action("toast:Deleted slot")
+            };
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "slot_prev" or { cmd == "slot_next" } or { cmd == "sg_prev_slot" }
+            or { cmd == "sg_next_slot" }) {
+            let sc = self.script_bindings.len();
+            if(sc > 0usize) {
+                let mut cur = 0usize;
+                for(0usize..sc) {
+                    i =>
+                        {
+                            if(self.script_bindings[i].slot_id == self.selected_slot_id) {
+                                cur = i
+                            };
+                        }
+                };
+                let nxt = if(cmd == "slot_prev" or { cmd == "sg_prev_slot" }) {
+                    (cur + sc - 1usize) % sc
+                } else { (cur + 1usize) % sc };
+                let nid = self.script_bindings[nxt].slot_id;
+                let _ = self.select_slot(nid);
+                if(self.ws_ui.dash_open) {
+                    let snap = self.build_ws_dash_snapshot();
+                    self.ws_ui.redraw_dash(&snap)
+                };
+                if(self.ws_ui.graph_open) { self.rebuild_ws_graph_now(true) };
+            };
+        } else if(cmd == "toggle_cam") {
+            self.camera.target_distance = if(self.camera.target_distance <= 0.2f32) {
+                3.6f32
+            } else {
+                0.0f32
+            };
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "toggle_mirror") {
+            self.toggle_mirror();
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "toggle_bot") {
+            self.bot_enabled = not(self.bot_enabled);
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "select_avatar") {
+            self.pending_avatar_request = Some(String::from(res.arg_s.as_str()));
+            let act = String::from("avatar:") + res.arg_s.as_str();
+            self.ws_ui.push_host_action(act.as_str());
+        } else if(cmd == "fly_island") {
+            if(self.archipelago.mounted_island_info(res.arg_i as usize)) {
+                (_, _, _, _, _, sx, sz, syaw) => {
+                    self.teleport(sx, -999.0f32, sz, syaw, -0.08f32, syaw);
+                    self.play_ui_tone(660.0f32, 0.06f32);
+                }
+            };
+        } else if(cmd == "create_world") {
+            let title = String::from(self.ws_ui.dash_world_title.as_str());
+            let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
+            let rseed = self.social.profile.root_seed;
+            let rpk = self.social.profile.root_pubkey;
+            let rurl = String::from(self.public_relay_url.as_str());
+            let _ = self.archipelago.create_world(
+                title.as_str(),
+                self.ws_ui.dash_world_tmpl as i32,
+                self.ws_ui.dash_world_vis as i32,
+                1i32,
+                &rseed,
+                rpk,
+                now_ms,
+                rurl.as_str()
+            );
+            let msg = String::from("toast:Created world: ") + title.as_str();
+            self.ws_ui.push_host_action(msg.as_str());
+            if(self.ws_ui.dash_open) {
+                let snap = self.build_ws_dash_snapshot();
+                self.ws_ui.redraw_dash(&snap)
+            };
+        } else if(cmd == "reload_script") {
+            match(self.reload_selected_script(res.arg_s.as_str())) {
+                Ok(preserved) => {
+                    self.play_ui_tone(784.0f32, 0.08f32);
+                    self.rebuild_ws_graph_now(false);
+                    self.ws_ui.graph_status = String::from("Hot-reloaded! (")
+                        + (preserved as i64).to_string().as_str() + " state vars preserved)";
+                    self.ws_ui.graph_status_err = false;
+                    self.ws_ui.redraw_graph_topbar();
+                    self.ws_ui.push_host_action("save_snapshot");
+                },
+                Err(e) => {
+                    self.play_ui_tone(220.0f32, 0.12f32);
+                    self.ws_ui.graph_status = e.message;
+                    self.ws_ui.graph_status_err = true;
+                    self.ws_ui.redraw_graph_topbar();
+                }
+            };
+        } else if(cmd == "apply_preset") {
+            if(self.apply_script_preset(res.arg_s.as_str())) {
+                self.play_ui_tone(660.0f32, 0.06f32);
+                self.rebuild_ws_graph_now(true);
+            };
+        } else if(cmd == "script_preset_open") {
+            let _ = self.apply_script_preset(res.arg_s.as_str());
+            self.open_ws_graph_now();
+        } else if(cmd == "shader_preset") {
+            let act = String::from("shader:") + res.arg_s.as_str();
+            self.ws_ui.push_host_action(act.as_str());
+        } else {};
+    }
+
+    pub fn ws_ui_has_any_open(self: &Self) -> Bool { self.ws_ui.has_any_open() }
+
+    pub fn ws_ui_is_text_focused(self: &Self) -> Bool { self.ws_ui.is_text_focused() }
+
+    pub fn ws_ui_set_offline(self: &mut Self, off: Bool) { self.ws_ui.is_offline = off }
+
+    pub fn ws_ui_set_avatar_key(self: &mut Self, key: &str) {
+        self.ws_ui.active_avatar_key = String::from(key);
+        if(self.ws_ui.dash_open and { self.ws_ui.dash_tab.as_str() == "avatar" }) {
+            let snap = self.build_ws_dash_snapshot();
+            self.ws_ui.redraw_dash(&snap);
+            self.sync_ws_ui_to_scene();
+        };
+    }
+
+    pub fn ws_ui_take_host_action(self: &mut Self) -> String { self.ws_ui.take_host_action() }
+
+    pub fn ws_ui_summary_json(self: &Self) -> String { self.ws_ui.summary_json() }
+
+    pub fn e2e_state_json(self: &mut Self) -> String {
+        let cp = self.character.position;
+        let active_tool_u = if(self.extra_tool_mode == 4u32) { 4u32 }
+        else if(self.extra_tool_mode == 5u32) { 5u32 }
+        else { tool_mode_id(self.active_tool) };
+        let gmode = if(self.gizmo_enabled) {
+            match(self.gizmo.mode) {
+                GizmoMode::Translate => 0i32,
+                GizmoMode::Rotate => 1i32,
+                GizmoMode::Scale => 2i32
+            }
+        } else { -1i32 };
+        let rec = self.social.chat_feed.recent(1usize);
+        let last_chat = if(rec.len() > 0usize) {
+            String::from(rec[0].text.as_str())
+        } else { String::new() };
+        let mut lc_esc = String::with_capacity(last_chat.len() + 8usize);
+        let lcb = last_chat.as_bytes();
+        for(0usize..lcb.len()) {
+            i => {
+                let c = lcb[i];
+                if(c == 34u8) { lc_esc.push_str("\\\"") }
+                else if(c == 92u8) { lc_esc.push_str("\\\\") }
+                else if(c == 10u8) { lc_esc.push_str("\\n") }
+                else if(c < 32u8) { lc_esc.push(' ') }
+                else if(c < 128u8) { lc_esc.push(c as char) }
+                else {};
+            }
+        };
+        let mut sm_esc = String::with_capacity(self.status_msg.len() + 8usize);
+        let smb = self.status_msg.as_bytes();
+        for(0usize..smb.len()) {
+            i => {
+                let c = smb[i];
+                if(c == 34u8) { sm_esc.push_str("\\\"") }
+                else if(c == 92u8) { sm_esc.push_str("\\\\") }
+                else if(c == 10u8) { sm_esc.push_str("\\n") }
+                else if(c < 32u8) { sm_esc.push(' ') }
+                else if(c < 128u8) { sm_esc.push(c as char) }
+                else {};
+            }
+        };
+        let grabbed_i: i64 = match(self.grabbed_body) { Some(bi) => bi as i64, None => -1i64 };
+        let bc = self.brush.color;
+        let ui_j = self.ws_ui.summary_json();
+        let hits_j = self.ws_ui.projected_hits_json(self.scene.camera.view_proj);
+        let tiles_j = self.ws_ui.graph_tiles_json();
+        String::from("{\"camYaw\":") + fmt_f32_milli(self.camera.yaw).as_str() + ",\"camPitch\":"
+            + fmt_f32_milli(self.camera.pitch).as_str() + ",\"camDist\":"
+            + fmt_f32_milli(self.camera.distance).as_str() + ",\"camTargetDist\":"
+            + fmt_f32_milli(self.camera.target_distance).as_str() + ",\"firstPerson\":"
+            + (if(self.camera_pose.is_first_person) { "true" } else { "false" }) + ",\"avatarYaw\":"
+            + fmt_f32_milli(self.avatar_yaw).as_str() + ",\"crouching\":"
+            + (if(self.character.crouching) { "true" } else { "false" }) + ",\"charPos\":["
+            + fmt_f32_milli(cp.x).as_str() + "," + fmt_f32_milli(cp.y).as_str() + ","
+            + fmt_f32_milli(cp.z).as_str() + "],\"emote\":"
+            + (self.hud.active_emote_id as i64).to_string().as_str() + ",\"tool\":"
+            + (active_tool_u as i64).to_string().as_str() + ",\"gizmo\":"
+            + (gmode as i64).to_string().as_str() + ",\"quality\":"
+            + (self.quality_level as i64).to_string().as_str() + ",\"grabbedBody\":"
+            + grabbed_i.to_string().as_str() + ",\"joints\":"
+            + (self.phys.joints.len() as i64).to_string().as_str() + ",\"gluePending\":"
+            + (if(self.glue_first_body.is_some()) { "true" } else { "false" }) + ",\"signalWires\":"
+            + (self.field_drive_wire_count as i64).to_string().as_str() + ",\"wirePending\":"
+            + (if(self.wire_first_slot.is_some()) { "true" } else { "false" }) + ",\"undoCount\":"
+            + (self.builder.undo_stack.undo_edits.len() as i64).to_string().as_str()
+            + ",\"redoCount\":"
+            + (self.builder.undo_stack.redo_edits.len() as i64).to_string().as_str()
+            + ",\"brushColor\":[" + fmt_f32_milli(bc.r).as_str() + ","
+            + fmt_f32_milli(bc.g).as_str() + "," + fmt_f32_milli(bc.b).as_str()
+            + "],\"statusMsg\":\"" + sm_esc.as_str() + "\",\"bodies\":"
+            + (self.phys.bodies.len() as i64).to_string().as_str() + ",\"props\":"
+            + (self.props.len() as i64).to_string().as_str() + ",\"slots\":"
+            + (self.nexus_db.db.slot_count() as i64).to_string().as_str() + ",\"brushStrokes\":"
+            + (self.brush.stroke_count() as i64).to_string().as_str() + ",\"tod\":"
+            + (time_of_day_id(self.homeworld.time_of_day) as i64).to_string().as_str()
+            + ",\"mirror\":" + (if(self.homeworld.mirror.enabled) { "true" } else { "false" })
+            + ",\"bot\":" + (if(self.bot_enabled) { "true" } else { "false" }) + ",\"debugMode\":"
+            + (self.debug_mode as i64).to_string().as_str() + ",\"selectedSlotId\":"
+            + (self.selected_slot_id as i64).to_string().as_str() + ",\"chatCount\":"
+            + (self.social.chat_feed.len() as i64).to_string().as_str() + ",\"lastChat\":\""
+            + lc_esc.as_str() + "\",\"activeWorld\":\"" + self.archipelago.active_world_id.as_str()
+            + "\",\"mountedWorlds\":"
+            + (self.archipelago.mounted_dbs.len() as i64).to_string().as_str() + ",\"meshes\":"
+            + (self.scene.meshes.len() as i64).to_string().as_str() + ",\"textures\":"
+            + (self.scene.textures.len() as i64).to_string().as_str() + ",\"ui\":" + ui_j.as_str()
+            + ",\"tiles\":" + tiles_j.as_str() + ",\"hits\":" + hits_j.as_str() + "}"
+    }
+
+    pub fn ws_ui_pointer_move(self: &mut Self, nx: f32, ny: f32) -> Bool {
+        let snap = self.build_ws_dash_snapshot();
+        let hit = self.ws_ui.on_pointer_move(
+            self.scene.camera.view_proj,
+            self.camera_pose.eye,
+            self.camera_pose.forward,
+            nx,
+            ny,
+            &snap
+        );
+        self.sync_ws_ui_to_scene();
+        hit
+    }
+
+    pub fn ws_ui_pointer_down(self: &mut Self, nx: f32, ny: f32, button: u32) -> Bool {
+        let snap = self.build_ws_dash_snapshot();
+        let res = self.ws_ui.on_pointer_down(
+            self.scene.camera.view_proj,
+            self.camera_pose.eye,
+            self.camera_pose.forward,
+            nx,
+            ny,
+            button,
+            &snap
+        );
+        let handled = res.handled;
+        if(handled) {
+            self.play_ui_tone(620.0f32, 0.03f32);
+            self.apply_ws_ui_action(res);
+        };
+        self.sync_ws_ui_to_scene();
+        handled
+    }
+
+    pub fn ws_ui_pointer_up(self: &mut Self) -> Bool {
+        let ok = self.ws_ui.on_pointer_up();
+        if(ok) { self.sync_ws_ui_to_scene() };
+        ok
+    }
+
+    pub fn ws_ui_wheel(self: &mut Self, delta_y: f32) -> Bool {
+        let ok = self.ws_ui.on_wheel(delta_y);
+        if(ok) { self.sync_ws_ui_to_scene() };
+        ok
+    }
+
+    pub fn ws_ui_key_down(self: &mut Self, code: u16, ch: u32, ctrl: Bool) -> Bool {
+        let snap = self.build_ws_dash_snapshot();
+        let res = self.ws_ui.on_key_down(code, ch, ctrl, &snap);
+        let handled = res.handled;
+        if(handled) {
+            self.apply_ws_ui_action(res);
+            self.sync_ws_ui_to_scene();
+        };
+        handled
+    }
+
+    pub fn ws_ui_insert_text(self: &mut Self, txt: &str) {
+        let snap = self.build_ws_dash_snapshot();
+        self.ws_ui.insert_text(txt, &snap);
+        self.sync_ws_ui_to_scene();
+    }
+
+    pub fn ws_ui_set_open(self: &mut Self, kind: u32, open: Bool, sub: &str) {
+        if(open) { self.settle_camera_for_ws_ui() };
+        if(kind == 0u32) {
+            let snap = self.build_ws_dash_snapshot();
+            self.ws_ui.set_dash_open(
+                open,
+                sub,
+                self.camera_pose.eye,
+                self.camera_pose.forward,
+                self.character.position,
+                &snap
+            );
+        } else if(kind == 1u32) {
+            let hlbl = String::from(self.builder.hover_target.label.as_str());
+            self.ws_ui.set_radial_open(
+                open,
+                sub,
+                hlbl.as_str(),
+                self.camera_pose.eye,
+                self.camera_pose.forward,
+                self.character.position
+            );
+        } else if(kind == 2u32) {
+            self.ws_ui.set_chat_open(
+                open,
+                self.camera_pose.eye,
+                self.camera_pose.forward,
+                self.character.position
+            );
+        } else if(kind == 3u32) {
+            if(open) { self.open_ws_graph_now() } else { self.ws_ui.close_graph_internal() };
+        } else {};
+        self.sync_ws_ui_to_scene();
+    }
+
+    pub fn ws_ui_tick(self: &mut Self, dt: f32) {
+        if(self.ws_ui.has_any_open()) {
+            let snap = self.build_ws_dash_snapshot();
+            self.ws_ui.step(dt, &snap);
+        };
+        self.sync_ws_ui_to_scene();
+    }
+
+    pub fn set_local_laser(self: &mut Self, active: Bool, hit: Vec3, col: Color) {
+        self.local_laser_active = active;
+        self.local_laser_hit = hit;
+        self.local_laser_color = col;
+    }
+
+    pub(crate) fn sync_script_tiles_to_db_and_peers(
+        self: &mut Self,
+        sid: u64,
+        source: &str,
+        broadcast: Bool
+    ) {
+        let g = parse_script_graph(source);
+        let mut all_deltas: Vec<nexus_db::CellDelta> = Vec::new();
+        for(0usize..g.tiles.len()) {
+            ti => {
+                let t = &g.tiles[ti];
+                let tref = sid * 1000u64 + (ti as u64) + 1u64;
+                let ds = self.nexus_db.upsert_script_tile(
+                    tref, sid, t.name.as_str(), t.kind.as_str(), t.source.as_str(), t.column, false
+                );
+                for(0usize..ds.len()) {
+                    di => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[di]));
+                };
+            }
+        };
+        if(broadcast and { self.public_relay.is_connected() }
+            and { self.gossip.peer_count() > 0usize }) {
+            let spkt = NexusDbBridge::encode_script_sync_packet(sid, source);
+            self.broadcast_to_gossip_peers(&spkt);
+            if(all_deltas.len() > 0usize) {
+                let dpkts = NexusDbBridge::encode_delta_packets(&all_deltas);
+                for(0usize..dpkts.len()) { di => self.broadcast_to_gossip_peers(&dpkts[di]); };
+            };
+        };
+    }
+
+    pub(crate) fn handle_screen_action(self: &mut Self, action: &UiAction) {
+        match(action) {
+            UiAction::SetTimeOfDay(tod) => self.set_time_of_day(*tod),
+            UiAction::ToggleMirror => self.toggle_mirror(),
+            UiAction::ApplyScriptPreset(name) =>
+                { let _ = self.apply_script_preset(name.as_str()); },
+            UiAction::SelectTool(name) => {
+                if(tool_mode_from_id(name.as_str())) { m => self.set_tool(m) };
+            },
+            UiAction::ResetProps => {
+                for(0..self.homeworld.dynamic_props.len()) {
+                    i =>
+                        if(i < self.phys.bodies.len()) {
+                            let dp = &self.homeworld.dynamic_props[i];
+                            let mut b = self.phys.bodies[i];
+                            b.transform.translation = dp.position;
+                            b.transform.rotation = dp.rotation;
+                            b.linear_velocity = Vec3::ZERO;
+                            b.angular_velocity = Vec3::ZERO;
+                            b.sleeping = false;
+                            b.update_world_inertia();
+                            self.phys.bodies[i] = b
+                        };
+                };
+                self.status_msg = String::from("Reset courtyard props")
+            }
+        }
+    }
+}

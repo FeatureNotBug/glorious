@@ -1,0 +1,1900 @@
+// Nexus Public Iroh Relay Networking, Wire Codecs, Gossip, PKARR, `NexusDb` Replication,
+// Social/Chat/WebRTC & Archipelago Sync (`nexus_client::world_net`), 100% safe (zero `unsafe`).
+
+use std::vec::{Vec};
+use covey_math::{TAU, Vec3, Color, Quat, Transform, sin, cos, atan2, max_f32, clamp_f32};
+use nexus_vrm::{Locomotion, EmoteState};
+use nexus_physics::{BodyKind, JointKind, WORLD_BODY};
+
+use nexus_net::{NetTransport, RoomConfig, normalize_room_slug, GossipMsg, is_gossip_msg,
+    decode_gossip_msg, encode_join_url, parse_node_id_hex, encode_room_pkarr_payload_with_peers,
+    verify_room_pkarr_payload, RoomPkarrRecord};
+use iroh::relay::{PublicRelayEvent, new_public_relay_client_str, relay_ws_url};
+use nexus_portals::{SpacePresence, CommonsDirectory, PRESENCE_WIRE_MAGIC, decode_presence,
+    zero_bytes32};
+use nexus_tools::{StrokePoint, RibbonStroke};
+use nexus_db::{CellDelta, MoveOp, SlotId, BuilderOp, glue_slots};
+use nexus_homeworld::{TimeOfDay, refresh_welcome_board};
+use nexus_social::{PermissionAction};
+use super::archipelago_bridge::{ArchipelagoBridge};
+use super::social_bridge::{SocialBridge};
+use super::db_bridge::{NexusDbBridge, NX_MSG_DB_DELTA, NX_MSG_DB_MOVE, NX_MSG_DB_MERKLE,
+    NX_MSG_LASER_BEAM, NX_MSG_SCRIPT_SYNC};
+use super::world_types::{NX_MSG_POSE, NX_MSG_PROP_STATE, NX_MSG_PROP_BATCH, NX_MSG_WORLD_OP,
+    NX_MSG_STATE_SYNC, NX_MSG_CHAT, NX_MSG_IDENTITY, NX_MSG_MOD_EVENT, NX_OP_SPAWN_PROP,
+    NX_OP_SET_TRANSFORM, NX_OP_ADD_JOINT, NX_OP_SCRIPT_RELOAD, NX_OP_SHADER_APPLY,
+    NX_OP_TIME_OF_DAY, NX_OP_MIRROR_TOGGLE, NX_OP_EMOTE, NX_OP_AVATAR_PRESET, NX_OP_RIBBON_STROKE,
+    NX_OP_RIBBON_CLEAR, PROP_REC_BYTES, MAX_PROP_BATCH_COUNT, MAX_SYNC_PROPS, MAX_SYNC_JOINTS,
+    LIVE_PEER_TIMEOUT_S, LiveRelayPeer, RemoteLaserBeam, hash_bytes_u64, peer_id_from_node,
+    sanitize_f32, clone_rgba_bytes, tool_mode_id, vec_to_bytes32, bytes_to_hex, emote_kind_from_u32,
+    emote_kind_id, time_of_day_id, time_of_day_from_u32};
+use super::world::{NexusApp};
+
+fn push_u16_le(out: &mut Vec<u8>, v: u16) {
+    Vec::push(out, (v & 255u16) as u8);
+    Vec::push(out, ((v >> 8u16) & 255u16) as u8)
+}
+
+fn read_u16_le_buf(buf: &Vec<u8>, off: usize) -> u16 {
+    if(off + 2usize > buf.len()) { return(0u16, @read_u16_le_buf) };
+    (buf[off] as u16) | ((buf[off + 1usize] as u16) << 8u16)
+}
+
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, (v & 255u32) as u8);
+    Vec::push(out, ((v >> 8u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 24u32) & 255u32) as u8)
+}
+
+fn read_u32_le_buf(buf: &Vec<u8>, off: usize) -> u32 {
+    if(off + 4usize > buf.len()) { return(0u32, @read_u32_le_buf) };
+    (buf[off] as u32) | ((buf[off + 1usize] as u32) << 8u32) | ((buf[off + 2usize] as u32) << 16u32)
+        | ((buf[off + 3usize] as u32) << 24u32)
+}
+
+fn push_u64_le(out: &mut Vec<u8>, v: u64) {
+    push_u32_le(out, (v & 4294967295u64) as u32);
+    push_u32_le(out, ((v >> 32u64) & 4294967295u64) as u32)
+}
+
+fn read_u64_le_buf(buf: &Vec<u8>, off: usize) -> u64 {
+    if(off + 8usize > buf.len()) { return(0u64, @read_u64_le_buf) };
+    let lo = read_u32_le_buf(buf, off) as u64;
+    let hi = read_u32_le_buf(buf, off + 4usize) as u64;
+    lo | (hi << 32u64)
+}
+
+fn push_f32_le(out: &mut Vec<u8>, v: f32) {
+    let b = f32::to_bits(v);
+    Vec::push(out, (b & 255u32) as u8);
+    Vec::push(out, ((b >> 8u32) & 255u32) as u8);
+    Vec::push(out, ((b >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((b >> 24u32) & 255u32) as u8)
+}
+
+fn read_f32_le_buf(buf: &Vec<u8>, off: usize) -> f32 {
+    if(off + 4usize > buf.len()) { return(0.0f32, @read_f32_le_buf) };
+    let b = (buf[off] as u32) | ((buf[off + 1usize] as u32) << 8u32)
+        | ((buf[off + 2usize] as u32) << 16u32) | ((buf[off + 3usize] as u32) << 24u32);
+    f32::from_bits(b)
+}
+
+fn push_vec3_le(out: &mut Vec<u8>, v: Vec3) {
+    push_f32_le(out, v.x);
+    push_f32_le(out, v.y);
+    push_f32_le(out, v.z)
+}
+
+fn read_vec3_le_buf(buf: &Vec<u8>, off: usize, fallback: Vec3) -> Vec3 {
+    Vec3::new(
+        sanitize_f32(read_f32_le_buf(buf, off), fallback.x),
+        sanitize_f32(read_f32_le_buf(buf, off + 4usize), fallback.y),
+        sanitize_f32(read_f32_le_buf(buf, off + 8usize), fallback.z)
+    )
+}
+
+fn push_quat_le(out: &mut Vec<u8>, q: Quat) {
+    push_f32_le(out, q.x);
+    push_f32_le(out, q.y);
+    push_f32_le(out, q.z);
+    push_f32_le(out, q.w)
+}
+
+fn read_quat_le_buf(buf: &Vec<u8>, off: usize) -> Quat {
+    let qx = sanitize_f32(read_f32_le_buf(buf, off), 0.0f32);
+    let qy = sanitize_f32(read_f32_le_buf(buf, off + 4usize), 0.0f32);
+    let qz = sanitize_f32(read_f32_le_buf(buf, off + 8usize), 0.0f32);
+    let qw = sanitize_f32(read_f32_le_buf(buf, off + 12usize), 1.0f32);
+    let len2 = qx * qx + qy * qy + qz * qz + qw * qw;
+    if(len2 < 0.00001f32) { Quat::IDENTITY }
+    else { Quat::from_xyzw(qx, qy, qz, qw).normalize() }
+}
+
+fn read_utf8_slice(buf: &Vec<u8>, off: usize, len: usize) -> String {
+    if(len == 0usize or { off + len > buf.len() }) { return(String::new(), @read_utf8_slice) };
+    let mut raw: Vec<u8> = Vec::with_capacity(len);
+    for(0usize..len) { i => Vec::push(&mut raw, buf[off + i]) };
+    String::from_utf8(raw) else { _ => String::new() }
+}
+
+fn make_world_op_spawn_prop(
+    prop_id: u64,
+    shape_id: u8,
+    signed_t1: Bool,
+    pos: Vec3,
+    rot: Quat,
+    vel: Vec3
+) -> Vec<u8> {
+    let mut pkt: Vec<u8> = Vec::with_capacity(54);
+    Vec::push(&mut pkt, 78u8);
+    Vec::push(&mut pkt, 88u8);
+    Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+    Vec::push(&mut pkt, NX_OP_SPAWN_PROP);
+    push_u64_le(&mut pkt, prop_id);
+    Vec::push(&mut pkt, shape_id);
+    Vec::push(&mut pkt, if(signed_t1) { 1u8 } else { 0u8 });
+    push_vec3_le(&mut pkt, pos);
+    push_quat_le(&mut pkt, rot);
+    push_vec3_le(&mut pkt, vel);
+    pkt
+}
+
+fn make_world_op_ribbon_stroke(stroke: &RibbonStroke) -> Vec<u8> {
+    let total_pts = stroke.points.len();
+    let max_pts = 44usize;
+    let out_pts = if(total_pts <= max_pts) { total_pts } else { max_pts };
+    let mut pkt: Vec<u8> = Vec::with_capacity(30usize + out_pts * 24usize);
+    Vec::push(&mut pkt, 78u8);
+    Vec::push(&mut pkt, 88u8);
+    Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+    Vec::push(&mut pkt, NX_OP_RIBBON_STROKE);
+    push_f32_le(&mut pkt, stroke.color.r);
+    push_f32_le(&mut pkt, stroke.color.g);
+    push_f32_le(&mut pkt, stroke.color.b);
+    push_f32_le(&mut pkt, stroke.color.a);
+    push_f32_le(&mut pkt, stroke.width);
+    push_f32_le(&mut pkt, stroke.emissive);
+    push_u16_le(&mut pkt, out_pts as u16);
+    for(0usize..out_pts) {
+        i =>
+            let src_idx = if(out_pts == total_pts or { out_pts <= 1usize }) {
+                i
+            } else {
+                (i * (total_pts - 1usize)) / (out_pts - 1usize)
+            };
+            let sp = stroke.points[src_idx];
+            push_vec3_le(&mut pkt, sp.pos);
+            push_vec3_le(&mut pkt, sp.normal)
+    };
+    pkt
+}
+
+fn bytes_eq_local(a: &Vec<u8>, b: &Vec<u8>) -> Bool {
+    if(a.len() != b.len()) { return(false, @bytes_eq_local) };
+    for(0usize..a.len()) { i => if(a[i] != b[i]) { return(false, @bytes_eq_local) }; };
+    true
+}
+
+impl NexusApp {
+    pub(crate) fn bootstrap_nexus_db(self: &mut Self) {
+        self.sync_new_props_to_db();
+        let _ = self.nexus_db.db.tree.propagate_transforms();
+    }
+
+    pub(crate) fn sync_new_props_to_db(self: &mut Self) {
+        while({ self.nexus_db_synced_props < self.props.len() }) {
+            let pi = self.nexus_db_synced_props;
+            self.nexus_db_synced_props = pi + 1usize;
+            let prop_id = self.props[pi].prop_id;
+            let slot_raw = self.props[pi].slot_id.raw;
+            let bi = self.props[pi].body_idx;
+            let (pos, rot, vel) = if(bi < self.phys.bodies.len()) {
+                let b = self.phys.bodies[bi];
+                (b.transform.translation, b.transform.rotation, b.linear_velocity)
+            } else {
+                (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO)
+            };
+            self.nexus_db.register_prop_body(prop_id, slot_raw, pi, pos, rot, vel);
+        };
+    }
+
+    pub fn nexus_db_stats_json(self: &mut Self) -> String {
+        self.sync_new_props_to_db();
+        self.nexus_db.stats_json()
+    }
+
+    pub fn db_export_snapshot(self: &mut Self) -> Vec<u8> {
+        self.sync_new_props_to_db();
+        self.nexus_db.export_snapshot_blob()
+    }
+
+    pub fn db_import_snapshot(self: &mut Self, blob: &Vec<u8>) -> usize {
+        let pk = vec_to_bytes32(&self.public_relay.node_id);
+        self.nexus_db.import_snapshot_blob(&pk, blob)
+    }
+
+    pub fn mounted_worlds_json(self: &mut Self) -> String {
+        self.archipelago.mounted_worlds_json()
+    }
+
+    pub fn set_room_slug(self: &mut Self, slug: &str) {
+        let norm = normalize_room_slug(slug);
+        self.room = RoomConfig::from_slug(norm.as_str(), self.public_relay_url.as_str());
+        self.gossip.room_topic = clone_rgba_bytes(&self.room.topic_id);
+        self.homeworld.welcome_state.room_code = clone(&self.room.slug);
+        refresh_welcome_board(&mut self.homeworld);
+        self.sync_screen_texture_to_scene(0usize);
+        self.archipelago.set_current_room(self.room.slug.as_str());
+        self.status_msg = String::from("Room: ?room=") + self.room.slug.as_str()
+    }
+
+    pub fn set_identity_seed(self: &mut Self, seed32: &Vec<u8>) {
+        if(seed32.len() < 32usize) { return((), @set_identity_seed) };
+        let mut s32: Vec<u8> = Vec::with_capacity(32);
+        for(0usize..32usize) { i => Vec::push(&mut s32, seed32[i]) };
+        self.identity_seed = clone_rgba_bytes(&s32);
+        let url_copy = clone(&self.public_relay_url);
+        self.public_relay = new_public_relay_client_str(s32, url_copy.as_str(), "iroh-relay-v3");
+        self.relay_connected = false;
+        Vec::truncate(&mut self.relay_tx_queue, 0usize);
+        self.gossip.self_info.node_id = clone_rgba_bytes(&self.public_relay.node_id);
+        self.gossip.self_info.display_name = clone(&self.social.profile.display_name);
+        self.social.set_local_node_id(&self.public_relay.node_id);
+        self.archipelago.set_identity(
+            vec_to_bytes32(&self.public_relay.node_id),
+            self.social.profile.root_pubkey
+        );
+        let lpid_db = self.local_peer_id();
+        let lpk_db = vec_to_bytes32(&self.public_relay.node_id);
+        self.nexus_db.set_local_peer(lpid_db, lpk_db);
+        // Apply a small deterministic spawn offset on the open plaza on initial boot so two
+        // tabs opening simultaneously never overlap inside each other and immediately see each other!
+        if(self.frame_count <= 2u64) {
+            let h = hash_bytes_u64(&self.public_relay.node_id);
+            let slot = ((h >> 16u64) % 16u64) as f32;
+            let ang = (slot / 16.0f32) * TAU + 0.31f32;
+            let sp = self.homeworld.spawn_position;
+            let sx = sp.x + cos(ang) * 1.65f32;
+            let sz = sp.z + sin(ang) * 0.55f32;
+            let p = Vec3::new(sx, sp.y + 0.02f32, sz);
+            self.character.position = p;
+            self.prev_char_pos = p;
+            self.hud.pos_x = p.x;
+            self.hud.pos_y = p.y;
+            self.hud.pos_z = p.z;
+            self.avatar_yaw = atan2(sx, sz - (sp.z - 3.5f32));
+            self.camera_pose = self.camera.update(
+                self.character.position,
+                0.0f32,
+                &self.phys.statics
+            )
+        };
+    }
+
+    pub fn set_avatar_preset_id(self: &mut Self, preset_id: u8) {
+        self.local_avatar_preset = preset_id;
+        self.broadcast_world_op_avatar_preset(preset_id)
+    }
+
+    pub fn local_peer_id(self: &Self) -> u64 {
+        peer_id_from_node(&self.public_relay.node_id)
+    }
+
+    pub(crate) fn alloc_network_prop_id(self: &mut Self) -> u64 {
+        let seq = self.next_prop_id;
+        self.next_prop_id = self.next_prop_id + 1u64;
+        let hi = 1u64 << 56u64;
+        let pid_part = (self.local_peer_id() & 4294967295u64) << 24u64;
+        let seq_part = seq & 16777215u64;
+        hi | pid_part | seq_part
+    }
+
+    fn find_live_peer_idx(self: &Self, node_id: &Vec<u8>) -> Option<usize> {
+        for(0usize..self.live_peers.len()) {
+            i =>
+                if(self.live_peers[i].node_id.len() == node_id.len()) {
+                    let mut eq = true;
+                    for(0usize..node_id.len()) {
+                        k => if(self.live_peers[i].node_id[k] != node_id[k]) { eq = false };
+                    };
+                    if(eq) { return(Some(i), @find_live_peer_idx) };
+                };
+        };
+        None
+    }
+
+    pub(crate) fn broadcast_to_gossip_peers(self: &mut Self, pkt: &Vec<u8>) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_to_gossip_peers)
+        };
+        let gpeers = self.gossip.peers();
+        for(0usize..gpeers.len()) {
+            pi => let _ = self.public_relay.send_packet(&gpeers[pi].node_id, pkt);
+        };
+        self.drain_public_relay_tx()
+    }
+
+    fn push_prop_state_record(self: &Self, out: &mut Vec<u8>, pi: usize) {
+        if(pi >= self.props.len()) { return((), @push_prop_state_record) };
+        let pv = &self.props[pi];
+        let (pos, rot, vel, ang) = if(pv.body_idx < self.phys.bodies.len()) {
+            let b = self.phys.bodies[pv.body_idx];
+            (b.transform.translation, b.transform.rotation, b.linear_velocity, b.angular_velocity)
+        } else {
+            (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO, Vec3::ZERO)
+        };
+        push_u64_le(out, pv.prop_id);
+        push_u32_le(out, pv.owner_seq);
+        push_u64_le(out, pv.held_by_peer);
+        push_vec3_le(out, pos);
+        push_quat_le(out, rot);
+        push_vec3_le(out, vel);
+        push_vec3_le(out, ang)
+    }
+
+    fn make_prop_state_packet(self: &Self, pi: usize) -> Vec<u8> {
+        let mut pkt: Vec<u8> = Vec::with_capacity(3usize + PROP_REC_BYTES);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_PROP_STATE);
+        self.push_prop_state_record(&mut pkt, pi);
+        pkt
+    }
+
+    fn broadcast_prop_state(self: &mut Self, pi: usize) {
+        if(pi >= self.props.len() or { not(self.public_relay.is_connected()) }
+            or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_prop_state)
+        };
+        let pkt = self.make_prop_state_packet(pi);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    pub(crate) fn make_prop_batch_packet(
+        self: &Self,
+        indices: &Vec<usize>,
+        start: usize,
+        count: usize
+    ) -> Vec<u8> {
+        let n = if(count > MAX_PROP_BATCH_COUNT) { MAX_PROP_BATCH_COUNT } else { count };
+        let mut pkt: Vec<u8> = Vec::with_capacity(4usize + n * PROP_REC_BYTES);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_PROP_BATCH);
+        Vec::push(&mut pkt, n as u8);
+        for(0usize..n) { k => self.push_prop_state_record(&mut pkt, indices[start + k]) };
+        pkt
+    }
+
+    pub(crate) fn claim_prop_grab(self: &mut Self, body_idx: usize) {
+        if(body_idx < self.phys.bodies.len()) {
+            self.phys.bodies[body_idx].kind = BodyKind::Dynamic;
+            self.phys.bodies[body_idx].sleeping = false;
+            self.phys.bodies[body_idx].sleep_timer = 0.0f32
+        };
+        if(self.find_prop_by_body(body_idx)) {
+            pi =>
+                let me = self.local_peer_id();
+                self.props[pi].owner_seq = self.props[pi].owner_seq + 1u32;
+                self.props[pi].owner_peer = me;
+                self.props[pi].held_by_peer = me;
+                self.props[pi].remote_has_target = false;
+                self.props[pi].settle_timer = 0.0f32;
+                let _ = self.nexus_db.on_local_grab(self.props[pi].prop_id);
+                self.broadcast_prop_state(pi)
+        };
+    }
+
+    pub(crate) fn release_prop_ownership(self: &mut Self, body_idx: usize, settle_secs: f32) {
+        if(body_idx < self.phys.bodies.len()) {
+            self.phys.bodies[body_idx].kind = BodyKind::Dynamic;
+            self.phys.bodies[body_idx].sleeping = false;
+            self.phys.bodies[body_idx].sleep_timer = 0.0f32
+        };
+        if(self.find_prop_by_body(body_idx)) {
+            pi =>
+                let me = self.local_peer_id();
+                self.props[pi].owner_seq = self.props[pi].owner_seq + 1u32;
+                self.props[pi].owner_peer = me;
+                self.props[pi].held_by_peer = 0u64;
+                self.props[pi].remote_has_target = false;
+                self.props[pi].settle_timer = settle_secs;
+                self.broadcast_prop_state(pi)
+        };
+    }
+
+    pub(crate) fn broadcast_world_op_set_transform(self: &mut Self, slot_id: u64, tf: Transform) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_set_transform)
+        };
+        let (tkind, tid) = match(self.find_prop_by_slot(slot_id)) {
+            Some(pi) => (0u8, self.props[pi].prop_id),
+            None => (1u8, slot_id)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(53);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_SET_TRANSFORM);
+        Vec::push(&mut pkt, tkind);
+        push_u64_le(&mut pkt, tid);
+        push_vec3_le(&mut pkt, tf.translation);
+        push_quat_le(&mut pkt, tf.rotation);
+        push_vec3_le(&mut pkt, tf.scale);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    pub(crate) fn broadcast_world_op_add_joint(
+        self: &mut Self,
+        prop_a: u64,
+        prop_b: u64,
+        kind: JointKind,
+        local_a: Vec3,
+        local_b: Vec3
+    ) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_add_joint)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(61);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_ADD_JOINT);
+        push_u64_le(&mut pkt, prop_a);
+        push_u64_le(&mut pkt, prop_b);
+        match(kind) {
+            JointKind::Fixed(rel_q) => {
+                Vec::push(&mut pkt, 0u8);
+                push_vec3_le(&mut pkt, local_a);
+                push_vec3_le(&mut pkt, local_b);
+                push_quat_le(&mut pkt, rel_q)
+            },
+            JointKind::Spring(rest_len, stiff, damp) => {
+                Vec::push(&mut pkt, 1u8);
+                push_vec3_le(&mut pkt, local_a);
+                push_vec3_le(&mut pkt, local_b);
+                push_f32_le(&mut pkt, rest_len);
+                push_f32_le(&mut pkt, stiff);
+                push_f32_le(&mut pkt, damp);
+                push_f32_le(&mut pkt, 0.0f32)
+            },
+            JointKind::Hinge(ax_a, _ax_b) => {
+                Vec::push(&mut pkt, 2u8);
+                push_vec3_le(&mut pkt, local_a);
+                push_vec3_le(&mut pkt, local_b);
+                push_vec3_le(&mut pkt, ax_a);
+                push_f32_le(&mut pkt, 0.0f32)
+            }
+        };
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn make_world_op_code_packet(self: &Self, op_kind: u8, slot_id: u64, source: &str) -> Vec<u8> {
+        let src_b = source.as_bytes();
+        // Keep datagram + 34B relay framing strictly below 1200B safe MTU.
+        let slen = if(src_b.len() > 1080usize) { 1080usize } else { src_b.len() };
+        let (tkind, tid) = match(self.find_prop_by_slot(slot_id)) {
+            Some(pi) => (0u8, self.props[pi].prop_id),
+            None => (1u8, slot_id)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(15usize + slen);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, op_kind);
+        Vec::push(&mut pkt, tkind);
+        push_u64_le(&mut pkt, tid);
+        push_u16_le(&mut pkt, slen as u16);
+        for(0usize..slen) { i => Vec::push(&mut pkt, src_b[i]) };
+        pkt
+    }
+
+    pub(crate) fn broadcast_world_op_script_reload(self: &mut Self, slot_id: u64, source: &str) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_script_reload)
+        };
+        let pkt = self.make_world_op_code_packet(NX_OP_SCRIPT_RELOAD, slot_id, source);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    pub(crate) fn broadcast_world_op_shader_apply(self: &mut Self, slot_id: u64, source: &str) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_shader_apply)
+        };
+        let pkt = self.make_world_op_code_packet(NX_OP_SHADER_APPLY, slot_id, source);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    pub(crate) fn broadcast_world_op_time_of_day(self: &mut Self, tod: TimeOfDay) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_time_of_day)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(5);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_TIME_OF_DAY);
+        Vec::push(&mut pkt, time_of_day_id(tod) as u8);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    pub(crate) fn broadcast_world_op_mirror(self: &mut Self, enabled: Bool) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_mirror)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(5);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_MIRROR_TOGGLE);
+        Vec::push(&mut pkt, if(enabled) { 1u8 } else { 0u8 });
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    pub(crate) fn broadcast_world_op_emote(self: &mut Self, emote_id: u32) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_emote)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(5);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_EMOTE);
+        Vec::push(&mut pkt, (emote_id & 255u32) as u8);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn broadcast_world_op_avatar_preset(self: &mut Self, preset_id: u8) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_avatar_preset)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(5);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_AVATAR_PRESET);
+        Vec::push(&mut pkt, preset_id);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    pub(crate) fn broadcast_world_op_ribbon_stroke(self: &mut Self, stroke_idx: usize) {
+        if(stroke_idx >= self.brush.strokes.len() or { not(self.public_relay.is_connected()) }
+            or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_ribbon_stroke)
+        };
+        let pkt = make_world_op_ribbon_stroke(&self.brush.strokes[stroke_idx]);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    pub(crate) fn broadcast_world_op_ribbon_clear(self: &mut Self) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_world_op_ribbon_clear)
+        };
+        let mut pkt: Vec<u8> = Vec::with_capacity(4);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_WORLD_OP);
+        Vec::push(&mut pkt, NX_OP_RIBBON_CLEAR);
+        self.broadcast_to_gossip_peers(&pkt)
+    }
+
+    fn send_late_join_snapshot(self: &mut Self, dst_node_id: &Vec<u8>) {
+        if(not(self.public_relay.is_connected())) { return((), @send_late_join_snapshot) };
+        // 1. Replicate any dynamically spawned props (Toolgun cubes/spheres/crates/lights & hovercrafts)
+        let mut spawned_sent = 0usize;
+        for(0usize..self.props.len()) {
+            pi =>
+                if(self.props[pi].spawn_shape < 5u8 and { spawned_sent < 32usize }) {
+                    let pv = &self.props[pi];
+                    let (pos, rot, vel) = if(pv.body_idx < self.phys.bodies.len()) {
+                        let b = self.phys.bodies[pv.body_idx];
+                        (b.transform.translation, b.transform.rotation, b.linear_velocity)
+                    } else {
+                        (Vec3::ZERO, Quat::IDENTITY, Vec3::ZERO)
+                    };
+                    let spkt = make_world_op_spawn_prop(
+                        pv.prop_id,
+                        pv.spawn_shape,
+                        pv.is_tier1,
+                        pos,
+                        rot,
+                        vel
+                    );
+                    let _ = self.public_relay.send_packet(dst_node_id, &spkt);
+                    spawned_sent = spawned_sent + 1usize
+                };
+        };
+        // 2. Collect all modified / held / spawned dynamic prop indices
+        let mut sync_ids: Vec<usize> = Vec::with_capacity(16);
+        for(0usize..self.props.len()) {
+            pi =>
+                let pv = &self.props[pi];
+                if(pv.owner_seq > 0u32 or { pv.held_by_peer != 0u64 } or { pv.spawn_shape < 5u8 }) {
+                    Vec::push(&mut sync_ids, pi)
+                };
+        };
+        // 3. Send MSG_STATE_SYNC header (TimeOfDay + Mirror + first chunk of up to 14 props)
+        let first_n = if(sync_ids.len() > 14usize) { 14usize } else { sync_ids.len() };
+        let mut hdr: Vec<u8> = Vec::with_capacity(6usize + first_n * PROP_REC_BYTES);
+        Vec::push(&mut hdr, 78u8);
+        Vec::push(&mut hdr, 88u8);
+        Vec::push(&mut hdr, NX_MSG_STATE_SYNC);
+        Vec::push(&mut hdr, time_of_day_id(self.homeworld.time_of_day) as u8);
+        Vec::push(&mut hdr, if(self.homeworld.mirror.enabled) { 1u8 } else { 0u8 });
+        Vec::push(&mut hdr, first_n as u8);
+        for(0usize..first_n) { k => self.push_prop_state_record(&mut hdr, sync_ids[k]) };
+        let _ = self.public_relay.send_packet(dst_node_id, &hdr);
+        // 4. Send any remaining props in MSG_PROP_BATCH chunks
+        let mut off = first_n;
+        while({ off < sync_ids.len() }) {
+            let rem = sync_ids.len() - off;
+            let chunk = if(rem > MAX_PROP_BATCH_COUNT) { MAX_PROP_BATCH_COUNT } else { rem };
+            let bpkt = self.make_prop_batch_packet(&sync_ids, off, chunk);
+            let _ = self.public_relay.send_packet(dst_node_id, &bpkt);
+            off = off + chunk
+        };
+        // 5. Replicate active live `#[gpu]` shaders and up to 4 most recent ribbon strokes
+        let max_sh = if(self.live_shaders.len() > 4usize) { 4usize } else {
+            self.live_shaders.len()
+        };
+        for(0usize..max_sh) {
+            si =>
+                let pkt = self.make_world_op_code_packet(
+                    NX_OP_SHADER_APPLY,
+                    self.live_shaders[si].slot_id,
+                    self.live_shaders[si].source.as_str()
+                );
+                let _ = self.public_relay.send_packet(dst_node_id, &pkt);
+        };
+        let scnt = self.brush.strokes.len();
+        let sstart = if(scnt > 4usize) { scnt - 4usize } else { 0usize };
+        for(sstart..scnt) {
+            ri =>
+                let rpkt = make_world_op_ribbon_stroke(&self.brush.strokes[ri]);
+                let _ = self.public_relay.send_packet(dst_node_id, &rpkt);
+        };
+        // 6. NexusDb 1-RTT 64-bucket BLAKE3 Merkle anti-entropy digest!
+        self.sync_new_props_to_db();
+        let mpkt = self.nexus_db.encode_merkle_packet();
+        let _ = self.public_relay.send_packet(dst_node_id, &mpkt);
+    }
+
+    fn apply_remote_prop_record(self: &mut Self, sender_id: u64, buf: &Vec<u8>, off: usize) {
+        if(off + PROP_REC_BYTES > buf.len()) { return((), @apply_remote_prop_record) };
+        let prop_id = read_u64_le_buf(buf, off);
+        let in_seq = read_u32_le_buf(buf, off + 8usize);
+        let in_held = read_u64_le_buf(buf, off + 12usize);
+        let pos = read_vec3_le_buf(buf, off + 20usize, Vec3::ZERO);
+        let rot = read_quat_le_buf(buf, off + 32usize);
+        let vel = read_vec3_le_buf(buf, off + 48usize, Vec3::ZERO);
+        let ang = read_vec3_le_buf(buf, off + 60usize, Vec3::ZERO);
+
+        let pi = self.find_prop_by_id(prop_id) else { return((), @apply_remote_prop_record) };
+        let bi = self.props[pi].body_idx;
+        if(bi >= self.phys.bodies.len()) { return((), @apply_remote_prop_record) };
+
+        let cur_seq = self.props[pi].owner_seq;
+        let cur_owner = self.props[pi].owner_peer;
+        let accept = in_seq > cur_seq or { in_seq == cur_seq and { sender_id == cur_owner } }
+            or { in_seq == cur_seq and { sender_id > cur_owner } };
+        if(not(accept)) { return((), @apply_remote_prop_record) };
+
+        let me = self.local_peer_id();
+        // If another peer stole or took ownership of a prop we were holding, release local grab cleanly!
+        if(sender_id != me) {
+            if(self.grabbed_body == Some(bi)) {
+                self.grabbed_body = None;
+                self.status_msg = String::from("Peer took ") + self.props[pi].name.as_str()
+            };
+            if(self.active_seat_idx) {
+                si =>
+                    if(si < self.seats.len() and { self.seats[si].prop_idx == Some(pi) }
+                        and { in_held != 0u64 } and { in_held != me }) {
+                        let _ = self.exit_active_seat_internal(false);
+                    };
+            };
+        };
+
+        self.props[pi].owner_peer = sender_id;
+        self.props[pi].owner_seq = in_seq;
+        self.props[pi].held_by_peer = in_held;
+        self.props[pi].settle_timer = 0.0f32;
+        self.props[pi].remote_last_rx_s = self.sim_time;
+        // Atomic Predicted zero-pop reconciliation in NexusDb (absorbs delta into smooth visual_err!).
+        self.sync_new_props_to_db();
+        let _ = self.nexus_db.reconcile_remote_body(prop_id, sender_id, in_seq, pos, rot, vel);
+
+        let mut b = self.phys.bodies[bi];
+        if(in_held != 0u64 and { in_held != me }) {
+            // Remotely held or driven: make kinematic so gravity/collisions cannot yank it away!
+            b.kind = BodyKind::Kinematic;
+            b.sleeping = false;
+            b.sleep_timer = 0.0f32;
+            self.props[pi].remote_target_pos = pos;
+            self.props[pi].remote_target_rot = rot;
+            self.props[pi].remote_has_target = true;
+            let dist_sq = (pos - b.transform.translation).length_sq();
+            if(dist_sq > 6.25f32) {
+                b.transform.translation = pos;
+                b.transform.rotation = rot;
+                b.linear_velocity = Vec3::ZERO;
+                b.angular_velocity = Vec3::ZERO
+            } else {
+                b.linear_velocity = vel;
+                b.angular_velocity = ang
+            };
+            self.phys.bodies[bi] = b
+        } else {
+            // Released / thrown / settling / resting: restore dynamic body simulation!
+            b.kind = BodyKind::Dynamic;
+            self.props[pi].remote_has_target = false;
+            let dist_sq = (pos - b.transform.translation).length_sq();
+            if(dist_sq < 0.64f32) {
+                b.transform.translation = b.transform.translation
+                    + (pos - b.transform.translation).scale(0.65f32);
+                b.transform.rotation = b.transform.rotation.slerp(rot, 0.65f32)
+            } else {
+                b.transform.translation = pos;
+                b.transform.rotation = rot
+            };
+            b.linear_velocity = vel;
+            b.angular_velocity = ang;
+            b.update_world_inertia();
+            if(vel.length_sq() > 0.0025f32 or { ang.length_sq() > 0.0025f32 }) {
+                b.sleeping = false;
+                b.sleep_timer = 0.0f32
+            };
+            self.phys.bodies[bi] = b
+        };
+    }
+
+    fn apply_remote_world_op(self: &mut Self, src_id: &Vec<u8>, payload: &Vec<u8>) {
+        if(payload.len() < 4usize) { return((), @apply_remote_world_op) };
+        if(self.social.is_peer_banned(src_id)) { return((), @apply_remote_world_op) };
+        let op = payload[3];
+        if(op == NX_OP_SPAWN_PROP or { op == NX_OP_SET_TRANSFORM } or { op == NX_OP_ADD_JOINT }
+            or { op == NX_OP_SCRIPT_RELOAD } or { op == NX_OP_SHADER_APPLY }
+            or { op == NX_OP_RIBBON_STROKE } or { op == NX_OP_RIBBON_CLEAR }) {
+            let act = if(op == NX_OP_SPAWN_PROP) {
+                PermissionAction::SpawnProp
+            } else if(op == NX_OP_SCRIPT_RELOAD) {
+                PermissionAction::RunScript
+            } else if(op == NX_OP_SHADER_APPLY) {
+                PermissionAction::ApplyShader
+            } else {
+                PermissionAction::EditSlot
+            };
+            if(not(self.social.can_peer_perform(src_id, SlotId { raw: 0u64 }, act))) {
+                return((), @apply_remote_world_op)
+            };
+        };
+        if(op == NX_OP_SPAWN_PROP) {
+            if(payload.len() < 54usize or { self.props.len() >= MAX_SYNC_PROPS }) {
+                return((), @apply_remote_world_op)
+            };
+            let prop_id = read_u64_le_buf(payload, 4usize);
+            if(self.find_prop_by_id(prop_id).is_some()) {
+                return((), @apply_remote_world_op)
+            };
+            let shape_id = payload[12] as u32;
+            let signed_t1 = payload[13] != 0u8;
+            let pos = read_vec3_le_buf(payload, 14usize, Vec3::new(0.0f32, 1.0f32, 0.0f32));
+            let rot = read_quat_le_buf(payload, 26usize);
+            let vel = read_vec3_le_buf(payload, 42usize, Vec3::ZERO);
+            let sender_id = peer_id_from_node(src_id);
+            if(shape_id == 4u32) {
+                let _ = self.spawn_hovercraft_internal(prop_id, pos, rot, vel, sender_id, false);
+            } else {
+                let _ = self.spawn_prop_internal(
+                    prop_id,
+                    pos,
+                    rot,
+                    vel,
+                    shape_id,
+                    signed_t1,
+                    sender_id,
+                    false
+                );
+            }
+        } else if(op == NX_OP_SET_TRANSFORM) {
+            if(payload.len() < 53usize) { return((), @apply_remote_world_op) };
+            let tkind = payload[4];
+            let tid = read_u64_le_buf(payload, 5usize);
+            let pos = read_vec3_le_buf(payload, 13usize, Vec3::ZERO);
+            let rot = read_quat_le_buf(payload, 25usize);
+            let scl = read_vec3_le_buf(payload, 41usize, Vec3::ONE);
+            let tf = Transform { translation: pos, rotation: rot, scale: scl };
+            if(tkind == 0u8) {
+                if(self.find_prop_by_id(tid)) {
+                    pi =>
+                        let sid = self.props[pi].slot_id.raw;
+                        self.apply_slot_transform(sid, tf)
+                };
+            } else {
+                self.apply_slot_transform(tid, tf)
+            }
+        } else if(op == NX_OP_ADD_JOINT) {
+            if(payload.len() < 61usize or { self.phys.joints.len() >= MAX_SYNC_JOINTS }) {
+                return((), @apply_remote_world_op)
+            };
+            let prop_a = read_u64_le_buf(payload, 4usize);
+            let prop_b = read_u64_le_buf(payload, 12usize);
+            let jkind_id = payload[20];
+            let local_a = read_vec3_le_buf(payload, 21usize, Vec3::ZERO);
+            let local_b = read_vec3_le_buf(payload, 33usize, Vec3::ZERO);
+            let pa_idx = self.find_prop_by_id(prop_a) else { return((), @apply_remote_world_op) };
+            let ba = self.props[pa_idx].body_idx;
+            let bb = if(prop_b == 0u64) {
+                WORLD_BODY
+            } else {
+                match(self.find_prop_by_id(prop_b)) {
+                    Some(pb_idx) => self.props[pb_idx].body_idx,
+                    None => return((), @apply_remote_world_op)
+                }
+            };
+            if(ba == bb) { return((), @apply_remote_world_op) };
+            let kind = if(jkind_id == 0u8) {
+                JointKind::Fixed(read_quat_le_buf(payload, 45usize))
+            } else if(jkind_id == 1u8) {
+                let rlen = max_f32(sanitize_f32(read_f32_le_buf(payload, 45usize), 1.0f32), 0.1f32);
+                let stiff = clamp_f32(
+                    sanitize_f32(read_f32_le_buf(payload, 49usize), 240.0f32),
+                    1.0f32,
+                    2000.0f32
+                );
+                let damp = clamp_f32(
+                    sanitize_f32(read_f32_le_buf(payload, 53usize), 12.0f32),
+                    0.0f32,
+                    200.0f32
+                );
+                JointKind::Spring(rlen, stiff, damp)
+            } else {
+                let ax = read_vec3_le_buf(payload, 45usize, Vec3::X).normalize_or(Vec3::X);
+                JointKind::Hinge(ax, ax)
+            };
+            let _ = self.phys.add_joint(ba, bb, local_a, local_b, kind);
+            if(bb != WORLD_BODY) {
+                if(self.find_prop_by_id(prop_b)) {
+                    pb_idx =>
+                        let _ = glue_slots(
+                            &mut self.nexus_db.db,
+                            self.props[pa_idx].slot_id,
+                            self.props[pb_idx].slot_id
+                        );
+                };
+            };
+        } else if(op == NX_OP_SCRIPT_RELOAD) {
+            if(payload.len() < 15usize) { return((), @apply_remote_world_op) };
+            let tkind = payload[4];
+            let tid = read_u64_le_buf(payload, 5usize);
+            let slen = read_u16_le_buf(payload, 13usize) as usize;
+            if(slen == 0usize or { 15usize + slen > payload.len() }) {
+                return((), @apply_remote_world_op)
+            };
+            let src = read_utf8_slice(payload, 15usize, slen);
+            let sid = if(tkind == 0u8) {
+                match(self.find_prop_by_id(tid)) {
+                    Some(pi) => self.props[pi].slot_id.raw,
+                    None => return((), @apply_remote_world_op)
+                }
+            } else {
+                tid
+            };
+            let _ = self.reload_script_for_slot_internal(sid, src.as_str(), false);
+        } else if(op == NX_OP_SHADER_APPLY) {
+            if(payload.len() < 15usize) { return((), @apply_remote_world_op) };
+            let tkind = payload[4];
+            let tid = read_u64_le_buf(payload, 5usize);
+            let slen = read_u16_le_buf(payload, 13usize) as usize;
+            if(slen == 0usize or { 15usize + slen > payload.len() }) {
+                return((), @apply_remote_world_op)
+            };
+            let src = read_utf8_slice(payload, 15usize, slen);
+            let sid = if(tkind == 0u8) {
+                match(self.find_prop_by_id(tid)) {
+                    Some(pi) => self.props[pi].slot_id.raw,
+                    None => return((), @apply_remote_world_op)
+                }
+            } else {
+                tid
+            };
+            let _ = self.compile_live_shader_for_slot_internal(sid, src.as_str(), false, true);
+        } else if(op == NX_OP_TIME_OF_DAY) {
+            if(payload.len() >= 5usize) {
+                self.set_time_of_day_internal(time_of_day_from_u32(payload[4] as u32), false)
+            };
+        } else if(op == NX_OP_MIRROR_TOGGLE) {
+            if(payload.len() >= 5usize) {
+                self.set_mirror_enabled_internal(payload[4] != 0u8, false)
+            };
+        } else if(op == NX_OP_EMOTE) {
+            if(payload.len() >= 5usize) {
+                let em = payload[4] as u32;
+                if(self.find_live_peer_idx(src_id)) {
+                    lpi =>
+                        self.live_peers[lpi].emote_id = em;
+                        self.live_peers[lpi].emote.set_emote(emote_kind_from_u32(em));
+                        self.live_peers[lpi].last_seen_s = self.sim_time
+                };
+            };
+        } else if(op == NX_OP_AVATAR_PRESET) {
+            if(payload.len() >= 5usize) {
+                let pr = payload[4];
+                if(self.find_live_peer_idx(src_id)) {
+                    lpi =>
+                        self.live_peers[lpi].preset_id = pr;
+                        self.live_peers[lpi].last_seen_s = self.sim_time
+                };
+            };
+        } else if(op == NX_OP_RIBBON_STROKE) {
+            if(payload.len() < 30usize) { return((), @apply_remote_world_op) };
+            let cr = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 4usize), 0.3f32),
+                0.0f32,
+                1.0f32
+            );
+            let cg = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 8usize), 0.8f32),
+                0.0f32,
+                1.0f32
+            );
+            let cb = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 12usize), 1.0f32),
+                0.0f32,
+                1.0f32
+            );
+            let ca = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 16usize), 1.0f32),
+                0.0f32,
+                1.0f32
+            );
+            let w = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 20usize), 0.055f32),
+                0.002f32,
+                0.5f32
+            );
+            let em = clamp_f32(
+                sanitize_f32(read_f32_le_buf(payload, 24usize), 1.25f32),
+                0.0f32,
+                4.0f32
+            );
+            let pcnt = read_u16_le_buf(payload, 28usize) as usize;
+            if(pcnt < 2usize or { pcnt > 64usize }
+                or { 30usize + pcnt * 24usize > payload.len() }) {
+                return((), @apply_remote_world_op)
+            };
+            let mut stroke = RibbonStroke::new(Color::rgba(cr, cg, cb, ca), w, em);
+            for(0usize..pcnt) {
+                i =>
+                    let base = 30usize + i * 24usize;
+                    let p = read_vec3_le_buf(payload, base, Vec3::ZERO);
+                    let n = read_vec3_le_buf(payload, base + 12usize, Vec3::UP);
+                    Vec::push(&mut stroke.points, StrokePoint::new(p, n))
+            };
+            while({ self.brush.strokes.len() >= self.brush.max_strokes }) {
+                let _ = Vec::remove(&mut self.brush.strokes, 0usize);
+            };
+            Vec::push(&mut self.brush.strokes, stroke);
+            self.brush_dirty = true
+        } else if(op == NX_OP_RIBBON_CLEAR) {
+            self.brush.clear();
+            self.brush_dirty = true
+        } else {};
+    }
+
+    pub fn relay_set_url(self: &mut Self, raw_url: &str) {
+        let ws = relay_ws_url(raw_url);
+        if(ws.len() == 0usize) { return((), @relay_set_url) };
+        self.public_relay_url = clone(&ws);
+        self.room.relay_url = clone(&ws);
+        let seed_copy = clone_rgba_bytes(&self.identity_seed);
+        self.public_relay = new_public_relay_client_str(seed_copy, ws.as_str(), "iroh-relay-v3");
+        self.relay_connected = false
+    }
+
+    pub(crate) fn drain_public_relay_tx(self: &mut Self) {
+        let mut guard = 0usize;
+        while({ guard < 64usize }) {
+            match(self.public_relay.poll_ws_tx()) {
+                Some(frame) => {
+                    if(self.relay_tx_queue.len() < 128usize) {
+                        Vec::push(&mut self.relay_tx_queue, frame)
+                    };
+                    guard = guard + 1usize
+                },
+                None => { guard = 64usize }
+            }
+        }
+    }
+
+    pub fn relay_set_protocol(self: &mut Self, subproto: &str) {
+        self.public_relay.set_negotiated_protocol(subproto);
+        self.relay_connected = false;
+        self.drain_public_relay_tx()
+    }
+
+    pub fn relay_keepalive(self: &mut Self) {
+        let _ = self.public_relay.send_keepalive_ping();
+        self.drain_public_relay_tx()
+    }
+
+    pub fn relay_dial_host(self: &mut Self, host_node_id: &Vec<u8>) {
+        if(host_node_id.len() != 32usize) { return((), @relay_dial_host) };
+        if(bytes_eq_local(host_node_id, &self.public_relay.node_id)) {
+            return((), @relay_dial_host)
+        };
+        self.relay_host_node_id = Some(clone_rgba_bytes(host_node_id));
+        if(self.public_relay.is_connected()) {
+            let hello = self.gossip.make_hello();
+            let pose = self.make_live_pose_packet();
+            let _ = self.public_relay.send_packet(host_node_id, &hello);
+            let _ = self.public_relay.send_packet(host_node_id, &pose);
+            self.drain_public_relay_tx()
+        } else {
+            let mut dup = false;
+            for(0usize..self.pending_dial_hosts.len()) {
+                i => if(bytes_eq_local(&self.pending_dial_hosts[i], host_node_id)) {
+                    dup = true
+                };
+            };
+            if(not(dup) and { self.pending_dial_hosts.len() < 8usize }) {
+                Vec::push(&mut self.pending_dial_hosts, clone_rgba_bytes(host_node_id))
+            };
+        };
+    }
+
+    // Background-tab safe pose heartbeat: lets JS keep our avatar visible even when rAF is throttled.
+    pub fn relay_broadcast_pose_now(self: &mut Self) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @relay_broadcast_pose_now)
+        };
+        let pkt = self.make_live_pose_packet();
+        let gpeers = self.gossip.peers();
+        for(0usize..gpeers.len()) {
+            pi => let _ = self.public_relay.send_packet(&gpeers[pi].node_id, &pkt);
+        };
+        self.drain_public_relay_tx()
+    }
+
+    fn handle_endpoint_gone(self: &mut Self, gone_id: &Vec<u8>) {
+        let _ = self.gossip.remove_peer(gone_id);
+        self.social.on_peer_gone(gone_id);
+        self.archipelago.on_neighbor_gone(gone_id);
+        if(self.find_live_peer_idx(gone_id)) {
+            idx => let _ = Vec::remove(&mut self.live_peers, idx);
+        };
+        // Release any physics prop currently held by the disconnected peer so it drops cleanly.
+        let gone_pid = peer_id_from_node(gone_id);
+        for(0usize..self.props.len()) {
+            pi =>
+                if(self.props[pi].held_by_peer == gone_pid) {
+                    self.props[pi].held_by_peer = 0u64;
+                    self.props[pi].remote_has_target = false;
+                    let bi = self.props[pi].body_idx;
+                    if(bi < self.phys.bodies.len()) {
+                        self.phys.bodies[bi].kind = BodyKind::Dynamic;
+                        self.phys.bodies[bi].sleeping = false;
+                        self.phys.bodies[bi].sleep_timer = 0.0f32
+                    };
+                };
+        };
+        let mut dup = false;
+        for(0usize..self.pending_gone_nodes.len()) {
+            i => if(bytes_eq_local(&self.pending_gone_nodes[i], gone_id)) { dup = true };
+        };
+        if(not(dup)) {
+            if(self.pending_gone_nodes.len() >= 16usize) {
+                let _ = Vec::remove(&mut self.pending_gone_nodes, 0usize);
+            };
+            Vec::push(&mut self.pending_gone_nodes, clone_rgba_bytes(gone_id))
+        };
+    }
+
+    pub fn relay_on_ws_frame(self: &mut Self, frame: &Vec<u8>) -> Bool {
+        let was_conn = self.public_relay.is_connected();
+        let ok = self.public_relay.on_ws_frame(frame);
+        let now_conn = self.public_relay.is_connected();
+        self.relay_connected = now_conn;
+        if(not(was_conn) and { now_conn }) {
+            self.status_msg = String::from("Public Iroh Relay connected!");
+            let hello = self.gossip.make_hello();
+            let pose = self.make_live_pose_packet();
+            let mut dialed_any: Vec<Vec<u8>> = Vec::with_capacity(8);
+            let hid_opt = match(&self.relay_host_node_id) {
+                Some(h) => Some(clone_rgba_bytes(h)),
+                None => None
+            };
+            if(hid_opt) {
+                hid =>
+                    if(not(bytes_eq_local(&hid, &self.public_relay.node_id))) {
+                        let _ = self.public_relay.send_packet(&hid, &hello);
+                        let _ = self.public_relay.send_packet(&hid, &pose);
+                        Vec::push(&mut dialed_any, hid)
+                    };
+            };
+            let mut queued: Vec<Vec<u8>> = Vec::with_capacity(self.pending_dial_hosts.len());
+            for(0usize..self.pending_dial_hosts.len()) {
+                i => Vec::push(&mut queued, clone_rgba_bytes(&self.pending_dial_hosts[i]))
+            };
+            Vec::clear(&mut self.pending_dial_hosts);
+            for(0usize..queued.len()) {
+                qi =>
+                    let mut already = false;
+                    for(0usize..dialed_any.len()) {
+                        di => if(bytes_eq_local(&dialed_any[di], &queued[qi])) {
+                            already = true
+                        };
+                    };
+                    if(not(already)
+                        and {
+                            not(bytes_eq_local(&queued[qi], &self.public_relay.node_id))
+                        }) {
+                        let _ = self.public_relay.send_packet(&queued[qi], &hello);
+                        let _ = self.public_relay.send_packet(&queued[qi], &pose);
+                        Vec::push(&mut dialed_any, clone_rgba_bytes(&queued[qi]))
+                    };
+            };
+        };
+        let mut ev_guard = 0usize;
+        while({ ev_guard < 32usize }) {
+            match(self.public_relay.poll_event()) {
+                Some(ev) => {
+                    match(ev) {
+                        PublicRelayEvent::EndpointGone(gone_id) => {
+                            self.handle_endpoint_gone(&gone_id)
+                        },
+                        _ => {}
+                    };
+                    ev_guard = ev_guard + 1usize
+                },
+                None => { ev_guard = 32usize }
+            }
+        };
+        let now_ms = (self.sim_time * 1000.0f32) as u64;
+        let mut guard = 0usize;
+        while({ guard < 64usize }) {
+            match(self.public_relay.poll_rx_packet()) {
+                Some((src_id, payload)) => {
+                    self.handle_public_relay_packet(&src_id, &payload, now_ms);
+                    guard = guard + 1usize
+                },
+                None => { guard = 64usize }
+            }
+        };
+        self.drain_public_relay_tx();
+        ok
+    }
+
+    pub(crate) fn make_live_pose_packet(self: &Self) -> Vec<u8> {
+        let mut pkt: Vec<u8> = Vec::with_capacity(38);
+        Vec::push(&mut pkt, 78u8); // 'N'
+        Vec::push(&mut pkt, 88u8); // 'X'
+        Vec::push(&mut pkt, 1u8); // Pose
+        push_f32_le(&mut pkt, self.character.position.x);
+        push_f32_le(&mut pkt, self.character.position.y);
+        push_f32_le(&mut pkt, self.character.position.z);
+        push_f32_le(&mut pkt, self.character.velocity.x);
+        push_f32_le(&mut pkt, self.character.velocity.y);
+        push_f32_le(&mut pkt, self.character.velocity.z);
+        push_f32_le(&mut pkt, self.avatar_yaw);
+        push_f32_le(&mut pkt, self.camera.pitch);
+        Vec::push(&mut pkt, emote_kind_id(self.local_avatar.emote.active) as u8);
+        Vec::push(&mut pkt, self.local_avatar_preset);
+        // Optional trailing byte 37: bit0=holding_body, bits1..3=tool_id, bit4=crouching, bit5=grounded
+        let mut ht: u8 = ((tool_mode_id(self.active_tool) as u8) & 7u8) << 1u8;
+        if(self.grabbed_body.is_some()) { ht = ht | 1u8 };
+        if(self.character.crouching) { ht = ht | 16u8 };
+        if(self.character.grounded) { ht = ht | 32u8 };
+        Vec::push(&mut pkt, ht);
+        pkt
+    }
+
+    fn handle_public_relay_packet(
+        self: &mut Self,
+        src_id: &Vec<u8>,
+        payload: &Vec<u8>,
+        now_ms: u64
+    ) {
+        if(payload.len() == 0usize) { return((), @handle_public_relay_packet) };
+        if(is_gossip_msg(payload)) {
+            let is_hello = match(decode_gossip_msg(payload)) {
+                Some(GossipMsg::Hello(_, _)) => true,
+                _ => false
+            };
+            let replies = self.gossip.on_gossip_packet(src_id, payload, now_ms);
+            for(0usize..replies.len()) {
+                i =>
+                    let pair = &replies[i];
+                    let _ = self.public_relay.send_packet(&pair.0, &pair.1);
+            };
+            // Immediately share our live avatar pose & identity so new peers render us within <100ms!
+            let pose_pkt = self.make_live_pose_packet();
+            let _ = self.public_relay.send_packet(src_id, &pose_pkt);
+            let id_pkt = self.make_identity_packet();
+            let _ = self.public_relay.send_packet(src_id, &id_pkt);
+            if(is_hello) {
+                self.send_late_join_snapshot(src_id);
+                self.social.asset_stream.on_peer_joined(src_id);
+                if(self.archipelago.encode_local_digest_opt()) {
+                    dpkt => let _ = self.public_relay.send_packet(src_id, &dpkt);
+                };
+            };
+            return((), @handle_public_relay_packet)
+        };
+        if(ArchipelagoBridge::is_digest_packet(payload)) {
+            let _ = self.archipelago.on_digest_packet(src_id, payload, now_ms);
+            return((), @handle_public_relay_packet)
+        };
+        if(SocialBridge::is_rtc_pkt(payload)) {
+            self.social.rtc_on_packet(src_id, payload, now_ms);
+            return((), @handle_public_relay_packet)
+        };
+        if(SocialBridge::is_asset_pkt(payload)) {
+            self.social.on_asset_packet(src_id, payload, now_ms);
+            return((), @handle_public_relay_packet)
+        };
+        if(payload[0] == PRESENCE_WIRE_MAGIC) {
+            if(decode_presence(payload)) {
+                pres =>
+                    if(CommonsDirectory::upsert(&mut self.commons, pres, now_ms)) {
+                        self.docks_dirty = true
+                    };
+            };
+            return((), @handle_public_relay_packet)
+        };
+        if(payload.len() < 3usize or { payload[0] != 78u8 } or { payload[1] != 88u8 }) {
+            return((), @handle_public_relay_packet)
+        };
+        let msg_type = payload[2];
+        // Compact Nexus Live Pose packet: ['N','X', 1, 8x f32, 1x u8 emote, optional 1x u8 preset] = 36-37 bytes
+        if(msg_type == NX_MSG_POSE and { payload.len() >= 36usize }) {
+            let px = sanitize_f32(read_f32_le_buf(payload, 3usize), 0.0f32);
+            let py = sanitize_f32(read_f32_le_buf(payload, 7usize), 0.0f32);
+            let pz = sanitize_f32(read_f32_le_buf(payload, 11usize), 0.0f32);
+            let vx = sanitize_f32(read_f32_le_buf(payload, 15usize), 0.0f32);
+            let vy = sanitize_f32(read_f32_le_buf(payload, 19usize), 0.0f32);
+            let vz = sanitize_f32(read_f32_le_buf(payload, 23usize), 0.0f32);
+            let yaw = sanitize_f32(read_f32_le_buf(payload, 27usize), 0.0f32);
+            let pitch = sanitize_f32(read_f32_le_buf(payload, 31usize), 0.0f32);
+            let emote = payload[35] as u32;
+            let preset = if(payload.len() >= 37usize) { payload[36] } else { 1u8 };
+            let holding_tool = if(payload.len() >= 38usize) { payload[37] } else { 32u8 };
+            let mut found = false;
+            if(self.find_live_peer_idx(src_id)) {
+                i =>
+                    self.live_peers[i].pos = Vec3::new(px, py, pz);
+                    self.live_peers[i].vel = Vec3::new(vx, vy, vz);
+                    self.live_peers[i].yaw = yaw;
+                    self.live_peers[i].pitch = pitch;
+                    if(self.live_peers[i].emote_id != emote) {
+                        self.live_peers[i].emote_id = emote;
+                        self.live_peers[i].emote.set_emote(emote_kind_from_u32(emote))
+                    };
+                    self.live_peers[i].preset_id = preset;
+                    self.live_peers[i].holding_tool = holding_tool;
+                    self.live_peers[i].last_seen_s = self.sim_time;
+                    found = true
+            };
+            if(not(found) and { self.live_peers.len() < 16usize }) {
+                let mut em_st = EmoteState::new();
+                em_st.set_emote(emote_kind_from_u32(emote));
+                let init_p = Vec3::new(px, py, pz);
+                Vec::push(&mut self.live_peers, LiveRelayPeer {
+                    node_id: clone_rgba_bytes(src_id),
+                    pos: init_p,
+                    render_pos: init_p,
+                    vel: Vec3::new(vx, vy, vz),
+                    yaw: yaw,
+                    render_yaw: yaw,
+                    pitch: pitch,
+                    emote_id: emote,
+                    preset_id: preset,
+                    holding_tool: holding_tool,
+                    locomotion: Locomotion::new(),
+                    emote: em_st,
+                    last_seen_s: self.sim_time
+                })
+            };
+            // Self-heal bidirectional gossip if we received a pose before completing Hello/PeerList.
+            if(not(self.gossip.has_peer(src_id))) {
+                let hello = self.gossip.make_hello();
+                let _ = self.public_relay.send_packet(src_id, &hello);
+            };
+            self.archipelago.on_neighbor_pose(src_id, Vec3::new(px, py, pz), now_ms);
+            let _ = self.social.ensure_peer(&mut self.scene, src_id, "");
+            let p_voice_rx = self.social.peer_voice_level(src_id);
+            self.nexus_db.push_remote_avatar_sample(
+                peer_id_from_node(src_id),
+                now_ms,
+                Vec3::new(px, py, pz),
+                yaw,
+                p_voice_rx
+            );
+        } else if(msg_type == NX_MSG_PROP_STATE) {
+            let sender_id = peer_id_from_node(src_id);
+            self.apply_remote_prop_record(sender_id, payload, 3usize)
+        } else if(msg_type == NX_MSG_PROP_BATCH) {
+            if(payload.len() >= 4usize) {
+                let sender_id = peer_id_from_node(src_id);
+                let cnt = payload[3] as usize;
+                let max_cnt = if(cnt > MAX_PROP_BATCH_COUNT) { MAX_PROP_BATCH_COUNT } else { cnt };
+                for(0usize..max_cnt) {
+                    k =>
+                        self.apply_remote_prop_record(
+                            sender_id,
+                            payload,
+                            4usize + k * PROP_REC_BYTES
+                        )
+                };
+            };
+        } else if(msg_type == NX_MSG_WORLD_OP) {
+            self.apply_remote_world_op(src_id, payload)
+        } else if(msg_type == NX_MSG_STATE_SYNC) {
+            if(payload.len() >= 6usize) {
+                let sender_id = peer_id_from_node(src_id);
+                self.set_time_of_day_internal(time_of_day_from_u32(payload[3] as u32), false);
+                self.set_mirror_enabled_internal(payload[4] != 0u8, false);
+                let cnt = payload[5] as usize;
+                let max_cnt = if(cnt > MAX_PROP_BATCH_COUNT) { MAX_PROP_BATCH_COUNT } else { cnt };
+                for(0usize..max_cnt) {
+                    k =>
+                        self.apply_remote_prop_record(
+                            sender_id,
+                            payload,
+                            6usize + k * PROP_REC_BYTES
+                        )
+                };
+            };
+        } else if(msg_type == NX_MSG_CHAT) {
+            if(payload.len() >= 5usize and { not(self.social.is_peer_banned(src_id)) }) {
+                let nlen = payload[3] as usize;
+                let tlen = payload[4] as usize;
+                if(payload.len() >= 5usize + nlen + tlen) {
+                    let sname = read_utf8_slice(payload, 5usize, nlen);
+                    let txt = read_utf8_slice(payload, 5usize + nlen, tlen);
+                    if(txt.len() > 0usize) {
+                        let _ = self.social.push_chat(sname.as_str(), txt.as_str());
+                    };
+                };
+            };
+        } else if(msg_type == NX_MSG_IDENTITY) {
+            if(payload.len() >= 36usize) {
+                let mut rpk: [u8; 32] = [0u8; 32];
+                for(0usize..32usize) { k => rpk[k] = payload[3usize + k] };
+                let nlen = payload[35] as usize;
+                let dname = if(payload.len() >= 36usize + nlen) {
+                    read_utf8_slice(payload, 36usize, nlen)
+                } else {
+                    String::from("Peer")
+                };
+                self.social.update_peer_identity(
+                    &mut self.scene,
+                    src_id,
+                    rpk,
+                    dname.as_str(),
+                    self.room.slug.as_str(),
+                    self.public_relay_url.as_str(),
+                    now_ms
+                )
+            };
+        } else if(msg_type == NX_MSG_MOD_EVENT) {
+            if(payload.len() >= 37usize) {
+                let kind = payload[3];
+                let mut tgt: [u8; 32] = [0u8; 32];
+                for(0usize..32usize) { k => tgt[k] = payload[4usize + k] };
+                let arg = payload[36];
+                if(kind == 1u8) {
+                    let _ = self.social.permissions.set_peer_role(
+                        tgt,
+                        nexus_social::role_from_rank(arg)
+                    );
+                };
+            };
+        } else if(msg_type == NX_MSG_DB_DELTA) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                let src_pk = vec_to_bytes32(src_id);
+                let role_rank = nexus_social::role_rank(
+                    self.social.permissions.effective_role(src_pk, SlotId::new(1u64))
+                );
+                if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
+                    let _ = self.nexus_db.decode_and_apply_delta_packet(&src_pk, payload);
+                };
+            };
+        } else if(msg_type == NX_MSG_DB_MOVE) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                let src_pk = vec_to_bytes32(src_id);
+                let role_rank = nexus_social::role_rank(
+                    self.social.permissions.effective_role(src_pk, SlotId::new(1u64))
+                );
+                if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
+                    let _ = self.nexus_db.decode_and_apply_move_packet(payload);
+                };
+            };
+        } else if(msg_type == NX_MSG_DB_MERKLE) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                self.sync_new_props_to_db();
+                let reply_pkts = self.nexus_db.handle_remote_merkle_packet(payload);
+                for(0usize..reply_pkts.len()) {
+                    ri => let _ = self.public_relay.send_packet(src_id, &reply_pkts[ri]);
+                };
+                if(reply_pkts.len() > 0usize) { self.drain_public_relay_tx() };
+            };
+        } else if(msg_type == NX_MSG_LASER_BEAM) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                if(NexusDbBridge::decode_laser_packet(payload)) {
+                    l => {
+                        let pid = peer_id_from_node(src_id);
+                        let mut found = false;
+                        for(0usize..self.remote_lasers.len()) {
+                            i => if(self.remote_lasers[i].peer_id == pid) {
+                                self.remote_lasers[i].active = l.0;
+                                self.remote_lasers[i].origin = l.1;
+                                self.remote_lasers[i].hit = l.2;
+                                self.remote_lasers[i].color = l.3;
+                                self.remote_lasers[i].last_rx_s = self.sim_time;
+                                found = true;
+                            };
+                        };
+                        if(not(found) and { self.remote_lasers.len() < 16usize }) {
+                            Vec::push(&mut self.remote_lasers, RemoteLaserBeam {
+                                peer_id: pid,
+                                active: l.0,
+                                origin: l.1,
+                                hit: l.2,
+                                color: l.3,
+                                last_rx_s: self.sim_time
+                            });
+                        };
+                    }
+                };
+            };
+        } else if(msg_type == NX_MSG_SCRIPT_SYNC) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                let src_pk = vec_to_bytes32(src_id);
+                let role_rank = nexus_social::role_rank(
+                    self.social.permissions.effective_role(src_pk, SlotId::new(1u64))
+                );
+                if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
+                    if(NexusDbBridge::decode_script_sync_packet(payload)) {
+                        sc => {
+                            let _ = self.reload_script_for_slot_internal(
+                                sc.0, sc.1.as_str(), false
+                            );
+                        }
+                    };
+                };
+            };
+        } else {};
+    }
+
+    pub fn share_join_url(self: &Self, base_url: &str) -> String {
+        encode_join_url(
+            base_url,
+            &self.public_relay.node_id,
+            self.public_relay_url.as_str(),
+            self.room.slug.as_str()
+        )
+    }
+
+    pub fn encode_pkarr_for_room_with_peers(
+        self: &Self,
+        extra_peers: &Vec<Vec<u8>>,
+        timestamp_us: u64,
+        ttl: u32
+    ) -> Option<Vec<u8>> {
+        let mut merged: Vec<Vec<u8>> = Vec::with_capacity(4);
+        let gpeers = self.gossip.peers();
+        for(0usize..gpeers.len()) {
+            i => if(merged.len() < 3usize) {
+                let nid = clone_rgba_bytes(&gpeers[i].node_id);
+                Vec::push(&mut merged, nid)
+            };
+        };
+        for(0usize..extra_peers.len()) {
+            i => if(merged.len() < 3usize and { extra_peers[i].len() == 32usize }) {
+                let eid = clone_rgba_bytes(&extra_peers[i]);
+                Vec::push(&mut merged, eid)
+            };
+        };
+        encode_room_pkarr_payload_with_peers(
+            self.room.slug.as_str(),
+            &self.public_relay.node_id,
+            &merged,
+            self.public_relay_url.as_str(),
+            timestamp_us,
+            ttl
+        )
+    }
+
+    pub fn encode_pkarr_for_room(self: &Self, timestamp_us: u64, ttl: u32) -> Option<Vec<u8>> {
+        let empty: Vec<Vec<u8>> = Vec::new();
+        self.encode_pkarr_for_room_with_peers(&empty, timestamp_us, ttl)
+    }
+
+    pub fn verify_pkarr_for_room(self: &Self, payload: &Vec<u8>) -> Option<RoomPkarrRecord> {
+        verify_room_pkarr_payload(self.room.slug.as_str(), payload)
+    }
+
+    pub fn toggle_public_dock(self: &mut Self, enabled: Bool) {
+        self.public_dock_enabled = enabled;
+        let my_key = vec_to_bytes32(&self.public_relay.node_id);
+        let now_ms = (self.sim_time * 1000.0f32) as u64;
+        if(enabled) {
+            let pres = SpacePresence {
+                owner_pubkey: my_key,
+                space_slug: clone(&self.room.slug),
+                title: String::from("Public Sanctuary: ") + self.room.slug.as_str(),
+                peer_count: (1usize + self.gossip.peer_count()) as u32,
+                merkle_root: zero_bytes32(),
+                relay_url: clone(&self.public_relay_url),
+                is_public: true,
+                last_seen_ms: now_ms,
+                seq: self.frame_count + 1u64
+            };
+            let _ = CommonsDirectory::upsert(&mut self.commons, pres, now_ms);
+            self.docks_dirty = true;
+            self.status_msg = String::from("Public Dock: HOSTING at r=30m")
+        } else {
+            let _ = CommonsDirectory::undock(&mut self.commons, &my_key);
+            self.docks_dirty = true;
+            self.status_msg = String::from("Public Dock: Private")
+        }
+    }
+
+    // =========================================================================
+
+    pub fn pump_net(self: &mut Self, dt_ms: i64) {
+        let step_ms = if(dt_ms < 1i64) { 1i64 } else { dt_ms };
+        self.relay.clock_ms = self.relay.clock_ms + step_ms;
+        let ls = &mut self.local_session;
+        let bs = &mut self.bot_session;
+        let relay = &mut self.relay;
+        let tx_out = &mut self.pending_relay_tx;
+        let bot_on = self.bot_enabled;
+        let local_id_len = ls.node_id.len();
+        let mut local_id_copy: Vec<u8> = Vec::with_capacity(local_id_len);
+        for(0..local_id_len) { i => Vec::push(&mut local_id_copy, ls.node_id[i]) };
+        handle {
+            ls.tick();
+            if(bot_on) { bs.tick() };
+            ls.tick()
+        } {
+            v => v,
+            net_send(src, frame) => {
+                let mut is_local = src.len() == local_id_copy.len();
+                if(is_local) {
+                    for(0..src.len()) {
+                        i => if(src[i] != local_id_copy[i]) { is_local = false };
+                    }
+                };
+                if(is_local and { tx_out.len() < 16usize }) {
+                    let mut dup: Vec<u8> = Vec::with_capacity(frame.len());
+                    for(0..frame.len()) { i => Vec::push(&mut dup, frame[i]) };
+                    Vec::push(tx_out, dup)
+                };
+                relay.deliver(&src, &frame)
+            },
+            net_recv(node) => relay.poll(&node),
+            net_now_ms() => relay.clock_ms,
+            net_sleep_ms(ms) => relay.clock_ms = relay.clock_ms + ms
+        }
+    }
+
+    pub fn drain_relay_tx_bytes(self: &mut Self) -> Vec<u8> {
+        let frames = replace(&mut self.pending_relay_tx, Vec::new());
+        let mut out: Vec<u8> = Vec::new();
+        for(0..frames.len()) {
+            i =>
+                let f = &frames[i];
+                let flen = f.len() as u32;
+                Vec::push(&mut out, (flen & 255u32) as u8);
+                Vec::push(&mut out, ((flen >> 8u32) & 255u32) as u8);
+                Vec::push(&mut out, ((flen >> 16u32) & 255u32) as u8);
+                Vec::push(&mut out, ((flen >> 24u32) & 255u32) as u8);
+                for(0..f.len()) { k => Vec::push(&mut out, f[k]) }
+        };
+        out
+    }
+
+    fn make_identity_packet(self: &Self) -> Vec<u8> {
+        let nm = self.social.profile.display_name.as_bytes();
+        let nlen = if(nm.len() > 64usize) { 64usize } else { nm.len() };
+        let mut pkt: Vec<u8> = Vec::with_capacity(36usize + nlen);
+        Vec::push(&mut pkt, 78u8);
+        Vec::push(&mut pkt, 88u8);
+        Vec::push(&mut pkt, NX_MSG_IDENTITY);
+        for(0usize..32usize) { i => Vec::push(&mut pkt, self.social.profile.root_pubkey[i]) };
+        Vec::push(&mut pkt, nlen as u8);
+        for(0usize..nlen) { i => Vec::push(&mut pkt, nm[i]) };
+        pkt
+    }
+
+    pub(crate) fn broadcast_builder_ops(self: &mut Self, ops: &Vec<BuilderOp>) {
+        let mut all_deltas: Vec<CellDelta> = Vec::new();
+        let stid = self.nexus_db.slots_tid;
+        let ctid = self.nexus_db.components_tid;
+        for(0usize..ops.len()) {
+            i => match(&ops[i]) {
+                BuilderOp::CreateSlot(sid, _, parent_opt, _, _, _, _, _, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(stid, sid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                    if(*parent_opt) {
+                        pid => {
+                            let mop = MoveOp {
+                                stamp: self.nexus_db.db.next_stamp(),
+                                child: sid.to_ref(),
+                                new_parent: Some(pid.to_ref())
+                            };
+                            let mpkt = NexusDbBridge::encode_move_packet(&mop);
+                            self.broadcast_to_gossip_peers(&mpkt);
+                        }
+                    };
+                },
+                BuilderOp::SetName(sid, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(stid, sid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                },
+                BuilderOp::SetActive(sid, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(stid, sid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                },
+                BuilderOp::ReparentSlot(sid, np) => {
+                    let np_ref = match(*np) { Some(p) => Some(p.to_ref()), None => None };
+                    let mop = MoveOp {
+                        stamp: self.nexus_db.db.next_stamp(),
+                        child: sid.to_ref(),
+                        new_parent: np_ref
+                    };
+                    let mpkt = NexusDbBridge::encode_move_packet(&mop);
+                    self.broadcast_to_gossip_peers(&mpkt);
+                },
+                BuilderOp::AttachComponent(cid, _, _, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(ctid, cid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                },
+                BuilderOp::UpdateComponent(cid, _, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(ctid, cid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                },
+                _ => {}
+            }
+        };
+        if(all_deltas.len() > 0usize) {
+            let pkts = NexusDbBridge::encode_delta_packets(&all_deltas);
+            for(0usize..pkts.len()) { pi => self.broadcast_to_gossip_peers(&pkts[pi]); };
+        };
+        self.archipelago.mark_world_mutated()
+    }
+
+    pub(crate) fn step_archipelago_and_assets(self: &mut Self, dt: f32, now_ms: u64) {
+        let peer_cnt = (1usize + self.gossip.peer_count()) as u32;
+        let mut lp_tuples: Vec<(u32, Vec3, Bool)> = Vec::with_capacity(self.live_peers.len());
+        for(0usize..self.live_peers.len()) {
+            i => {
+                let sid = (peer_id_from_node(&self.live_peers[i].node_id) & 4294967295u64) as u32;
+                let spk = self.social.peer_is_speaking(&self.live_peers[i].node_id);
+                Vec::push(&mut lp_tuples, (sid, self.live_peers[i].pos, spk))
+            }
+        };
+        let forwards = self.archipelago.step(
+            self.character.position,
+            peer_cnt,
+            self.public_relay_url.as_str(),
+            &lp_tuples,
+            dt,
+            now_ms
+        );
+        if(forwards.len() > 0usize and { self.public_relay.is_connected() }) {
+            for(0usize..forwards.len()) {
+                fi => {
+                    let mut dst: Vec<u8> = Vec::with_capacity(32);
+                    for(0usize..32usize) { k => Vec::push(&mut dst, forwards[fi].to[k]) };
+                    let fwd_payload = &forwards[fi].bytes;
+                    let _ = self.public_relay.send_packet(&dst, fwd_payload);
+                }
+            };
+            self.drain_public_relay_tx()
+        };
+
+        // Drain outbound P2P asset streaming packets (~20 Hz)
+        self.social.asset_poll_accum = self.social.asset_poll_accum + dt;
+        if(self.social.asset_poll_accum >= 0.05f32 and { self.public_relay.is_connected() }) {
+            self.social.asset_poll_accum = 0.0f32;
+            let pkts = self.social.poll_asset_outbound(now_ms);
+            if(pkts.len() > 0usize) {
+                let gpeers = self.gossip.peers();
+                for(0usize..pkts.len()) {
+                    pi => {
+                        if(pkts[pi].to.len() == 32usize) {
+                            let _ = self.public_relay.send_packet(&pkts[pi].to, &pkts[pi].bytes);
+                        } else {
+                            for(0usize..gpeers.len()) {
+                                gi =>
+                                    let _ = self.public_relay.send_packet(
+                                        &gpeers[gi].node_id,
+                                        &pkts[pi].bytes
+                                    );
+                            };
+                        };
+                    }
+                };
+                self.drain_public_relay_tx()
+            };
+        };
+    }
+
+    // --- Track 2: Identity, Friends, People & Chat ---
+
+    pub fn profile_init(
+        self: &mut Self,
+        root_seed: &Vec<u8>,
+        tab_nonce: &Vec<u8>,
+        display_name: &str
+    ) -> String {
+        let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
+        let tab_seed = self.social.init_profile(root_seed, tab_nonce, display_name, now_ms);
+        self.set_identity_seed(&tab_seed);
+        let id_pkt = self.make_identity_packet();
+        self.broadcast_to_gossip_peers(&id_pkt);
+        self.social.profile_json(&self.public_relay.node_id)
+    }
+
+    pub fn profile_set_name(self: &mut Self, name: &str) -> Bool {
+        if(name.len() == 0usize) { return(false, @profile_set_name) };
+        self.social.set_display_name(name);
+        self.gossip.self_info.display_name = clone(&self.social.profile.display_name);
+        let id_pkt = self.make_identity_packet();
+        self.broadcast_to_gossip_peers(&id_pkt);
+        true
+    }
+
+    pub fn send_chat(self: &mut Self, text: &str) -> Bool {
+        if(text.len() == 0usize) { return(false, @send_chat) };
+        let sname = clone(&self.social.profile.display_name);
+        let ok = self.social.push_chat(sname.as_str(), text);
+        if(ok) {
+            let nb = sname.as_bytes();
+            let tb = text.as_bytes();
+            let nlen = if(nb.len() > 64usize) { 64usize } else { nb.len() };
+            let tlen = if(tb.len() > 180usize) { 180usize } else { tb.len() };
+            let mut pkt: Vec<u8> = Vec::with_capacity(5usize + nlen + tlen);
+            Vec::push(&mut pkt, 78u8);
+            Vec::push(&mut pkt, 88u8);
+            Vec::push(&mut pkt, NX_MSG_CHAT);
+            Vec::push(&mut pkt, nlen as u8);
+            Vec::push(&mut pkt, tlen as u8);
+            for(0usize..nlen) { i => Vec::push(&mut pkt, nb[i]) };
+            for(0usize..tlen) { i => Vec::push(&mut pkt, tb[i]) };
+            self.broadcast_to_gossip_peers(&pkt)
+        };
+        ok
+    }
+
+    pub fn people_json(self: &Self) -> String {
+        let mut nodes: Vec<Vec<u8>> = Vec::with_capacity(self.live_peers.len());
+        let mut poss: Vec<Vec3> = Vec::with_capacity(self.live_peers.len());
+        for(0usize..self.live_peers.len()) {
+            i => if(self.sim_time - self.live_peers[i].last_seen_s < LIVE_PEER_TIMEOUT_S) {
+                let lp_ref = &self.live_peers[i];
+                let nid_copy = clone_rgba_bytes(&lp_ref.node_id);
+                Vec::push(&mut nodes, nid_copy);
+                Vec::push(&mut poss, lp_ref.render_pos)
+            };
+        };
+        self.social.people_json(
+            &self.public_relay.node_id,
+            self.camera_pose.eye,
+            self.camera_pose.forward,
+            &nodes,
+            &poss
+        )
+    }
+
+    pub fn set_peer_role_hex(self: &mut Self, node_hex: &str, rank: i32) -> Bool {
+        let ok = self.social.set_peer_role_by_hex(node_hex, rank);
+        if(ok) {
+            if(parse_node_id_hex(node_hex)) {
+                nid => {
+                    let rpk = match(self.social.find_peer(&nid)) {
+                        Some(pi) => self.social.peers[pi].root_pubkey,
+                        None => vec_to_bytes32(&nid)
+                    };
+                    let mut pkt: Vec<u8> = Vec::with_capacity(37);
+                    Vec::push(&mut pkt, 78u8);
+                    Vec::push(&mut pkt, 88u8);
+                    Vec::push(&mut pkt, NX_MSG_MOD_EVENT);
+                    Vec::push(&mut pkt, 1u8);
+                    for(0usize..32usize) { k => Vec::push(&mut pkt, rpk[k]) };
+                    Vec::push(
+                        &mut pkt,
+                        (if(rank < 0i32) { 0i32 } else if(rank > 2i32) { 2i32 } else { rank }) as u8
+                    );
+                    self.broadcast_to_gossip_peers(&pkt)
+                }
+            };
+        };
+        ok
+    }
+
+    pub fn kick_peer_hex(self: &mut Self, node_hex: &str) -> Bool {
+        let now_ms = (self.sim_time * 1000.0f32) as u64;
+        let ok = self.social.kick_peer_by_hex(node_hex, now_ms);
+        if(ok) {
+            if(parse_node_id_hex(node_hex)) {
+                nid => self.handle_endpoint_gone(&nid)
+            };
+        };
+        ok
+    }
+
+    // --- Track 3: WebRTC Signaling + P2P Assets + Posters ---
+
+    pub fn rtc_send_signal(
+        self: &mut Self,
+        dst_hex: &str,
+        kind_code: i32,
+        payload: &Vec<u8>
+    ) -> Bool {
+        let dst = parse_node_id_hex(dst_hex) else { return(false, @rtc_send_signal) };
+        let frames = self.social.rtc_send_frames(kind_code, payload);
+        if(frames.len() == 0usize) { return(false, @rtc_send_signal) };
+        for(0usize..frames.len()) {
+            i => let _ = self.public_relay.send_packet(&dst, &frames[i]);
+        };
+        self.drain_public_relay_tx();
+        true
+    }
+
+    pub fn rtc_peers_json(self: &Self) -> String {
+        let gpeers = self.gossip.peers();
+        let mut j = String::with_capacity(256);
+        j.push('[');
+        for(0usize..gpeers.len()) {
+            i => {
+                if(i > 0usize) { j.push(',') };
+                j.push('"');
+                j.push_str(bytes_to_hex(&gpeers[i].node_id).as_str());
+                j.push('"')
+            }
+        };
+        j.push(']');
+        j
+    }
+
+    pub fn fork_saved_world_app(self: &mut Self, wid: &str) -> Option<(String, String)> {
+        let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
+        let rseed = self.social.profile.root_seed;
+        let rpk = self.social.profile.root_pubkey;
+        self.archipelago.fork_saved_world(wid, &rseed, rpk, &self.nexus_db.db, now_ms)
+    }
+
+    pub fn maybe_autosave_app(self: &mut Self) -> Option<String> {
+        let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
+        let rseed = self.social.profile.root_seed;
+        self.archipelago.maybe_autosave(&self.nexus_db.db, &rseed, now_ms)
+    }
+
+    pub(crate) fn broadcast_world_op_spawn_prop(
+        self: &mut Self,
+        prop_id: u64,
+        shape_id: u8,
+        signed_t1: Bool,
+        pos: Vec3,
+        rot: Quat,
+        vel: Vec3
+    ) {
+        let spkt = make_world_op_spawn_prop(prop_id, shape_id, signed_t1, pos, rot, vel);
+        self.broadcast_to_gossip_peers(&spkt)
+    }
+}
