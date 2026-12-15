@@ -2419,8 +2419,85 @@ out vec4 frag_color;
 vec3 acesFilmic(vec3 x) {
   return clamp((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0);
 }
+// FXAA 3.11 luma-based edge anti-aliasing helper (matches nexus_render::fxaa_glsl_330_helper).
+float fxaa311_luma(vec3 rgb) {
+  return dot(rgb, vec3(0.299, 0.587, 0.114));
+}
+vec3 fxaa311_sample(sampler2D tex, vec2 uv, vec2 rcpFrame) {
+  vec3 rgbM = texture(tex, uv).rgb;
+  float lumaM = fxaa311_luma(rgbM);
+  float lumaN = fxaa311_luma(texture(tex, uv + vec2(0.0, -rcpFrame.y)).rgb);
+  float lumaS = fxaa311_luma(texture(tex, uv + vec2(0.0, rcpFrame.y)).rgb);
+  float lumaW = fxaa311_luma(texture(tex, uv + vec2(-rcpFrame.x, 0.0)).rgb);
+  float lumaE = fxaa311_luma(texture(tex, uv + vec2(rcpFrame.x, 0.0)).rgb);
+  float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));
+  float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));
+  float lumaRange = lumaMax - lumaMin;
+  if (lumaRange < max(0.0312, lumaMax * 0.0625)) {
+    return rgbM;
+  }
+  float lumaNW = fxaa311_luma(texture(tex, uv + vec2(-rcpFrame.x, -rcpFrame.y)).rgb);
+  float lumaNE = fxaa311_luma(texture(tex, uv + vec2(rcpFrame.x, -rcpFrame.y)).rgb);
+  float lumaSW = fxaa311_luma(texture(tex, uv + vec2(-rcpFrame.x, rcpFrame.y)).rgb);
+  float lumaSE = fxaa311_luma(texture(tex, uv + vec2(rcpFrame.x, rcpFrame.y)).rgb);
+  float lumaNS = lumaN + lumaS;
+  float lumaWE = lumaW + lumaE;
+  float lumaL = (2.0 * (lumaNS + lumaWE) + lumaNW + lumaNE + lumaSW + lumaSE) / 12.0;
+  float subpixA = clamp(abs(lumaL - lumaM) / max(lumaRange, 0.0001), 0.0, 1.0);
+  float subpixB = (-2.0 * subpixA + 3.0) * subpixA * subpixA;
+  float subpixOffset = subpixB * subpixB * 0.75;
+  float edgeH = abs(-2.0 * lumaW + lumaNW + lumaSW) + abs(-2.0 * lumaM + lumaNS) * 2.0 + abs(-2.0 * lumaE + lumaNE + lumaSE);
+  float edgeV = abs(-2.0 * lumaN + lumaNW + lumaNE) + abs(-2.0 * lumaM + lumaWE) * 2.0 + abs(-2.0 * lumaS + lumaSW + lumaSE);
+  bool isHoriz = edgeH >= edgeV;
+  float lumaNeg = isHoriz ? lumaN : lumaW;
+  float lumaPos = isHoriz ? lumaS : lumaE;
+  float gradNeg = abs(lumaNeg - lumaM);
+  float gradPos = abs(lumaPos - lumaM);
+  bool negSteepest = gradNeg >= gradPos;
+  float gradScaled = 0.25 * max(gradNeg, gradPos);
+  float stepLen = isHoriz ? rcpFrame.y : rcpFrame.x;
+  float stepSigned = negSteepest ? -stepLen : stepLen;
+  float lumaLocalAvg = 0.5 * ((negSteepest ? lumaNeg : lumaPos) + lumaM);
+  vec2 curUv = uv;
+  if (isHoriz) { curUv.y += stepSigned * 0.5; } else { curUv.x += stepSigned * 0.5; }
+  vec2 off = isHoriz ? vec2(rcpFrame.x, 0.0) : vec2(0.0, rcpFrame.y);
+  vec2 uv1 = curUv - off;
+  vec2 uv2 = curUv + off;
+  float end1 = fxaa311_luma(texture(tex, uv1).rgb) - lumaLocalAvg;
+  float end2 = fxaa311_luma(texture(tex, uv2).rgb) - lumaLocalAvg;
+  bool reached1 = abs(end1) >= gradScaled;
+  bool reached2 = abs(end2) >= gradScaled;
+  float steps[6] = float[6](1.0, 1.5, 2.0, 2.0, 4.0, 8.0);
+  for (int i = 0; i < 6; ++i) {
+    if (reached1 && reached2) { break; }
+    float s = steps[i];
+    if (!reached1) {
+      uv1 -= off * s;
+      end1 = fxaa311_luma(texture(tex, uv1).rgb) - lumaLocalAvg;
+      reached1 = abs(end1) >= gradScaled;
+    }
+    if (!reached2) {
+      uv2 += off * s;
+      end2 = fxaa311_luma(texture(tex, uv2).rgb) - lumaLocalAvg;
+      reached2 = abs(end2) >= gradScaled;
+    }
+  }
+  float dist1 = isHoriz ? (uv.x - uv1.x) : (uv.y - uv1.y);
+  float dist2 = isHoriz ? (uv2.x - uv.x) : (uv2.y - uv.y);
+  bool dir1 = dist1 < dist2;
+  float distMin = min(dist1, dist2);
+  float span = max(dist1 + dist2, 0.0001);
+  float edgeOffset = -distMin / span + 0.5;
+  bool mSmaller = lumaM < lumaLocalAvg;
+  bool correctVar = ((dir1 ? end1 : end2) < 0.0) != mSmaller;
+  float finalOffset = max(correctVar ? edgeOffset : 0.0, subpixOffset);
+  vec2 finalUv = uv;
+  if (isHoriz) { finalUv.y += finalOffset * stepSigned; } else { finalUv.x += finalOffset * stepSigned; }
+  return texture(tex, clamp(finalUv, vec2(0.0), vec2(1.0))).rgb;
+}
 void main() {
-  vec3 hdr = texture(u_src_tex, v_uv).rgb;
+  vec2 rcpFrame = 1.0 / max(vec2(textureSize(u_src_tex, 0)), vec2(1.0));
+  vec3 hdr = fxaa311_sample(u_src_tex, v_uv, rcpFrame);
   vec3 glow = texture(u_bloom_tex, v_uv).rgb;
   vec3 combined = hdr + glow * u_bloom_params.y;
   vec3 mapped = acesFilmic(combined * max(u_bloom_params.z, 0.01));

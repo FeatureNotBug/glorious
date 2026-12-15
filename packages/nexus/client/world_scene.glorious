@@ -8,7 +8,8 @@ use covey_math::{Vec2, Vec3, Color, Quat, Mat4, Transform, AABB, sin, atan2, abs
 use nexus_vrm::{parse_glb, VisemeWeights};
 use nexus_physics::{RigidBody, BodyKind, Shape, CharacterInput, WORLD_BODY};
 use nexus_render::{RenderVertex, Texture2D, Material, MeshData, PointLight, CameraUniforms,
-    ShadowUniforms, compute_mirror_camera, SceneDrawList, pack_particle_billboards_into};
+    ShadowUniforms, compute_mirror_camera, SceneDrawList, pack_particle_billboards_into, load_glb,
+    upload_gltf_scene};
 use nexus_terrain::{NEAR_CHUNK_COUNT, HORIZON_RING_COUNT, prop_kind_index};
 use nexus_net::{CellOpKind, world_to_cell, AssetHash};
 use nexus_portals::{SpacePresence, CommonsDirectory, PortalSpec, encode_presence,
@@ -25,6 +26,33 @@ use super::world_types::{MAX_PROP_BATCH_COUNT, LIVE_PEER_TIMEOUT_S, HudTelemetry
     extra_tool_label, emote_kind_id, emote_kind_label, time_of_day_id, copy_mesh_into,
     copy_terrain_mesh_into};
 use super::world::{NexusApp};
+
+fn mat4_is_identity(m: Mat4) -> Bool {
+    abs_f32(m.c0.x - 1.0f32) < 0.0001f32 and { abs_f32(m.c0.y) < 0.0001f32 }
+        and { abs_f32(m.c0.z) < 0.0001f32 } and { abs_f32(m.c0.w) < 0.0001f32 }
+        and { abs_f32(m.c1.x) < 0.0001f32 } and { abs_f32(m.c1.y - 1.0f32) < 0.0001f32 }
+        and { abs_f32(m.c1.z) < 0.0001f32 } and { abs_f32(m.c1.w) < 0.0001f32 }
+        and { abs_f32(m.c2.x) < 0.0001f32 } and { abs_f32(m.c2.y) < 0.0001f32 }
+        and { abs_f32(m.c2.z - 1.0f32) < 0.0001f32 } and { abs_f32(m.c2.w) < 0.0001f32 }
+        and { abs_f32(m.c3.x) < 0.0001f32 } and { abs_f32(m.c3.y) < 0.0001f32 }
+        and { abs_f32(m.c3.z) < 0.0001f32 } and { abs_f32(m.c3.w - 1.0f32) < 0.0001f32 }
+}
+
+fn transform_mesh_data(src: &MeshData, m: Mat4) -> MeshData {
+    let vc = src.vertices.len();
+    let ic = src.indices.len();
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(vc);
+    for(0usize..vc) {
+        vi =>
+            let v = src.vertices[vi];
+            let p = sanitize_vec3(m.transform_point(v.pos), Vec3::ZERO);
+            let n = sanitize_vec3(m.transform_dir(v.normal), Vec3::UP).normalize_or(Vec3::UP);
+            Vec::push(&mut verts, RenderVertex::new(p, n, v.uv, v.color))
+    };
+    let mut inds: Vec<u32> = Vec::with_capacity(ic);
+    for(0usize..ic) { ii => Vec::push(&mut inds, src.indices[ii]) };
+    MeshData::new(verts, inds)
+}
 
 impl NexusApp {
     fn sync_terrain_slots_to_scene(self: &mut Self) {
@@ -179,98 +207,174 @@ impl NexusApp {
         bytes: &Vec<u8>,
         label: &str
     ) -> Result<String, String> {
-        let gltf = parse_glb(bytes) else { e => @load_glb_prop_bytes(Err(e)) };
-        let hash = AssetHash::from_data(bytes);
-        let _ = self.assets.put(clone_rgba_bytes(bytes));
-
-        let mut img_tex_ids: Vec<Option<usize>> = Vec::with_capacity(gltf.images.len());
-        for(0..gltf.images.len()) {
-            i =>
-                let im = &gltf.images[i].image;
-                if(im.width > 0u32 and { im.height > 0u32 } and { im.pixels.len() >= 4 }) {
-                    let tid = SceneDrawList::add_texture(
-                        &mut self.scene,
-                        Texture2D::new(im.width, im.height, clone_rgba_bytes(&im.pixels))
-                    );
-                    Vec::push(&mut img_tex_ids, Some(tid))
-                } else {
-                    Vec::push(&mut img_tex_ids, None)
-                }
-        };
-
-        let mut mat_ids: Vec<usize> = Vec::with_capacity(gltf.materials.len() + 1);
-        for(0..gltf.materials.len()) {
-            mi =>
-                let gm = &gltf.materials[mi];
-                let bc = Color::rgba(
-                    clamp_f32(sanitize_f32(gm.base_color_factor.x, 1.0f32), 0.0f32, 1.0f32),
-                    clamp_f32(sanitize_f32(gm.base_color_factor.y, 1.0f32), 0.0f32, 1.0f32),
-                    clamp_f32(sanitize_f32(gm.base_color_factor.z, 1.0f32), 0.0f32, 1.0f32),
-                    1.0f32
-                );
-                let mut m = Material::default_pbr(bc).with_double_sided(gm.double_sided);
-                let ti = gm.base_color_texture.index;
-                if(ti >= 0 and { (ti as usize) < gltf.textures.len() }) {
-                    let src = gltf.textures[ti as usize].source;
-                    if(src >= 0 and { (src as usize) < img_tex_ids.len() }) {
-                        if(img_tex_ids[src as usize]) { t => m = m.with_texture(t) };
-                    };
-                };
-                Vec::push(&mut mat_ids, SceneDrawList::add_material(&mut self.scene, m))
-        };
-        let fallback_mat = SceneDrawList::add_material(
-            &mut self.scene,
-            Material::default_pbr(Color::rgb(0.82f32, 0.78f32, 0.72f32))
-        );
-
         let mut parts: Vec<(usize, usize)> = Vec::new();
         let mut bounds = AABB::EMPTY;
-        for(0..gltf.meshes.len()) {
-            mi =>
-                let gm = &gltf.meshes[mi];
-                for(0..gm.primitives.len()) {
-                    pi =>
-                        let prim = &gm.primitives[pi];
-                        let nv = prim.vertices.len();
-                        if(nv >= 3) {
-                            let idx = build_prim_indices(&prim.indices, nv, prim.mode);
-                            if(idx.len() >= 3) {
-                                let mut rvs: Vec<RenderVertex> = Vec::with_capacity(nv);
-                                for(0..nv) {
-                                    vi =>
-                                        let gv = prim.vertices[vi];
-                                        let p = sanitize_vec3(gv.pos, Vec3::ZERO);
-                                        bounds = bounds.expand_point(p);
-                                        let n = sanitize_vec3(gv.normal, Vec3::UP).normalize_or(
-                                            Vec3::UP
-                                        );
-                                        let uv = Vec2::new(
-                                            sanitize_f32(gv.uv.x, 0.0f32),
-                                            sanitize_f32(gv.uv.y, 0.0f32)
-                                        );
-                                        Vec::push(
-                                            &mut rvs,
-                                            RenderVertex::new(p, n, uv, Color::WHITE)
-                                        )
-                                };
-                                let mid = SceneDrawList::add_mesh(
-                                    &mut self.scene,
-                                    MeshData::new(rvs, idx)
-                                );
-                                let mat = if(prim.material >= 0
-                                    and { (prim.material as usize) < mat_ids.len() }) {
-                                    mat_ids[prim.material as usize]
+
+        // Primary path: full multi-mesh / multi-material PBR glTF 2.0 importer with
+        // embedded PNG/JPEG textures and node hierarchy world transforms.
+        match(load_glb(bytes)) {
+            Ok(gltf_scene) => {
+                let prev_draws = self.scene.draws.len();
+                let uploaded = upload_gltf_scene(&gltf_scene, &mut self.scene);
+                Vec::truncate(&mut self.scene.draws, prev_draws);
+
+                if(uploaded.draws.len() > 0usize) {
+                    for(0usize..uploaded.draws.len()) {
+                        di =>
+                            let d = uploaded.draws[di];
+                            if(d.mesh_id < self.scene.meshes.len()
+                                and { self.scene.meshes[d.mesh_id].vertices.len() >= 3usize }
+                                and { self.scene.meshes[d.mesh_id].indices.len() >= 3usize }) {
+                                let part_mid = if(mat4_is_identity(d.world_matrix)) {
+                                    let mb = self.scene.meshes[d.mesh_id].bounds;
+                                    bounds = bounds.expand_point(mb.min);
+                                    bounds = bounds.expand_point(mb.max);
+                                    d.mesh_id
                                 } else {
-                                    fallback_mat
+                                    let tmesh = transform_mesh_data(
+                                        &self.scene.meshes[d.mesh_id],
+                                        d.world_matrix
+                                    );
+                                    bounds = bounds.expand_point(tmesh.bounds.min);
+                                    bounds = bounds.expand_point(tmesh.bounds.max);
+                                    SceneDrawList::add_mesh(&mut self.scene, tmesh)
                                 };
-                                Vec::push(&mut parts, (mid, mat))
+                                Vec::push(&mut parts, (part_mid, d.material_id))
                             };
+                    };
+                } else if(uploaded.mesh_ids.len() > 0usize) {
+                    let fb_mat = uploaded.default_material_id else {
+                        SceneDrawList::add_material(
+                            &mut self.scene,
+                            Material::default_pbr(Color::rgb(0.82f32, 0.78f32, 0.72f32))
+                        )
+                    };
+                    let mut slot = 0usize;
+                    for(0usize..gltf_scene.meshes.len()) {
+                        mi =>
+                            let gm = &gltf_scene.meshes[mi];
+                            for(0usize..gm.primitives.len()) {
+                                pi =>
+                                    if(slot < uploaded.mesh_ids.len()) {
+                                        let mid = uploaded.mesh_ids[slot];
+                                        if(mid < self.scene.meshes.len()
+                                            and { self.scene.meshes[mid].vertices.len() >= 3usize }
+                                            and {
+                                                self.scene.meshes[mid].indices.len() >= 3usize
+                                            }) {
+                                            let mb = self.scene.meshes[mid].bounds;
+                                            bounds = bounds.expand_point(mb.min);
+                                            bounds = bounds.expand_point(mb.max);
+                                            let mat = match(gm.primitives[pi].material_index) {
+                                                Some(gi) => if(gi < uploaded.material_ids.len()) {
+                                                    uploaded.material_ids[gi]
+                                                } else { fb_mat },
+                                                None => fb_mat
+                                            };
+                                            Vec::push(&mut parts, (mid, mat))
+                                        };
+                                    };
+                                    slot = slot + 1usize
+                            };
+                    };
+                } else {};
+            },
+            Err(_) => {}
+        };
+
+        // Clean fallback to `parse_glb` only if `gltf_scene::load_glb` did not produce meshes.
+        if(parts.len() == 0usize) {
+            let gltf = parse_glb(bytes) else { e => @load_glb_prop_bytes(Err(e)) };
+            let mut img_tex_ids: Vec<Option<usize>> = Vec::with_capacity(gltf.images.len());
+            for(0..gltf.images.len()) {
+                i =>
+                    let im = &gltf.images[i].image;
+                    if(im.width > 0u32 and { im.height > 0u32 } and { im.pixels.len() >= 4 }) {
+                        let tid = SceneDrawList::add_texture(
+                            &mut self.scene,
+                            Texture2D::new(im.width, im.height, clone_rgba_bytes(&im.pixels))
+                        );
+                        Vec::push(&mut img_tex_ids, Some(tid))
+                    } else {
+                        Vec::push(&mut img_tex_ids, None)
+                    }
+            };
+
+            let mut mat_ids: Vec<usize> = Vec::with_capacity(gltf.materials.len() + 1);
+            for(0..gltf.materials.len()) {
+                mi =>
+                    let gm = &gltf.materials[mi];
+                    let bc = Color::rgba(
+                        clamp_f32(sanitize_f32(gm.base_color_factor.x, 1.0f32), 0.0f32, 1.0f32),
+                        clamp_f32(sanitize_f32(gm.base_color_factor.y, 1.0f32), 0.0f32, 1.0f32),
+                        clamp_f32(sanitize_f32(gm.base_color_factor.z, 1.0f32), 0.0f32, 1.0f32),
+                        1.0f32
+                    );
+                    let mut m = Material::default_pbr(bc).with_double_sided(gm.double_sided);
+                    let ti = gm.base_color_texture.index;
+                    if(ti >= 0 and { (ti as usize) < gltf.textures.len() }) {
+                        let src = gltf.textures[ti as usize].source;
+                        if(src >= 0 and { (src as usize) < img_tex_ids.len() }) {
+                            if(img_tex_ids[src as usize]) { t => m = m.with_texture(t) };
                         };
-                };
+                    };
+                    Vec::push(&mut mat_ids, SceneDrawList::add_material(&mut self.scene, m))
+            };
+            let fallback_mat = SceneDrawList::add_material(
+                &mut self.scene,
+                Material::default_pbr(Color::rgb(0.82f32, 0.78f32, 0.72f32))
+            );
+
+            for(0..gltf.meshes.len()) {
+                mi =>
+                    let gm = &gltf.meshes[mi];
+                    for(0..gm.primitives.len()) {
+                        pi =>
+                            let prim = &gm.primitives[pi];
+                            let nv = prim.vertices.len();
+                            if(nv >= 3) {
+                                let idx = build_prim_indices(&prim.indices, nv, prim.mode);
+                                if(idx.len() >= 3) {
+                                    let mut rvs: Vec<RenderVertex> = Vec::with_capacity(nv);
+                                    for(0..nv) {
+                                        vi =>
+                                            let gv = prim.vertices[vi];
+                                            let p = sanitize_vec3(gv.pos, Vec3::ZERO);
+                                            bounds = bounds.expand_point(p);
+                                            let n = sanitize_vec3(gv.normal, Vec3::UP).normalize_or(
+                                                Vec3::UP
+                                            );
+                                            let uv = Vec2::new(
+                                                sanitize_f32(gv.uv.x, 0.0f32),
+                                                sanitize_f32(gv.uv.y, 0.0f32)
+                                            );
+                                            Vec::push(
+                                                &mut rvs,
+                                                RenderVertex::new(p, n, uv, Color::WHITE)
+                                            )
+                                    };
+                                    let mid = SceneDrawList::add_mesh(
+                                        &mut self.scene,
+                                        MeshData::new(rvs, idx)
+                                    );
+                                    let mat = if(prim.material >= 0
+                                        and { (prim.material as usize) < mat_ids.len() }) {
+                                        mat_ids[prim.material as usize]
+                                    } else {
+                                        fallback_mat
+                                    };
+                                    Vec::push(&mut parts, (mid, mat))
+                                };
+                            };
+                    };
+            };
         };
         if(parts.len() == 0usize) {
             return(Err(String::from("GLB has no triangle meshes")), @load_glb_prop_bytes)
         };
+
+        let hash = AssetHash::from_data(bytes);
+        let _ = self.assets.put(clone_rgba_bytes(bytes));
 
         let fwd = self.camera.flat_forward();
         let pos = self.character.position + fwd.scale(2.1f32) + Vec3::new(0.0f32, 0.85f32, 0.0f32);
@@ -955,6 +1059,21 @@ impl NexusApp {
         self.social.step(dt);
         let now_ms_s2 = (self.sim_time * 1000.0f32) as u64;
         self.step_archipelago_and_assets(dt, now_ms_s2);
+        if(self.archipelago.take_pending_crossing()) {
+            hc => {
+                let mut has_host = false;
+                for(0usize..32usize) {
+                    hi => if(hc.new_host_node_id[hi] != 0u8) { has_host = true };
+                };
+                if(has_host) {
+                    let mut hvec: Vec<u8> = Vec::with_capacity(32);
+                    for(0usize..32usize) { hi => Vec::push(&mut hvec, hc.new_host_node_id[hi]) };
+                    self.relay_dial_host(&hvec)
+                };
+                self.pending_portal_room = Some(String::from(hc.new_room_slug.as_str()));
+                self.status_msg = String::from("Crossed bridge -> ") + hc.new_room_slug.as_str()
+            }
+        };
 
         // 8. Step ambient fireflies/dust particles (bounded pool, zero heap growth!)
         self.particle_accum = self.particle_accum + dt;
