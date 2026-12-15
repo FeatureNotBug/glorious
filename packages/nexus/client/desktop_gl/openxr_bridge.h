@@ -463,6 +463,10 @@ static inline bool nexus_openxr_init(
     gl_bind.hDC = (HDC)gl_display;
     gl_bind.hGLRC = (HGLRC)gl_context;
     (void)gl_drawable;
+    if (!gl_bind.hDC || !gl_bind.hGLRC) {
+        nexus_openxr_destroy_handles(ctx);
+        return false;
+    }
 #else
     XrGraphicsBindingOpenGLXlibKHR gl_bind;
     memset(&gl_bind, 0, sizeof(gl_bind));
@@ -470,7 +474,11 @@ static inline bool nexus_openxr_init(
     gl_bind.xDisplay = (Display *)gl_display;
     gl_bind.glxDrawable = (GLXDrawable)(uintptr_t)gl_drawable;
     gl_bind.glxContext = (GLXContext)gl_context;
-    if (gl_bind.xDisplay && gl_bind.glxContext) {
+    if (!gl_bind.xDisplay || !gl_bind.glxContext) {
+        nexus_openxr_destroy_handles(ctx);
+        return false;
+    }
+    {
         int fbconfig_id = 0;
         int screen_num = DefaultScreen(gl_bind.xDisplay);
         if (glXQueryContext(gl_bind.xDisplay, gl_bind.glxContext, GLX_FBCONFIG_ID, &fbconfig_id) == 0 &&
@@ -941,8 +949,8 @@ static inline void nexus_openxr_end_frame(
         ? frame->predicted_display_time
         : ctx->last_display_time;
     fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    fei.layerCount = submitted > 0 ? 1 : 0;
-    fei.layers = submitted > 0 ? layers : NULL;
+    fei.layerCount = (submitted == 2) ? 1 : 0;
+    fei.layers = (submitted == 2) ? layers : NULL;
     (void)xrEndFrame(ctx->session, &fei);
 }
 

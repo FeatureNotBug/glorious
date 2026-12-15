@@ -37,10 +37,13 @@ DEFAULT_OXR_BIN = os.path.join(DEFAULT_OXR_OUT_DIR, "nexus-desktop-gl")
 
 def find_monado_manifest() -> str:
     """Locate Monado's OpenXR runtime manifest if installed on the host."""
+    xdg_data_home = os.environ.get("XDG_DATA_HOME", "")
     candidates = [
         os.environ.get("MONADO_RUNTIME_JSON", ""),
-        "/usr/share/openxr/1/openxr_monado.json",
+        os.path.join(xdg_data_home, "openxr", "1", "openxr_monado.json") if xdg_data_home else "",
+        os.path.expanduser("~/.local/share/openxr/1/openxr_monado.json"),
         "/usr/local/share/openxr/1/openxr_monado.json",
+        "/usr/share/openxr/1/openxr_monado.json",
         "/etc/xdg/openxr/1/active_runtime.json",
     ]
     for path in candidates:
@@ -130,11 +133,21 @@ def find_ui_hit(app_state: dict, target_action: str):
 class OpenXrDesktopDriver:
     """Hidden & muted stdin-driven controller for nexus-desktop-gl with OpenXR."""
 
-    def __init__(self, bin_path: str, runtime_json: str, oxr_log_path: str, work_dir: str):
+    def __init__(
+        self,
+        bin_path: str,
+        runtime_json: str,
+        oxr_log_path: str,
+        work_dir: str,
+        extra_env: dict = None,
+    ):
         self.bin_path = bin_path
         self.runtime_json = runtime_json
         self.oxr_log_path = oxr_log_path
         self.work_dir = work_dir
+        self.extra_env = dict(extra_env or {})
+        self.stderr_log_path = os.path.join(work_dir, "client_stderr.log")
+        self._stderr_file = None
         self.proc = None
         self.mcp_port = 0
         self.vr_started = False
@@ -156,12 +169,14 @@ class OpenXrDesktopDriver:
         # XR_KHR_opengl_enable Xlib binding requires SDL2 X11 windowing on XWayland/X11 hosts
         if env.get("DISPLAY") and "SDL_VIDEODRIVER" not in env:
             env["SDL_VIDEODRIVER"] = "x11"
+        env.update(self.extra_env)
 
+        self._stderr_file = open(self.stderr_log_path, "w+", encoding="utf-8")
         self.proc = subprocess.Popen(
             [self.bin_path, "--offline", "--mute", "--room", "openxr-e2e"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            stderr=self._stderr_file,
             text=True,
             bufsize=1,
             env=env,
@@ -171,7 +186,7 @@ class OpenXrDesktopDriver:
         while time.monotonic() < deadline:
             line = self.proc.stdout.readline()
             if not line:
-                err = self.proc.stderr.read() if self.proc.stderr else ""
+                err = self.read_stderr()
                 raise RuntimeError(
                     f"nexus-desktop-gl exited prematurely (rc={self.proc.poll()}):\n{err}"
                 )
@@ -183,6 +198,26 @@ class OpenXrDesktopDriver:
                 return
         raise TimeoutError("Timed out waiting for READY from nexus-desktop-gl")
 
+    def read_stderr(self) -> str:
+        if not os.path.isfile(self.stderr_log_path):
+            return ""
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.flush()
+            except Exception:
+                pass
+        with open(self.stderr_log_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def count_oxr_entrypoints(self) -> dict:
+        """Count Monado OXR_DEBUG_ENTRYPOINTS=1 calls recorded in client stderr."""
+        counts = {}
+        for raw in self.read_stderr().splitlines():
+            s = raw.strip()
+            if s.startswith("xr") and " " not in s and "\t" not in s:
+                counts[s] = counts.get(s, 0) + 1
+        return counts
+
     def send(self, cmd: str) -> str:
         if not self.proc or self.proc.poll() is not None:
             raise RuntimeError(f"Process is not running (rc={self.proc.poll() if self.proc else None})")
@@ -191,7 +226,7 @@ class OpenXrDesktopDriver:
         while True:
             line = self.proc.stdout.readline()
             if not line:
-                err = self.proc.stderr.read() if self.proc.stderr else ""
+                err = self.read_stderr()
                 raise RuntimeError(f"EOF on command {cmd!r} (rc={self.proc.poll()}):\n{err}")
             s = line.strip()
             if s.startswith(("OK", "ERR", "STATE ", "CLIP ", "DB ", "RELAY ", "AUDIO ", "VOICE ")):
@@ -255,14 +290,19 @@ class OpenXrDesktopDriver:
             return json.load(f)
 
     def _close_pipes(self):
-        if not self.proc:
-            return
-        for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
+        if self.proc:
+            for stream in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        if self._stderr_file is not None:
+            try:
+                self._stderr_file.close()
+            except Exception:
+                pass
+            self._stderr_file = None
 
     def quit(self) -> int:
         if not self.proc:
@@ -281,11 +321,7 @@ class OpenXrDesktopDriver:
                 rc = self.proc.wait(timeout=5.0)
         else:
             rc = self.proc.returncode
-        if self.proc.stderr:
-            try:
-                self.stderr_tail = self.proc.stderr.read() or ""
-            except Exception:
-                self.stderr_tail = ""
+        self.stderr_tail = self.read_stderr()
         self._close_pipes()
         self.proc = None
         self.vr_started = False
@@ -312,35 +348,79 @@ class TestOpenXrStereoE2E(unittest.TestCase):
     bin_path = ""
     using_monado = False
     monado_proc = None
+    monado_log_path = ""
+    monado_log_file = None
+    monado_runtime_dir = ""
     drv = None
 
     @classmethod
     def setUpClass(cls):
         cls.work_dir = tempfile.mkdtemp(prefix="nexus-openxr-e2e-")
         cls.oxr_log_path = os.path.join(cls.work_dir, "oxr_telemetry.json")
+        extra_env = {}
 
         use_monado_env = os.environ.get("NEXUS_USE_MONADO", "0") == "1"
-        monado_bin = shutil.which("monado-service")
-        monado_manifest = find_monado_manifest()
-        if use_monado_env and monado_bin and monado_manifest:
+        if use_monado_env:
+            monado_bin = shutil.which("monado-service")
+            monado_manifest = find_monado_manifest()
+            if not monado_bin or not monado_manifest:
+                raise RuntimeError(
+                    f"NEXUS_USE_MONADO=1 requested, but Monado is not installed "
+                    f"(monado-service={monado_bin!r}, manifest={monado_manifest!r})"
+                )
             cls.using_monado = True
             cls.runtime_json = monado_manifest
+            cls.monado_runtime_dir = os.path.join(cls.work_dir, "xdg_rt")
+            os.makedirs(cls.monado_runtime_dir, mode=0o700, exist_ok=True)
+            cls.monado_log_path = os.path.join(cls.work_dir, "monado_service.log")
+            cls.monado_log_file = open(cls.monado_log_path, "w+", encoding="utf-8")
+
             menv = os.environ.copy()
-            menv["XRT_COMPOSITOR_FORCE_HEADLESS"] = "1"
+            menv["XDG_RUNTIME_DIR"] = cls.monado_runtime_dir
+            menv["XRT_COMPOSITOR_NULL"] = "1"
+            menv["XRT_COMPOSITOR_NULL_FPS"] = "90"
+            menv["SIMULATED_ENABLE"] = "1"
+            menv["SIMULATED_LEFT"] = "simple"
+            menv["SIMULATED_RIGHT"] = "simple"
             menv["XRT_DEBUG_GUI"] = "0"
-            menv["XRT_LOG"] = "warn"
+            menv["XRT_NO_STDIN"] = "1"
+            menv["XRT_LOG"] = "info"
             cls.monado_proc = subprocess.Popen(
                 [monado_bin],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
+                stdout=cls.monado_log_file,
+                stderr=subprocess.STDOUT,
                 env=menv,
             )
-            time.sleep(0.8)
+            sock_path = os.path.join(cls.monado_runtime_dir, "monado_comp_ipc")
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if cls.monado_proc.poll() is not None:
+                    cls.monado_log_file.flush()
+                    with open(cls.monado_log_path, "r", encoding="utf-8", errors="replace") as f:
+                        mlog = f.read()
+                    raise RuntimeError(
+                        f"monado-service exited prematurely (rc={cls.monado_proc.returncode}):\n{mlog}"
+                    )
+                if os.path.exists(sock_path):
+                    break
+                time.sleep(0.05)
+            else:
+                raise TimeoutError(f"Timed out waiting for Monado IPC socket at {sock_path}")
+
+            extra_env["XDG_RUNTIME_DIR"] = cls.monado_runtime_dir
+            extra_env["OXR_DEBUG_ENTRYPOINTS"] = "1"
+            extra_env["XRT_LOG"] = "warn"
         else:
             _, cls.runtime_json = compile_mock_icd(cls.work_dir)
 
         cls.bin_path = ensure_openxr_binary()
-        cls.drv = OpenXrDesktopDriver(cls.bin_path, cls.runtime_json, cls.oxr_log_path, cls.work_dir)
+        cls.drv = OpenXrDesktopDriver(
+            cls.bin_path,
+            cls.runtime_json,
+            cls.oxr_log_path,
+            cls.work_dir,
+            extra_env=extra_env,
+        )
         cls.drv.start()
 
     @classmethod
@@ -355,15 +435,40 @@ class TestOpenXrStereoE2E(unittest.TestCase):
             except Exception:
                 cls.monado_proc.kill()
             cls.monado_proc = None
+        if cls.monado_log_file is not None:
+            try:
+                cls.monado_log_file.close()
+            except Exception:
+                pass
+            cls.monado_log_file = None
         if cls.work_dir and os.path.isdir(cls.work_dir):
             shutil.rmtree(cls.work_dir, ignore_errors=True)
+
+    def _read_monado_log(self) -> str:
+        if not self.monado_log_path or not os.path.isfile(self.monado_log_path):
+            return ""
+        if self.monado_log_file is not None:
+            try:
+                self.monado_log_file.flush()
+            except Exception:
+                pass
+        with open(self.monado_log_path, "r", encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def _assert_no_monado_errors(self):
+        stderr = self.drv.read_stderr()
+        bad = [
+            ln for ln in stderr.splitlines()
+            if "XR_ERROR_" in ln or "ERROR [" in ln or "ERROR in xr" in ln
+        ]
+        self.assertEqual(bad, [], f"Monado OpenXR errors observed in client stderr: {bad}")
 
     def _ensure_vr_active(self):
         if self.drv.proc is None:
             self.drv.start()
         if not self.drv.vr_started:
             self.drv.enter_vr()
-            self.drv.step(2)
+            self.drv.step(3)
 
     def test_01_openxr_loader_negotiation_and_session_boot(self):
         """Real libopenxr_loader.so.1 negotiates ICD, creates XR_KHR_opengl_enable session & stereo swapchains, reaches FOCUSED."""
@@ -403,6 +508,25 @@ class TestOpenXrStereoE2E(unittest.TestCase):
             self.assertEqual(log.get("session_state"), "FOCUSED")
             self.assertEqual(log.get("gl_errors"), 0, f"ICD observed GL errors: {log}")
             self.assertEqual(log.get("xr_errors"), 0, f"ICD observed XR errors: {log}")
+        else:
+            mlog = self._read_monado_log()
+            self.assertIn("Null compositor starting", mlog, f"Monado not running null compositor:\n{mlog}")
+            self.assertIn("Simulated HMD", mlog, f"Monado missing Simulated HMD:\n{mlog}")
+            self.assertIn("Simple Controller (Simulated)", mlog, f"Monado missing simulated controllers:\n{mlog}")
+            self.assertIn("Client 1 connected", mlog, f"Client did not connect to Monado:\n{mlog}")
+
+            ep = self.drv.count_oxr_entrypoints()
+            self.assertEqual(ep.get("xrCreateInstance", 0), 1, f"xrCreateInstance count wrong: {ep}")
+            self.assertEqual(ep.get("xrGetSystem", 0), 1, f"xrGetSystem count wrong: {ep}")
+            self.assertEqual(ep.get("xrGetOpenGLGraphicsRequirementsKHR", 0), 1, f"GL reqs missing: {ep}")
+            self.assertEqual(ep.get("xrCreateSession", 0), 1, f"xrCreateSession count wrong: {ep}")
+            self.assertEqual(ep.get("xrCreateSwapchain", 0), 2, f"Must create 2 stereo swapchains: {ep}")
+            self.assertGreaterEqual(ep.get("xrSuggestInteractionProfileBindings", 0), 1, f"Bindings missing: {ep}")
+            self.assertEqual(ep.get("xrAttachSessionActionSets", 0), 1, f"Action sets not attached: {ep}")
+            self.assertEqual(ep.get("xrCreateActionSpace", 0), 2, f"Hand action spaces missing: {ep}")
+            self.assertEqual(ep.get("xrBeginSession", 0), 1, f"Session did not begin: {ep}")
+            self.assertGreaterEqual(ep.get("xrSyncActions", 0), 1, f"Session never reached FOCUSED: {ep}")
+            self._assert_no_monado_errors()
 
     def test_02_stereo_dual_eye_frame_submission_and_parallax(self):
         """Runs >= 8 stereo frames verifying left+right swapchain acquire/render/release/submit with 64mm binocular IPD."""
@@ -448,11 +572,25 @@ class TestOpenXrStereoE2E(unittest.TestCase):
             self.assertAlmostEqual(lfov[0], -rfov[1], places=3, msg="Stereo FoVs must mirror horizontally")
             self.assertEqual(log.get("gl_errors"), 0)
             self.assertEqual(log.get("xr_errors"), 0)
+        else:
+            ep = self.drv.count_oxr_entrypoints()
+            self.assertGreaterEqual(ep.get("xrWaitFrame", 0), 8, f"Too few xrWaitFrame calls: {ep}")
+            self.assertGreaterEqual(ep.get("xrBeginFrame", 0), 8, f"Too few xrBeginFrame calls: {ep}")
+            self.assertGreaterEqual(ep.get("xrEndFrame", 0), 8, f"Too few xrEndFrame calls: {ep}")
+            self.assertGreaterEqual(ep.get("xrLocateViews", 0), 8, f"Too few stereo xrLocateViews calls: {ep}")
+            acq = ep.get("xrAcquireSwapchainImage", 0)
+            wait = ep.get("xrWaitSwapchainImage", 0)
+            rel = ep.get("xrReleaseSwapchainImage", 0)
+            self.assertGreaterEqual(acq, 16, f"Expected >= 16 stereo swapchain acquires (2 eyes x 8 frames): {ep}")
+            self.assertEqual(wait, acq, f"Swapchain wait/acquire mismatch: {wait} vs {acq}")
+            self.assertEqual(rel, acq, f"Swapchain release/acquire mismatch: {rel} vs {acq}")
+            self._assert_no_monado_errors()
 
     def test_03_6dof_controller_pose_and_3d_ui_laser_interaction(self):
         """Opens 3D Dash (Tab) and verifies 6DoF controller aim poses & trigger clicks flow into NexusApp WorldspaceUi."""
         self._ensure_vr_active()
         pre_log = self.drv.read_oxr_log() if not self.using_monado else {}
+        pre_ep = self.drv.count_oxr_entrypoints() if self.using_monado else {}
         pre_syncs = pre_log.get("action_syncs", 0)
         pre_loc = pre_log.get("hand_space_locates", [0, 0])
         pre_trig_reads = pre_log.get("trigger_reads", 0)
@@ -502,6 +640,29 @@ class TestOpenXrStereoE2E(unittest.TestCase):
             )
             self.assertEqual(log.get("gl_errors"), 0)
             self.assertEqual(log.get("xr_errors"), 0)
+        else:
+            ep = self.drv.count_oxr_entrypoints()
+            self.assertGreaterEqual(
+                ep.get("xrSyncActions", 0),
+                pre_ep.get("xrSyncActions", 0) + 8,
+                f"Expected >= 8 xrSyncActions frames during Dash interaction: {ep}",
+            )
+            self.assertGreaterEqual(
+                ep.get("xrLocateSpace", 0),
+                pre_ep.get("xrLocateSpace", 0) + 24,
+                f"Expected head + left/right hand space locates over 8 frames: {ep}",
+            )
+            self.assertGreaterEqual(
+                ep.get("xrGetActionStateFloat", 0),
+                pre_ep.get("xrGetActionStateFloat", 0) + 16,
+                f"Trigger/grip/thumbstick float actions not polled: {ep}",
+            )
+            self.assertGreaterEqual(
+                ep.get("xrGetActionStateBoolean", 0),
+                pre_ep.get("xrGetActionStateBoolean", 0) + 16,
+                f"Primary button boolean actions not polled: {ep}",
+            )
+            self._assert_no_monado_errors()
 
         # Close Dash cleanly
         self.drv.key("escape")
@@ -553,6 +714,41 @@ class TestOpenXrStereoE2E(unittest.TestCase):
             )
             self.assertEqual(log.get("gl_errors"), 0, f"GL errors during teardown: {log}")
             self.assertEqual(log.get("xr_errors"), 0, f"XR errors during teardown: {log}")
+        else:
+            ep = self.drv.count_oxr_entrypoints()
+            self.assertGreaterEqual(ep.get("xrRequestExitSession", 0), 1, f"xrRequestExitSession not called: {ep}")
+            self.assertEqual(ep.get("xrEndSession", 0), 1, f"xrEndSession not called cleanly: {ep}")
+            self.assertEqual(
+                ep.get("xrDestroySwapchain", 0),
+                ep.get("xrCreateSwapchain", 0),
+                f"Leaked swapchains on Monado teardown: {ep}",
+            )
+            self.assertEqual(
+                ep.get("xrDestroyAction", 0),
+                ep.get("xrCreateAction", 0),
+                f"Leaked XrAction handles on Monado teardown: {ep}",
+            )
+            self.assertEqual(
+                ep.get("xrDestroyActionSet", 0),
+                ep.get("xrCreateActionSet", 0),
+                f"Leaked XrActionSet on Monado teardown: {ep}",
+            )
+            self.assertEqual(
+                ep.get("xrDestroySpace", 0),
+                ep.get("xrCreateReferenceSpace", 0) + ep.get("xrCreateActionSpace", 0),
+                f"Leaked XrSpace handles on Monado teardown: {ep}",
+            )
+            self.assertEqual(
+                ep.get("xrDestroySession", 0),
+                ep.get("xrCreateSession", 0),
+                f"xrDestroySession not called cleanly: {ep}",
+            )
+            self.assertEqual(
+                ep.get("xrDestroyInstance", 0),
+                ep.get("xrCreateInstance", 0),
+                f"xrDestroyInstance not called cleanly: {ep}",
+            )
+            self._assert_no_monado_errors()
 
 
 if __name__ == "__main__":
