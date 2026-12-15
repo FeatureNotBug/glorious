@@ -3995,9 +3995,42 @@ int nexus_gl_host_main(void) {
             &mouse_dx, &mouse_dy, &wheel_delta, &actions
         };
 
+        // Coalesce high-polling-rate SDL_MOUSEMOTION bursts to a single pointer-move
+        // dispatch per frame (flushed immediately before any click/wheel/key event).
+        int has_mm = 0;
+        float mm_nx = 0.5f, mm_ny = 0.5f;
         SDL_Event ev;
         while (SDL_PollEvent(&ev)) {
+            if (ev.type == SDL_MOUSEMOTION) {
+                if (pointer_locked) {
+                    mouse_dx += (float)ev.motion.xrel;
+                    mouse_dy += (float)ev.motion.yrel;
+                    mm_nx = 0.5f;
+                    mm_ny = 0.5f;
+                    has_mm = 1;
+                } else {
+                    mm_nx = (float)ev.motion.x / (float)win_w;
+                    mm_ny = (float)ev.motion.y / (float)win_h;
+                    has_mm = 1;
+                    if (rmb_down) {
+                        mouse_dx += (float)ev.motion.xrel;
+                        mouse_dy += (float)ev.motion.yrel;
+                        float ddx = (float)ev.motion.x - rmb_start_x;
+                        float ddy = (float)ev.motion.y - rmb_start_y;
+                        float dist = sqrtf(ddx * ddx + ddy * ddy);
+                        if (dist > rmb_moved) rmb_moved = dist;
+                    }
+                }
+                continue;
+            }
+            if (has_mm) {
+                nexus_native_ws_ui_pointer_move(ctx, mm_nx, mm_ny);
+                has_mm = 0;
+            }
             handle_sdl_event(&ev, &ec);
+        }
+        if (has_mm) {
+            nexus_native_ws_ui_pointer_move(ctx, mm_nx, mm_ny);
         }
 
         // Scripted drive events routed directly through `handle_sdl_event` (exact same

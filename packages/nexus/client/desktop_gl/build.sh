@@ -59,9 +59,9 @@ cc -O2 -Wall -Wextra -Werror \
     -c "$REPO_ROOT/packages/nexus/script/jit_runtime/jit_exec.c" \
     -o "$OUT_DIR/jit_exec.o"
 
-echo "[3/4] Compiling & linking single native GPU executable (nexus-desktop-gl, -O2)..."
+echo "[3/4] Compiling & linking single native GPU executable (nexus-desktop-gl, -O2 + ThinLTO)..."
 "$GLORIOUS2" native "$STAGE_DIR/native_gl_api.glorious" \
-    --opt 2 --library "$REPO_ROOT/library" --cache-dir "$CACHE_DIR" \
+    --opt 2 --lto thin --library "$REPO_ROOT/library" --cache-dir "$CACHE_DIR" \
     --link-arg "$OUT_DIR/main.o" \
     --link-arg "$OUT_DIR/jit_exec.o" \
     -l SDL2 -l GL -l ssl -l crypto -l curl -l pthread -l m \

@@ -52,6 +52,7 @@ const KEY_PRIMARY_HELD: u32 = 32768u32;
 struct NativeJitEntry {
     slot_id: u64,
     fn_id: usize,
+    raw_src_hash: u64,
     source_hash: u64,
     jit_handle: usize,
     code_len: usize,
@@ -64,6 +65,7 @@ struct NativeJitEntry {
 
 struct NativeJitCache {
     entries: Vec<NativeJitEntry>,
+    last_warm_sig: u64,
     jit_compiled_fns: u64,
     jit_exec_count: u64,
     jit_on_update_ticks: u64,
@@ -185,6 +187,7 @@ fn jit_fn_fingerprint(base_hash: u64, f: &GbcFn) -> u64 {
 fn jit_cache_new() -> NativeJitCache {
     NativeJitCache {
         entries: Vec::with_capacity(32),
+        last_warm_sig: 0u64,
         jit_compiled_fns: 0u64,
         jit_exec_count: 0u64,
         jit_on_update_ticks: 0u64,
@@ -193,6 +196,24 @@ fn jit_cache_new() -> NativeJitCache {
         jit_last_fuel_used: 0i64,
         jit_last_status: 0i64
     }
+}
+
+fn jit_cache_find_by_src(
+    cache: &NativeJitCache,
+    slot_id: u64,
+    fn_id: usize,
+    raw_src_hash: u64
+) -> Option<usize> {
+    for(0usize..cache.entries.len()) {
+        i => {
+            let e = &cache.entries[i];
+            if(e.slot_id == slot_id and { e.fn_id == fn_id } and { e.raw_src_hash == raw_src_hash }
+                and { e.jit_handle != 0usize }) {
+                return(Some(i), @jit_cache_find_by_src)
+            };
+        }
+    };
+    None
 }
 
 fn jit_cache_free_all(cache: &mut NativeJitCache) {
@@ -245,6 +266,7 @@ fn jit_cache_get_or_compile(
     let entry = NativeJitEntry {
         slot_id: slot_id,
         fn_id: fn_id,
+        raw_src_hash: 0u64,
         source_hash: source_hash,
         jit_handle: jh,
         code_len: jc.code.len(),
@@ -324,6 +346,18 @@ fn jit_exec_entry(cache: &mut NativeJitCache, entry_idx: usize, fuel_limit: i64)
 
 fn jit_warm_script_engine(st: &mut NativeState) {
     let nslots = st.app.script_engine.slots.len();
+    let mut sig = int_wrapping_mul(14695981039346656037u64 ^ (nslots as u64), 1099511628211u64);
+    for(0usize..nslots) {
+        si => {
+            let sid = st.app.script_engine.slots[si].slot_id;
+            if(sid != 0u64) {
+                let src_h = jit_hash_str(st.app.script_engine.slots[si].compiled.source.as_str());
+                sig = int_wrapping_mul(sig ^ sid ^ src_h, 1099511628211u64);
+            };
+        }
+    };
+    if(sig == st.jit_cache.last_warm_sig) { return((), @jit_warm_script_engine) };
+    st.jit_cache.last_warm_sig = sig;
     for(0usize..nslots) {
         si => {
             let sid = st.app.script_engine.slots[si].slot_id;
@@ -336,7 +370,9 @@ fn jit_warm_script_engine(st: &mut NativeState) {
                         let f = &st.app.script_engine.slots[si].compiled.module.fns[fid];
                         if(is_jit_eligible(f)) {
                             let fp = jit_fn_fingerprint(src_h, f);
-                            let _ = jit_cache_get_or_compile(&mut st.jit_cache, sid, fid, fp, f);
+                            if(jit_cache_get_or_compile(&mut st.jit_cache, sid, fid, fp, f)) {
+                                eidx => st.jit_cache.entries[eidx].raw_src_hash = src_h
+                            };
                         };
                     }
                 };
@@ -423,16 +459,33 @@ fn jit_tick_all_scripts(ctx: usize, dt: f32) {
                                         let src_h = jit_hash_str(
                                             st.app.script_engine.slots[slot_idx].compiled.source.as_str()
                                         );
-                                        let _ = st.app.script_engine.slots[slot_idx].compiled.module.optimize();
-                                        let f = &st.app.script_engine.slots[slot_idx].compiled.module.fns[fid];
-                                        let fp = jit_fn_fingerprint(src_h, f);
-                                        if(jit_cache_get_or_compile(
-                                            &mut st.jit_cache,
+                                        let cached_opt = jit_cache_find_by_src(
+                                            &st.jit_cache,
                                             sid,
                                             fid,
-                                            fp,
-                                            f
-                                        )) {
+                                            src_h
+                                        );
+                                        let eidx_opt = match(cached_opt) {
+                                            Some(ci) => Some(ci),
+                                            None => {
+                                                let _ = st.app.script_engine.slots[slot_idx].compiled.module.optimize();
+                                                let f = &st.app.script_engine.slots[slot_idx].compiled.module.fns[fid];
+                                                let fp = jit_fn_fingerprint(src_h, f);
+                                                let got = jit_cache_get_or_compile(
+                                                    &mut st.jit_cache,
+                                                    sid,
+                                                    fid,
+                                                    fp,
+                                                    f
+                                                );
+                                                if(got) {
+                                                    ei =>
+                                                        st.jit_cache.entries[ei].raw_src_hash = src_h
+                                                };
+                                                got
+                                            }
+                                        };
+                                        if(eidx_opt) {
                                             eidx => {
                                                 let flim = st.app.script_engine.prepare_jit_for_slot_idx(
                                                     slot_idx,
@@ -682,6 +735,7 @@ fn rebuild_world_preserving_vrms(st: &mut NativeState) {
     Vec::truncate(&mut st.material_tex_ids, 0usize);
     st.reset_epoch = st.reset_epoch + 1u32;
     st.cinema_active = false;
+    st.jit_cache.last_warm_sig = 0u64;
     jit_warm_script_engine(st);
     sync_static_assets(st)
 }
