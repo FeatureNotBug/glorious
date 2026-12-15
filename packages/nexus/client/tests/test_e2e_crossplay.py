@@ -59,6 +59,8 @@ from test_e2e_multiplayer import (  # noqa: E402
     NX_MSG_DB_DELTA,
     NX_MSG_DB_MERKLE,
     NX_MSG_POSE,
+    NX_MSG_SIGNED_OP,
+    NX_MSG_VOICE_PCM,
     NX_MSG_WORLD_OP,
     NX_OP_SHADER_APPLY,
     NX_OP_SPAWN_PROP,
@@ -193,7 +195,22 @@ class MultiplayerDesktopClient:
         app["glError"] = gerr
         app["customShaders"] = int(obj.get("custom_shaders", 0))
         app["audioMuted"] = bool(obj.get("audio_muted", 0))
+        app["instancedDraws"] = int(obj.get("instanced_draws", 0))
+        app["instancedInstances"] = int(obj.get("instanced_instances", 0))
+        app["voiceRxFrames"] = int(obj.get("voice_rx_frames", 0))
+        app["voiceRxLastRms"] = float(obj.get("voice_rx_last_rms", 0.0))
         return app
+
+    def send_voice(self) -> dict:
+        s = self._cmd("SEND_VOICE", "VOICE_TX ")
+        return json.loads(s[9:])
+
+    def teleport(self, x: float, y: float, z: float, cam_yaw: float, cam_pitch: float, av_yaw: float):
+        self._cmd(f"TELEPORT {x:.3f} {y:.3f} {z:.3f} {cam_yaw:.4f} {cam_pitch:.4f} {av_yaw:.4f}")
+
+    def mounted_worlds(self) -> list[dict]:
+        s = self._cmd("MOUNTED_WORLDS", "MOUNTED_WORLDS ")
+        return json.loads(s[15:])
 
     def relay_status(self) -> dict:
         s = self._cmd("RELAY_STATUS", "RELAY ")
@@ -733,6 +750,7 @@ class TestDesktopWebCrossplayE2E(unittest.TestCase):
             NX_MSG_WORLD_OP, since_idx=pkt_mark, src_hex=self.desktop_node_id, sub_op=NX_OP_SPAWN_PROP
         )
         self.assertGreaterEqual(len(spawn_pkts), 1, "Expected NX_OP_SPAWN_PROP from Desktop -> Web")
+        self.assertTrue(all(p.get("signed") for p in spawn_pkts), "All NX_OP_SPAWN_PROP packets must be Ed25519 SignedWireOp")
 
         # 3) Desktop carries the prop by strafing/backing toward open +X/+Z courtyard (away from Cinema Screen)
         carry_mark_d = self.relay.packet_count()
@@ -922,6 +940,7 @@ class TestDesktopWebCrossplayE2E(unittest.TestCase):
         )
         delta_pkts = self.relay.get_nx_packets(NX_MSG_DB_DELTA, since_idx=pkt_mark, src_hex=self.desktop_node_id)
         self.assertGreaterEqual(len(delta_pkts), 1, "Expected NX_MSG_DB_DELTA from Desktop -> Web")
+        self.assertTrue(all(p.get("signed") for p in delta_pkts), "All NX_MSG_DB_DELTA packets must be Ed25519 SignedWireOp")
         merkle_pkts = self.relay.get_nx_packets(NX_MSG_DB_MERKLE, since_idx=pkt_mark)
         self.assertGreaterEqual(len(merkle_pkts), 1, "Expected NX_MSG_DB_MERKLE anti-entropy packets")
 
@@ -1042,6 +1061,60 @@ class TestDesktopWebCrossplayE2E(unittest.TestCase):
 
         # Render several frames on BOTH OpenGL 3.3 Core Desktop and WebGL2 Web with PortalVortex live!
         step_peers(peers, 8)
+        self._assert_zero_errors()
+
+    # -------------------------------------------------------------------------
+    # 5b. Live Bidirectional Desktop <-> Web Spatial Voice (`NX_MSG_VOICE_PCM`)
+    # -------------------------------------------------------------------------
+    def test_05b_crossplay_live_spatial_voice_pcm(self):
+        peers = [self.desktop, self.web]
+
+        # Part A: Desktop -> Web 16kHz IMA-ADPCM over live Iroh Relay
+        pkt_mark = self.relay.packet_count()
+        pre_web_rx = int(self.web.eval_js("window.__nexusState?.voiceRxFrames || 0"))
+        tx_d = self.desktop.send_voice()
+        self.assertGreater(tx_d.get("encoded_bytes", 0), 100, f"Desktop voice encode failed: {tx_d}")
+        step_peers(peers, 4)
+
+        web_got_voice = wait_until(
+            lambda: (
+                len(self.relay.get_nx_packets(NX_MSG_VOICE_PCM, since_idx=pkt_mark, src_hex=self.desktop_node_id)) >= 1
+                and int(self.web.eval_js("window.__nexusState?.voiceRxFrames || 0")) > pre_web_rx
+            ),
+            peers,
+            timeout=10.0,
+        )
+        self.assertTrue(
+            web_got_voice,
+            f"Web did not receive live Desktop NX_MSG_VOICE_PCM: "
+            f"pkts={len(self.relay.get_nx_packets(NX_MSG_VOICE_PCM, since_idx=pkt_mark, src_hex=self.desktop_node_id))} "
+            f"web_rx={self.web.eval_js('window.__nexusState?.voiceRxFrames')}",
+        )
+        web_rms = float(self.web.eval_js("window.__nexusState?.voiceRxLastRms || 0"))
+        self.assertGreater(web_rms, 0.05, f"Expected non-zero decoded voice RMS on Web, got {web_rms}")
+
+        # Part B: Web -> Desktop 16kHz IMA-ADPCM over live Iroh Relay
+        pkt_mark_w = self.relay.packet_count()
+        pre_desk_rx = self.desktop.state()["voiceRxFrames"]
+        enc_w = int(self.web.eval_js("window.__nexusState.sendTestVoice()"))
+        self.assertGreater(enc_w, 100, f"Web voice encode failed: {enc_w}")
+        step_peers(peers, 4)
+
+        desk_got_voice = wait_until(
+            lambda: (
+                len(self.relay.get_nx_packets(NX_MSG_VOICE_PCM, since_idx=pkt_mark_w, src_hex=self.web_node_id)) >= 1
+                and self.desktop.state()["voiceRxFrames"] > pre_desk_rx
+            ),
+            peers,
+            timeout=10.0,
+        )
+        self.assertTrue(
+            desk_got_voice,
+            f"Desktop did not receive live Web NX_MSG_VOICE_PCM: "
+            f"pkts={len(self.relay.get_nx_packets(NX_MSG_VOICE_PCM, since_idx=pkt_mark_w, src_hex=self.web_node_id))} "
+            f"desk_rx={self.desktop.state()['voiceRxFrames']}",
+        )
+        self.assertGreater(self.desktop.state()["voiceRxLastRms"], 0.05, "Expected non-zero decoded voice RMS on Desktop")
         self._assert_zero_errors()
 
     # -------------------------------------------------------------------------

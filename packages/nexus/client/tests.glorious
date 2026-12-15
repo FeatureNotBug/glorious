@@ -18,6 +18,8 @@ use nexus_net::{parse_join_params};
 use nexus_creative::{shader_preset_by_name, XrFrameInput, XrHandState};
 use nexus_render::{SoftwareRenderer, GLB_MAGIC, GLB_VERSION, GLB_CHUNK_JSON, GLB_CHUNK_BIN};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
+use nexus_client::world_net::{NX_MSG_SIGNED_OP, encode_peer_relay_packet};
+use nexus_db::auth::{WIRE_OP_EDIT_SLOT};
 
 fn check(cond: Bool, label: &str) / Console + Process {
     if(not(cond)) {
@@ -582,6 +584,136 @@ fn test_animated_glb_live_playback() / Console + Process {
     )
 }
 
+fn test_mandatory_signed_wire_op_enforcement() / Console + Process {
+    let mut peer_a = NexusApp::new(160u32, 120u32);
+    let mut peer_b = NexusApp::new(160u32, 120u32);
+    let mut seed_a: Vec<u8> = Vec::with_capacity(32);
+    let mut seed_b: Vec<u8> = Vec::with_capacity(32);
+    for(0usize..32usize) {
+        i => {
+            Vec::push(&mut seed_a, (10u8 + (i as u8)));
+            Vec::push(&mut seed_b, (90u8 + (i as u8)))
+        }
+    };
+    peer_a.set_identity_seed(&seed_a);
+    peer_b.set_identity_seed(&seed_b);
+    let mut src_a: Vec<u8> = Vec::with_capacity(peer_a.public_relay.node_id.len());
+    for(0usize..peer_a.public_relay.node_id.len()) {
+        i => Vec::push(&mut src_a, peer_a.public_relay.node_id[i])
+    };
+
+    // 1. Unsigned state-mutating NX_MSG_WORLD_OP (TimeOfDay=2 Night) MUST be rejected!
+    let mut unsigned_tod: Vec<u8> = Vec::new();
+    Vec::push(&mut unsigned_tod, 78u8);
+    Vec::push(&mut unsigned_tod, 88u8);
+    Vec::push(&mut unsigned_tod, 4u8); // NX_MSG_WORLD_OP
+    Vec::push(&mut unsigned_tod, 6u8); // NX_OP_TIME_OF_DAY
+    Vec::push(&mut unsigned_tod, 2u8); // Night
+    let rej0 = peer_b.nexus_db.auth_rejected;
+    let tod0 = peer_b.homeworld.time_of_day;
+    peer_b.handle_public_relay_packet(&src_a, &unsigned_tod, 100u64);
+    check(
+        peer_b.nexus_db.auth_rejected == rej0 + 1u64,
+        "unsigned WORLD_OP state mutation rejected"
+    );
+    check(peer_b.homeworld.time_of_day == tod0, "unsigned WORLD_OP did not mutate time_of_day");
+
+    // 2. Unsigned NX_MSG_DB_DELTA MUST be rejected!
+    let mut unsigned_db: Vec<u8> = Vec::new();
+    Vec::push(&mut unsigned_db, 78u8);
+    Vec::push(&mut unsigned_db, 88u8);
+    Vec::push(&mut unsigned_db, 10u8); // NX_MSG_DB_DELTA
+    Vec::push(&mut unsigned_db, 0u8);
+    Vec::push(&mut unsigned_db, 0u8);
+    let rej1 = peer_b.nexus_db.auth_rejected;
+    peer_b.handle_public_relay_packet(&src_a, &unsigned_db, 200u64);
+    check(peer_b.nexus_db.auth_rejected == rej1 + 1u64, "unsigned NX_MSG_DB_DELTA rejected");
+
+    // 3. Properly Ed25519-signed NX_MSG_SIGNED_OP MUST be accepted and mutate state!
+    let signed_tod = peer_a.wrap_signed_wire_op(WIRE_OP_EDIT_SLOT, unsigned_tod);
+    check(
+        signed_tod.len() > 144usize and { signed_tod[2] == NX_MSG_SIGNED_OP },
+        "wrapped as NX_MSG_SIGNED_OP"
+    );
+    let rej2 = peer_b.nexus_db.auth_rejected;
+    peer_b.handle_public_relay_packet(&src_a, &signed_tod, 300u64);
+    check(peer_b.nexus_db.auth_rejected == rej2, "valid SignedWireOp accepted without rejection");
+    check(
+        peer_b.homeworld.time_of_day == TimeOfDay::Twilight,
+        "valid SignedWireOp applied TimeOfDay::Twilight"
+    );
+
+    // 4. Replaying the exact same SignedWireOp MUST be rejected by PeerNonceWindow!
+    peer_b.handle_public_relay_packet(&src_a, &signed_tod, 400u64);
+    check(peer_b.nexus_db.auth_rejected == rej2 + 1u64, "replayed SignedWireOp rejected");
+
+    println("[PASS] Mandatory SignedWireOp signing, unsigned rejection & replay protection")
+}
+
+fn test_closer_peer_state_relaying() / Console + Process {
+    let mut peer_a = NexusApp::new(160u32, 120u32);
+    let mut peer_b = NexusApp::new(160u32, 120u32);
+    let mut peer_c = NexusApp::new(160u32, 120u32);
+    let mut seed_a: Vec<u8> = Vec::with_capacity(32);
+    let mut seed_b: Vec<u8> = Vec::with_capacity(32);
+    let mut seed_c: Vec<u8> = Vec::with_capacity(32);
+    for(0usize..32usize) {
+        i => {
+            Vec::push(&mut seed_a, (11u8 + (i as u8)));
+            Vec::push(&mut seed_b, (55u8 + (i as u8)));
+            Vec::push(&mut seed_c, (99u8 + (i as u8)))
+        }
+    };
+    peer_a.set_identity_seed(&seed_a);
+    peer_b.set_identity_seed(&seed_b);
+    peer_c.set_identity_seed(&seed_c);
+    let mut id_a: Vec<u8> = Vec::with_capacity(32);
+    let mut id_b: Vec<u8> = Vec::with_capacity(32);
+    for(0usize..32usize) {
+        i => {
+            Vec::push(&mut id_a, peer_a.public_relay.node_id[i]);
+            Vec::push(&mut id_b, peer_b.public_relay.node_id[i])
+        }
+    };
+
+    // Peer A signs TimeOfDay::Daylight (1u8); closer Peer B relays it to distant Peer C
+    // inside `NX_MSG_PEER_RELAY(ttl=2, origin=A, signed_op)` without C directly talking to A!
+    let mut inner_tod: Vec<u8> = Vec::new();
+    Vec::push(&mut inner_tod, 78u8);
+    Vec::push(&mut inner_tod, 88u8);
+    Vec::push(&mut inner_tod, 4u8); // NX_MSG_WORLD_OP
+    Vec::push(&mut inner_tod, 6u8); // NX_OP_TIME_OF_DAY
+    Vec::push(&mut inner_tod, 1u8); // Daylight
+    let signed_op = peer_a.wrap_signed_wire_op(WIRE_OP_EDIT_SLOT, inner_tod);
+    let relay_pkt = encode_peer_relay_packet(&id_a, 2u8, &signed_op);
+
+    // Peer C receives the relayed packet from Peer B (NOT directly from A) -> verifies A's Ed25519 sig!
+    peer_c.handle_public_relay_packet(&id_b, &relay_pkt, 500u64);
+    check(peer_c.peer_relay_rx_count == 1u64, "Peer C accepted closer-peer relayed packet");
+    check(
+        peer_c.homeworld.time_of_day == TimeOfDay::Daylight,
+        "relayed SignedWireOp mutated Peer C"
+    );
+
+    // Duplicate relayed packet MUST be deduplicated cleanly (no amplification / double apply)
+    peer_c.handle_public_relay_packet(&id_b, &relay_pkt, 520u64);
+    check(peer_c.peer_relay_rx_count == 1u64, "duplicate closer-peer relay packet deduplicated");
+
+    // Tampered relay packet (Peer B flips 1 byte in Peer A's signed op) MUST be cryptographically rejected!
+    let mut tampered = signed_op;
+    let last_i = tampered.len() - 1usize;
+    tampered[last_i] = tampered[last_i] ^ 1u8;
+    let bad_relay = encode_peer_relay_packet(&id_a, 2u8, &tampered);
+    let rej_before = peer_c.nexus_db.auth_rejected;
+    peer_c.handle_public_relay_packet(&id_b, &bad_relay, 600u64);
+    check(
+        peer_c.nexus_db.auth_rejected == rej_before + 1u64,
+        "tampered relayed op rejected by Ed25519"
+    );
+
+    println("[PASS] Closer-Peer State Relaying (NX_MSG_PEER_RELAY + Ed25519 origin auth + dedup)")
+}
+
 fn main() {
     run_host(fn() {
         println("=== Nexus Client Stage 2+3 End-to-End Integration Suite ===");
@@ -589,6 +721,8 @@ fn main() {
         test_stage2_resonite_integration();
         test_stage3_full_integration();
         test_animated_glb_live_playback();
+        test_mandatory_signed_wire_op_enforcement();
+        test_closer_peer_state_relaying();
         println("=== ALL NEXUS CLIENT TESTS PASSED ===")
     })
 }

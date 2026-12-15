@@ -31,9 +31,9 @@ use std::intrinsics::{int_and, int_or, int_xor, int_shl, int_shr};
 use std::vec::{Vec};
 use super::gbc_vm::{GbcFn, GbcInst, GbcTerm, GbcModule, GBC_NONE_U32, TY_VOID, TY_I1, TY_I8, TY_I16,
     TY_I32, TY_I64, TY_F32, TY_F64, TY_PTR, OP_ADD_IMM_I64, OP_SUB_IMM_I64, OP_MUL_IMM_I64,
-    OP_ADD_I64, OP_SUB_I64, OP_ADD_F32, OP_SUB_F32, OP_MUL_F32, OP_SLOT_ADD_IMM_I64,
-    OP_SREM_IMM_I64, OP_ADD_IMM_F32, TERM_CMP_BR_LT_I64, TERM_CMP_BR_LE_I64, TERM_CMP_BR_EQ_I64,
-    TERM_CMP_BR_NE_I64, TERM_CMP_BR_ULT_I64, u64_of_i64, i64_of_u64};
+    OP_ADD_I64, OP_SUB_I64, OP_ADD_F32, OP_SUB_F32, OP_MUL_F32, OP_LOAD_FIELD, OP_STORE_FIELD,
+    OP_SLOT_ADD_IMM_I64, OP_SREM_IMM_I64, OP_ADD_IMM_F32, TERM_CMP_BR_LT_I64, TERM_CMP_BR_LE_I64,
+    TERM_CMP_BR_EQ_I64, TERM_CMP_BR_NE_I64, TERM_CMP_BR_ULT_I64, u64_of_i64, i64_of_u64};
 
 // =========================================================================
 // Public JIT Status Codes & ABI Metadata
@@ -48,6 +48,15 @@ pub const JIT_STATUS_TRAP_DIV_ZERO: i64 = 2i64;
 pub const JIT_STATUS_TRAP_UNREACHABLE: i64 = 3i64;
 pub const JIT_STATUS_TRAP_HOST: i64 = 4i64;
 pub const JIT_MAX_HOST_ARGS: usize = 16usize;
+
+// Synthetic high `ext_id` codes dispatched through the same SysV AMD64 host trampoline
+// for sandboxed module globals, static strings, and checked sandbox loads/stores.
+pub const JIT_SYNTH_GLOBAL_ADDR: u32 = 4294901761u32; // 0xFFFF0001: (global_idx) -> ptr
+pub const JIT_SYNTH_STATIC_ADDR: u32 = 4294901762u32; // 0xFFFF0002: (static_idx) -> ptr
+pub const JIT_SYNTH_MEM_LOAD: u32 = 4294901763u32; // 0xFFFF0003: (ptr, ty) -> val
+pub const JIT_SYNTH_MEM_STORE: u32 = 4294901764u32; // 0xFFFF0004: (ptr, val, ty) -> 0
+pub const JIT_SYNTH_LOAD_FIELD: u32 = 4294901765u32; // 0xFFFF0005: (ptr, off, width, ty) -> val
+pub const JIT_SYNTH_STORE_FIELD: u32 = 4294901766u32; // 0xFFFF0006: (ptr, off, val, width) -> 0
 
 // x86_64 General-Purpose Register Encodings
 pub const RAX: u8 = 0u8;
@@ -810,6 +819,15 @@ fn inst_is_jit_supported(f: &GbcFn, inst: &GbcInst) -> Bool {
             (inst.a as usize) < nregs and { (inst.b as usize) < nregs }
         } else if(op == OP_SLOT_ADD_IMM_I64) {
             (inst.a as usize) < nslots
+        } else if(op == 24u8 or { op == 26u8 }) {
+            // StaticAddr / GlobalAddr via host trampoline
+            true
+        } else if(op == 15u8 or { op == 28u8 } or { op == OP_LOAD_FIELD }) {
+            // Checked sandbox Load / LoadField via host trampoline
+            (inst.a as usize) < nregs
+        } else if(op == 16u8 or { op == 29u8 } or { op == OP_STORE_FIELD }) {
+            // Checked sandbox Store / StoreField via host trampoline
+            (inst.a as usize) < nregs and { (inst.b as usize) < nregs }
         } else if(op == 34u8) {
             // CallExt host trampoline: allow up to JIT_MAX_HOST_ARGS valid register args.
             let start = inst.b as usize;
@@ -887,7 +905,15 @@ pub fn check_jit_eligibility(f: &GbcFn) -> JitEligibility {
                                     reason = String::from("instruction index out of bounds");
                                 } else {
                                     let inst = &f.insts[iid];
-                                    if(not(inst.dead) and { inst.op == 34u8 }) {
+                                    if(not(inst.dead)
+                                        and {
+                                            inst.op == 34u8 or { inst.op == 24u8 }
+                                                or { inst.op == 26u8 } or { inst.op == 15u8 }
+                                                or { inst.op == 28u8 } or { inst.op == 16u8 }
+                                                or { inst.op == 29u8 }
+                                                or { inst.op == OP_LOAD_FIELD }
+                                                or { inst.op == OP_STORE_FIELD }
+                                        }) {
                                         has_host = true;
                                     };
                                     if(not(inst_is_jit_supported(f, inst))) {
@@ -1214,22 +1240,7 @@ impl JitCtx {
         };
     }
 
-    fn emit_call_ext(self: &mut Self, f: &GbcFn, inst: &GbcInst) {
-        // 1. Spill pinned slots & SSA regs so host sees consistent state and caller-saved
-        //    pinned registers (r8, r9, r10, rsi, rdi) survive across the SysV call.
-        self.emit_spill_pinned_slots();
-        self.emit_spill_pinned_regs();
-
-        // 2. Pack call arguments into the stack buffer `[rsp + 0 .. argc*8]`.
-        let start = inst.b as usize;
-        let argc = inst.c as usize;
-        for(0usize..argc) {
-            k => {
-                self.load_reg(RAX, f.args[start + k]);
-                self.buf.mov_mr(RSP, (k as i64) * 8i64, RAX);
-            }
-        };
-
+    fn emit_host_trampoline_tail(self: &mut Self, ext_id: u32, argc: usize, res: u32, res_ty: u8) {
         // 3. Flush live fuel to `*fuel_ptr` and zero-initialize `*ret_out_ptr`.
         self.buf.mov_mr(R13, 0i64, R15);
         self.buf.xor_rr32(RAX, RAX);
@@ -1240,13 +1251,9 @@ impl JitCtx {
         self.buf.test_rr(RAX, RAX);
         self.buf.jcc_rel32(CC_E, self.lbl_trap_host);
 
-        // 5. Marshal SysV AMD64 arguments for:
-        //    int64_t host_fn(void *host_ctx [rdi], uint32_t ext_id [rsi],
-        //                    const uint64_t *args [rdx], uint32_t argc [rcx],
-        //                    uint64_t *ret_out [r8], int64_t *fuel_ptr [r9])
-        //    RSP is strictly 16-byte aligned before `call rax`.
+        // 5. Marshal SysV AMD64 arguments for host_fn.
         self.buf.mov_rm(RDI, RSP, self.off_host_ctx);
-        self.buf.mov_ri64(RSI, inst.a as u64);
+        self.buf.mov_ri64(RSI, ext_id as u64);
         self.buf.mov_rr(RDX, RSP);
         self.buf.mov_ri64(RCX, argc as u64);
         self.buf.lea_rm(R8, RSP, self.off_ret_out);
@@ -1262,14 +1269,86 @@ impl JitCtx {
         self.buf.test_rr(R15, R15);
         self.buf.jcc_rel32(CC_S, self.lbl_fuel_post_host);
 
-        // 8. Reload pinned slots & SSA regs, then store masked `*ret_out_ptr` into `inst.res`.
+        // 8. Reload pinned slots & SSA regs, then store masked `*ret_out_ptr` into `res`.
         self.emit_reload_pinned_slots();
         self.emit_reload_pinned_regs();
-        if(inst.res != GBC_NONE_U32) {
+        if(res != GBC_NONE_U32) {
             self.buf.mov_rm(RAX, RSP, self.off_ret_out);
-            self.emit_mask_ty(RAX, inst.ty);
-            self.store_reg(inst.res, RAX);
+            self.emit_mask_ty(RAX, res_ty);
+            self.store_reg(res, RAX);
         };
+    }
+
+    fn emit_call_ext(self: &mut Self, f: &GbcFn, inst: &GbcInst) {
+        self.emit_spill_pinned_slots();
+        self.emit_spill_pinned_regs();
+        let start = inst.b as usize;
+        let argc = inst.c as usize;
+        for(0usize..argc) {
+            k => {
+                self.load_reg(RAX, f.args[start + k]);
+                self.buf.mov_mr(RSP, (k as i64) * 8i64, RAX);
+            }
+        };
+        self.emit_host_trampoline_tail(inst.a, argc, inst.res, inst.ty);
+    }
+
+    fn emit_synth_host_addr(self: &mut Self, ext_id: u32, idx: u32, res: u32, res_ty: u8) {
+        self.emit_spill_pinned_slots();
+        self.emit_spill_pinned_regs();
+        self.buf.mov_ri64(RAX, idx as u64);
+        self.buf.mov_mr(RSP, 0i64, RAX);
+        self.emit_host_trampoline_tail(ext_id, 1usize, res, res_ty);
+    }
+
+    fn emit_synth_mem_load(self: &mut Self, inst: &GbcInst) {
+        self.emit_spill_pinned_slots();
+        self.emit_spill_pinned_regs();
+        self.load_reg(RAX, inst.a);
+        self.buf.mov_mr(RSP, 0i64, RAX);
+        self.buf.mov_ri64(RAX, inst.ty as u64);
+        self.buf.mov_mr(RSP, 8i64, RAX);
+        self.emit_host_trampoline_tail(JIT_SYNTH_MEM_LOAD, 2usize, inst.res, inst.ty);
+    }
+
+    fn emit_synth_mem_store(self: &mut Self, f: &GbcFn, inst: &GbcInst) {
+        self.emit_spill_pinned_slots();
+        self.emit_spill_pinned_regs();
+        self.load_reg(RAX, inst.a);
+        self.buf.mov_mr(RSP, 0i64, RAX);
+        self.load_reg(RAX, inst.b);
+        self.buf.mov_mr(RSP, 8i64, RAX);
+        self.buf.mov_ri64(RAX, f.val_tys[inst.b as usize] as u64);
+        self.buf.mov_mr(RSP, 16i64, RAX);
+        self.emit_host_trampoline_tail(JIT_SYNTH_MEM_STORE, 3usize, GBC_NONE_U32, TY_VOID);
+    }
+
+    fn emit_synth_load_field(self: &mut Self, inst: &GbcInst) {
+        self.emit_spill_pinned_slots();
+        self.emit_spill_pinned_regs();
+        self.load_reg(RAX, inst.a);
+        self.buf.mov_mr(RSP, 0i64, RAX);
+        self.buf.mov_ri64(RAX, inst.imm);
+        self.buf.mov_mr(RSP, 8i64, RAX);
+        self.buf.mov_ri64(RAX, inst.sub as u64);
+        self.buf.mov_mr(RSP, 16i64, RAX);
+        self.buf.mov_ri64(RAX, inst.ty as u64);
+        self.buf.mov_mr(RSP, 24i64, RAX);
+        self.emit_host_trampoline_tail(JIT_SYNTH_LOAD_FIELD, 4usize, inst.res, inst.ty);
+    }
+
+    fn emit_synth_store_field(self: &mut Self, inst: &GbcInst) {
+        self.emit_spill_pinned_slots();
+        self.emit_spill_pinned_regs();
+        self.load_reg(RAX, inst.a);
+        self.buf.mov_mr(RSP, 0i64, RAX);
+        self.buf.mov_ri64(RAX, inst.imm);
+        self.buf.mov_mr(RSP, 8i64, RAX);
+        self.load_reg(RAX, inst.b);
+        self.buf.mov_mr(RSP, 16i64, RAX);
+        self.buf.mov_ri64(RAX, inst.sub as u64);
+        self.buf.mov_mr(RSP, 24i64, RAX);
+        self.emit_host_trampoline_tail(JIT_SYNTH_STORE_FIELD, 4usize, GBC_NONE_U32, TY_VOID);
     }
 
     fn emit_block_args(self: &mut Self, f: &GbcFn, dst_blk: usize, start: usize, len: usize) {
@@ -1831,6 +1910,18 @@ impl JitCtx {
                 self.buf.bind_label(lbl_done);
                 self.store_reg(inst.res, RAX);
             };
+        } else if(op == 24u8) {
+            self.emit_synth_host_addr(JIT_SYNTH_STATIC_ADDR, inst.a, inst.res, inst.ty);
+        } else if(op == 26u8) {
+            self.emit_synth_host_addr(JIT_SYNTH_GLOBAL_ADDR, inst.a, inst.res, inst.ty);
+        } else if(op == 15u8 or { op == 28u8 }) {
+            self.emit_synth_mem_load(inst);
+        } else if(op == 16u8 or { op == 29u8 }) {
+            self.emit_synth_mem_store(f, inst);
+        } else if(op == OP_LOAD_FIELD) {
+            self.emit_synth_load_field(inst);
+        } else if(op == OP_STORE_FIELD) {
+            self.emit_synth_store_field(inst);
         } else if(op == 34u8) {
             self.emit_call_ext(f, inst);
         } else {};
@@ -1997,10 +2088,18 @@ pub fn compile_fn_x86_64(f: &GbcFn) -> Result<JitCode, String> {
                 for(0usize..blk.insts.len()) {
                     ii => {
                         let inst = &f.insts[blk.insts[ii] as usize];
-                        if(not(inst.dead) and { inst.op == 34u8 }) {
-                            host_call_count = host_call_count + 1usize;
-                            if((inst.c as usize) > max_host_args) {
-                                max_host_args = inst.c as usize;
+                        if(not(inst.dead)) {
+                            let is_hc = inst.op == 34u8 or { inst.op == 24u8 }
+                                or { inst.op == 26u8 } or { inst.op == 15u8 } or { inst.op == 28u8 }
+                                or { inst.op == 16u8 } or { inst.op == 29u8 }
+                                or { inst.op == OP_LOAD_FIELD } or { inst.op == OP_STORE_FIELD };
+                            if(is_hc) {
+                                host_call_count = host_call_count + 1usize;
+                                let needed = if(inst.op == 34u8) { inst.c as usize }
+                                else { 4usize };
+                                if(needed > max_host_args) {
+                                    max_host_args = needed;
+                                };
                             };
                         };
                     }
@@ -2098,7 +2197,14 @@ pub fn compile_fn_x86_64(f: &GbcFn) -> Result<JitCode, String> {
                     for(0usize..blk.insts.len()) {
                         ii => {
                             let inst = &f.insts[blk.insts[ii] as usize];
-                            if(not(inst.dead) and { inst.op == 34u8 }) { blk_has_host = true; };
+                            if(not(inst.dead)
+                                and {
+                                    inst.op == 34u8 or { inst.op == 24u8 } or { inst.op == 26u8 }
+                                        or { inst.op == 15u8 } or { inst.op == 28u8 }
+                                        or { inst.op == 16u8 } or { inst.op == 29u8 }
+                                        or { inst.op == OP_LOAD_FIELD }
+                                        or { inst.op == OP_STORE_FIELD }
+                                }) { blk_has_host = true; };
                         }
                     };
                 };
@@ -2130,7 +2236,11 @@ pub fn compile_fn_x86_64(f: &GbcFn) -> Result<JitCode, String> {
                             pos = pos + 1usize;
                             if(not(inst.dead)) {
                                 seg_cost = seg_cost + 1i64;
-                                if(inst.op == 34u8) {
+                                if(inst.op == 34u8 or { inst.op == 24u8 } or { inst.op == 26u8 }
+                                    or { inst.op == 15u8 } or { inst.op == 28u8 }
+                                    or { inst.op == 16u8 } or { inst.op == 29u8 }
+                                    or { inst.op == OP_LOAD_FIELD }
+                                    or { inst.op == OP_STORE_FIELD }) {
                                     ends_with_host = true;
                                     break(())
                                 };

@@ -14,7 +14,7 @@ use nexus_portals::{SpacePresence, CommonsDirectory, PRESENCE_WIRE_MAGIC, decode
     zero_bytes32};
 use nexus_tools::{StrokePoint, RibbonStroke};
 use nexus_db::{CellDelta, MoveOp, RefId, BuilderOp, glue_entities, key_eq};
-use nexus_db::auth::{WorldRole, AuthError, SignedWireOp, verify_wire_op_with_replay,
+use nexus_db::auth::{WorldRole, AuthError, SignedWireOp, sign_wire_op, verify_wire_op_with_replay,
     WIRE_OP_TRANSFORM, WIRE_OP_SPAWN_PROP, WIRE_OP_EDIT_SLOT, WIRE_OP_DELETE_SLOT, WIRE_OP_SET_ROLE,
     WIRE_OP_BAN_PEER, WIRE_OP_SCRIPT_UPDATE};
 use nexus_homeworld::{TimeOfDay, refresh_welcome_board};
@@ -41,6 +41,11 @@ use super::world::{NexusApp};
 
 pub const NX_MSG_VOICE_PCM: u8 = 15u8;
 pub const NX_MSG_SIGNED_OP: u8 = 16u8;
+pub const NX_MSG_PEER_RELAY: u8 = 19u8;
+const MAX_DIRECT_STATE_PEERS: usize = 6usize;
+const PEER_RELAY_MAX_TTL: u8 = 2u8;
+const PEER_RELAY_FWD_FANOUT: usize = 3usize;
+const PEER_RELAY_SEEN_CAP: usize = 256usize;
 const SIGNED_WIRE_OP_HDR_BYTES: usize = 141usize;
 pub const VOICE_SAMPLE_RATE: u32 = 16000u32;
 pub const VOICE_FRAME_SAMPLES: usize = 320usize;
@@ -424,6 +429,19 @@ fn required_role_for_wire_op(op_kind: u8) -> WorldRole {
     }
 }
 
+pub fn encode_peer_relay_packet(origin_id: &Vec<u8>, ttl: u8, inner: &Vec<u8>) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(36usize + inner.len());
+    Vec::push(&mut out, 78u8); // 'N'
+    Vec::push(&mut out, 88u8); // 'X'
+    Vec::push(&mut out, NX_MSG_PEER_RELAY);
+    Vec::push(&mut out, ttl);
+    for(0usize..32usize) {
+        i => Vec::push(&mut out, if(i < origin_id.len()) { origin_id[i] } else { 0u8 })
+    };
+    for(0usize..inner.len()) { i => Vec::push(&mut out, inner[i]) };
+    out
+}
+
 fn is_zero_node_vec(v: &Vec<u8>) -> Bool {
     if(v.len() != 32usize) { return(true, @is_zero_node_vec) };
     for(0usize..32usize) {
@@ -520,6 +538,58 @@ impl NexusApp {
         };
         let id_s = vec_to_bytes32(&self.identity_seed);
         if(not(key_eq(&id_s, &z))) { id_s } else { [7u8; 32] }
+    }
+
+    // Ed25519 seed strictly matching `self.public_relay.node_id` so every outgoing
+    // `SignedWireOp` author_pubkey equals the relay-authenticated sender node_id.
+    fn node_signing_seed32(self: &Self) -> [u8; 32] {
+        vec_to_bytes32(&self.identity_seed)
+    }
+
+    pub fn wrap_signed_wire_op(self: &mut Self, op_kind: u8, inner_pkt: Vec<u8>) -> Vec<u8> {
+        self.wire_op_tx_seq = self.wire_op_tx_seq + 1u64;
+        let seq = self.wire_op_tx_seq;
+        let seed = self.node_signing_seed32();
+        let topic = vec_to_bytes32(&self.room.topic_id);
+        let sop = sign_wire_op(&seed, op_kind, topic, seq, inner_pkt);
+        let enc = encode_signed_wire_op(&sop);
+        let mut out: Vec<u8> = Vec::with_capacity(3usize + enc.len());
+        Vec::push(&mut out, 78u8);
+        Vec::push(&mut out, 88u8);
+        Vec::push(&mut out, NX_MSG_SIGNED_OP);
+        for(0usize..enc.len()) { i => Vec::push(&mut out, enc[i]) };
+        out
+    }
+
+    pub(crate) fn broadcast_signed_wire_op(self: &mut Self, op_kind: u8, inner_pkt: Vec<u8>) {
+        if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
+            return((), @broadcast_signed_wire_op)
+        };
+        let signed = self.wrap_signed_wire_op(op_kind, inner_pkt);
+        self.broadcast_to_gossip_peers(&signed)
+    }
+
+    pub(crate) fn send_signed_wire_op_to(
+        self: &mut Self,
+        dst_node_id: &Vec<u8>,
+        op_kind: u8,
+        inner_pkt: Vec<u8>
+    ) {
+        if(not(self.public_relay.is_connected())) { return((), @send_signed_wire_op_to) };
+        let signed = self.wrap_signed_wire_op(op_kind, inner_pkt);
+        let _ = self.public_relay.send_packet(dst_node_id, &signed);
+    }
+
+    pub(crate) fn broadcast_signed_db_delta(self: &mut Self, pkt: &Vec<u8>) {
+        self.broadcast_signed_wire_op(WIRE_OP_EDIT_SLOT, clone_rgba_bytes(pkt))
+    }
+
+    pub(crate) fn broadcast_signed_db_move(self: &mut Self, pkt: &Vec<u8>) {
+        self.broadcast_signed_wire_op(WIRE_OP_EDIT_SLOT, clone_rgba_bytes(pkt))
+    }
+
+    pub(crate) fn broadcast_signed_script_sync(self: &mut Self, pkt: &Vec<u8>) {
+        self.broadcast_signed_wire_op(WIRE_OP_SCRIPT_UPDATE, clone_rgba_bytes(pkt))
     }
 
     fn collect_archipelago_peer_ids(self: &Self) -> Vec<Vec<u8>> {
@@ -693,13 +763,93 @@ impl NexusApp {
         None
     }
 
+    fn peer_dist_sq_for_node(self: &Self, node_id: &Vec<u8>) -> f32 {
+        if(self.find_live_peer_idx(node_id)) {
+            i => (self.live_peers[i].pos - self.character.position).length_sq()
+        } else {
+            1000000.0f32
+        }
+    }
+
+    // Select up to `limit` spatially closest gossip peers (excluding up to two optional peer IDs).
+    fn select_closest_gossip_peers(
+        self: &Self,
+        limit: usize,
+        excl_a: Option<&Vec<u8>>,
+        excl_b: Option<&Vec<u8>>
+    ) -> Vec<Vec<u8>> {
+        let gpeers = self.gossip.peers();
+        let mut cands: Vec<(f32, usize)> = Vec::with_capacity(gpeers.len());
+        for(0usize..gpeers.len()) {
+            i => {
+                let nid = &gpeers[i].node_id;
+                let skip_self = bytes_eq_local(nid, &self.public_relay.node_id);
+                let skip_a = match(excl_a) { Some(a) => bytes_eq_local(nid, a), None => false };
+                let skip_b = match(excl_b) { Some(b) => bytes_eq_local(nid, b), None => false };
+                if(not(skip_self) and { not(skip_a) } and { not(skip_b) }) {
+                    Vec::push(&mut cands, (self.peer_dist_sq_for_node(nid), i))
+                };
+            }
+        };
+        // Partial selection sort for top-`limit` closest peers (O(N * limit), zero extra allocs).
+        let take = if(cands.len() < limit) { cands.len() } else { limit };
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(take);
+        for(0usize..take) {
+            k => {
+                let mut best = k;
+                for((k + 1usize)..cands.len()) {
+                    j => if(cands[j].0 < cands[best].0) { best = j };
+                };
+                if(best != k) {
+                    let tmp = cands[k];
+                    cands[k] = cands[best];
+                    cands[best] = tmp
+                };
+                let gi = cands[k].1;
+                let cloned_nid = clone_rgba_bytes(&gpeers[gi].node_id);
+                Vec::push(&mut out, cloned_nid)
+            }
+        };
+        out
+    }
+
+    fn peer_relay_mark_seen(self: &mut Self, h: u64) -> Bool {
+        for(0usize..self.peer_relay_seen.len()) {
+            i => if(self.peer_relay_seen[i] == h) { return(false, @peer_relay_mark_seen) };
+        };
+        if(self.peer_relay_seen.len() >= PEER_RELAY_SEEN_CAP) {
+            let mut trimmed: Vec<u64> = Vec::with_capacity(PEER_RELAY_SEEN_CAP);
+            for(64usize..self.peer_relay_seen.len()) {
+                i => Vec::push(&mut trimmed, self.peer_relay_seen[i])
+            };
+            self.peer_relay_seen = trimmed
+        };
+        Vec::push(&mut self.peer_relay_seen, h);
+        true
+    }
+
     pub(crate) fn broadcast_to_gossip_peers(self: &mut Self, pkt: &Vec<u8>) {
         if(not(self.public_relay.is_connected()) or { self.gossip.peer_count() == 0usize }) {
             return((), @broadcast_to_gossip_peers)
         };
         let gpeers = self.gossip.peers();
-        for(0usize..gpeers.len()) {
-            pi => let _ = self.public_relay.send_packet(&gpeers[pi].node_id, pkt);
+        if(gpeers.len() <= MAX_DIRECT_STATE_PEERS
+            or { pkt.len() >= 3usize and { pkt[2] == NX_MSG_PEER_RELAY } }) {
+            for(0usize..gpeers.len()) {
+                pi => let _ = self.public_relay.send_packet(&gpeers[pi].node_id, pkt);
+            };
+        } else {
+            // Crowded-room spatial mesh: send via closer-peer relay envelope to the K closest
+            // peers so distant peers receive our state through closer neighbors without O(N^2) links.
+            let closest = self.select_closest_gossip_peers(MAX_DIRECT_STATE_PEERS, None, None);
+            let relay_pkt = encode_peer_relay_packet(
+                &self.public_relay.node_id,
+                PEER_RELAY_MAX_TTL,
+                pkt
+            );
+            for(0usize..closest.len()) {
+                ci => let _ = self.public_relay.send_packet(&closest[ci], &relay_pkt);
+            };
         };
         self.drain_public_relay_tx()
     }
@@ -811,7 +961,7 @@ impl NexusApp {
         push_vec3_le(&mut pkt, tf.translation);
         push_quat_le(&mut pkt, tf.rotation);
         push_vec3_le(&mut pkt, tf.scale);
-        self.broadcast_to_gossip_peers(&pkt)
+        self.broadcast_signed_wire_op(WIRE_OP_TRANSFORM, pkt)
     }
 
     pub(crate) fn broadcast_world_op_add_joint(
@@ -856,13 +1006,13 @@ impl NexusApp {
                 push_f32_le(&mut pkt, 0.0f32)
             }
         };
-        self.broadcast_to_gossip_peers(&pkt)
+        self.broadcast_signed_wire_op(WIRE_OP_EDIT_SLOT, pkt)
     }
 
     fn make_world_op_code_packet(self: &Self, op_kind: u8, slot_id: u64, source: &str) -> Vec<u8> {
         let src_b = source.as_bytes();
-        // Keep datagram + 34B relay framing strictly below 1200B safe MTU.
-        let slen = if(src_b.len() > 1080usize) { 1080usize } else { src_b.len() };
+        // Keep SignedWireOp + datagram + 34B relay framing strictly below 1200B safe MTU.
+        let slen = if(src_b.len() > 1000usize) { 1000usize } else { src_b.len() };
         let (tkind, tid) = match(self.find_prop_by_slot(slot_id)) {
             Some(pi) => (0u8, self.props[pi].prop_id),
             None => (1u8, slot_id)
@@ -884,7 +1034,7 @@ impl NexusApp {
             return((), @broadcast_world_op_script_reload)
         };
         let pkt = self.make_world_op_code_packet(NX_OP_SCRIPT_RELOAD, slot_id, source);
-        self.broadcast_to_gossip_peers(&pkt)
+        self.broadcast_signed_wire_op(WIRE_OP_SCRIPT_UPDATE, pkt)
     }
 
     pub(crate) fn broadcast_world_op_shader_apply(self: &mut Self, slot_id: u64, source: &str) {
@@ -892,7 +1042,7 @@ impl NexusApp {
             return((), @broadcast_world_op_shader_apply)
         };
         let pkt = self.make_world_op_code_packet(NX_OP_SHADER_APPLY, slot_id, source);
-        self.broadcast_to_gossip_peers(&pkt)
+        self.broadcast_signed_wire_op(WIRE_OP_SCRIPT_UPDATE, pkt)
     }
 
     pub(crate) fn broadcast_world_op_time_of_day(self: &mut Self, tod: TimeOfDay) {
@@ -905,7 +1055,7 @@ impl NexusApp {
         Vec::push(&mut pkt, NX_MSG_WORLD_OP);
         Vec::push(&mut pkt, NX_OP_TIME_OF_DAY);
         Vec::push(&mut pkt, time_of_day_id(tod) as u8);
-        self.broadcast_to_gossip_peers(&pkt)
+        self.broadcast_signed_wire_op(WIRE_OP_EDIT_SLOT, pkt)
     }
 
     pub(crate) fn broadcast_world_op_mirror(self: &mut Self, enabled: Bool) {
@@ -918,7 +1068,7 @@ impl NexusApp {
         Vec::push(&mut pkt, NX_MSG_WORLD_OP);
         Vec::push(&mut pkt, NX_OP_MIRROR_TOGGLE);
         Vec::push(&mut pkt, if(enabled) { 1u8 } else { 0u8 });
-        self.broadcast_to_gossip_peers(&pkt)
+        self.broadcast_signed_wire_op(WIRE_OP_EDIT_SLOT, pkt)
     }
 
     pub(crate) fn broadcast_world_op_emote(self: &mut Self, emote_id: u32) {
@@ -953,7 +1103,7 @@ impl NexusApp {
             return((), @broadcast_world_op_ribbon_stroke)
         };
         let pkt = make_world_op_ribbon_stroke(&self.brush.strokes[stroke_idx]);
-        self.broadcast_to_gossip_peers(&pkt)
+        self.broadcast_signed_wire_op(WIRE_OP_EDIT_SLOT, pkt)
     }
 
     pub(crate) fn broadcast_world_op_ribbon_clear(self: &mut Self) {
@@ -965,7 +1115,7 @@ impl NexusApp {
         Vec::push(&mut pkt, 88u8);
         Vec::push(&mut pkt, NX_MSG_WORLD_OP);
         Vec::push(&mut pkt, NX_OP_RIBBON_CLEAR);
-        self.broadcast_to_gossip_peers(&pkt)
+        self.broadcast_signed_wire_op(WIRE_OP_EDIT_SLOT, pkt)
     }
 
     fn send_late_join_snapshot(self: &mut Self, dst_node_id: &Vec<u8>) {
@@ -990,7 +1140,7 @@ impl NexusApp {
                         rot,
                         vel
                     );
-                    let _ = self.public_relay.send_packet(dst_node_id, &spkt);
+                    self.send_signed_wire_op_to(dst_node_id, WIRE_OP_SPAWN_PROP, spkt);
                     spawned_sent = spawned_sent + 1usize
                 };
         };
@@ -1034,14 +1184,14 @@ impl NexusApp {
                     self.live_shaders[si].slot_id,
                     self.live_shaders[si].source.as_str()
                 );
-                let _ = self.public_relay.send_packet(dst_node_id, &pkt);
+                self.send_signed_wire_op_to(dst_node_id, WIRE_OP_SCRIPT_UPDATE, pkt);
         };
         let scnt = self.brush.strokes.len();
         let sstart = if(scnt > 4usize) { scnt - 4usize } else { 0usize };
         for(sstart..scnt) {
             ri =>
                 let rpkt = make_world_op_ribbon_stroke(&self.brush.strokes[ri]);
-                let _ = self.public_relay.send_packet(dst_node_id, &rpkt);
+                self.send_signed_wire_op_to(dst_node_id, WIRE_OP_EDIT_SLOT, rpkt);
         };
         // 6. NexusDb 1-RTT 64-bucket BLAKE3 Merkle anti-entropy digest!
         self.sync_new_props_to_db();
@@ -1173,6 +1323,48 @@ impl NexusApp {
                 Err(e)
             }
         }
+    }
+
+    fn apply_verified_db_delta(self: &mut Self, src_id: &Vec<u8>, payload: &Vec<u8>) {
+        if(not(self.social.is_peer_banned(src_id))) {
+            let src_pk = vec_to_bytes32(src_id);
+            let role_rank = nexus_social::role_rank(
+                self.social.permissions.effective_role(src_pk, RefId::new(1u64))
+            );
+            if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
+                let _ = self.nexus_db.decode_and_apply_delta_packet(&src_pk, payload);
+            };
+        };
+    }
+
+    fn apply_verified_db_move(self: &mut Self, src_id: &Vec<u8>, payload: &Vec<u8>) {
+        if(not(self.social.is_peer_banned(src_id))) {
+            let src_pk = vec_to_bytes32(src_id);
+            let role_rank = nexus_social::role_rank(
+                self.social.permissions.effective_role(src_pk, RefId::new(1u64))
+            );
+            if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
+                let _ = self.nexus_db.decode_and_apply_move_packet(payload);
+            };
+        };
+    }
+
+    fn apply_verified_script_sync(self: &mut Self, src_id: &Vec<u8>, payload: &Vec<u8>) {
+        if(not(self.social.is_peer_banned(src_id))) {
+            let src_pk = vec_to_bytes32(src_id);
+            let role_rank = nexus_social::role_rank(
+                self.social.permissions.effective_role(src_pk, RefId::new(1u64))
+            );
+            if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
+                if(NexusDbBridge::decode_script_sync_packet(payload)) {
+                    sc => {
+                        let _ = self.reload_script_for_slot_internal(
+                            sc.0, sc.1.as_str(), false
+                        );
+                    }
+                };
+            };
+        };
     }
 
     fn apply_remote_world_op(
@@ -1645,7 +1837,7 @@ impl NexusApp {
         pkt
     }
 
-    fn handle_public_relay_packet(
+    pub fn handle_public_relay_packet(
         self: &mut Self,
         src_id: &Vec<u8>,
         payload: &Vec<u8>,
@@ -1837,7 +2029,14 @@ impl NexusApp {
                 };
             };
         } else if(msg_type == NX_MSG_WORLD_OP) {
-            self.apply_remote_world_op(src_id, payload, now_ms)
+            // Only ephemeral cosmetic avatar ops (`EMOTE`, `AVATAR_PRESET`) are accepted
+            // unsigned; every world-state mutation MUST arrive inside a verified `NX_MSG_SIGNED_OP`.
+            if(payload.len() >= 4usize
+                and { payload[3] == NX_OP_EMOTE or { payload[3] == NX_OP_AVATAR_PRESET } }) {
+                self.apply_remote_world_op(src_id, payload, now_ms)
+            } else {
+                self.nexus_db.auth_rejected = self.nexus_db.auth_rejected + 1u64
+            }
         } else if(msg_type == NX_MSG_STATE_SYNC) {
             if(payload.len() >= 6usize) {
                 let sender_id = peer_id_from_node(src_id);
@@ -1900,31 +2099,21 @@ impl NexusApp {
                 };
             };
         } else if(msg_type == NX_MSG_DB_DELTA) {
-            if(not(self.social.is_peer_banned(src_id))) {
-                let src_pk = vec_to_bytes32(src_id);
-                let role_rank = nexus_social::role_rank(
-                    self.social.permissions.effective_role(src_pk, RefId::new(1u64))
-                );
-                if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
-                    let _ = self.nexus_db.decode_and_apply_delta_packet(&src_pk, payload);
-                };
-            };
+            // Mandatory SignedWireOp enforcement: reject unsigned CRDT state mutations!
+            self.nexus_db.auth_rejected = self.nexus_db.auth_rejected + 1u64
         } else if(msg_type == NX_MSG_DB_MOVE) {
-            if(not(self.social.is_peer_banned(src_id))) {
-                let src_pk = vec_to_bytes32(src_id);
-                let role_rank = nexus_social::role_rank(
-                    self.social.permissions.effective_role(src_pk, RefId::new(1u64))
-                );
-                if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
-                    let _ = self.nexus_db.decode_and_apply_move_packet(payload);
-                };
-            };
+            // Mandatory SignedWireOp enforcement: reject unsigned tree move mutations!
+            self.nexus_db.auth_rejected = self.nexus_db.auth_rejected + 1u64
         } else if(msg_type == NX_MSG_DB_MERKLE) {
             if(not(self.social.is_peer_banned(src_id))) {
                 self.sync_new_props_to_db();
                 let reply_pkts = self.nexus_db.handle_remote_merkle_packet(payload);
                 for(0usize..reply_pkts.len()) {
-                    ri => let _ = self.public_relay.send_packet(src_id, &reply_pkts[ri]);
+                    ri => self.send_signed_wire_op_to(
+                        src_id,
+                        WIRE_OP_EDIT_SLOT,
+                        clone_rgba_bytes(&reply_pkts[ri])
+                    )
                 };
                 if(reply_pkts.len() > 0usize) { self.drain_public_relay_tx() };
             };
@@ -1958,21 +2147,8 @@ impl NexusApp {
                 };
             };
         } else if(msg_type == NX_MSG_SCRIPT_SYNC) {
-            if(not(self.social.is_peer_banned(src_id))) {
-                let src_pk = vec_to_bytes32(src_id);
-                let role_rank = nexus_social::role_rank(
-                    self.social.permissions.effective_role(src_pk, RefId::new(1u64))
-                );
-                if(self.nexus_db.check_write_auth(&src_pk, role_rank)) {
-                    if(NexusDbBridge::decode_script_sync_packet(payload)) {
-                        sc => {
-                            let _ = self.reload_script_for_slot_internal(
-                                sc.0, sc.1.as_str(), false
-                            );
-                        }
-                    };
-                };
-            };
+            // Mandatory SignedWireOp enforcement: reject unsigned script updates!
+            self.nexus_db.auth_rejected = self.nexus_db.auth_rejected + 1u64
         } else if(msg_type == NX_MSG_VOICE_PCM) {
             let _ = self.on_voice_pcm_packet(src_id, payload);
         } else if(msg_type == NX_MSG_SIGNED_OP) {
@@ -1982,10 +2158,18 @@ impl NexusApp {
                 let req_role = required_role_for_wire_op(op_bytes[0]);
                 if(self.on_signed_wire_op(&peer_id, &op_bytes, req_role)) {
                     op =>
-                        if(op.payload.len() >= 4usize and { op.payload[0] == 78u8 }
-                            and { op.payload[1] == 88u8 }
-                            and { op.payload[2] == NX_MSG_WORLD_OP }) {
-                            self.apply_remote_world_op(src_id, &op.payload, now_ms)
+                        if(op.payload.len() >= 3usize and { op.payload[0] == 78u8 }
+                            and { op.payload[1] == 88u8 }) {
+                            let inner_type = op.payload[2];
+                            if(inner_type == NX_MSG_WORLD_OP and { op.payload.len() >= 4usize }) {
+                                self.apply_remote_world_op(src_id, &op.payload, now_ms)
+                            } else if(inner_type == NX_MSG_DB_DELTA) {
+                                self.apply_verified_db_delta(src_id, &op.payload)
+                            } else if(inner_type == NX_MSG_DB_MOVE) {
+                                self.apply_verified_db_move(src_id, &op.payload)
+                            } else if(inner_type == NX_MSG_SCRIPT_SYNC) {
+                                self.apply_verified_script_sync(src_id, &op.payload)
+                            } else {};
                         };
                 };
             };
@@ -2019,6 +2203,60 @@ impl NexusApp {
         } else if(msg_type == NX_MSG_ISLAND_DB_DELTA) {
             if(not(self.social.is_peer_banned(src_id))) {
                 let _ = self.archipelago.apply_island_db_delta_packet(&peer_id, payload);
+            };
+        } else if(msg_type == NX_MSG_PEER_RELAY) {
+            // Closer-peer multi-hop state relay (`['N','X',19][ttl:1B][origin:32B][inner...]`).
+            // Deduplicated by hash, loop-guarded, and inner SignedWireOps remain Ed25519-verified
+            // against `origin_id` so intermediate relay peers cannot forge or tamper with state!
+            if(payload.len() >= 39usize and { not(self.social.is_peer_banned(src_id)) }) {
+                let ttl = payload[3];
+                if(ttl > 0u8 and { ttl <= PEER_RELAY_MAX_TTL }) {
+                    let mut origin_id: Vec<u8> = Vec::with_capacity(32);
+                    for(4usize..36usize) { i => Vec::push(&mut origin_id, payload[i]) };
+                    let origin_pk = vec_to_bytes32(&origin_id);
+                    if(not(is_zero_node_vec(&origin_id))
+                        and { not(bytes_eq_local(&origin_id, &self.public_relay.node_id)) }
+                        and { not(self.social.is_peer_banned(&origin_id)) }
+                        and { not(self.nexus_db.db.auth.state.is_banned(&origin_pk)) }) {
+                        let inner_len = payload.len() - 36usize;
+                        let mut inner: Vec<u8> = Vec::with_capacity(inner_len);
+                        for(36usize..payload.len()) { i => Vec::push(&mut inner, payload[i]) };
+                        // Prevent nested peer-relay recursion & duplicate storms
+                        if(inner.len() >= 3usize and { inner[2] != NX_MSG_PEER_RELAY }) {
+                            let h = hash_bytes_u64(&origin_id) ^ hash_bytes_u64(&inner);
+                            if(self.peer_relay_mark_seen(h)) {
+                                self.peer_relay_rx_count = self.peer_relay_rx_count + 1u64;
+                                self.handle_public_relay_packet(&origin_id, &inner, now_ms);
+                                if(ttl > 1u8 and { self.public_relay.is_connected() }
+                                    and { self.gossip.peer_count() > 0usize }) {
+                                    let fwd_targets = self.select_closest_gossip_peers(
+                                        PEER_RELAY_FWD_FANOUT,
+                                        Some(src_id),
+                                        Some(&origin_id)
+                                    );
+                                    if(fwd_targets.len() > 0usize) {
+                                        let fwd_pkt = encode_peer_relay_packet(
+                                            &origin_id,
+                                            ttl - 1u8,
+                                            &inner
+                                        );
+                                        for(0usize..fwd_targets.len()) {
+                                            fi => {
+                                                let _ = self.public_relay.send_packet(
+                                                    &fwd_targets[fi],
+                                                    &fwd_pkt
+                                                );
+                                                self.peer_relay_fwd_count = self.peer_relay_fwd_count
+                                                    + 1u64
+                                            }
+                                        };
+                                        self.drain_public_relay_tx()
+                                    };
+                                };
+                            };
+                        };
+                    };
+                };
             };
         } else {};
     }
@@ -2361,7 +2599,7 @@ impl NexusApp {
                                 new_parent: Some(pid)
                             };
                             let mpkt = NexusDbBridge::encode_move_packet(&mop);
-                            self.broadcast_to_gossip_peers(&mpkt);
+                            self.broadcast_signed_db_move(&mpkt);
                         }
                     };
                 },
@@ -2384,7 +2622,7 @@ impl NexusApp {
                         new_parent: *np
                     };
                     let mpkt = NexusDbBridge::encode_move_packet(&mop);
-                    self.broadcast_to_gossip_peers(&mpkt);
+                    self.broadcast_signed_db_move(&mpkt);
                 },
                 BuilderOp::SetComponentRow(eid, snap) => {
                     let ds = self.nexus_db.db.export_row_deltas(snap.table_id, *eid);
@@ -2397,7 +2635,7 @@ impl NexusApp {
         };
         if(all_deltas.len() > 0usize) {
             let pkts = NexusDbBridge::encode_delta_packets(&all_deltas);
-            for(0usize..pkts.len()) { pi => self.broadcast_to_gossip_peers(&pkts[pi]); };
+            for(0usize..pkts.len()) { pi => self.broadcast_signed_db_delta(&pkts[pi]); };
         };
         self.archipelago.mark_world_mutated();
         self.push_home_island_deltas_to_neighbors()
@@ -2666,6 +2904,6 @@ impl NexusApp {
         vel: Vec3
     ) {
         let spkt = make_world_op_spawn_prop(prop_id, shape_id, signed_t1, pos, rot, vel);
-        self.broadcast_to_gossip_peers(&spkt)
+        self.broadcast_signed_wire_op(WIRE_OP_SPAWN_PROP, spkt)
     }
 }

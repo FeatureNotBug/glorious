@@ -19,8 +19,9 @@ use nexus_net::{parse_node_id_hex, room_pkarr_url};
 use nexus_tools::{GizmoMode};
 use nexus_creative::{shader_preset_by_name, GroundMaterial, synth_footstep_pcm, synth_chime_pcm,
     XrFrameInput, XrHandState, xr_eye_pos_from_view};
-use nexus_script::{GbcModule, compile_script, is_jit_eligible, compile_fn_x86_64};
-use nexus_script::gbc_vm::{GbcFn, i64_of_u64};
+use nexus_script::{GbcModule, ScriptContext, ScriptEngine, compile_script, is_jit_eligible,
+    compile_fn_x86_64};
+use nexus_script::gbc_vm::{GbcFn, GbcStatus, i64_of_u64, u64_from_f32};
 use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb, hash_bytes_u64};
 use nexus_client::gpu_pack::{pack_cam_into, pack_sky_into, pack_shadow_into, pack_lights_into,
     pack_bones_into, pack_draws_and_packets_into, pack_lines_into, sync_static_assets_into,
@@ -56,13 +57,17 @@ struct NativeJitEntry {
     code_len: usize,
     reg_count: usize,
     ret_out_reg: usize,
-    slot_count: usize
+    slot_count: usize,
+    has_param0: Bool,
+    param_reg0: usize
 }
 
 struct NativeJitCache {
     entries: Vec<NativeJitEntry>,
     jit_compiled_fns: u64,
     jit_exec_count: u64,
+    jit_on_update_ticks: u64,
+    jit_host_calls: u64,
     jit_last_val: i64,
     jit_last_fuel_used: i64,
     jit_last_status: i64
@@ -72,6 +77,7 @@ struct NativeState {
     app: NexusApp,
     mcp: DesktopMcpServer,
     jit_cache: NativeJitCache,
+    jit_active_slot_idx: usize,
     asset_epoch: u32,
     reset_epoch: u32,
     preset_idx: usize,
@@ -181,6 +187,8 @@ fn jit_cache_new() -> NativeJitCache {
         entries: Vec::with_capacity(32),
         jit_compiled_fns: 0u64,
         jit_exec_count: 0u64,
+        jit_on_update_ticks: 0u64,
+        jit_host_calls: 0u64,
         jit_last_val: 0i64,
         jit_last_fuel_used: 0i64,
         jit_last_status: 0i64
@@ -242,7 +250,9 @@ fn jit_cache_get_or_compile(
         code_len: jc.code.len(),
         reg_count: jc.reg_count,
         ret_out_reg: jc.ret_out_reg,
-        slot_count: jc.slot_count
+        slot_count: jc.slot_count,
+        has_param0: jc.param_regs.len() > 0usize,
+        param_reg0: if(jc.param_regs.len() > 0usize) { jc.param_regs[0] as usize } else { 0usize }
     };
     cache.jit_compiled_fns = cache.jit_compiled_fns + 1u64;
     if(replace_idx) {
@@ -330,6 +340,177 @@ fn jit_warm_script_engine(st: &mut NativeState) {
                         };
                     }
                 };
+            };
+        }
+    };
+}
+
+// Live x86_64 JIT host-call trampoline (`CallExt` op=34) bridging native machine code
+// directly into `GbcVm::exec_ext_by_id` (math, world commands, `NexusDb`, signals, console).
+#[export_name = "nexus_native_jit_host_trampoline"]
+pub extern "C" fn nexus_native_jit_host_trampoline(
+    host_ctx: usize,
+    ext_id: u32,
+    args_ptr: usize,
+    argc: u32,
+    ret_out_ptr: usize,
+    fuel_ptr: usize
+) -> i64 {
+    let st = state_mut(host_ctx) else { return(4i64, @nexus_native_jit_host_trampoline) };
+    let n = if((argc as usize) > 16usize) { 16usize } else { argc as usize };
+    let mut arg_vec: Vec<u64> = Vec::with_capacity(n);
+    for(0usize..n) {
+        i => {
+            let v = if(args_ptr != 0usize) {
+                // SAFETY: JIT trampoline passes a valid stack-allocated `uint64_t[argc]` array.
+                unsafe { *ptr_ref(ptr_mut_at(args_ptr + i * 8usize)) }
+            } else {
+                0u64
+            };
+            Vec::push(&mut arg_vec, v)
+        }
+    };
+    let si = st.jit_active_slot_idx;
+    st.jit_cache.jit_host_calls = st.jit_cache.jit_host_calls + 1u64;
+    let res = st.app.jit_exec_ext_for_slot_idx(si, ext_id, &arg_vec);
+    match(res) {
+        Ok(val) => {
+            if(ret_out_ptr != 0usize) {
+                // SAFETY: JIT trampoline passes a valid aligned `uint64_t *ret_out`.
+                unsafe { *ptr_mut_ref(ptr_mut_at(ret_out_ptr)) = val };
+            };
+            if(fuel_ptr != 0usize) {
+                // SAFETY: JIT trampoline passes a valid aligned `int64_t *fuel_ptr`.
+                let cur_f: i64 = unsafe { *ptr_ref(ptr_mut_at(fuel_ptr)) };
+                if(cur_f < 0i64) { return(1i64, @nexus_native_jit_host_trampoline) };
+            };
+            0i64
+        },
+        Err((gst, _)) => match(gst) {
+            GbcStatus::FuelExhausted => 1i64,
+            _ => 4i64
+        }
+    }
+}
+
+// Tick every live `script_bindings[bi].on_update(dt)` via native x86_64 W^X JIT + host
+// trampoline when eligible, with seamless fallback to `GbcVm` for heap-struct/closure scripts.
+// Called with NO active `&mut NativeState` borrow across the `nexus_jit_call_handle_default_host`
+// re-entrant host callback.
+fn jit_tick_all_scripts(ctx: usize, dt: f32) {
+    let sb_count = if(state_ref(ctx)) { st => st.app.script_bindings.len() } else { 0usize };
+    for(0usize..sb_count) {
+        bi => {
+            let mut jit_plan: Option<(usize, usize, usize, usize, Bool, usize, i64, f32)> = None;
+            if(state_mut(ctx)) {
+                st => {
+                    if(bi < st.app.script_bindings.len()
+                        and { st.app.script_bindings[bi].running }) {
+                        let sid = st.app.script_bindings[bi].slot_id;
+                        let pos = st.app.script_bindings[bi].position;
+                        let pdist = (st.app.character.position - pos).length();
+                        let sim_t = st.app.sim_time + dt;
+                        let sctx = ScriptContext::new(sim_t, dt, pos, pdist, false, 1u64);
+                        let mut fell_back = false;
+                        if(ScriptEngine::find_slot_idx_pub(&st.app.script_engine, sid)) {
+                            slot_idx => {
+                                st.app.jit_trigger_start_binding(bi, slot_idx, sid, &sctx);
+                                let fid_opt = st.app.script_engine.slots[slot_idx].compiled.module.find_export(
+                                    "on_update"
+                                );
+                                if(fid_opt) {
+                                    fid => {
+                                        let src_h = jit_hash_str(
+                                            st.app.script_engine.slots[slot_idx].compiled.source.as_str()
+                                        );
+                                        let _ = st.app.script_engine.slots[slot_idx].compiled.module.optimize();
+                                        let f = &st.app.script_engine.slots[slot_idx].compiled.module.fns[fid];
+                                        let fp = jit_fn_fingerprint(src_h, f);
+                                        if(jit_cache_get_or_compile(
+                                            &mut st.jit_cache,
+                                            sid,
+                                            fid,
+                                            fp,
+                                            f
+                                        )) {
+                                            eidx => {
+                                                let flim = st.app.script_engine.prepare_jit_for_slot_idx(
+                                                    slot_idx,
+                                                    &sctx
+                                                );
+                                                st.jit_active_slot_idx = slot_idx;
+                                                let e = &st.jit_cache.entries[eidx];
+                                                jit_plan = Some((
+                                                    slot_idx,
+                                                    e.jit_handle,
+                                                    e.reg_count,
+                                                    e.slot_count,
+                                                    e.has_param0,
+                                                    e.param_reg0,
+                                                    flim as i64,
+                                                    sim_t
+                                                ))
+                                            }
+                                        } else {
+                                            fell_back = true
+                                        }
+                                    }
+                                } else {
+                                    fell_back = true
+                                };
+                            }
+                        } else {
+                            fell_back = true
+                        };
+                        if(fell_back) {
+                            st.app.jit_tick_binding_fallback(bi, sid, &sctx)
+                        };
+                    };
+                }
+            };
+            if(jit_plan) {
+                plan => {
+                    let slot_idx = plan.0;
+                    let jh = plan.1;
+                    let alloc_regs = if(plan.2 > 0usize) { plan.2 } else { 1usize };
+                    let alloc_slots = if(plan.3 > 0usize) { plan.3 } else { 1usize };
+                    let mut regs: Vec<u64> = Vec::filled(alloc_regs, 0u64);
+                    if(plan.4 and { plan.5 < regs.len() }) {
+                        regs[plan.5] = u64_from_f32(dt)
+                    };
+                    let slots: Vec<u64> = Vec::filled(alloc_slots, 0u64);
+                    let flim = if(plan.6 > 0i64) { plan.6 } else { 100000i64 };
+                    let mut fuel_box: Vec<i64> = Vec::with_capacity(1usize);
+                    Vec::push(&mut fuel_box, flim);
+                    // SAFETY: No `&mut NativeState` reference is live; `jh` is a valid W^X RX
+                    // mapping and `nexus_native_jit_host_trampoline` safely re-acquires `ctx`.
+                    let status = unsafe {
+                        nexus_jit_call_handle_default_host(
+                            jh,
+                            vec_u64_addr(&regs),
+                            vec_i64_addr(&fuel_box),
+                            vec_u64_addr(&slots),
+                            ctx
+                        )
+                    };
+                    let used = if(flim > fuel_box[0]) { flim - fuel_box[0] } else { 0i64 };
+                    if(state_mut(ctx)) {
+                        st => {
+                            let res = st.app.script_engine.finish_jit_for_slot_idx(
+                                slot_idx,
+                                status,
+                                used as u32,
+                                plan.7
+                            );
+                            st.jit_cache.jit_exec_count = st.jit_cache.jit_exec_count + 1u64;
+                            st.jit_cache.jit_on_update_ticks = st.jit_cache.jit_on_update_ticks
+                                + 1u64;
+                            st.jit_cache.jit_last_fuel_used = used;
+                            st.jit_cache.jit_last_status = status;
+                            st.app.apply_script_result(bi, &res)
+                        }
+                    };
+                }
             };
         }
     };
@@ -490,6 +671,7 @@ fn rebuild_world_preserving_vrms(st: &mut NativeState) {
     let bot_opt = match(&st.saved_bot_vrm) { Some(v) => Some(v), None => None };
     st.app = NexusApp::new_for_web(w, h, local_opt, bot_opt, 10usize);
     st.app.hud_enabled = false;
+    st.app.external_script_tick = true;
     if(seed.len() >= 32usize) { st.app.set_identity_seed(&seed) };
     if(relay_url.len() > 0usize) { st.app.relay_set_url(relay_url.as_str()) };
     st.app.set_room_slug(room_slug.as_str());
@@ -582,6 +764,7 @@ pub extern "C" fn nexus_native_init(
         app: app,
         mcp: mcp,
         jit_cache: jit_cache_new(),
+        jit_active_slot_idx: 0usize,
         asset_epoch: 0u32,
         reset_epoch: 0u32,
         preset_idx: 0usize,
@@ -617,6 +800,7 @@ pub extern "C" fn nexus_native_init(
     sync_static_assets(&mut st);
     jit_warm_script_engine(&mut st);
     st.app.step_scene(&InputState::idle(), 1.0f32 / 60.0f32);
+    st.app.external_script_tick = true;
     pack_dynamic_gpu(&mut st);
 
     // SAFETY: Allocates aligned permanent heap storage for `NativeState`, initializes it in-place
@@ -655,10 +839,18 @@ pub extern "C" fn nexus_native_step(
     wheel: f32,
     actions: u32
 ) -> u32 {
+    if(ctx == 0usize) { return(0u32, @nexus_native_step) };
+    let k = keys | actions;
+    let step_dt = if(dt > 0.0005f32 and { dt < 0.1f32 }) { dt } else { 1.0f32 / 60.0f32 };
     if(state_mut(ctx)) {
         st => {
-            let k = keys | actions;
             if((k & ACT_RESET) != 0u32) { rebuild_world_preserving_vrms(st) };
+            st.mcp.poll(&mut st.app)
+        }
+    };
+    jit_tick_all_scripts(ctx, step_dt);
+    if(state_mut(ctx)) {
+        st => {
             let inp = InputState {
                 forward: (k & KEY_W) != 0u32,
                 backward: (k & KEY_S) != 0u32,
@@ -681,8 +873,6 @@ pub extern "C" fn nexus_native_step(
                 rotate_right: (k & KEY_ROT_RIGHT) != 0u32,
                 primary_held: (k & KEY_PRIMARY_HELD) != 0u32
             };
-            let step_dt = if(dt > 0.0005f32 and { dt < 0.1f32 }) { dt } else { 1.0f32 / 60.0f32 };
-            st.mcp.poll(&mut st.app);
             st.app.step_scene(&inp, step_dt);
             jit_warm_script_engine(st);
 
@@ -2390,6 +2580,36 @@ pub extern "C" fn nexus_native_jit_compile_source_and_run(
     } else { -1i64 }
 }
 
+#[export_name = "nexus_native_teleport"]
+pub extern "C" fn nexus_native_teleport(
+    ctx: usize,
+    x: f32,
+    y: f32,
+    z: f32,
+    cam_yaw: f32,
+    cam_pitch: f32,
+    avatar_yaw: f32
+) {
+    if(state_mut(ctx)) {
+        st => {
+            st.app.teleport(x, y, z, cam_yaw, cam_pitch, avatar_yaw);
+            st.app.step_scene(&InputState::idle(), 1.0f32 / 60.0f32);
+            pack_dynamic_gpu(st)
+        }
+    };
+}
+
+#[export_name = "nexus_native_mounted_worlds_json"]
+pub extern "C" fn nexus_native_mounted_worlds_json(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            let j = st.app.mounted_worlds_json();
+            write_str_into(&mut st.out_buf, j.as_str());
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
 #[export_name = "nexus_native_jit_stats_json"]
 pub extern "C" fn nexus_native_jit_stats_json(ctx: usize) -> usize {
     if(state_mut(ctx)) {
@@ -2397,7 +2617,9 @@ pub extern "C" fn nexus_native_jit_stats_json(ctx: usize) -> usize {
             let c = &st.jit_cache;
             let j = String::from("{\"compiled_fns\":")
                 + (c.jit_compiled_fns as i64).to_string().as_str() + ",\"exec_count\":"
-                + (c.jit_exec_count as i64).to_string().as_str() + ",\"last_val\":"
+                + (c.jit_exec_count as i64).to_string().as_str() + ",\"on_update_ticks\":"
+                + (c.jit_on_update_ticks as i64).to_string().as_str() + ",\"host_calls\":"
+                + (c.jit_host_calls as i64).to_string().as_str() + ",\"last_val\":"
                 + c.jit_last_val.to_string().as_str() + ",\"last_fuel_used\":"
                 + c.jit_last_fuel_used.to_string().as_str() + ",\"last_status\":"
                 + c.jit_last_status.to_string().as_str() + "}";
@@ -2411,6 +2633,13 @@ extern "C" {
     fn nexus_gl_host_main() -> i32;
     fn nexus_jit_alloc_exec(code: usize, len: usize) -> usize;
     fn nexus_jit_call_handle(jit_h: usize, regs: usize, fuel_ptr: usize, slots: usize) -> i64;
+    fn nexus_jit_call_handle_default_host(
+        jit_h: usize,
+        regs: usize,
+        fuel_ptr: usize,
+        slots: usize,
+        host_ctx: usize
+    ) -> i64;
     fn nexus_jit_free_exec(jit_h: usize, len: usize);
 }
 

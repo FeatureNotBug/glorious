@@ -837,6 +837,11 @@ class WebGpuRenderer {
     this.bonesCap = 32768;
     this.drawsBuf = this.makeBuf(262144, GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST);
     this.drawsCap = 262144;
+    this.instCap = 2048 * 144;
+    this.instBuf = this.makeBuf(this.instCap, GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST);
+    this.instStage = new Float32Array(2048 * 36);
+    this.lastInstancedDraws = 0;
+    this.lastInstancedInstances = 0;
     this.linesBuf = this.makeBuf(8192, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
     this.linesCap = 8192;
     this.partVb = this.makeBuf(32768, GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST);
@@ -906,7 +911,8 @@ class WebGpuRenderer {
     const bgl2 = device.createBindGroupLayout({
       entries: [
         { binding: 0, visibility: GPUShaderStage.VERTEX, buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: 144 } },
-        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }
+        { binding: 1, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+        { binding: 2, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } }
       ]
     });
 
@@ -1265,7 +1271,8 @@ fn fs_live(in_v: VertexOutput) -> @location(0) vec4<f32> {
       layout: this.layouts.bgl2,
       entries: [
         { binding: 0, resource: { buffer: this.drawsBuf, offset: 0, size: UNIFORM_STRIDE } },
-        { binding: 1, resource: { buffer: this.bonesBuf } }
+        { binding: 1, resource: { buffer: this.bonesBuf } },
+        { binding: 2, resource: { buffer: this.instBuf } }
       ]
     });
   }
@@ -1617,6 +1624,55 @@ fn fs_live(in_v: VertexOutput) -> @location(0) vec4<f32> {
     });
     shPass.setPipeline(this.pipelines.shadow);
     shPass.setBindGroup(0, this.bgShadow0);
+    // Pre-pack instanced transform runs for non-skinned consecutive matching packets
+    const drawsF32 = new Float32Array(drawsBytes.buffer, drawsBytes.byteOffset, drawsBytes.byteLength >>> 2);
+    const instRuns = new Map(); // packetIdx -> { runLen, firstInst }
+    let instCursor = 0;
+    const maxInstSlots = this.instStage.length / 36;
+    for (let i = 0; i < packetCount; i++) {
+      const base = i * PACKET_WORDS;
+      const meshId = packets[base];
+      const matId = packets[base + 1];
+      const idxCount = packets[base + 2];
+      const drawOff = packets[base + 3];
+      const boneCnt = packets[base + 6];
+      const hasTex = packets[base + 7];
+      const texId = packets[base + 8];
+      const doubleSided = packets[base + 9];
+      const matFlags = packets[base + 10];
+      if (boneCnt !== 0 || idxCount === 0 || this.customPipelines.has(matId)) continue;
+      let runLen = 1;
+      while (i + runLen < packetCount && instCursor + runLen < maxInstSlots) {
+        const qb = (i + runLen) * PACKET_WORDS;
+        if (packets[qb] !== meshId || packets[qb + 1] !== matId || packets[qb + 2] !== idxCount ||
+            packets[qb + 6] !== 0 || packets[qb + 7] !== hasTex || packets[qb + 8] !== texId ||
+            packets[qb + 9] !== doubleSided || packets[qb + 10] !== matFlags) {
+          break;
+        }
+        runLen++;
+      }
+      if (runLen > 1) {
+        const firstInst = instCursor + 1;
+        for (let k = 0; k < runLen; k++) {
+          const dOffF32 = packets[(i + k) * PACKET_WORDS + 3] >>> 2;
+          const dst = (instCursor + k) * 36;
+          this.instStage.set(drawsF32.subarray(dOffF32, dOffF32 + 32), dst);
+          this.instStage[dst + 32] = 1.0;
+          this.instStage[dst + 33] = 1.0;
+          this.instStage[dst + 34] = 1.0;
+          this.instStage[dst + 35] = 1.0;
+        }
+        instRuns.set(i, { runLen, firstInst });
+        instCursor += runLen;
+        i += runLen - 1;
+      }
+    }
+    if (instCursor > 0) {
+      this.device.queue.writeBuffer(this.instBuf, 0, this.instStage.buffer, 0, instCursor * 144);
+    }
+    this.lastInstancedDraws = 0;
+    this.lastInstancedInstances = 0;
+
     for (let i = 0; i < packetCount; i++) {
       const base = i * PACKET_WORDS;
       const meshId = packets[base];
@@ -1626,10 +1682,16 @@ fn fs_live(in_v: VertexOutput) -> @location(0) vec4<f32> {
       if ((matFlags & (MAT_MIRROR_FLAG | MAT_WATER_FLAG | MAT_ALPHA_BLEND_FLAG)) !== 0) continue;
       const mesh = this.meshes[meshId];
       if (!mesh || idxCount === 0) continue;
+      const run = instRuns.get(i);
       shPass.setBindGroup(1, this.bg2, [drawOff]);
       shPass.setVertexBuffer(0, mesh.vb);
       shPass.setIndexBuffer(mesh.ib, "uint32");
-      shPass.drawIndexed(idxCount, 1, 0, 0, 0);
+      if (run) {
+        shPass.drawIndexed(idxCount, run.runLen, 0, 0, run.firstInst);
+        i += run.runLen - 1;
+      } else {
+        shPass.drawIndexed(idxCount, 1, 0, 0, 0);
+      }
     }
     shPass.end();
 
@@ -1726,11 +1788,19 @@ fn fs_live(in_v: VertexOutput) -> @location(0) vec4<f32> {
         }
         const isMirror = mirrorActive && (matFlags & MAT_MIRROR_FLAG) !== 0;
         const bg1 = this.getMaterialBindGroup(hasTex ? texId : -1, isMirror);
+        const run = instRuns.get(i);
         pass.setBindGroup(1, bg1, [matOff]);
         pass.setBindGroup(2, this.bg2, [drawOff]);
         pass.setVertexBuffer(0, mesh.vb);
         pass.setIndexBuffer(mesh.ib, "uint32");
-        pass.drawIndexed(idxCount, 1, 0, 0, 0);
+        if (run) {
+          pass.drawIndexed(idxCount, run.runLen, 0, 0, run.firstInst);
+          this.lastInstancedDraws++;
+          this.lastInstancedInstances += run.runLen;
+          i += run.runLen - 1;
+        } else {
+          pass.drawIndexed(idxCount, 1, 0, 0, 0);
+        }
       }
     }
 
@@ -1792,6 +1862,12 @@ layout(std140) uniform DrawUniforms {
   uvec4 skin;
 } u_draw;
 
+layout(std140) uniform InstanceModels {
+  mat4 models[64];
+  mat4 normals[64];
+} u_inst;
+uniform int u_instanced;
+
 uniform sampler2D u_bones;
 
 layout(location = 0) in vec3 a_pos;
@@ -1810,6 +1886,7 @@ mat4 fetchBone(uint joint) {
 }
 
 mat4 skinMatrix(uvec4 joints, vec4 weights) {
+  if (u_instanced != 0) return mat4(1.0);
   uint count = u_draw.skin.y;
   if (count == 0u) return mat4(1.0);
   vec4 valid = vec4(
@@ -1831,7 +1908,8 @@ mat4 skinMatrix(uvec4 joints, vec4 weights) {
 void main() {
   mat4 sm = skinMatrix(a_joints, a_weights);
   vec4 local_pos = sm * vec4(a_pos, 1.0);
-  vec4 world = u_draw.model * vec4(local_pos.xyz, 1.0);
+  mat4 modelMat = (u_instanced != 0) ? u_inst.models[gl_InstanceID] : u_draw.model;
+  vec4 world = modelMat * vec4(local_pos.xyz, 1.0);
   vec4 clip = u_shadow.light_view_proj * world;
   clip.z = clip.z * 2.0 - clip.w;
   gl_Position = clip;
@@ -1887,6 +1965,12 @@ layout(std140) uniform SkyUniforms {
   vec4 cloud_params;
 } u_sky;
 
+layout(std140) uniform InstanceModels {
+  mat4 models[64];
+  mat4 normals[64];
+} u_inst;
+uniform int u_instanced;
+
 uniform sampler2D u_bones;
 
 layout(location = 0) in vec3 a_pos;
@@ -1913,6 +1997,7 @@ mat4 fetchBone(uint joint) {
 }
 
 mat4 skinMatrix(uvec4 joints, vec4 weights) {
+  if (u_instanced != 0) return mat4(1.0);
   uint count = u_draw.skin.y;
   if (count == 0u) return mat4(1.0);
   vec4 valid = vec4(
@@ -1935,7 +2020,9 @@ void main() {
   mat4 sm = skinMatrix(a_joints, a_weights);
   vec4 local_pos = sm * vec4(a_pos, 1.0);
   vec3 local_nrm = (sm * vec4(a_normal, 0.0)).xyz;
-  vec4 world = u_draw.model * vec4(local_pos.xyz, 1.0);
+  mat4 modelMat = (u_instanced != 0) ? u_inst.models[gl_InstanceID] : u_draw.model;
+  mat4 normMat  = (u_instanced != 0) ? u_inst.normals[gl_InstanceID] : u_draw.normal_mat;
+  vec4 world = modelMat * vec4(local_pos.xyz, 1.0);
   if ((u_mat.extra_flags.x & 32u) != 0u) {
     float t = u_sky.cloud_params.y;
     float phase = world.x * 0.75 + world.z * 0.65 + t * 1.8;
@@ -1948,7 +2035,7 @@ void main() {
   clip.z = clip.z * 2.0 - clip.w;
   gl_Position = clip;
   v_world_pos = world.xyz;
-  vec3 wn = (u_draw.normal_mat * vec4(local_nrm, 0.0)).xyz;
+  vec3 wn = (normMat * vec4(local_nrm, 0.0)).xyz;
   v_world_normal = length(wn) > 0.00001 ? normalize(wn) : vec3(0.0, 1.0, 0.0);
   v_uv = a_uv;
   v_color = a_color;
@@ -2146,7 +2233,46 @@ float sampleShadowPcf(vec3 worldPos, vec3 worldNormal) {
   return mix(1.0 - u_shadow.params.z, 1.0, vis / 16.0);
 }
 
+// Derivative-adaptive 3D UI crisp text helper (matching nexus_render::shaders::ui_crisp_glsl_330_helper).
+vec4 ui_crisp_sample_fw(sampler2D tex, vec2 uv, vec2 uvFw) {
+  vec2 tdim = vec2(textureSize(tex, 0));
+  vec2 invT = vec2(1.0) / max(tdim, vec2(1.0));
+  vec2 footprint = max(uvFw * tdim, vec2(0.0001));
+  float pxScale = max(footprint.x, footprint.y);
+  vec2 tc = uv * tdim;
+  vec2 aaFw = clamp(footprint, vec2(0.08), vec2(1.0));
+  vec2 f = fract(tc) - vec2(0.5);
+  vec2 sub = clamp(f / aaFw, vec2(-0.5), vec2(0.5));
+  vec2 smoothSub = smoothstep(vec2(-0.5), vec2(0.5), sub) - vec2(0.5);
+  float snapBlend = 1.0 - smoothstep(0.85, 1.65, pxScale);
+  vec2 snapped = floor(tc) + vec2(0.5) + mix(f, smoothSub, snapBlend);
+  vec2 u = clamp(snapped * invT, vec2(0.0), vec2(1.0));
+  vec2 tap = invT * clamp(pxScale * 0.55, 0.65, 1.25);
+  vec4 c0 = textureLod(tex, u, 0.0);
+  vec4 sN = textureLod(tex, clamp(u + vec2(0.0, -tap.y), vec2(0.0), vec2(1.0)), 0.0);
+  vec4 sS = textureLod(tex, clamp(u + vec2(0.0, tap.y), vec2(0.0), vec2(1.0)), 0.0);
+  vec4 sW = textureLod(tex, clamp(u + vec2(-tap.x, 0.0), vec2(0.0), vec2(1.0)), 0.0);
+  vec4 sE = textureLod(tex, clamp(u + vec2(tap.x, 0.0), vec2(0.0), vec2(1.0)), 0.0);
+  vec3 avg = (sN.rgb + sS.rgb + sW.rgb + sE.rgb) * 0.25;
+  vec3 mn = min(c0.rgb, min(min(sN.rgb, sS.rgb), min(sW.rgb, sE.rgb)));
+  vec3 mx = max(c0.rgb, max(max(sN.rgb, sS.rgb), max(sW.rgb, sE.rgb)));
+  float closeGain = smoothstep(0.10, 0.45, pxScale);
+  float farFade = 1.0 - smoothstep(1.50, 3.50, pxScale);
+  float sharpW = mix(0.14, 0.42, closeGain * farFade);
+  float contrast = clamp(dot(mx - mn, vec3(0.3333)) * 2.5, 0.0, 1.0);
+  vec3 sharpRgb = clamp(c0.rgb + (c0.rgb - avg) * (sharpW * contrast), mn, mx);
+  float aMin = min(c0.a, min(min(sN.a, sS.a), min(sW.a, sE.a)));
+  float aMax = max(c0.a, max(max(sN.a, sS.a), max(sW.a, sE.a)));
+  float aAvg = (sN.a + sS.a + sW.a + sE.a) * 0.25;
+  float aCas = clamp(c0.a + (c0.a - aAvg) * (sharpW * 0.85), aMin, aMax);
+  float aEdge = smoothstep(0.15, 0.55, aMax - aMin) * (1.0 - smoothstep(0.85, 1.85, pxScale));
+  float aaBand = clamp(pxScale * 0.35, 0.06, 0.45);
+  float aSdf = smoothstep(0.5 - aaBand, 0.5 + aaBand, aCas);
+  return vec4(sharpRgb, mix(aCas, aSdf, aEdge));
+}
+
 void main() {
+  vec2 uvFw = fwidth(v_uv);
   if (dot(u_cam.clip_plane.xyz, u_cam.clip_plane.xyz) > 0.0001) {
     if (dot(v_world_pos, u_cam.clip_plane.xyz) + u_cam.clip_plane.w < 0.0) {
       discard;
@@ -2159,7 +2285,8 @@ void main() {
     vec2 mndc = mp.xy / max(mp.w, 0.00001);
     sampleUv = clamp(mndc * 0.5 + 0.5, vec2(0.0), vec2(1.0));
   }
-  vec4 texel = texture(u_base_tex, sampleUv);
+  bool isUiPanel = (mflags & 8u) != 0u;
+  vec4 texel = (isUiPanel && u_mat.flags.x != 0u) ? ui_crisp_sample_fw(u_base_tex, sampleUv, uvFw) : texture(u_base_tex, sampleUv);
   vec4 tex = (u_mat.flags.x != 0u || (mflags & 2u) != 0u) ? texel : vec4(1.0);
   vec4 surface = tex * v_color;
   vec4 base = u_mat.base_color * surface;
@@ -2170,6 +2297,10 @@ void main() {
   float outA = (mflags & 512u) != 0u ? base.a : 1.0;
   if (u_mat.flags.w != 0u || (mflags & 1u) != 0u) {
     vec3 unlitCol = base.rgb + emissiveAdd;
+    if (isUiPanel) {
+      frag_color = vec4(clamp(unlitCol, 0.0, 1.0), outA);
+      return;
+    }
     frag_color = vec4(u_apply_tonemap > 0.5 ? acesFilmic(unlitCol) : unlitCol, outA);
     return;
   }
@@ -2724,26 +2855,32 @@ class WebGl2Renderer {
     this.bloomBlurProg = compileGlProgram(gl, GL2_POST_VS, GL2_BLOOM_BLUR_FS);
     this.bloomCompProg = compileGlProgram(gl, GL2_POST_VS, GL2_BLOOM_COMP_FS);
 
-    // Uniform block bindings: 0=Camera, 1=Material, 2=Draw, 3=Sky, 4=PointLights, 5=Shadow
+    // Uniform block bindings: 0=Camera, 1=Material, 2=Draw, 3=Sky, 4=PointLights, 5=Shadow, 6=InstanceModels
     gl.uniformBlockBinding(this.shadowProg, gl.getUniformBlockIndex(this.shadowProg, "ShadowUniforms"), 5);
     gl.uniformBlockBinding(this.shadowProg, gl.getUniformBlockIndex(this.shadowProg, "DrawUniforms"), 2);
+    gl.uniformBlockBinding(this.shadowProg, gl.getUniformBlockIndex(this.shadowProg, "InstanceModels"), 6);
     gl.uniformBlockBinding(this.meshProg, gl.getUniformBlockIndex(this.meshProg, "CameraUniforms"), 0);
     gl.uniformBlockBinding(this.meshProg, gl.getUniformBlockIndex(this.meshProg, "MaterialUniforms"), 1);
     gl.uniformBlockBinding(this.meshProg, gl.getUniformBlockIndex(this.meshProg, "DrawUniforms"), 2);
     gl.uniformBlockBinding(this.meshProg, gl.getUniformBlockIndex(this.meshProg, "SkyUniforms"), 3);
     gl.uniformBlockBinding(this.meshProg, gl.getUniformBlockIndex(this.meshProg, "PointLights"), 4);
     gl.uniformBlockBinding(this.meshProg, gl.getUniformBlockIndex(this.meshProg, "ShadowUniforms"), 5);
+    gl.uniformBlockBinding(this.meshProg, gl.getUniformBlockIndex(this.meshProg, "InstanceModels"), 6);
     gl.uniformBlockBinding(this.skyProg, gl.getUniformBlockIndex(this.skyProg, "SkyUniforms"), 3);
     gl.uniformBlockBinding(this.partProg, gl.getUniformBlockIndex(this.partProg, "CameraUniforms"), 0);
     gl.uniformBlockBinding(this.lineProg, gl.getUniformBlockIndex(this.lineProg, "CameraUniforms"), 0);
 
     gl.useProgram(this.shadowProg);
     gl.uniform1i(gl.getUniformLocation(this.shadowProg, "u_bones"), 1);
+    this.shadowInstancedLoc = gl.getUniformLocation(this.shadowProg, "u_instanced");
+    if (this.shadowInstancedLoc) gl.uniform1i(this.shadowInstancedLoc, 0);
     gl.useProgram(this.meshProg);
     gl.uniform1i(gl.getUniformLocation(this.meshProg, "u_base_tex"), 0);
     gl.uniform1i(gl.getUniformLocation(this.meshProg, "u_bones"), 1);
     gl.uniform1i(gl.getUniformLocation(this.meshProg, "u_shadow_map"), 2);
     this.meshTonemapLoc = gl.getUniformLocation(this.meshProg, "u_apply_tonemap");
+    this.meshInstancedLoc = gl.getUniformLocation(this.meshProg, "u_instanced");
+    if (this.meshInstancedLoc) gl.uniform1i(this.meshInstancedLoc, 0);
     gl.useProgram(this.skyProg);
     this.skyTonemapLoc = gl.getUniformLocation(this.skyProg, "u_apply_tonemap");
     gl.useProgram(this.partProg);
@@ -2822,6 +2959,11 @@ class WebGl2Renderer {
     this.matUbo = gl.createBuffer();
     this.matUboCap = 0;
     this.drawUboCap = 262144; this.drawUbo = mkUbo(this.drawUboCap);
+    this.instUbo = mkUbo(64 * 128);
+    this.instStage = new Uint8Array(64 * 128);
+    this.lastInstancedDraws = 0;
+    this.lastInstancedInstances = 0;
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 6, this.instUbo);
 
     // Bone palette RGBA32F texture
     this.boneTex = gl.createTexture();
@@ -3154,14 +3296,17 @@ class WebGl2Renderer {
     gl.bufferSubData(target, 0, bytes);
   }
 
-  drawSceneMeshes(packets, packetCount, mirrorActive, isMirrorPass) {
+  drawSceneMeshes(packets, packetCount, drawsBytes, mirrorActive, isMirrorPass) {
     const gl = this.gl;
     let activeProg = this.meshProg;
     gl.useProgram(this.meshProg);
     gl.uniform1f(this.meshTonemapLoc, isMirrorPass ? 1.0 : 0.0);
+    if (this.meshInstancedLoc) gl.uniform1i(this.meshInstancedLoc, 0);
     gl.activeTexture(gl.TEXTURE0);
     let lastTex = null;
     let lastCull = -1;
+    let curInstanced = 0;
+    const drawsLen = drawsBytes ? drawsBytes.byteLength : 0;
     for (let blendPass = 0; blendPass < 2; blendPass++) {
       if (blendPass === 1) {
         gl.enable(gl.BLEND);
@@ -3178,6 +3323,7 @@ class WebGl2Renderer {
         const idxCount = packets[base + 2];
         const drawOff = packets[base + 3];
         const matOff = packets[base + 4];
+        const boneCnt = packets[base + 6];
         const hasTex = packets[base + 7];
         const texId = packets[base + 8];
         const doubleSided = packets[base + 9];
@@ -3198,6 +3344,7 @@ class WebGl2Renderer {
           const tmLoc = custom ? custom.tmLoc : this.meshTonemapLoc;
           if (tmLoc) gl.uniform1f(tmLoc, isMirrorPass ? 1.0 : 0.0);
           activeProg = wantProg;
+          curInstanced = -1;
         }
 
         const noCull = isMirrorPass || doubleSided || (matFlags & MAT_DOUBLE_SIDED_FLAG) !== 0;
@@ -3217,11 +3364,51 @@ class WebGl2Renderer {
         }
 
         gl.bindBufferRange(gl.UNIFORM_BUFFER, 1, this.matUbo, matOff, UNIFORM_STRIDE);
-        gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, this.drawUbo, drawOff, UNIFORM_STRIDE);
         gl.bindVertexArray(mesh.vao);
-        gl.drawElements(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0);
+
+        let runLen = 1;
+        if (!custom && boneCnt === 0 && drawsBytes && drawOff + 128 <= drawsLen) {
+          while (i + runLen < packetCount && runLen < 64) {
+            const qb = (i + runLen) * PACKET_WORDS;
+            if (packets[qb] !== meshId || packets[qb + 1] !== matId || packets[qb + 2] !== idxCount ||
+                packets[qb + 6] !== 0 || packets[qb + 7] !== hasTex || packets[qb + 8] !== texId ||
+                packets[qb + 9] !== doubleSided || packets[qb + 10] !== matFlags ||
+                packets[qb + 3] + 128 > drawsLen) {
+              break;
+            }
+            runLen++;
+          }
+        }
+        if (runLen > 1) {
+          for (let k = 0; k < runLen; k++) {
+            const off = packets[(i + k) * PACKET_WORDS + 3];
+            this.instStage.set(drawsBytes.subarray(off, off + 64), k * 64);
+            this.instStage.set(drawsBytes.subarray(off + 64, off + 128), 64 * 64 + k * 64);
+          }
+          gl.bindBuffer(gl.UNIFORM_BUFFER, this.instUbo);
+          gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.instStage.subarray(0, runLen * 64));
+          gl.bufferSubData(gl.UNIFORM_BUFFER, 64 * 64, this.instStage.subarray(64 * 64, 64 * 64 + runLen * 64));
+          if (curInstanced !== 1 && this.meshInstancedLoc) {
+            gl.uniform1i(this.meshInstancedLoc, 1);
+            curInstanced = 1;
+          }
+          gl.drawElementsInstanced(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0, runLen);
+          if (!isMirrorPass) {
+            this.lastInstancedDraws++;
+            this.lastInstancedInstances += runLen;
+          }
+          i += runLen - 1;
+        } else {
+          if (!custom && curInstanced !== 0 && this.meshInstancedLoc) {
+            gl.uniform1i(this.meshInstancedLoc, 0);
+            curInstanced = 0;
+          }
+          gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, this.drawUbo, drawOff, UNIFORM_STRIDE);
+          gl.drawElements(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0);
+        }
       }
     }
+    if (activeProg === this.meshProg && this.meshInstancedLoc) gl.uniform1i(this.meshInstancedLoc, 0);
     gl.disable(gl.BLEND);
     gl.depthMask(true);
   }
@@ -3283,6 +3470,9 @@ class WebGl2Renderer {
     }
 
     // PASS 1: 1024x1024 Directional Shadow Map Depth Pass (eye 0 / mono only)
+    this.lastInstancedDraws = 0;
+    this.lastInstancedInstances = 0;
+    gl.bindBufferBase(gl.UNIFORM_BUFFER, 6, this.instUbo);
     if (eyeIdx === 0) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
       gl.viewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
@@ -3294,19 +3484,54 @@ class WebGl2Renderer {
       gl.polygonOffset(1.5, 2.0);
       gl.clear(gl.DEPTH_BUFFER_BIT);
       gl.useProgram(this.shadowProg);
+      let shInst = 0;
+      if (this.shadowInstancedLoc) gl.uniform1i(this.shadowInstancedLoc, 0);
       for (let i = 0; i < packetCount; i++) {
         const base = i * PACKET_WORDS;
         const meshId = packets[base];
         const idxCount = packets[base + 2];
         const drawOff = packets[base + 3];
+        const boneCnt = packets[base + 6];
         const matFlags = packets[base + 10];
         if ((matFlags & (MAT_MIRROR_FLAG | MAT_WATER_FLAG | MAT_ALPHA_BLEND_FLAG)) !== 0) continue;
         const mesh = this.meshes[meshId];
         if (!mesh || idxCount === 0) continue;
-        gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, this.drawUbo, drawOff, UNIFORM_STRIDE);
         gl.bindVertexArray(mesh.vao);
-        gl.drawElements(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0);
+        let runLen = 1;
+        if (boneCnt === 0 && drawOff + 64 <= drawsBytes.byteLength) {
+          while (i + runLen < packetCount && runLen < 64) {
+            const qb = (i + runLen) * PACKET_WORDS;
+            if (packets[qb] !== meshId || packets[qb + 2] !== idxCount || packets[qb + 6] !== 0 ||
+                (packets[qb + 10] & (MAT_MIRROR_FLAG | MAT_WATER_FLAG | MAT_ALPHA_BLEND_FLAG)) !== 0 ||
+                packets[qb + 3] + 64 > drawsBytes.byteLength) {
+              break;
+            }
+            runLen++;
+          }
+        }
+        if (runLen > 1) {
+          for (let k = 0; k < runLen; k++) {
+            const off = packets[(i + k) * PACKET_WORDS + 3];
+            this.instStage.set(drawsBytes.subarray(off, off + 64), k * 64);
+          }
+          gl.bindBuffer(gl.UNIFORM_BUFFER, this.instUbo);
+          gl.bufferSubData(gl.UNIFORM_BUFFER, 0, this.instStage.subarray(0, runLen * 64));
+          if (shInst !== 1 && this.shadowInstancedLoc) {
+            gl.uniform1i(this.shadowInstancedLoc, 1);
+            shInst = 1;
+          }
+          gl.drawElementsInstanced(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0, runLen);
+          i += runLen - 1;
+        } else {
+          if (shInst !== 0 && this.shadowInstancedLoc) {
+            gl.uniform1i(this.shadowInstancedLoc, 0);
+            shInst = 0;
+          }
+          gl.bindBufferRange(gl.UNIFORM_BUFFER, 2, this.drawUbo, drawOff, UNIFORM_STRIDE);
+          gl.drawElements(gl.TRIANGLES, idxCount, gl.UNSIGNED_INT, 0);
+        }
       }
+      if (this.shadowInstancedLoc) gl.uniform1i(this.shadowInstancedLoc, 0);
       gl.disable(gl.POLYGON_OFFSET_FILL);
     }
 
@@ -3338,7 +3563,7 @@ class WebGl2Renderer {
 
       gl.depthMask(true);
       gl.depthFunc(gl.LESS);
-      this.drawSceneMeshes(packets, packetCount, false, true);
+      this.drawSceneMeshes(packets, packetCount, drawsBytes, false, true);
     }
 
     // PASS 3: Main HDR Scene Pass into reusable offscreen `sceneFbo`
@@ -3369,7 +3594,7 @@ class WebGl2Renderer {
     gl.depthFunc(gl.LESS);
     gl.frontFace(gl.CCW);
     gl.cullFace(gl.BACK);
-    this.drawSceneMeshes(packets, packetCount, mirrorActive, false);
+    this.drawSceneMeshes(packets, packetCount, drawsBytes, mirrorActive, false);
 
     // PASS 4: Additive GPU Particle Billboards
     if (partIdxCount > 0 && partVbBytes.byteLength > 0 && partIbBytes.byteLength > 0) {
@@ -5722,6 +5947,8 @@ async function bootBrowserApp() {
   let lastStatusSeen = "";
   let lastVoiceSampleMs = 0;
   let lastPeoplePollMs = 0;
+  let voiceRxFrames = 0;
+  let voiceRxLastRms = 0;
 
   function frame(now) {
     if (xrController) {
@@ -5764,11 +5991,15 @@ async function bootBrowserApp() {
     rtc.pollSignals();
     pollIncomingAssets();
     flushRelayTxQueue();
-    if (!isOfflineMode && !audio.muted) {
+    if (!isOfflineMode) {
       for (let vi = 0; vi < 4; vi++) {
         const vf = wasm.pollRemoteVoice();
         if (!vf) break;
-        audio.playRemoteVoiceFrame(vf);
+        voiceRxFrames++;
+        voiceRxLastRms = Number(vf.rms || 0);
+        if (!audio.muted) {
+          audio.playRemoteVoiceFrame(vf);
+        }
       }
     }
 
@@ -5828,6 +6059,19 @@ async function bootBrowserApp() {
           nodeId: String(hud.nodeId || ""),
           hoverLabel: String(hud.hoverLabel || ""),
           wasmMemMB: Number(((wasm.mem ? wasm.mem.buffer.byteLength : 0) / 1048576).toFixed(2)),
+          instancedDraws: Number(renderer.lastInstancedDraws || 0),
+          instancedInstances: Number(renderer.lastInstancedInstances || 0),
+          voiceRxFrames,
+          voiceRxLastRms: Number(voiceRxLastRms.toFixed(3)),
+          sendTestVoice: () => {
+            const pcm = new Int16Array(320);
+            for (let si = 0; si < 320; si++) {
+              pcm[si] = Math.round(Math.sin(2 * Math.PI * 523.25 * (si / 16000)) * 14000);
+            }
+            const n = wasm.pushVoicePcm(pcm);
+            flushRelayTxQueue();
+            return n;
+          },
           dbStats: () => (typeof wasm.dbStats === "function" ? wasm.dbStats() : null),
           mountedWorlds: () => (typeof wasm.mountedWorldsJson === "function" ? wasm.mountedWorldsJson() : null),
           archipelago: () => (typeof wasm.archipelagoJson === "function" ? wasm.archipelagoJson() : null),

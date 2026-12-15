@@ -88,6 +88,8 @@ NX_MSG_IDENTITY = 7
 NX_MSG_DM_OP = 8
 NX_MSG_MOD_EVENT = 9
 NX_MSG_DB_DELTA = 10
+NX_MSG_SIGNED_OP = 16
+NX_MSG_VOICE_PCM = 15
 NX_MSG_DB_MOVE = 11
 NX_MSG_DB_MERKLE = 12
 NX_MSG_LASER_BEAM = 13
@@ -221,7 +223,8 @@ class LocalIrohRelayServer:
             snap = self.forwarded_packets[since_idx:]
         out = []
         for pkt in snap:
-            if pkt["nx_type"] != msg_type:
+            matched_type = (pkt["nx_type"] == msg_type) or (pkt.get("outer_nx_type") == msg_type)
+            if not matched_type:
                 continue
             if src_hex is not None and pkt["src"] != src_hex:
                 continue
@@ -511,8 +514,13 @@ class LocalIrohRelayServer:
             return
         with self._lock:
             target = self._clients.get(dst_id)
-            nx_type = payload[2] if len(payload) >= 3 and payload[0] == 78 and payload[1] == 88 else None
+            outer_nx_type = payload[2] if len(payload) >= 3 and payload[0] == 78 and payload[1] == 88 else None
+            signed = outer_nx_type == NX_MSG_SIGNED_OP
+            nx_type = outer_nx_type
             nx_sub = payload[3] if nx_type == NX_MSG_WORLD_OP and len(payload) >= 4 else None
+            if signed and len(payload) >= 147 and payload[144] == 78 and payload[145] == 88:
+                nx_type = payload[146]
+                nx_sub = payload[147] if nx_type == NX_MSG_WORLD_OP and len(payload) >= 148 else None
             if target is not None and target.authed and not target.closed:
                 self.forwarded_packets.append(
                     {
@@ -520,6 +528,8 @@ class LocalIrohRelayServer:
                         "src": src_client.node_hex,
                         "dst": target.node_hex,
                         "nx_type": nx_type,
+                        "outer_nx_type": outer_nx_type,
+                        "signed": signed,
                         "nx_sub_op": nx_sub,
                         "payload": payload,
                     }

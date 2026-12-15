@@ -565,6 +565,75 @@ class NexusArchipelagoBridgeCrossingE2ETest(unittest.TestCase):
         )
         self._assert_clean_clients()
 
+    # -------------------------------------------------------------------------
+    # Test 5: Desktop GL <-> Web 2-World Archipelago Bridge Crossing
+    # -------------------------------------------------------------------------
+    def test_05_desktop_to_web_archipelago_bridge_crossing(self):
+        from test_e2e_crossplay import DESKTOP_BIN, MultiplayerDesktopClient
+
+        if not os.path.isfile(DESKTOP_BIN):
+            self.skipTest(f"Desktop GL binary not built at {DESKTOP_BIN}")
+
+        desk = MultiplayerDesktopClient(
+            DESKTOP_BIN,
+            relay_ws_url=self.relay.ws_url,
+            room_slug="island-alpha",
+            host_hex=self.peer_b_node_id,
+        )
+        try:
+            def step_desk_and_web(n: int = 3):
+                desk.step(n)
+                self.peer_b.step(n)
+
+            # 1. Desktop GL discovers Web PeerB's SignedWorldAd and mounts `island-beta` + remote entities!
+            ok_discover = _wait_until(
+                lambda: (
+                    desk.state().get("worldAdsRx", 0) >= 1
+                    and _find_island(desk.mounted_worlds(), "island-beta") is not None
+                    and desk.state().get("renderedIslandEntities", 0) > 0
+                ),
+                lambda: step_desk_and_web(4),
+                timeout_s=18.0,
+            )
+            self.assertTrue(
+                ok_discover,
+                f"Desktop GL did not mount Web island-beta or render remote entities: "
+                f"state={desk.state()}, worlds={desk.mounted_worlds()}",
+            )
+
+            # 2. Walk/cross sky-bridge from `island-alpha` onto Web-hosted `island-beta` deck!
+            beta_isl = _find_island(desk.mounted_worlds(), "island-beta")
+            self.assertIsNotNone(beta_isl)
+            bx, bz = float(beta_isl["x"]), float(beta_isl["z"])
+            dist_total = max(1.0, math.hypot(bx, bz))
+            ux, uz = bx / dist_total, bz / dist_total
+            face_yaw = math.atan2(ux, uz)
+            deck_x = bx - ux * 10.0
+            deck_z = bz - uz * 10.0
+            desk.teleport(deck_x, 2.5, deck_z, face_yaw, 0.05, face_yaw)
+
+            ok_cross = _wait_until(
+                lambda: (
+                    desk.state().get("crossingCount", 0) >= 1
+                    and desk.state().get("activeRoomSlug") == "island-beta"
+                    and desk.state().get("activeWorldId") == "island-beta"
+                ),
+                lambda: step_desk_and_web(3),
+                timeout_s=15.0,
+            )
+            st_after = desk.state()
+            self.assertTrue(
+                ok_cross,
+                f"Desktop GL HandoverCommit onto Web island-beta failed: state={st_after}",
+            )
+            cpos = st_after["charPos"]
+            self.assertTrue(vec_finite(cpos), f"Desktop pos not finite after bridge crossing: {cpos}")
+            self.assertGreater(math.hypot(cpos[0], cpos[2]), 35.0, f"Desktop unexpectedly reset to origin: {cpos}")
+            self.assertEqual(st_after.get("glError", 0), 0, "Zero GL errors expected during Desktop->Web Archipelago crossing")
+            self.assertEqual(desk.gl_errors, [], f"Desktop GL errors: {desk.gl_errors}")
+        finally:
+            desk.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -137,10 +137,12 @@ class TestDesktopMcpDeep(unittest.TestCase):
         tools = resp.get("result", {}).get("tools", [])
         by_name = {t["name"]: t for t in tools}
         expected = {
-            # Legacy 7 + 1
+            # Pure-ECS primary names + backward-compat aliases
             "nexus_db_stats",
+            "nexus_list_entities",
             "nexus_list_slots",
             "nexus_spawn_prop",
+            "nexus_reparent_entity",
             "nexus_reparent_slot",
             "nexus_set_time_of_day",
             "nexus_set_script",
@@ -161,6 +163,10 @@ class TestDesktopMcpDeep(unittest.TestCase):
         for name in expected:
             self.assertIn("description", by_name[name])
             self.assertIn("inputSchema", by_name[name])
+        err_ent, ents = self._call_tool_json("nexus_list_entities", {})
+        self.assertFalse(err_ent)
+        self.assertIsInstance(ents, list)
+        self.assertGreater(len(ents), 0, "nexus_list_entities must return live Pure-ECS EntityMeta rows")
 
     # =========================================================================
     # 2. All 7 Legacy Tools (100% Backward Compatibility)

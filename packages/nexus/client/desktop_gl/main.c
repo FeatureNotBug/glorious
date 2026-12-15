@@ -188,6 +188,9 @@ extern int32_t   nexus_native_inject_voice_packet(uintptr_t ctx, uintptr_t peer_
                                                   size_t pkt_len);
 extern size_t    nexus_native_poll_remote_voice(uintptr_t ctx);
 extern float     nexus_native_remote_voice_meta(uintptr_t ctx, uint32_t field);
+extern void      nexus_native_teleport(uintptr_t ctx, float x, float y, float z,
+                                       float cam_yaw, float cam_pitch, float avatar_yaw);
+extern size_t    nexus_native_mounted_worlds_json(uintptr_t ctx);
 
 // OpenXR Stereo & 6DoF Hand Laser C-ABI
 extern void      nexus_native_xr_set_active(uintptr_t ctx, int32_t active);
@@ -316,7 +319,8 @@ extern size_t    nexus_native_jit_stats_json(uintptr_t ctx);
     X(PFNGLFRAMEBUFFERRENDERBUFFERPROC, glFramebufferRenderbuffer) \
     X(PFNGLDRAWBUFFERSPROC, glDrawBuffers) \
     X(PFNGLACTIVETEXTUREPROC, glActiveTexture) \
-    X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap)
+    X(PFNGLGENERATEMIPMAPPROC, glGenerateMipmap) \
+    X(PFNGLDRAWELEMENTSINSTANCEDPROC, glDrawElementsInstanced)
 
 #define DECLARE_GL_PROC(type, name) static type p_##name = NULL;
 GL_PROC_LIST(DECLARE_GL_PROC)
@@ -346,6 +350,11 @@ static const char *GL3_SHADOW_VS =
 "  mat4 normal_mat;\n"
 "  uvec4 skin;\n"
 "} u_draw;\n"
+"layout(std140) uniform InstanceModels {\n"
+"  mat4 models[64];\n"
+"  mat4 normals[64];\n"
+"} u_inst;\n"
+"uniform int u_instanced;\n"
 "uniform sampler2D u_bones;\n"
 "layout(location = 0) in vec3 a_pos;\n"
 "layout(location = 4) in uvec4 a_joints;\n"
@@ -360,6 +369,7 @@ static const char *GL3_SHADOW_VS =
 "    texelFetch(u_bones, ivec2(3, row), 0));\n"
 "}\n"
 "mat4 skinMatrix(uvec4 joints, vec4 weights) {\n"
+"  if (u_instanced != 0) return mat4(1.0);\n"
 "  uint count = u_draw.skin.y;\n"
 "  if (count == 0u) return mat4(1.0);\n"
 "  vec4 valid = vec4(joints.x < count ? 1.0 : 0.0, joints.y < count ? 1.0 : 0.0,\n"
@@ -374,7 +384,8 @@ static const char *GL3_SHADOW_VS =
 "void main() {\n"
 "  mat4 sm = skinMatrix(a_joints, a_weights);\n"
 "  vec4 local_pos = sm * vec4(a_pos, 1.0);\n"
-"  vec4 world = u_draw.model * vec4(local_pos.xyz, 1.0);\n"
+"  mat4 modelMat = (u_instanced != 0) ? u_inst.models[gl_InstanceID] : u_draw.model;\n"
+"  vec4 world = modelMat * vec4(local_pos.xyz, 1.0);\n"
 "  vec4 clip = u_shadow.light_view_proj * world;\n"
 "  clip.z = clip.z * 2.0 - clip.w;\n"
 "  gl_Position = clip;\n"
@@ -422,6 +433,11 @@ static const char *GL3_MESH_VS =
 "  vec4 sun_color;\n"
 "  vec4 cloud_params;\n"
 "} u_sky;\n"
+"layout(std140) uniform InstanceModels {\n"
+"  mat4 models[64];\n"
+"  mat4 normals[64];\n"
+"} u_inst;\n"
+"uniform int u_instanced;\n"
 "uniform sampler2D u_bones;\n"
 "layout(location = 0) in vec3 a_pos;\n"
 "layout(location = 1) in vec3 a_normal;\n"
@@ -443,6 +459,7 @@ static const char *GL3_MESH_VS =
 "    texelFetch(u_bones, ivec2(3, row), 0));\n"
 "}\n"
 "mat4 skinMatrix(uvec4 joints, vec4 weights) {\n"
+"  if (u_instanced != 0) return mat4(1.0);\n"
 "  uint count = u_draw.skin.y;\n"
 "  if (count == 0u) return mat4(1.0);\n"
 "  vec4 valid = vec4(joints.x < count ? 1.0 : 0.0, joints.y < count ? 1.0 : 0.0,\n"
@@ -458,7 +475,9 @@ static const char *GL3_MESH_VS =
 "  mat4 sm = skinMatrix(a_joints, a_weights);\n"
 "  vec4 local_pos = sm * vec4(a_pos, 1.0);\n"
 "  vec3 local_nrm = (sm * vec4(a_normal, 0.0)).xyz;\n"
-"  vec4 world = u_draw.model * vec4(local_pos.xyz, 1.0);\n"
+"  mat4 modelMat = (u_instanced != 0) ? u_inst.models[gl_InstanceID] : u_draw.model;\n"
+"  mat4 normMat  = (u_instanced != 0) ? u_inst.normals[gl_InstanceID] : u_draw.normal_mat;\n"
+"  vec4 world = modelMat * vec4(local_pos.xyz, 1.0);\n"
 "  if ((u_mat.extra_flags.x & 32u) != 0u) {\n"
 "    float t = u_sky.cloud_params.y;\n"
 "    float phase = world.x * 0.75 + world.z * 0.65 + t * 1.8;\n"
@@ -471,7 +490,7 @@ static const char *GL3_MESH_VS =
 "  clip.z = clip.z * 2.0 - clip.w;\n"
 "  gl_Position = clip;\n"
 "  v_world_pos = world.xyz;\n"
-"  vec3 wn = (u_draw.normal_mat * vec4(local_nrm, 0.0)).xyz;\n"
+"  vec3 wn = (normMat * vec4(local_nrm, 0.0)).xyz;\n"
 "  v_world_normal = length(wn) > 0.00001 ? normalize(wn) : vec3(0.0, 1.0, 0.0);\n"
 "  v_uv = a_uv;\n"
 "  v_color = a_color;\n"
@@ -606,7 +625,45 @@ static const char *GL3_MESH_FS =
 "  }\n"
 "  return mix(1.0 - u_shadow.params.z, 1.0, vis / 16.0);\n"
 "}\n"
+"// Derivative-adaptive 3D UI crisp text helper (matching nexus_render::shaders::ui_crisp_glsl_330_helper).\n"
+"vec4 ui_crisp_sample_fw(sampler2D tex, vec2 uv, vec2 uvFw) {\n"
+"  vec2 tdim = vec2(textureSize(tex, 0));\n"
+"  vec2 invT = vec2(1.0) / max(tdim, vec2(1.0));\n"
+"  vec2 footprint = max(uvFw * tdim, vec2(0.0001));\n"
+"  float pxScale = max(footprint.x, footprint.y);\n"
+"  vec2 tc = uv * tdim;\n"
+"  vec2 aaFw = clamp(footprint, vec2(0.08), vec2(1.0));\n"
+"  vec2 f = fract(tc) - vec2(0.5);\n"
+"  vec2 sub = clamp(f / aaFw, vec2(-0.5), vec2(0.5));\n"
+"  vec2 smoothSub = smoothstep(vec2(-0.5), vec2(0.5), sub) - vec2(0.5);\n"
+"  float snapBlend = 1.0 - smoothstep(0.85, 1.65, pxScale);\n"
+"  vec2 snapped = floor(tc) + vec2(0.5) + mix(f, smoothSub, snapBlend);\n"
+"  vec2 u = clamp(snapped * invT, vec2(0.0), vec2(1.0));\n"
+"  vec2 tap = invT * clamp(pxScale * 0.55, 0.65, 1.25);\n"
+"  vec4 c0 = textureLod(tex, u, 0.0);\n"
+"  vec4 sN = textureLod(tex, clamp(u + vec2(0.0, -tap.y), vec2(0.0), vec2(1.0)), 0.0);\n"
+"  vec4 sS = textureLod(tex, clamp(u + vec2(0.0, tap.y), vec2(0.0), vec2(1.0)), 0.0);\n"
+"  vec4 sW = textureLod(tex, clamp(u + vec2(-tap.x, 0.0), vec2(0.0), vec2(1.0)), 0.0);\n"
+"  vec4 sE = textureLod(tex, clamp(u + vec2(tap.x, 0.0), vec2(0.0), vec2(1.0)), 0.0);\n"
+"  vec3 avg = (sN.rgb + sS.rgb + sW.rgb + sE.rgb) * 0.25;\n"
+"  vec3 mn = min(c0.rgb, min(min(sN.rgb, sS.rgb), min(sW.rgb, sE.rgb)));\n"
+"  vec3 mx = max(c0.rgb, max(max(sN.rgb, sS.rgb), max(sW.rgb, sE.rgb)));\n"
+"  float closeGain = smoothstep(0.10, 0.45, pxScale);\n"
+"  float farFade = 1.0 - smoothstep(1.50, 3.50, pxScale);\n"
+"  float sharpW = mix(0.14, 0.42, closeGain * farFade);\n"
+"  float contrast = clamp(dot(mx - mn, vec3(0.3333)) * 2.5, 0.0, 1.0);\n"
+"  vec3 sharpRgb = clamp(c0.rgb + (c0.rgb - avg) * (sharpW * contrast), mn, mx);\n"
+"  float aMin = min(c0.a, min(min(sN.a, sS.a), min(sW.a, sE.a)));\n"
+"  float aMax = max(c0.a, max(max(sN.a, sS.a), max(sW.a, sE.a)));\n"
+"  float aAvg = (sN.a + sS.a + sW.a + sE.a) * 0.25;\n"
+"  float aCas = clamp(c0.a + (c0.a - aAvg) * (sharpW * 0.85), aMin, aMax);\n"
+"  float aEdge = smoothstep(0.15, 0.55, aMax - aMin) * (1.0 - smoothstep(0.85, 1.85, pxScale));\n"
+"  float aaBand = clamp(pxScale * 0.35, 0.06, 0.45);\n"
+"  float aSdf = smoothstep(0.5 - aaBand, 0.5 + aaBand, aCas);\n"
+"  return vec4(sharpRgb, mix(aCas, aSdf, aEdge));\n"
+"}\n"
 "void main() {\n"
+"  vec2 uvFw = fwidth(v_uv);\n"
 "  if (dot(u_cam.clip_plane.xyz, u_cam.clip_plane.xyz) > 0.0001) {\n"
 "    if (dot(v_world_pos, u_cam.clip_plane.xyz) + u_cam.clip_plane.w < 0.0) discard;\n"
 "  }\n"
@@ -617,7 +674,8 @@ static const char *GL3_MESH_FS =
 "    vec2 mndc = mp.xy / max(mp.w, 0.00001);\n"
 "    sampleUv = clamp(mndc * 0.5 + 0.5, vec2(0.0), vec2(1.0));\n"
 "  }\n"
-"  vec4 texel = texture(u_base_tex, sampleUv);\n"
+"  bool isUiPanel = (mflags & 8u) != 0u;\n"
+"  vec4 texel = (isUiPanel && u_mat.flags.x != 0u) ? ui_crisp_sample_fw(u_base_tex, sampleUv, uvFw) : texture(u_base_tex, sampleUv);\n"
 "  vec4 tex = (u_mat.flags.x != 0u || (mflags & 2u) != 0u) ? texel : vec4(1.0);\n"
 "  vec4 surface = tex * v_color;\n"
 "  vec4 base = u_mat.base_color * surface;\n"
@@ -626,6 +684,10 @@ static const char *GL3_MESH_FS =
 "  float outA = (mflags & 512u) != 0u ? base.a : 1.0;\n"
 "  if (u_mat.flags.w != 0u || (mflags & 1u) != 0u) {\n"
 "    vec3 unlitCol = base.rgb + emissiveAdd;\n"
+"    if (isUiPanel) {\n"
+"      frag_color = vec4(clamp(unlitCol, 0.0, 1.0), outA);\n"
+"      return;\n"
+"    }\n"
 "    frag_color = vec4(u_apply_tonemap > 0.5 ? acesFilmic(unlitCol) : unlitCol, outA);\n"
 "    return;\n"
 "  }\n"
@@ -1017,6 +1079,7 @@ typedef struct {
     GLuint shadow_prog, mesh_prog, sky_prog, part_prog, line_prog;
     GLuint bloom_thresh_prog, bloom_blur_prog, bloom_comp_prog;
     GLint mesh_tonemap_loc, sky_tonemap_loc;
+    GLint mesh_instanced_loc, shadow_instanced_loc;
     GLint bloom_thresh_params_loc, bloom_blur_dir_loc, bloom_comp_params_loc;
 
     GLuint shadow_fbo, shadow_tex;
@@ -1025,8 +1088,9 @@ typedef struct {
     GLuint bloom_fbo_a, bloom_tex_a, bloom_fbo_b, bloom_tex_b;
     int post_w, post_h, bloom_w, bloom_h;
 
-    GLuint cam_ubo, sky_ubo, shadow_ubo, lights_ubo, mat_ubo, draw_ubo;
+    GLuint cam_ubo, sky_ubo, shadow_ubo, lights_ubo, mat_ubo, draw_ubo, inst_ubo;
     size_t cam_ubo_cap, sky_ubo_cap, shadow_ubo_cap, mat_ubo_cap, draw_ubo_cap;
+    uint32_t last_instanced_draws, last_instanced_instances;
 
     GLuint bone_tex;
     uint32_t bone_tex_cap;
@@ -1186,8 +1250,11 @@ static int gl_renderer_init(GlRenderer *r) {
 
     bind_ubo(r->shadow_prog, "ShadowUniforms", 5);
     bind_ubo(r->shadow_prog, "DrawUniforms", 2);
+    bind_ubo(r->shadow_prog, "InstanceModels", 6);
     p_glUseProgram(r->shadow_prog);
     p_glUniform1i(p_glGetUniformLocation(r->shadow_prog, "u_bones"), 1);
+    r->shadow_instanced_loc = p_glGetUniformLocation(r->shadow_prog, "u_instanced");
+    if (r->shadow_instanced_loc >= 0) p_glUniform1i(r->shadow_instanced_loc, 0);
 
     bind_ubo(r->mesh_prog, "CameraUniforms", 0);
     bind_ubo(r->mesh_prog, "MaterialUniforms", 1);
@@ -1195,11 +1262,14 @@ static int gl_renderer_init(GlRenderer *r) {
     bind_ubo(r->mesh_prog, "SkyUniforms", 3);
     bind_ubo(r->mesh_prog, "PointLights", 4);
     bind_ubo(r->mesh_prog, "ShadowUniforms", 5);
+    bind_ubo(r->mesh_prog, "InstanceModels", 6);
     p_glUseProgram(r->mesh_prog);
     p_glUniform1i(p_glGetUniformLocation(r->mesh_prog, "u_base_tex"), 0);
     p_glUniform1i(p_glGetUniformLocation(r->mesh_prog, "u_bones"), 1);
     p_glUniform1i(p_glGetUniformLocation(r->mesh_prog, "u_shadow_map"), 2);
     r->mesh_tonemap_loc = p_glGetUniformLocation(r->mesh_prog, "u_apply_tonemap");
+    r->mesh_instanced_loc = p_glGetUniformLocation(r->mesh_prog, "u_instanced");
+    if (r->mesh_instanced_loc >= 0) p_glUniform1i(r->mesh_instanced_loc, 0);
 
     bind_ubo(r->sky_prog, "SkyUniforms", 3);
     p_glUseProgram(r->sky_prog);
@@ -1275,6 +1345,8 @@ static int gl_renderer_init(GlRenderer *r) {
     r->lights_ubo = make_ubo(512);
     p_glGenBuffers(1, &r->mat_ubo);
     r->draw_ubo_cap = 262144; r->draw_ubo = make_ubo(r->draw_ubo_cap);
+    r->inst_ubo = make_ubo(64u * 128u);
+    p_glBindBufferBase(GL_UNIFORM_BUFFER, 6, r->inst_ubo);
 
     // Bone texture
     glGenTextures(1, &r->bone_tex);
@@ -1600,13 +1672,17 @@ static void sync_static_assets(GlRenderer *r, uintptr_t ctx, uint32_t epoch) {
 }
 
 static void draw_scene_meshes(GlRenderer *r, const uint32_t *packets, uint32_t packet_count,
+                              const uint8_t *draws_bytes, size_t draws_len,
                               int mirror_active, int is_mirror_pass) {
     GLuint active_prog = r->mesh_prog;
     p_glUseProgram(active_prog);
     p_glUniform1f(r->mesh_tonemap_loc, is_mirror_pass ? 1.0f : 0.0f);
+    if (r->mesh_instanced_loc >= 0) p_glUniform1i(r->mesh_instanced_loc, 0);
     p_glActiveTexture(GL_TEXTURE0);
     GLuint last_tex = 0;
     int last_cull = -1;
+    int cur_instanced = 0;
+    uint8_t inst_stage[64u * 128u];
 
     for (int blend_pass = 0; blend_pass < 2; blend_pass++) {
         if (blend_pass == 1) {
@@ -1624,6 +1700,7 @@ static void draw_scene_meshes(GlRenderer *r, const uint32_t *packets, uint32_t p
             uint32_t idx_count = p[2];
             uint32_t draw_off = p[3];
             uint32_t mat_off = p[4];
+            uint32_t bone_cnt = p[6];
             uint32_t has_tex = p[7];
             uint32_t tex_id = p[8];
             uint32_t double_sided = p[9];
@@ -1643,6 +1720,7 @@ static void draw_scene_meshes(GlRenderer *r, const uint32_t *packets, uint32_t p
                 GLint tm_loc = custom ? custom->tonemap_loc : r->mesh_tonemap_loc;
                 if (tm_loc >= 0) p_glUniform1f(tm_loc, is_mirror_pass ? 1.0f : 0.0f);
                 active_prog = want_prog;
+                cur_instanced = -1;
             }
 
             int no_cull = is_mirror_pass || double_sided || ((mat_flags & MAT_DOUBLE_SIDED_FLAG) != 0);
@@ -1665,10 +1743,56 @@ static void draw_scene_meshes(GlRenderer *r, const uint32_t *packets, uint32_t p
             }
 
             p_glBindBufferRange(GL_UNIFORM_BUFFER, 1, r->mat_ubo, mat_off, UNIFORM_STRIDE);
-            p_glBindBufferRange(GL_UNIFORM_BUFFER, 2, r->draw_ubo, draw_off, UNIFORM_STRIDE);
             p_glBindVertexArray(r->meshes[mesh_id].vao);
-            glDrawElements(GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, 0);
+
+            // Hardware GPU instancing: coalesce consecutive matching non-skinned packets (up to 64).
+            uint32_t run_len = 1u;
+            if (!custom && bone_cnt == 0u && draws_bytes && (size_t)draw_off + 128u <= draws_len) {
+                while (i + run_len < packet_count && run_len < 64u) {
+                    const uint32_t *q = packets + (size_t)(i + run_len) * PACKET_WORDS;
+                    if (q[0] != mesh_id || q[1] != mat_id || q[2] != idx_count || q[6] != 0u ||
+                        q[7] != has_tex || q[8] != tex_id || q[9] != double_sided ||
+                        q[10] != mat_flags || (size_t)q[3] + 128u > draws_len) {
+                        break;
+                    }
+                    run_len++;
+                }
+            }
+
+            if (run_len > 1u) {
+                for (uint32_t k = 0u; k < run_len; k++) {
+                    const uint32_t *q = packets + (size_t)(i + k) * PACKET_WORDS;
+                    const uint8_t *src = draws_bytes + (size_t)q[3];
+                    memcpy(inst_stage + (size_t)k * 64u, src, 64u);
+                    memcpy(inst_stage + 64u * 64u + (size_t)k * 64u, src + 64u, 64u);
+                }
+                p_glBindBuffer(GL_UNIFORM_BUFFER, r->inst_ubo);
+                p_glBufferSubData(GL_UNIFORM_BUFFER, 0, (GLsizeiptr)(run_len * 64u), inst_stage);
+                p_glBufferSubData(GL_UNIFORM_BUFFER, (GLintptr)(64u * 64u),
+                                  (GLsizeiptr)(run_len * 64u), inst_stage + 64u * 64u);
+                if (cur_instanced != 1 && r->mesh_instanced_loc >= 0) {
+                    p_glUniform1i(r->mesh_instanced_loc, 1);
+                    cur_instanced = 1;
+                }
+                p_glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, 0,
+                                          (GLsizei)run_len);
+                if (!is_mirror_pass) {
+                    r->last_instanced_draws++;
+                    r->last_instanced_instances += run_len;
+                }
+                i += run_len - 1u;
+            } else {
+                if (!custom && cur_instanced != 0 && r->mesh_instanced_loc >= 0) {
+                    p_glUniform1i(r->mesh_instanced_loc, 0);
+                    cur_instanced = 0;
+                }
+                p_glBindBufferRange(GL_UNIFORM_BUFFER, 2, r->draw_ubo, draw_off, UNIFORM_STRIDE);
+                glDrawElements(GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, 0);
+            }
         }
+    }
+    if (active_prog == r->mesh_prog && r->mesh_instanced_loc >= 0) {
+        p_glUniform1i(r->mesh_instanced_loc, 0);
     }
     glDisable(GL_BLEND);
     glDepthMask(GL_TRUE);
@@ -1732,7 +1856,11 @@ static void gl_renderer_render_to_fbo(GlRenderer *r, uintptr_t ctx, uint32_t epo
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, (GLsizei)bone_count, GL_RGBA, GL_FLOAT, bones);
     }
 
-    // PASS 1: Directional Shadow Map
+    // PASS 1: Directional Shadow Map (with coalesced hardware GPU instancing)
+    r->last_instanced_draws = 0u;
+    r->last_instanced_instances = 0u;
+    const uint8_t *draws_bytes = (const uint8_t *)draws;
+    p_glBindBufferBase(GL_UNIFORM_BUFFER, 6, r->inst_ubo);
     p_glBindFramebuffer(GL_FRAMEBUFFER, r->shadow_fbo);
     glViewport(0, 0, SHADOW_SIZE, SHADOW_SIZE);
     glEnable(GL_DEPTH_TEST);
@@ -1743,15 +1871,51 @@ static void gl_renderer_render_to_fbo(GlRenderer *r, uintptr_t ctx, uint32_t epo
     glPolygonOffset(1.5f, 2.0f);
     glClear(GL_DEPTH_BUFFER_BIT);
     p_glUseProgram(r->shadow_prog);
+    int sh_inst = 0;
+    if (r->shadow_instanced_loc >= 0) p_glUniform1i(r->shadow_instanced_loc, 0);
+    uint8_t sh_inst_models[64u * 64u];
     for (uint32_t i = 0; i < packet_count; i++) {
         const uint32_t *p = packets + (size_t)i * PACKET_WORDS;
-        uint32_t mesh_id = p[0], idx_count = p[2], draw_off = p[3], mat_flags = p[10];
+        uint32_t mesh_id = p[0], idx_count = p[2], draw_off = p[3], bone_cnt = p[6], mat_flags = p[10];
         if ((mat_flags & (MAT_MIRROR_FLAG | MAT_WATER_FLAG | MAT_ALPHA_BLEND_FLAG)) != 0) continue;
         if (mesh_id >= r->mesh_count || !r->meshes[mesh_id].valid || idx_count == 0) continue;
-        p_glBindBufferRange(GL_UNIFORM_BUFFER, 2, r->draw_ubo, draw_off, UNIFORM_STRIDE);
         p_glBindVertexArray(r->meshes[mesh_id].vao);
-        glDrawElements(GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, 0);
+        uint32_t run_len = 1u;
+        if (bone_cnt == 0u && draws_bytes && (size_t)draw_off + 64u <= draws_len) {
+            while (i + run_len < packet_count && run_len < 64u) {
+                const uint32_t *q = packets + (size_t)(i + run_len) * PACKET_WORDS;
+                if (q[0] != mesh_id || q[2] != idx_count || q[6] != 0u ||
+                    (q[10] & (MAT_MIRROR_FLAG | MAT_WATER_FLAG | MAT_ALPHA_BLEND_FLAG)) != 0 ||
+                    (size_t)q[3] + 64u > draws_len) {
+                    break;
+                }
+                run_len++;
+            }
+        }
+        if (run_len > 1u) {
+            for (uint32_t k = 0u; k < run_len; k++) {
+                const uint32_t *q = packets + (size_t)(i + k) * PACKET_WORDS;
+                memcpy(sh_inst_models + (size_t)k * 64u, draws_bytes + (size_t)q[3], 64u);
+            }
+            p_glBindBuffer(GL_UNIFORM_BUFFER, r->inst_ubo);
+            p_glBufferSubData(GL_UNIFORM_BUFFER, 0, (GLsizeiptr)(run_len * 64u), sh_inst_models);
+            if (sh_inst != 1 && r->shadow_instanced_loc >= 0) {
+                p_glUniform1i(r->shadow_instanced_loc, 1);
+                sh_inst = 1;
+            }
+            p_glDrawElementsInstanced(GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, 0,
+                                      (GLsizei)run_len);
+            i += run_len - 1u;
+        } else {
+            if (sh_inst != 0 && r->shadow_instanced_loc >= 0) {
+                p_glUniform1i(r->shadow_instanced_loc, 0);
+                sh_inst = 0;
+            }
+            p_glBindBufferRange(GL_UNIFORM_BUFFER, 2, r->draw_ubo, draw_off, UNIFORM_STRIDE);
+            glDrawElements(GL_TRIANGLES, (GLsizei)idx_count, GL_UNSIGNED_INT, 0);
+        }
     }
+    if (r->shadow_instanced_loc >= 0) p_glUniform1i(r->shadow_instanced_loc, 0);
     glDisable(GL_POLYGON_OFFSET_FILL);
 
     p_glActiveTexture(GL_TEXTURE2);
@@ -1781,7 +1945,7 @@ static void gl_renderer_render_to_fbo(GlRenderer *r, uintptr_t ctx, uint32_t epo
 
         glDepthMask(GL_TRUE);
         glDepthFunc(GL_LESS);
-        draw_scene_meshes(r, packets, packet_count, 0, 1);
+        draw_scene_meshes(r, packets, packet_count, draws_bytes, draws_len, 0, 1);
     }
 
     // PASS 3: Main HDR Scene Pass
@@ -1810,7 +1974,7 @@ static void gl_renderer_render_to_fbo(GlRenderer *r, uintptr_t ctx, uint32_t epo
     glDepthFunc(GL_LESS);
     glFrontFace(GL_CCW);
     glCullFace(GL_BACK);
-    draw_scene_meshes(r, packets, packet_count, mirror_active, 0);
+    draw_scene_meshes(r, packets, packet_count, draws_bytes, draws_len, mirror_active, 0);
 
     // PASS 4: Additive GPU Particles
     if (part_idx_count > 0 && part_vb && part_vb_len > 0 && part_ib && part_ib_len > 0) {
@@ -2034,6 +2198,8 @@ typedef struct {
     int snapshot_save_count;
     int snapshot_restore_cells;
     int dropped_file_count;
+    uint32_t voice_rx_frames;
+    float voice_rx_last_rms;
 
     NexusNativeAudio audio;
     NexusNativeScreen screen;
@@ -2802,6 +2968,8 @@ static void host_tick_after_step(NexusHostState *h) {
     for (int k = 0; k < 6; k++) {
         size_t vlen = nexus_native_poll_remote_voice(h->ctx);
         if (vlen < 2) break;
+        h->voice_rx_frames++;
+        h->voice_rx_last_rms = nexus_native_remote_voice_meta(h->ctx, 3u);
         if (!h->audio.muted && h->audio.enabled) {
             const int16_t *vpcm = (const int16_t *)nexus_native_out_buf_ptr(h->ctx);
             if (vpcm) {
@@ -3241,10 +3409,14 @@ static void run_stdin_drive_loop(SDL_Window *win, NexusHostState *host,
             const char *jptr = (const char *)nexus_native_out_buf_ptr(ctx);
             printf("STATE {\"pointer_locked\":%d,\"mcp_port\":%u,\"gl_error\":%u,"
                    "\"custom_shaders\":%zu,\"snapshot_saves\":%d,\"restored_cells\":%d,"
-                   "\"dropped_files\":%d,\"audio_muted\":%d,\"app\":",
+                   "\"dropped_files\":%d,\"audio_muted\":%d,\"instanced_draws\":%u,"
+                   "\"instanced_instances\":%u,\"voice_rx_frames\":%u,"
+                   "\"voice_rx_last_rms\":%.3f,\"app\":",
                    pointer_locked, nexus_native_mcp_port(ctx), (unsigned)gerr,
                    renderer->custom_prog_count, host->snapshot_save_count,
-                   host->snapshot_restore_cells, host->dropped_file_count, host->audio.muted);
+                   host->snapshot_restore_cells, host->dropped_file_count, host->audio.muted,
+                   renderer->last_instanced_draws, renderer->last_instanced_instances,
+                   host->voice_rx_frames, host->voice_rx_last_rms);
             if (jptr && jlen > 0) fwrite(jptr, 1, jlen, stdout);
             else fputs("{}", stdout);
             fputs("}\n", stdout);
@@ -3470,6 +3642,31 @@ static void run_stdin_drive_loop(SDL_Window *win, NexusHostState *host,
             printf("XR_STATUS {\"compiled\":0,\"xr_active\":0,\"xr_session_running\":0,\"xr_frames\":0}\n");
 #endif
             fflush(stdout);
+        } else if (strcmp(line, "SEND_VOICE") == 0) {
+            int16_t synth_pcm[NEXUS_AUDIO_MIC_FRAME_SAMPLES];
+            for (int si = 0; si < NEXUS_AUDIO_MIC_FRAME_SAMPLES; si++) {
+                float t = (float)si / (float)NEXUS_MIC_SR;
+                synth_pcm[si] = (int16_t)(sinf(6.2831853f * 440.0f * t) * 14000.0f);
+            }
+            size_t enc_len = nexus_native_push_voice_pcm(ctx, (uintptr_t)synth_pcm, sizeof(synth_pcm));
+            host_flush_relay_tx(host);
+            printf("VOICE_TX {\"encoded_bytes\":%zu}\n", enc_len);
+            fflush(stdout);
+        } else if (strncmp(line, "TELEPORT ", 9) == 0) {
+            float tx = 0.0f, ty = 0.0f, tz = 0.0f, cyaw = 0.0f, cpitch = 0.0f, ayaw = 0.0f;
+            sscanf(line + 9, "%f %f %f %f %f %f", &tx, &ty, &tz, &cyaw, &cpitch, &ayaw);
+            nexus_native_teleport(ctx, tx, ty, tz, cyaw, cpitch, ayaw);
+            host_tick_after_step(host);
+            printf("OK\n");
+            fflush(stdout);
+        } else if (strcmp(line, "MOUNTED_WORLDS") == 0) {
+            size_t mlen = nexus_native_mounted_worlds_json(ctx);
+            const char *mptr = (const char *)nexus_native_out_buf_ptr(ctx);
+            fputs("MOUNTED_WORLDS ", stdout);
+            if (mptr && mlen > 0) fwrite(mptr, 1, mlen, stdout);
+            else fputs("[]", stdout);
+            fputc('\n', stdout);
+            fflush(stdout);
         } else if (strcmp(line, "TEST_VOICE") == 0) {
             // Silent programmatic loopback verification of 16kHz IMA-ADPCM framing + spatial panning
             int16_t synth_pcm[NEXUS_AUDIO_MIC_FRAME_SAMPLES];
@@ -3546,7 +3743,14 @@ static void run_stdin_drive_loop(SDL_Window *win, NexusHostState *host,
     set_pointer_lock(win, &pointer_locked, 0, is_hidden);
 }
 
+extern int64_t nexus_native_jit_host_trampoline(
+    void *host_ctx, uint32_t ext_id, const uint64_t *args,
+    uint32_t argc, uint64_t *ret_out, int64_t *fuel_ptr
+);
+extern void nexus_jit_register_host_trampoline(void *fn);
+
 int nexus_gl_host_main(void) {
+    nexus_jit_register_host_trampoline((void *)nexus_native_jit_host_trampoline);
     uint32_t init_w = 1440, init_h = 900;
     char vrm_path[1024] = {0};
     char room_slug[128] = {0};

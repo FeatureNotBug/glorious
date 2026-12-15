@@ -163,6 +163,24 @@ int64_t nexus_jit_call_handle_host(
     );
 }
 
+static gbc_jit_host_call_fn_t g_default_host_fn = NULL;
+
+void nexus_jit_register_host_trampoline(gbc_jit_host_call_fn_t fn) {
+    g_default_host_fn = fn;
+}
+
+int64_t nexus_jit_call_handle_default_host(
+    void *handle,
+    uint64_t *regs,
+    int64_t *fuel_ptr,
+    uint64_t *slots,
+    void *host_ctx
+) {
+    return gbc_jit_call_host(
+        (const GbcJitHandle *)handle, regs, fuel_ptr, slots, g_default_host_fn, host_ctx
+    );
+}
+
 void nexus_jit_free_exec(void *handle, size_t len) {
     (void)len;
     gbc_jit_free((GbcJitHandle *)handle);
