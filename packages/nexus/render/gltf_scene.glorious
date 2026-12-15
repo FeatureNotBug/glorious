@@ -1,0 +1,3639 @@
+// Full Multi-Mesh / Multi-Material PBR glTF 2.0 / GLB Scene Importer (`nexus_render::gltf_scene`).
+// 100% safe pure-Glorious (zero `unsafe`, zero `@` syntax) with hard untrusted-input safety caps:
+//   - Binary GLB header + JSON (`0x4E4F534A`) + BIN (`0x004E4942`) validation
+//   - Full node hierarchy with TRS (`translation`/`rotation`/`scale`) and `matrix` propagation
+//   - Multi-mesh & multi-primitive geometry (`POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`,
+//     `u8`/`u16`/`u32` indices, auto-generated smooth/flat normals when `NORMAL` is omitted)
+//   - PBR metallic-roughness materials (`baseColorFactor`, `metallicFactor`, `roughnessFactor`,
+//     `emissiveFactor`, `alphaMode`, `doubleSided`, embedded PNG/JPEG/RGBA `baseColorTexture`
+//     via `bufferView` or base64 `data:` URI)
+//   - Keyframe TRS animation channels (`GltfAnimationClip`, `sample_animation`, `apply_animation_sample`)
+//   - `upload_gltf_scene(&GltfScene, &mut SceneDrawList) -> UploadedGltfScene`
+
+use std::vec::{Vec};
+use std::json::{Json};
+use covey_math::{Vec2, Vec3, Vec4, Color, Quat, Mat4, clamp_f32};
+use super::scene::{RenderVertex, Texture2D, Material, MeshData, SceneDrawList, MAT_ALPHA_BLEND};
+
+// GLB container magic (`"glTF"`) & chunk type tags (`"JSON"`, `"BIN\0"`).
+pub const GLB_MAGIC: u32 = 0x46546C67u32;
+pub const GLB_VERSION: u32 = 2u32;
+pub const GLB_CHUNK_JSON: u32 = 0x4E4F534Au32;
+pub const GLB_CHUNK_BIN: u32 = 0x004E4942u32;
+
+// Hard untrusted-input safety caps.
+pub const GLTF_MAX_FILE_BYTES: usize = 16777216usize;
+pub const GLTF_MAX_VERTICES: usize = 100000usize;
+pub const GLTF_MAX_TRIANGLES: usize = 150000usize;
+pub const GLTF_MAX_NODES: usize = 256usize;
+pub const GLTF_MAX_MATERIALS: usize = 64usize;
+pub const GLTF_MAX_ANIMATIONS: usize = 32usize;
+pub const GLTF_MAX_IMAGES: usize = 64usize;
+pub const GLTF_MAX_TEXTURE_DIM: u32 = 2048u32;
+pub const GLTF_MAX_INFLATE_BYTES: usize = 16777216usize;
+pub const GLTF_MAX_HIERARCHY_DEPTH: usize = 64usize;
+
+// glTF accessor component types.
+const COMP_I8: u32 = 5120u32;
+const COMP_U8: u32 = 5121u32;
+const COMP_I16: u32 = 5122u32;
+const COMP_U16: u32 = 5123u32;
+const COMP_U32: u32 = 5125u32;
+const COMP_F32: u32 = 5126u32;
+
+// =========================================================================
+// Public Scene Types
+// =========================================================================
+
+pub enum GltfAlphaMode {
+    Opaque,
+    Mask,
+    Blend
+}
+impl Use<[0, *]> for GltfAlphaMode {}
+
+impl Eq for GltfAlphaMode {
+    fn ==(a: GltfAlphaMode, b: GltfAlphaMode) -> Bool {
+        match((a, b)) {
+            (GltfAlphaMode::Opaque, GltfAlphaMode::Opaque) => true,
+            (GltfAlphaMode::Mask, GltfAlphaMode::Mask) => true,
+            (GltfAlphaMode::Blend, GltfAlphaMode::Blend) => true,
+            _ => false
+        }
+    }
+}
+
+pub struct GltfMaterial {
+    pub name: String,
+    pub base_color_factor: Color,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub emissive_factor: Vec3,
+    pub alpha_mode: GltfAlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: Bool,
+    pub base_color_texture: Option<usize>
+}
+
+impl GltfMaterial {
+    pub fn to_render_material(self: &Self, tex_id: Option<usize>) -> Material {
+        let mut m = Material::default_pbr(self.base_color_factor);
+        let shade_mul = 0.35f32
+            + 0.25f32 * (1.0f32 - clamp_f32(self.roughness_factor, 0.0f32, 1.0f32));
+        m.shade_color = Color::rgba(
+            self.base_color_factor.r * shade_mul,
+            self.base_color_factor.g * shade_mul,
+            self.base_color_factor.b * (shade_mul + 0.04f32),
+            self.base_color_factor.a
+        );
+        let em = self.emissive_factor;
+        let em_mag = em.x * em.x + em.y * em.y + em.z * em.z;
+        if(em_mag > 0.000001f32) {
+            m = m.with_emissive(em, 1.0f32);
+        };
+        if(self.double_sided) {
+            m = m.with_double_sided(true);
+        };
+        match(self.alpha_mode) {
+            GltfAlphaMode::Opaque => (),
+            GltfAlphaMode::Mask => m = m.with_alpha_cutoff(self.alpha_cutoff),
+            GltfAlphaMode::Blend => m.material_flags = m.material_flags | MAT_ALPHA_BLEND
+        };
+        if(tex_id) { tid => m = m.with_texture(tid) };
+        m
+    }
+}
+
+pub struct GltfPrimitive {
+    pub mesh: MeshData,
+    pub material_index: Option<usize>
+}
+
+pub struct GltfMesh {
+    pub name: String,
+    pub primitives: Vec<GltfPrimitive>
+}
+
+pub struct GltfNode {
+    pub name: String,
+    pub translation: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+    pub has_matrix: Bool,
+    pub local_matrix: Mat4,
+    pub world_matrix: Mat4,
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    pub mesh_index: Option<usize>
+}
+
+pub enum GltfAnimPath {
+    Translation,
+    Rotation,
+    Scale
+}
+impl Use<[0, *]> for GltfAnimPath {}
+
+impl Eq for GltfAnimPath {
+    fn ==(a: GltfAnimPath, b: GltfAnimPath) -> Bool {
+        match((a, b)) {
+            (GltfAnimPath::Translation, GltfAnimPath::Translation) => true,
+            (GltfAnimPath::Rotation, GltfAnimPath::Rotation) => true,
+            (GltfAnimPath::Scale, GltfAnimPath::Scale) => true,
+            _ => false
+        }
+    }
+}
+
+pub enum GltfAnimInterp {
+    Linear,
+    Step,
+    CubicSpline
+}
+impl Use<[0, *]> for GltfAnimInterp {}
+
+impl Eq for GltfAnimInterp {
+    fn ==(a: GltfAnimInterp, b: GltfAnimInterp) -> Bool {
+        match((a, b)) {
+            (GltfAnimInterp::Linear, GltfAnimInterp::Linear) => true,
+            (GltfAnimInterp::Step, GltfAnimInterp::Step) => true,
+            (GltfAnimInterp::CubicSpline, GltfAnimInterp::CubicSpline) => true,
+            _ => false
+        }
+    }
+}
+
+pub struct GltfAnimChannel {
+    pub target_node: usize,
+    pub path: GltfAnimPath,
+    pub interpolation: GltfAnimInterp,
+    pub times: Vec<f32>,
+    pub values: Vec<Vec4>
+}
+
+pub struct GltfAnimationClip {
+    pub name: String,
+    pub duration: f32,
+    pub channels: Vec<GltfAnimChannel>
+}
+
+pub struct GltfNodePoseSample {
+    pub node_index: usize,
+    pub translation: Option<Vec3>,
+    pub rotation: Option<Quat>,
+    pub scale: Option<Vec3>
+}
+impl Use<[0, *]> for GltfNodePoseSample {}
+
+pub struct GltfScene {
+    pub meshes: Vec<GltfMesh>,
+    pub materials: Vec<GltfMaterial>,
+    pub textures: Vec<Texture2D>,
+    pub nodes: Vec<GltfNode>,
+    pub root_nodes: Vec<usize>,
+    pub animations: Vec<GltfAnimationClip>,
+    pub total_vertices: usize,
+    pub total_triangles: usize
+}
+
+pub struct UploadedGltfDraw {
+    pub node_index: usize,
+    pub mesh_id: usize,
+    pub material_id: usize,
+    pub draw_index: usize,
+    pub world_matrix: Mat4
+}
+impl Use<[0, *]> for UploadedGltfDraw {}
+
+pub struct UploadedGltfScene {
+    pub texture_ids: Vec<usize>,
+    pub material_ids: Vec<usize>,
+    pub default_material_id: Option<usize>,
+    pub mesh_ids: Vec<usize>,
+    pub draw_ids: Vec<usize>,
+    pub draws: Vec<UploadedGltfDraw>
+}
+
+// =========================================================================
+// Little-endian & Big-endian Binary Helpers
+// =========================================================================
+
+fn fail<T>(msg: &str) -> Result<T, String> { Err(String::from(msg)) }
+
+#[inline(always)]
+fn rd_u16_le(d: &Vec<u8>, o: usize) -> u32 {
+    (d[o] as u32) | ((d[o + 1usize] as u32) << 8u32)
+}
+
+#[inline(always)]
+fn rd_u32_le(d: &Vec<u8>, o: usize) -> u32 {
+    (d[o] as u32) | ((d[o + 1usize] as u32) << 8u32) | ((d[o + 2usize] as u32) << 16u32)
+        | ((d[o + 3usize] as u32) << 24u32)
+}
+
+#[inline(always)]
+fn rd_f32_le(d: &Vec<u8>, o: usize) -> f32 { f32::from_bits(rd_u32_le(d, o)) }
+
+#[inline(always)]
+fn rd_be16(d: &Vec<u8>, o: usize) -> u32 {
+    ((d[o] as u32) << 8u32) | (d[o + 1usize] as u32)
+}
+
+#[inline(always)]
+fn rd_be32(d: &Vec<u8>, o: usize) -> u32 {
+    ((d[o] as u32) << 24u32) | ((d[o + 1usize] as u32) << 16u32) | ((d[o + 2usize] as u32) << 8u32)
+        | (d[o + 3usize] as u32)
+}
+
+fn clone_bytes(src: &Vec<u8>, from: usize, len: usize) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(len);
+    for(0usize..len) { i => Vec::push(&mut out, src[from + i]) };
+    out
+}
+
+fn clone_mesh(m: &MeshData) -> MeshData {
+    let vc = Vec::len(&m.vertices);
+    let ic = Vec::len(&m.indices);
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(vc);
+    for(0usize..vc) { i => Vec::push(&mut verts, m.vertices[i]) };
+    let mut inds: Vec<u32> = Vec::with_capacity(ic);
+    for(0usize..ic) { i => Vec::push(&mut inds, m.indices[i]) };
+    MeshData { vertices: verts, indices: inds, bounds: m.bounds }
+}
+
+fn clone_texture(t: &Texture2D) -> Texture2D {
+    Texture2D {
+        width: t.width,
+        height: t.height,
+        pixels: clone_bytes(&t.pixels, 0usize, Vec::len(&t.pixels))
+    }
+}
+
+// =========================================================================
+// JSON Helpers
+// =========================================================================
+
+fn pow10_f64(e: i64) -> f64 {
+    let mut r = 1.0;
+    let n = if(e < 0i64) { 0i64 - e } else { e };
+    let capped = if(n > 308i64) { 308i64 } else { n };
+    for(0i64..capped) { _ => r = r * 10.0 };
+    r
+}
+
+fn parse_json_num(s: &str) -> Option<f64> {
+    let b = s.as_bytes();
+    let n = b.len();
+    let mut i = 0usize;
+    let mut neg = false;
+    if(i < n and { b[i] == 45u8 }) {
+        neg = true;
+        i = i + 1usize
+    };
+    let mut mant = 0.0;
+    let mut digits = 0usize;
+    let mut exp10 = 0i64;
+    let mut bad = false;
+    while({ i < n and { b[i] >= 48u8 } and { b[i] <= 57u8 } }) {
+        mant = mant * 10.0 + ((b[i] - 48u8) as f64);
+        digits = digits + 1usize;
+        i = i + 1usize
+    };
+    if(i < n and { b[i] == 46u8 }) {
+        i = i + 1usize;
+        while({ i < n and { b[i] >= 48u8 } and { b[i] <= 57u8 } }) {
+            mant = mant * 10.0 + ((b[i] - 48u8) as f64);
+            exp10 = exp10 - 1i64;
+            digits = digits + 1usize;
+            i = i + 1usize
+        };
+    };
+    if(i < n and { b[i] == 101u8 or { b[i] == 69u8 } }) {
+        i = i + 1usize;
+        let mut eneg = false;
+        if(i < n and { b[i] == 45u8 or { b[i] == 43u8 } }) {
+            eneg = b[i] == 45u8;
+            i = i + 1usize
+        };
+        let mut e = 0i64;
+        let mut edigits = 0usize;
+        while({ i < n and { b[i] >= 48u8 } and { b[i] <= 57u8 } }) {
+            e = e * 10i64 + ((b[i] - 48u8) as i64);
+            edigits = edigits + 1usize;
+            i = i + 1usize
+        };
+        if(edigits == 0usize) { bad = true } else {
+            exp10 = if(eneg) { exp10 - e } else { exp10 + e }
+        };
+    };
+    if(bad or { digits == 0usize } or { i != n }) {
+        None
+    } else {
+        let mag = if(exp10 < 0i64) { mant / pow10_f64(exp10) } else { mant * pow10_f64(exp10) };
+        Some(if(neg) { 0.0 - mag } else { mag })
+    }
+}
+
+fn json_f64(v: &Json) -> Option<f64> {
+    match(v) { Json::Number(n) => parse_json_num(n.as_str()), _ => None }
+}
+
+fn json_f32(v: &Json, dflt: f32) -> f32 {
+    match(json_f64(v)) { Some(x) => x as f32, None => dflt }
+}
+
+fn json_i64(v: &Json, dflt: i64) -> i64 {
+    match(json_f64(v)) { Some(x) => x as i64, None => dflt }
+}
+
+fn jget_f32(obj: &Json, key: &str, dflt: f32) -> f32 {
+    match(Json::get(obj, key)) { Some(v) => json_f32(v, dflt), None => dflt }
+}
+
+fn jget_i64(obj: &Json, key: &str, dflt: i64) -> i64 {
+    match(Json::get(obj, key)) { Some(v) => json_i64(v, dflt), None => dflt }
+}
+
+fn jget_opt_usize(obj: &Json, key: &str) -> Option<usize> {
+    match(Json::get(obj, key)) {
+        Some(v) =>
+            match(json_f64(v)) {
+                Some(x) => if(x >= 0.0) { Some(x as usize) } else { None },
+                None => None
+            },
+        None => None
+    }
+}
+
+fn jget_bool(obj: &Json, key: &str, dflt: Bool) -> Bool {
+    match(Json::get(obj, key)) {
+        Some(v) => Json::as_bool(v) else { dflt },
+        None => dflt
+    }
+}
+
+fn jget_str(obj: &Json, key: &str) -> String {
+    match(Json::get(obj, key)) {
+        Some(v) => match(Json::as_str(v)) { Some(s) => String::from(s), None => String::new() },
+        None => String::new()
+    }
+}
+
+fn jarr_len(obj: &Json, key: &str) -> usize {
+    match(Json::get(obj, key)) {
+        Some(v) => match(Json::as_array(v)) { Some(a) => a.len(), None => 0usize },
+        None => 0usize
+    }
+}
+
+fn jarr_at<'a>(obj: &'a Json, key: &str, i: usize) -> Option<&'a Json> {
+    match(Json::get(obj, key)) {
+        Some(v) =>
+            match(v) {
+                Json::Array(items) => if(i < items.len()) { Some(&items[i]) } else { None },
+                _ => None
+            },
+        None => None
+    }
+}
+
+fn json_at<'a>(v: &'a Json, i: usize) -> Option<&'a Json> {
+    match(v) {
+        Json::Array(items) => if(i < items.len()) { Some(&items[i]) } else { None },
+        _ => None
+    }
+}
+
+fn json_len(v: &Json) -> usize {
+    match(v) { Json::Array(items) => items.len(), _ => 0usize }
+}
+
+fn json_f32_at(v: &Json, i: usize, dflt: f32) -> f32 {
+    match(json_at(v, i)) { Some(x) => json_f32(x, dflt), None => dflt }
+}
+
+fn jget_vec3(obj: &Json, key: &str, dflt: Vec3) -> Vec3 {
+    match(Json::get(obj, key)) {
+        Some(a) =>
+            if(json_len(a) >= 3usize) {
+                Vec3::new(
+                    json_f32_at(a, 0usize, dflt.x),
+                    json_f32_at(a, 1usize, dflt.y),
+                    json_f32_at(a, 2usize, dflt.z)
+                )
+            } else { dflt },
+        None => dflt
+    }
+}
+
+fn jget_vec4(obj: &Json, key: &str, dflt: Vec4) -> Vec4 {
+    match(Json::get(obj, key)) {
+        Some(a) =>
+            if(json_len(a) >= 4usize) {
+                Vec4::new(
+                    json_f32_at(a, 0usize, dflt.x),
+                    json_f32_at(a, 1usize, dflt.y),
+                    json_f32_at(a, 2usize, dflt.z),
+                    json_f32_at(a, 3usize, dflt.w)
+                )
+            } else if(json_len(a) == 3usize) {
+                Vec4::new(
+                    json_f32_at(a, 0usize, dflt.x),
+                    json_f32_at(a, 1usize, dflt.y),
+                    json_f32_at(a, 2usize, dflt.z),
+                    dflt.w
+                )
+            } else { dflt },
+        None => dflt
+    }
+}
+
+// =========================================================================
+// Base64 & Data URI Decoding
+// =========================================================================
+
+fn b64_val(c: u8) -> i32 {
+    let x = c as i32;
+    if(x >= 65i32 and { x <= 90i32 }) { x - 65i32 }
+    else if(x >= 97i32 and { x <= 122i32 }) { x - 71i32 }
+    else if(x >= 48i32 and { x <= 57i32 }) { x + 4i32 }
+    else if(x == 43i32 or { x == 45i32 }) { 62i32 }
+    else if(x == 47i32 or { x == 95i32 }) { 63i32 }
+    else { -1i32 }
+}
+
+fn base64_decode_capped(s: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    let b = s.as_bytes();
+    let est = b.len() * 3usize / 4usize + 3usize;
+    if(est > max_bytes + 4usize) {
+        fail("glTF: base64 payload exceeds safety cap")
+    } else {
+        let mut out: Vec<u8> = Vec::with_capacity(if(est < max_bytes) { est } else { max_bytes });
+        let mut acc = 0u32;
+        let mut nbits = 0u32;
+        let mut err: Option<String> = None;
+        let mut i = 0usize;
+        while({ i < b.len() and { err.is_none() } }) {
+            let c = b[i];
+            if(c == 61u8 or { c == 10u8 } or { c == 13u8 } or { c == 32u8 }) { () } else {
+                let v = b64_val(c);
+                if(v < 0i32) {
+                    err = Some(String::from("glTF: invalid base64 character"))
+                } else {
+                    acc = ((acc << 6u32) | (v as u32)) & 16777215u32;
+                    nbits = nbits + 6u32;
+                    if(nbits >= 8u32) {
+                        nbits = nbits - 8u32;
+                        if(Vec::len(&out) >= max_bytes) {
+                            err = Some(String::from("glTF: decoded data URI exceeds safety cap"))
+                        } else {
+                            Vec::push(&mut out, ((acc >> nbits) & 255u32) as u8)
+                        };
+                    };
+                };
+            };
+            i = i + 1usize
+        };
+        match(err) { Some(e) => Err(e), None => Ok(out) }
+    }
+}
+
+fn decode_data_uri(uri: &str, max_bytes: usize) -> Result<(String, Vec<u8>), String> {
+    if(not(uri.starts_with("data:"))) {
+        fail("glTF: external URIs are not supported (use embedded GLB or data: URI)")
+    } else {
+        let b = uri.as_bytes();
+        let n = b.len();
+        let mut comma = n;
+        for(5usize..n) { i => if(comma == n and { b[i] == 44u8 }) { comma = i }; };
+        if(comma >= n) {
+            fail("glTF: malformed data URI (missing comma)")
+        } else {
+            let mut semi = comma;
+            for(5usize..comma) { i => if(semi == comma and { b[i] == 59u8 }) { semi = i }; };
+            let mut mime_bytes: Vec<u8> = Vec::with_capacity(semi - 5usize);
+            for(5usize..semi) { i => Vec::push(&mut mime_bytes, b[i]) };
+            let mime = String::from_utf8(mime_bytes) else { _ => String::new() };
+            let mut meta_bytes: Vec<u8> = Vec::with_capacity(comma - 5usize);
+            for(5usize..comma) { i => Vec::push(&mut meta_bytes, b[i]) };
+            let meta = String::from_utf8(meta_bytes) else { _ => String::new() };
+            if(not(meta.as_str().contains(";base64"))) {
+                fail("glTF: only base64 data URIs are supported")
+            } else {
+                let mut payload_bytes: Vec<u8> = Vec::with_capacity(n - comma - 1usize);
+                for((comma + 1usize)..n) { i => Vec::push(&mut payload_bytes, b[i]) };
+                match(String::from_utf8(payload_bytes)) {
+                    Err(_) => fail("glTF: invalid UTF-8 in data URI"),
+                    Ok(payload) =>
+                        match(base64_decode_capped(payload.as_str(), max_bytes)) {
+                            Ok(raw) => Ok((mime, raw)),
+                            Err(e) => Err(e)
+                        }
+                }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Embedded Image Decoder: PNG (zlib/DEFLATE), Baseline JPEG, & Raw RGBA
+// =========================================================================
+
+fn crc32_table() -> Vec<u32> {
+    let mut t: Vec<u32> = Vec::filled(256usize, 0u32);
+    for(0usize..256usize) {
+        n =>
+            let mut c = n as u32;
+            for(0usize..8usize) {
+                _ => c = if((c & 1u32) != 0u32) { 0xEDB88320u32 ^ (c >> 1u32) } else { c >> 1u32 }
+            };
+            t[n] = c
+    };
+    t
+}
+
+fn crc32_range(table: &Vec<u32>, data: &Vec<u8>, from: usize, to: usize) -> u32 {
+    let mut c = 0xFFFFFFFFu32;
+    for(from..to) {
+        i => c = table[((c ^ (data[i] as u32)) & 255u32) as usize] ^ (c >> 8u32)
+    };
+    c ^ 0xFFFFFFFFu32
+}
+
+fn adler32(data: &Vec<u8>) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    let n = Vec::len(data);
+    let mut i = 0usize;
+    while({ i < n }) {
+        let end = if(n - i > 5552usize) { i + 5552usize } else { n };
+        while({ i < end }) {
+            a = a + (data[i] as u32);
+            b = b + a;
+            i = i + 1usize
+        };
+        a = a % 65521u32;
+        b = b % 65521u32
+    };
+    (b << 16u32) | a
+}
+
+const LEN_BASE: [u32; 29] = [
+    3u32, 4u32, 5u32, 6u32, 7u32, 8u32, 9u32, 10u32, 11u32, 13u32, 15u32, 17u32, 19u32, 23u32,
+    27u32, 31u32, 35u32, 43u32, 51u32, 59u32, 67u32, 83u32, 99u32, 115u32, 131u32, 163u32,
+    195u32, 227u32, 258u32
+];
+const LEN_EXTRA: [u32; 29] = [
+    0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 1u32, 1u32, 2u32, 2u32, 2u32,
+    2u32, 3u32, 3u32, 3u32, 3u32, 4u32, 4u32, 4u32, 4u32, 5u32, 5u32, 5u32, 5u32, 0u32
+];
+const DIST_BASE: [u32; 30] = [
+    1u32, 2u32, 3u32, 4u32, 5u32, 7u32, 9u32, 13u32, 17u32, 25u32, 33u32, 49u32, 65u32, 97u32,
+    129u32, 193u32, 257u32, 385u32, 513u32, 769u32, 1025u32, 1537u32, 2049u32, 3073u32,
+    4097u32, 6145u32, 8193u32, 12289u32, 16385u32, 24577u32
+];
+const DIST_EXTRA: [u32; 30] = [
+    0u32, 0u32, 0u32, 0u32, 1u32, 1u32, 2u32, 2u32, 3u32, 3u32, 4u32, 4u32, 5u32, 5u32, 6u32,
+    6u32, 7u32, 7u32, 8u32, 8u32, 9u32, 9u32, 10u32, 10u32, 11u32, 11u32, 12u32, 12u32, 13u32,
+    13u32
+];
+const CL_ORDER: [usize; 19] = [
+    16usize, 17usize, 18usize, 0usize, 8usize, 7usize, 9usize, 6usize, 10usize, 5usize, 11usize,
+    4usize, 12usize, 3usize, 13usize, 2usize, 14usize, 1usize, 15usize
+];
+
+struct BitIn<'a> {
+    data: &'a Vec<u8>,
+    pos: usize,
+    buf: u64,
+    cnt: u32
+}
+
+fn bi_need(b: &mut BitIn, n: u32) {
+    while({ b.cnt < n }) {
+        let byte = if(b.pos < Vec::len(b.data)) { b.data[b.pos] as u64 } else { 0u64 };
+        b.buf = b.buf | (byte << (b.cnt as u64));
+        b.pos = b.pos + 1usize;
+        b.cnt = b.cnt + 8u32
+    };
+}
+
+fn bi_bits(b: &mut BitIn, n: u32) -> u32 {
+    if(n == 0u32) { 0u32 } else {
+        bi_need(b, n);
+        let v = (b.buf & ((1u64 << (n as u64)) - 1u64)) as u32;
+        b.buf = b.buf >> (n as u64);
+        b.cnt = b.cnt - n;
+        v
+    }
+}
+
+fn bi_overrun(b: &BitIn) -> Bool {
+    b.pos * 8usize > Vec::len(b.data) * 8usize + (b.cnt as usize)
+}
+
+struct Huff {
+    fast: Vec<u32>,
+    count: Vec<i64>,
+    sym: Vec<u32>
+}
+
+fn rev_bits(code: u32, len: u32) -> u32 {
+    let mut c = code;
+    let mut r = 0u32;
+    for(0u32..len) {
+        _ =>
+            r = (r << 1u32) | (c & 1u32);
+            c = c >> 1u32
+    };
+    r
+}
+
+fn huff_build(lens: &Vec<u32>, from: usize, n: usize) -> Result<Huff, String> {
+    let mut count: Vec<i64> = Vec::filled(16usize, 0i64);
+    let mut err: Option<String> = None;
+    for(0usize..n) {
+        i =>
+            let l = lens[from + i] as usize;
+            if(l > 15usize) {
+                err = Some(String::from("PNG inflate: code length > 15"))
+            } else {
+                count[l] = count[l] + 1i64
+            };
+    };
+    count[0] = 0i64;
+    let mut left = 1i64;
+    for(1usize..16usize) {
+        l =>
+            left = left * 2i64 - count[l];
+            if(left < 0i64 and { err.is_none() }) {
+                err = Some(String::from("PNG inflate: oversubscribed Huffman"))
+            };
+    };
+    match(err) {
+        Some(e) => Err(e),
+        None =>
+            let mut offs: Vec<i64> = Vec::filled(16usize, 0i64);
+            for(1usize..15usize) { l => offs[l + 1usize] = offs[l] + count[l] };
+            let mut sym: Vec<u32> = Vec::filled(n, 0u32);
+            for(0usize..n) {
+                i =>
+                    let l = lens[from + i] as usize;
+                    if(l != 0usize) {
+                        sym[offs[l] as usize] = i as u32;
+                        offs[l] = offs[l] + 1i64
+                    };
+            };
+            let mut next: Vec<u32> = Vec::filled(16usize, 0u32);
+            let mut code = 0u32;
+            for(1usize..16usize) {
+                l =>
+                    code = (code + (count[l - 1usize] as u32)) << 1u32;
+                    next[l] = code
+            };
+            let mut fast: Vec<u32> = Vec::filled(1024usize, 0u32);
+            for(0usize..n) {
+                i =>
+                    let l = lens[from + i];
+                    if(l != 0u32) {
+                        let c = next[l as usize];
+                        next[l as usize] = c + 1u32;
+                        if(l <= 10u32) {
+                            let step = 1usize << (l as usize);
+                            let mut j = rev_bits(c, l) as usize;
+                            let entry = ((i as u32) << 4u32) | l;
+                            while({ j < 1024usize }) {
+                                fast[j] = entry;
+                                j = j + step
+                            };
+                        };
+                    };
+            };
+            Ok(Huff { fast: fast, count: count, sym: sym })
+    }
+}
+
+fn huff_decode(b: &mut BitIn, h: &Huff) -> Result<u32, String> {
+    bi_need(b, 15u32);
+    let e = h.fast[(b.buf & 1023u64) as usize];
+    if(e != 0u32) {
+        let l = e & 15u32;
+        b.buf = b.buf >> (l as u64);
+        b.cnt = b.cnt - l;
+        Ok(e >> 4u32)
+    } else {
+        let mut code = 0i64;
+        let mut first = 0i64;
+        let mut index = 0i64;
+        let mut found: Option<u32> = None;
+        let mut l = 1usize;
+        while({ l < 16usize and { found.is_none() } }) {
+            code = code | ((b.buf & 1u64) as i64);
+            b.buf = b.buf >> 1u64;
+            b.cnt = b.cnt - 1u32;
+            let cnt = h.count[l];
+            if(code - first < cnt) {
+                found = Some(h.sym[(index + code - first) as usize])
+            } else {
+                index = index + cnt;
+                first = (first + cnt) * 2i64;
+                code = code * 2i64;
+                l = l + 1usize
+            };
+        };
+        match(found) { Some(s) => Ok(s), None => fail("PNG inflate: invalid Huffman code") }
+    }
+}
+
+fn fixed_huff_tables() -> Result<(Huff, Huff), String> {
+    let mut lens: Vec<u32> = Vec::filled(288usize, 8u32);
+    for(144usize..256usize) { i => lens[i] = 9u32 };
+    for(256usize..280usize) { i => lens[i] = 7u32 };
+    match(huff_build(&lens, 0usize, 288usize)) {
+        Err(e) => Err(e),
+        Ok(lit) =>
+            let dl: Vec<u32> = Vec::filled(30usize, 5u32);
+            match(huff_build(&dl, 0usize, 30usize)) {
+                Err(e) => Err(e),
+                Ok(dist) => Ok((lit, dist))
+            }
+    }
+}
+
+fn inflate_codes(
+    b: &mut BitIn,
+    out: &mut Vec<u8>,
+    lit: &Huff,
+    dist: &Huff,
+    max_out: usize
+) -> Result<(), String> {
+    let mut going = true;
+    let mut err: Option<String> = None;
+    while({ going and { err.is_none() } }) {
+        match(huff_decode(b, lit)) {
+            Err(e) => err = Some(e),
+            Ok(sym) =>
+                if(bi_overrun(b)) {
+                    err = Some(String::from("PNG inflate: unexpected EOF"))
+                } else if(sym < 256u32) {
+                    if(Vec::len(out) >= max_out) {
+                        err = Some(String::from("PNG inflate: output cap exceeded"))
+                    } else {
+                        Vec::push(out, sym as u8)
+                    };
+                } else if(sym == 256u32) {
+                    going = false
+                } else {
+                    let li = (sym - 257u32) as usize;
+                    if(li >= 29usize) {
+                        err = Some(String::from("PNG inflate: bad length symbol"))
+                    } else {
+                        let len = (LEN_BASE[li] + bi_bits(b, LEN_EXTRA[li])) as usize;
+                        match(huff_decode(b, dist)) {
+                            Err(e) => err = Some(e),
+                            Ok(ds32) =>
+                                let ds = ds32 as usize;
+                                if(ds >= 30usize) {
+                                    err = Some(String::from("PNG inflate: bad distance symbol"))
+                                } else {
+                                    let d = (DIST_BASE[ds] + bi_bits(b, DIST_EXTRA[ds])) as usize;
+                                    if(bi_overrun(b)) {
+                                        err = Some(String::from("PNG inflate: unexpected EOF"))
+                                    } else if(d == 0usize or { d > Vec::len(out) }) {
+                                        err = Some(
+                                            String::from("PNG inflate: bad back-reference distance")
+                                        )
+                                    } else if(Vec::len(out) + len > max_out) {
+                                        err = Some(String::from("PNG inflate: output cap exceeded"))
+                                    } else {
+                                        let start = Vec::len(out) - d;
+                                        for(0usize..len) {
+                                            k =>
+                                                let c = out[start + k];
+                                                Vec::push(out, c)
+                                        };
+                                    };
+                                }
+                        };
+                    };
+                }
+        };
+    };
+    match(err) { Some(e) => Err(e), None => Ok(()) }
+}
+
+fn inflate_stored(b: &mut BitIn, out: &mut Vec<u8>, max_out: usize) -> Result<(), String> {
+    let partial = b.cnt % 8u32;
+    b.buf = b.buf >> (partial as u64);
+    b.cnt = b.cnt - partial;
+    b.pos = b.pos - ((b.cnt / 8u32) as usize);
+    b.buf = 0u64;
+    b.cnt = 0u32;
+    let n = Vec::len(b.data);
+    if(b.pos + 4usize > n) {
+        fail("PNG inflate: truncated stored block")
+    } else {
+        let len = (b.data[b.pos] as usize) | ((b.data[b.pos + 1usize] as usize) << 8usize);
+        let nlen = (b.data[b.pos + 2usize] as usize)
+            | ((b.data[b.pos + 3usize] as usize) << 8usize);
+        if((len ^ 65535usize) != nlen) {
+            fail("PNG inflate: stored block length mismatch")
+        } else {
+            let p = b.pos + 4usize;
+            if(p + len > n) {
+                fail("PNG inflate: truncated stored block data")
+            } else if(Vec::len(out) + len > max_out) {
+                fail("PNG inflate: output cap exceeded")
+            } else {
+                for(0usize..len) { k => Vec::push(out, b.data[p + k]) };
+                b.pos = p + len;
+                Ok(())
+            }
+        }
+    }
+}
+
+fn inflate_dynamic(b: &mut BitIn, out: &mut Vec<u8>, max_out: usize) -> Result<(), String> {
+    let hlit = (bi_bits(b, 5u32) as usize) + 257usize;
+    let hdist = (bi_bits(b, 5u32) as usize) + 1usize;
+    let hclen = (bi_bits(b, 4u32) as usize) + 4usize;
+    if(hlit > 286usize or { hdist > 30usize }) {
+        fail("PNG inflate: too many dynamic codes")
+    } else {
+        let mut cl: Vec<u32> = Vec::filled(19usize, 0u32);
+        for(0usize..hclen) { i => cl[CL_ORDER[i]] = bi_bits(b, 3u32) };
+        match(huff_build(&cl, 0usize, 19usize)) {
+            Err(e) => Err(e),
+            Ok(clh) =>
+                let total = hlit + hdist;
+                let mut lens: Vec<u32> = Vec::filled(total, 0u32);
+                let mut i = 0usize;
+                let mut err: Option<String> = None;
+                while({ i < total and { err.is_none() } }) {
+                    match(huff_decode(b, &clh)) {
+                        Err(e) => err = Some(e),
+                        Ok(s) =>
+                            if(bi_overrun(b)) {
+                                err = Some(String::from("PNG inflate: unexpected EOF"))
+                            } else if(s < 16u32) {
+                                lens[i] = s;
+                                i = i + 1usize
+                            } else {
+                                let mut val = 0u32;
+                                let mut rep = 0usize;
+                                let mut ok = true;
+                                if(s == 16u32) {
+                                    if(i == 0usize) {
+                                        err = Some(
+                                            String::from("PNG inflate: repeat with no prev")
+                                        );
+                                        ok = false
+                                    } else {
+                                        val = lens[i - 1usize];
+                                        rep = 3usize + (bi_bits(b, 2u32) as usize)
+                                    };
+                                } else if(s == 17u32) {
+                                    rep = 3usize + (bi_bits(b, 3u32) as usize)
+                                } else {
+                                    rep = 11usize + (bi_bits(b, 7u32) as usize)
+                                };
+                                if(ok) {
+                                    if(i + rep > total) {
+                                        err = Some(
+                                            String::from("PNG inflate: code lengths overflow")
+                                        )
+                                    } else {
+                                        for(0usize..rep) { k => lens[i + k] = val };
+                                        i = i + rep
+                                    };
+                                };
+                            }
+                    };
+                };
+                match(err) {
+                    Some(e) => Err(e),
+                    None =>
+                        if(lens[256] == 0u32) {
+                            fail("PNG inflate: missing end-of-block symbol")
+                        } else {
+                            match(huff_build(&lens, 0usize, hlit)) {
+                                Err(e) => Err(e),
+                                Ok(lit) =>
+                                    match(huff_build(&lens, hlit, hdist)) {
+                                        Err(e) => Err(e),
+                                        Ok(dist) => inflate_codes(b, out, &lit, &dist, max_out)
+                                    }
+                            }
+                        }
+                }
+        }
+    }
+}
+
+fn zlib_inflate_capped(data: &Vec<u8>, max_out: usize) -> Result<Vec<u8>, String> {
+    let n = Vec::len(data);
+    if(n < 6usize) {
+        fail("PNG zlib: stream too short")
+    } else {
+        let cmf = data[0] as u32;
+        let flg = data[1] as u32;
+        if((cmf & 15u32) != 8u32 or { (cmf >> 4u32) > 7u32 }) {
+            fail("PNG zlib: unsupported method/window")
+        } else if((cmf * 256u32 + flg) % 31u32 != 0u32) {
+            fail("PNG zlib: header check failed")
+        } else if((flg & 32u32) != 0u32) {
+            fail("PNG zlib: preset dictionary unsupported")
+        } else {
+            let cap = if(n * 4usize < max_out) { n * 4usize } else { max_out };
+            let mut out: Vec<u8> = Vec::with_capacity(cap);
+            let mut b = BitIn { data: data, pos: 2usize, buf: 0u64, cnt: 0u32 };
+            let mut err: Option<String> = None;
+            loop {
+                let is_last = bi_bits(&mut b, 1u32) == 1u32;
+                let btype = bi_bits(&mut b, 2u32);
+                if(bi_overrun(&b)) {
+                    err = Some(String::from("PNG zlib: unexpected EOF"));
+                    break(())
+                };
+                let res = if(btype == 0u32) {
+                    inflate_stored(&mut b, &mut out, max_out)
+                } else if(btype == 1u32) {
+                    match(fixed_huff_tables()) {
+                        Ok((lit, dist)) => inflate_codes(&mut b, &mut out, &lit, &dist, max_out),
+                        Err(e) => Err(e)
+                    }
+                } else if(btype == 2u32) {
+                    inflate_dynamic(&mut b, &mut out, max_out)
+                } else {
+                    fail("PNG zlib: invalid block type")
+                };
+                match(res) { Ok(_) => (), Err(e) => err = Some(e) };
+                if(is_last or { err.is_some() }) { break(()) };
+            };
+            match(err) {
+                Some(e) => Err(e),
+                None =>
+                    let p = b.pos - ((b.cnt / 8u32) as usize);
+                    if(p + 4usize > n) {
+                        fail("PNG zlib: missing Adler-32")
+                    } else if(rd_be32(data, p) != adler32(&out)) {
+                        fail("PNG zlib: Adler-32 mismatch")
+                    } else {
+                        Ok(out)
+                    }
+            }
+        }
+    }
+}
+
+fn is_png(d: &Vec<u8>) -> Bool {
+    Vec::len(d) >= 8usize and { d[0] == 137u8 } and { d[1] == 80u8 } and { d[2] == 78u8 }
+        and { d[3] == 71u8 } and { d[4] == 13u8 } and { d[5] == 10u8 } and { d[6] == 26u8 }
+        and { d[7] == 10u8 }
+}
+
+fn paeth(a: u32, b: u32, c: u32) -> u32 {
+    let p = (a as i32) + (b as i32) - (c as i32);
+    let pa = if(p > (a as i32)) { p - (a as i32) } else { (a as i32) - p };
+    let pb = if(p > (b as i32)) { p - (b as i32) } else { (b as i32) - p };
+    let pc = if(p > (c as i32)) { p - (c as i32) } else { (c as i32) - p };
+    if(pa <= pb and { pa <= pc }) { a } else if(pb <= pc) { b } else { c }
+}
+
+fn png_sample(buf: &Vec<u8>, row: usize, i: usize, depth: u32) -> u32 {
+    if(depth == 8u32) { buf[row + i] as u32 }
+    else if(depth == 16u32) {
+        ((buf[row + 2usize * i] as u32) << 8u32) | (buf[row + 2usize * i + 1usize] as u32)
+    } else {
+        let bit = i * (depth as usize);
+        let byte = buf[row + bit / 8usize] as u32;
+        let shift = 8u32 - depth - ((bit % 8usize) as u32);
+        (byte >> shift) & ((1u32 << depth) - 1u32)
+    }
+}
+
+fn png_to8(v: u32, depth: u32) -> u8 {
+    if(depth == 8u32) { v as u8 }
+    else if(depth == 16u32) { ((v + 128u32) / 257u32) as u8 }
+    else { (v * 255u32 / ((1u32 << depth) - 1u32)) as u8 }
+}
+
+fn decode_png_pixels(
+    raw: &Vec<u8>,
+    width: u32,
+    height: u32,
+    depth: u32,
+    ct: u32,
+    stride: usize,
+    bpp: usize,
+    plte: &Vec<u8>,
+    trns: &Vec<u8>
+) -> Result<Texture2D, String> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut rows: Vec<u8> = Vec::filled(h * stride, 0u8);
+    let mut err: Option<String> = None;
+    let mut y = 0usize;
+    while({ y < h and { err.is_none() } }) {
+        let src = y * (stride + 1usize);
+        let ft = raw[src] as u32;
+        if(ft > 4u32) {
+            err = Some(String::from("PNG: bad scanline filter"))
+        } else {
+            let row = y * stride;
+            for(0usize..stride) {
+                x =>
+                    let rv = raw[src + 1usize + x] as u32;
+                    let p = if(ft == 0u32) { 0u32 } else {
+                        let a = if(x >= bpp) { rows[row + x - bpp] as u32 } else { 0u32 };
+                        let up = if(y > 0usize) { rows[row - stride + x] as u32 } else { 0u32 };
+                        if(ft == 1u32) { a }
+                        else if(ft == 2u32) { up }
+                        else if(ft == 3u32) { (a + up) / 2u32 }
+                        else {
+                            let c = if(x >= bpp and { y > 0usize }) {
+                                rows[row - stride + x - bpp] as u32
+                            } else { 0u32 };
+                            paeth(a, up, c)
+                        }
+                    };
+                    rows[row + x] = ((rv + p) & 255u32) as u8
+            };
+        };
+        y = y + 1usize
+    };
+    match(err) {
+        Some(e) => Err(e),
+        None =>
+            let mut px: Vec<u8> = Vec::filled(w * h * 4usize, 255u8);
+            let npal = Vec::len(plte) / 3usize;
+            let mut perr: Option<String> = None;
+            let mut py = 0usize;
+            while({ py < h and { perr.is_none() } }) {
+                let row = py * stride;
+                let mut x = 0usize;
+                while({ x < w and { perr.is_none() } }) {
+                    let o = (py * w + x) * 4usize;
+                    if(ct == 0u32) {
+                        let g = png_sample(&rows, row, x, depth);
+                        let g8 = png_to8(g, depth);
+                        px[o] = g8;
+                        px[o + 1usize] = g8;
+                        px[o + 2usize] = g8;
+                        if(Vec::len(trns) >= 2usize and { g == rd_be16(trns, 0usize) }) {
+                            px[o + 3usize] = 0u8
+                        };
+                    } else if(ct == 2u32) {
+                        let r = png_sample(&rows, row, 3usize * x, depth);
+                        let g = png_sample(&rows, row, 3usize * x + 1usize, depth);
+                        let b = png_sample(&rows, row, 3usize * x + 2usize, depth);
+                        px[o] = png_to8(r, depth);
+                        px[o + 1usize] = png_to8(g, depth);
+                        px[o + 2usize] = png_to8(b, depth);
+                        if(Vec::len(trns) >= 6usize and { r == rd_be16(trns, 0usize) }
+                            and { g == rd_be16(trns, 2usize) } and { b == rd_be16(trns, 4usize) }) {
+                            px[o + 3usize] = 0u8
+                        };
+                    } else if(ct == 3u32) {
+                        let idx = png_sample(&rows, row, x, depth) as usize;
+                        if(idx >= npal) {
+                            perr = Some(String::from("PNG: palette index out of bounds"))
+                        } else {
+                            px[o] = plte[3usize * idx];
+                            px[o + 1usize] = plte[3usize * idx + 1usize];
+                            px[o + 2usize] = plte[3usize * idx + 2usize];
+                            if(idx < Vec::len(trns)) { px[o + 3usize] = trns[idx] };
+                        };
+                    } else if(ct == 4u32) {
+                        let g8 = png_to8(png_sample(&rows, row, 2usize * x, depth), depth);
+                        px[o] = g8;
+                        px[o + 1usize] = g8;
+                        px[o + 2usize] = g8;
+                        px[o + 3usize] = png_to8(
+                            png_sample(&rows, row, 2usize * x + 1usize, depth),
+                            depth
+                        )
+                    } else {
+                        px[o] = png_to8(png_sample(&rows, row, 4usize * x, depth), depth);
+                        px[o + 1usize] = png_to8(
+                            png_sample(&rows, row, 4usize * x + 1usize, depth),
+                            depth
+                        );
+                        px[o + 2usize] = png_to8(
+                            png_sample(&rows, row, 4usize * x + 2usize, depth),
+                            depth
+                        );
+                        px[o + 3usize] = png_to8(
+                            png_sample(&rows, row, 4usize * x + 3usize, depth),
+                            depth
+                        )
+                    };
+                    x = x + 1usize
+                };
+                py = py + 1usize
+            };
+            match(perr) { Some(e) => Err(e), None => Ok(Texture2D::new(width, height, px)) }
+    }
+}
+
+fn decode_png_texture(data: &Vec<u8>) -> Result<Texture2D, String> {
+    let n = Vec::len(data);
+    if(not(is_png(data))) {
+        fail("PNG: bad signature")
+    } else {
+        let table = crc32_table();
+        let mut pos = 8usize;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut depth = 0u32;
+        let mut ct = 0u32;
+        let mut have_ihdr = false;
+        let mut err: Option<String> = None;
+        let mut plte: Vec<u8> = Vec::new();
+        let mut trns: Vec<u8> = Vec::new();
+        let mut idat: Vec<u8> = Vec::new();
+        loop {
+            if(pos + 12usize > n) {
+                err = Some(String::from("PNG: truncated chunk"));
+                break(())
+            };
+            let len = rd_be32(data, pos) as usize;
+            if(len > n or { pos + 12usize + len > n }) {
+                err = Some(String::from("PNG: truncated chunk body"));
+                break(())
+            };
+            let tag = rd_be32(data, pos + 4usize);
+            let body = pos + 8usize;
+            if(crc32_range(&table, data, pos + 4usize, body + len) != rd_be32(data, body + len)) {
+                err = Some(String::from("PNG: chunk CRC mismatch"));
+                break(())
+            };
+            if(tag == 0x49484452u32) {
+                if(have_ihdr or { len != 13usize }) {
+                    err = Some(String::from("PNG: bad IHDR"))
+                } else {
+                    width = rd_be32(data, body);
+                    height = rd_be32(data, body + 4usize);
+                    depth = data[body + 8usize] as u32;
+                    ct = data[body + 9usize] as u32;
+                    let ok_d = if(ct == 0u32) {
+                        depth == 1u32 or { depth == 2u32 } or { depth == 4u32 } or { depth == 8u32 }
+                            or { depth == 16u32 }
+                    } else if(ct == 3u32) {
+                        depth == 1u32 or { depth == 2u32 } or { depth == 4u32 } or { depth == 8u32 }
+                    } else if(ct == 2u32 or { ct == 4u32 } or { ct == 6u32 }) {
+                        depth == 8u32 or { depth == 16u32 }
+                    } else { false };
+                    if(width == 0u32 or { height == 0u32 } or { width > GLTF_MAX_TEXTURE_DIM }
+                        or { height > GLTF_MAX_TEXTURE_DIM }) {
+                        err = Some(String::from("PNG: dimensions out of bounds"))
+                    } else if(not(ok_d)) {
+                        err = Some(String::from("PNG: unsupported color type / bit depth"))
+                    } else if(data[body + 10usize] != 0u8 or { data[body + 11usize] != 0u8 }
+                        or { data[body + 12usize] != 0u8 }) {
+                        err = Some(String::from("PNG: unsupported compression/filter/interlace"))
+                    } else {
+                        have_ihdr = true
+                    };
+                };
+            } else if(not(have_ihdr)) {
+                err = Some(String::from("PNG: missing IHDR"))
+            } else if(tag == 0x504C5445u32) {
+                if(len == 0usize or { len % 3usize != 0usize } or { len > 768usize }) {
+                    err = Some(String::from("PNG: invalid PLTE"))
+                } else {
+                    plte = clone_bytes(data, body, len)
+                };
+            } else if(tag == 0x74524E53u32) {
+                trns = clone_bytes(data, body, len)
+            } else if(tag == 0x49444154u32) {
+                if(Vec::len(&idat) + len > GLTF_MAX_FILE_BYTES) {
+                    err = Some(String::from("PNG: IDAT exceeds safety cap"))
+                } else {
+                    for(0usize..len) { i => Vec::push(&mut idat, data[body + i]) }
+                };
+            } else if(tag == 0x49454E44u32) {
+                break(())
+            } else if(((tag >> 24u32) & 32u32) == 0u32) {
+                err = Some(String::from("PNG: unknown critical chunk"))
+            } else { () };
+            if(err.is_some()) { break(()) };
+            pos = body + len + 4usize
+        };
+        match(err) {
+            Some(e) => Err(e),
+            None =>
+                if(Vec::len(&idat) == 0usize) {
+                    fail("PNG: missing IDAT")
+                } else if(ct == 3u32 and { Vec::len(&plte) == 0usize }) {
+                    fail("PNG: missing PLTE")
+                } else {
+                    let w = width as usize;
+                    let h = height as usize;
+                    let ch = if(ct == 0u32 or { ct == 3u32 }) { 1u32 }
+                    else if(ct == 2u32) { 3u32 }
+                    else if(ct == 4u32) { 2u32 } else { 4u32 };
+                    let bits_pp = (ch * depth) as usize;
+                    let stride = (w * bits_pp + 7usize) / 8usize;
+                    let bpp = if(bits_pp < 8usize) { 1usize } else { bits_pp / 8usize };
+                    let expected_raw = h * (stride + 1usize);
+                    if(expected_raw > GLTF_MAX_INFLATE_BYTES) {
+                        fail("PNG: inflated image exceeds cap")
+                    } else {
+                        match(zlib_inflate_capped(&idat, expected_raw + 64usize)) {
+                            Err(e) => Err(e),
+                            Ok(raw) =>
+                                if(Vec::len(&raw) < expected_raw) {
+                                    fail("PNG: truncated pixel rows")
+                                } else {
+                                    decode_png_pixels(
+                                        &raw,
+                                        width,
+                                        height,
+                                        depth,
+                                        ct,
+                                        stride,
+                                        bpp,
+                                        &plte,
+                                        &trns
+                                    )
+                                }
+                        }
+                    }
+                }
+        }
+    }
+}
+
+fn is_jpeg(d: &Vec<u8>) -> Bool {
+    Vec::len(d) >= 3usize and { d[0] == 255u8 } and { d[1] == 0xD8u8 } and { d[2] == 255u8 }
+}
+
+const COS16: [f32; 8] = [
+    1.0f32, 0.98078528f32, 0.92387953f32, 0.83146961f32, 0.70710678f32, 0.55557023f32,
+    0.38268343f32, 0.19509032f32
+];
+
+fn cos16(k: usize) -> f32 {
+    let m = k % 32usize;
+    if(m < 8usize) { COS16[m] }
+    else if(m == 8usize) { 0.0f32 }
+    else if(m < 16usize) { 0.0f32 - COS16[16usize - m] }
+    else if(m == 16usize) { -1.0f32 }
+    else if(m < 24usize) { 0.0f32 - COS16[m - 16usize] }
+    else if(m == 24usize) { 0.0f32 } else { COS16[32usize - m] }
+}
+
+fn jpeg_zigzag() -> Vec<usize> {
+    let mut zz: Vec<usize> = Vec::with_capacity(64usize);
+    for(0usize..15usize) {
+        s =>
+            let lo = if(s > 7usize) { s - 7usize } else { 0usize };
+            let hi = if(s < 7usize) { s } else { 7usize };
+            if(s % 2usize == 1usize) {
+                let mut r = lo;
+                while({ r <= hi }) {
+                    Vec::push(&mut zz, r * 8usize + (s - r));
+                    r = r + 1usize
+                };
+            } else {
+                let mut r = hi + 1usize;
+                while({ r > lo }) {
+                    r = r - 1usize;
+                    Vec::push(&mut zz, r * 8usize + (s - r))
+                };
+            };
+    };
+    zz
+}
+
+fn dct_table() -> Vec<f32> {
+    let mut t: Vec<f32> = Vec::filled(64usize, 0.0f32);
+    for(0usize..8usize) {
+        x =>
+            for(0usize..8usize) {
+                u =>
+                    let cu = if(u == 0usize) { 0.70710678f32 } else { 1.0f32 };
+                    t[x * 8usize + u] = cu * 0.5f32 * cos16((2usize * x + 1usize) * u)
+            };
+    };
+    t
+}
+
+struct JHuff {
+    fast: Vec<u32>,
+    maxcode: Vec<i64>,
+    valptr: Vec<i64>,
+    mincode: Vec<i64>,
+    vals: Vec<u8>,
+    set: Bool
+}
+
+fn jhuff_empty() -> JHuff {
+    JHuff {
+        fast: Vec::new(),
+        maxcode: Vec::new(),
+        valptr: Vec::new(),
+        mincode: Vec::new(),
+        vals: Vec::new(),
+        set: false
+    }
+}
+
+fn jhuff_build(counts: &Vec<u32>, vals: Vec<u8>) -> Result<JHuff, String> {
+    let mut maxcode: Vec<i64> = Vec::filled(18usize, -1i64);
+    let mut valptr: Vec<i64> = Vec::filled(18usize, 0i64);
+    let mut mincode: Vec<i64> = Vec::filled(18usize, 0i64);
+    let mut fast: Vec<u32> = Vec::filled(512usize, 0u32);
+    let mut code = 0i64;
+    let mut k = 0i64;
+    let mut err: Option<String> = None;
+    for(1usize..17usize) {
+        l =>
+            let c = counts[l - 1usize] as i64;
+            valptr[l] = k;
+            mincode[l] = code;
+            if(c > 0i64) {
+                if(code + c > (1i64 << (l as i64))) {
+                    err = Some(String::from("JPEG: bad Huffman table"))
+                } else {
+                    if(l <= 9usize) {
+                        for(0i64..c) {
+                            j =>
+                                let cv = code + j;
+                                let v = vals[(k + j) as usize] as u32;
+                                let shift = 9i64 - (l as i64);
+                                let base = (cv << shift) as usize;
+                                for(0usize..(1usize << (shift as usize))) {
+                                    f => fast[base + f] = (v << 4u32) | (l as u32)
+                                };
+                        };
+                    };
+                    maxcode[l] = code + c - 1i64
+                };
+            };
+            code = (code + c) * 2i64;
+            k = k + c
+    };
+    match(err) {
+        Some(e) => Err(e),
+        None => Ok(JHuff {
+            fast: fast,
+            maxcode: maxcode,
+            valptr: valptr,
+            mincode: mincode,
+            vals: vals,
+            set: true
+        })
+    }
+}
+
+struct JBits<'a> {
+    data: &'a Vec<u8>,
+    pos: usize,
+    buf: u64,
+    cnt: u32,
+    stopped: Bool,
+    pad: u32
+}
+
+fn jb_fill(b: &mut JBits) {
+    let n = Vec::len(b.data);
+    while({ b.cnt <= 48u32 }) {
+        let mut byte = 0u64;
+        let mut add = true;
+        if(b.stopped) {
+            b.pad = b.pad + 1u32
+        } else if(b.pos >= n) {
+            b.stopped = true;
+            b.pad = b.pad + 1u32
+        } else {
+            let v = b.data[b.pos];
+            if(v != 255u8) {
+                byte = v as u64;
+                b.pos = b.pos + 1usize
+            } else if(b.pos + 1usize >= n) {
+                b.stopped = true;
+                b.pad = b.pad + 1u32
+            } else {
+                let nx = b.data[b.pos + 1usize];
+                if(nx == 0u8) {
+                    byte = 255u64;
+                    b.pos = b.pos + 2usize
+                } else if(nx == 255u8) {
+                    b.pos = b.pos + 1usize;
+                    add = false
+                } else {
+                    b.stopped = true;
+                    b.pad = b.pad + 1u32
+                }
+            }
+        };
+        if(add) {
+            b.buf = (b.buf << 8u64) | byte;
+            b.cnt = b.cnt + 8u32
+        };
+    };
+}
+
+fn jb_bits(b: &mut JBits, n: u32) -> u32 {
+    if(n == 0u32) { 0u32 } else {
+        if(b.cnt < n) { jb_fill(b) };
+        let v = ((b.buf >> ((b.cnt - n) as u64)) & ((1u64 << (n as u64)) - 1u64)) as u32;
+        b.cnt = b.cnt - n;
+        b.buf = b.buf & ((1u64 << (b.cnt as u64)) - 1u64);
+        v
+    }
+}
+
+fn jb_decode(b: &mut JBits, h: &JHuff) -> Result<u32, String> {
+    if(b.cnt < 16u32) { jb_fill(b) };
+    let e = h.fast[((b.buf >> ((b.cnt - 9u32) as u64)) & 511u64) as usize];
+    if(e != 0u32) {
+        let l = e & 15u32;
+        b.cnt = b.cnt - l;
+        b.buf = b.buf & ((1u64 << (b.cnt as u64)) - 1u64);
+        Ok(e >> 4u32)
+    } else {
+        let mut code = jb_bits(b, 1u32) as i64;
+        let mut l = 1usize;
+        while({ l <= 16usize and { code > h.maxcode[l] } }) {
+            code = code * 2i64 + (jb_bits(b, 1u32) as i64);
+            l = l + 1usize
+        };
+        if(l > 16usize) {
+            fail("JPEG: invalid Huffman code")
+        } else {
+            let idx = h.valptr[l] + code - h.mincode[l];
+            if(idx < 0i64 or { idx >= (Vec::len(&h.vals) as i64) }) {
+                fail("JPEG: Huffman index out of range")
+            } else {
+                Ok(h.vals[idx as usize] as u32)
+            }
+        }
+    }
+}
+
+fn jpeg_next_marker(d: &Vec<u8>, from: usize) -> usize {
+    let n = Vec::len(d);
+    let mut p = from;
+    let mut found = n;
+    while({ p < n and { found == n } }) {
+        if(d[p] == 255u8 and { p + 1usize < n }) {
+            let nx = d[p + 1usize];
+            if(nx == 0u8) { p = p + 2usize }
+            else if(nx == 255u8) { p = p + 1usize } else { found = p }
+        } else { p = p + 1usize };
+    };
+    found
+}
+
+fn jpeg_extend(v: u32, s: u32) -> i32 {
+    if(s == 0u32) { 0i32 }
+    else if(v < (1u32 << (s - 1u32))) { (v as i32) - (1i32 << (s as i32)) + 1i32 } else { v as i32 }
+}
+
+fn clamp_u8(v: f32) -> u8 {
+    if(v <= 0.0f32) { 0u8 } else if(v >= 255.0f32) { 255u8 } else { (v + 0.5f32) as u8 }
+}
+
+struct JComp {
+    id: u32,
+    h: usize,
+    v: usize,
+    tq: usize,
+    td: usize,
+    ta: usize,
+    pred: i32,
+    pw: usize,
+    plane: Vec<u8>,
+    seen: Bool
+}
+
+struct JTables {
+    huffs: Vec<JHuff>,
+    qts: Vec<i32>,
+    qset: Vec<Bool>,
+    zz: Vec<usize>,
+    t: Vec<f32>
+}
+
+struct JFrame {
+    w: usize,
+    h: usize,
+    hmax: usize,
+    vmax: usize,
+    mcux: usize,
+    mcuy: usize,
+    ri: usize
+}
+
+fn idct_block(
+    coef: &Vec<i32>,
+    t: &Vec<f32>,
+    tmp: &mut Vec<f32>,
+    plane: &mut Vec<u8>,
+    off: usize,
+    stride: usize
+) {
+    let mut ac = false;
+    for(1usize..64usize) { i => if(coef[i] != 0i32) { ac = true }; };
+    if(not(ac)) {
+        let c = clamp_u8((coef[0] as f32) * 0.125f32 + 128.0f32);
+        for(0usize..8usize) { y => for(0usize..8usize) { x => plane[off + y * stride + x] = c } };
+    } else {
+        for(0usize..8usize) {
+            v =>
+                for(0usize..8usize) {
+                    x =>
+                        let mut s = 0.0f32;
+                        for(0usize..8usize) {
+                            u => s = s + (coef[v * 8usize + u] as f32) * t[x * 8usize + u]
+                        };
+                        tmp[v * 8usize + x] = s
+                };
+        };
+        for(0usize..8usize) {
+            y =>
+                for(0usize..8usize) {
+                    x =>
+                        let mut s = 128.0f32;
+                        for(0usize..8usize) {
+                            v => s = s + t[y * 8usize + v] * tmp[v * 8usize + x]
+                        };
+                        plane[off + y * stride + x] = clamp_u8(s)
+                };
+        };
+    };
+}
+
+fn decode_jblock(
+    b: &mut JBits,
+    c: &mut JComp,
+    tb: &JTables,
+    coef: &mut Vec<i32>,
+    tmp: &mut Vec<f32>,
+    bx: usize,
+    by: usize
+) -> Result<(), String> {
+    for(0usize..64usize) { i => coef[i] = 0i32 };
+    let dc = Vec::index(&tb.huffs, c.td);
+    let ac = Vec::index(&tb.huffs, 4usize + c.ta);
+    let q = c.tq * 64usize;
+    match(jb_decode(b, dc)) {
+        Err(e) => Err(e),
+        Ok(s) =>
+            if(s > 11u32) {
+                fail("JPEG: bad DC magnitude")
+            } else {
+                c.pred = c.pred + jpeg_extend(jb_bits(b, s), s);
+                coef[0] = c.pred * tb.qts[q];
+                let mut k = 1usize;
+                let mut err: Option<String> = None;
+                while({ k < 64usize and { err.is_none() } }) {
+                    match(jb_decode(b, ac)) {
+                        Err(e) => err = Some(e),
+                        Ok(rs) =>
+                            let r = (rs >> 4u32) as usize;
+                            let sz = rs & 15u32;
+                            if(sz == 0u32) {
+                                if(r == 15usize) { k = k + 16usize } else { k = 64usize }
+                            } else {
+                                k = k + r;
+                                if(k > 63usize) {
+                                    err = Some(String::from("JPEG: AC index overflow"))
+                                } else {
+                                    coef[tb.zz[k]] = jpeg_extend(jb_bits(b, sz), sz)
+                                        * tb.qts[q + k];
+                                    k = k + 1usize
+                                };
+                            }
+                    };
+                };
+                match(err) {
+                    Some(e) => Err(e),
+                    None =>
+                        idct_block(
+                            coef,
+                            &tb.t,
+                            tmp,
+                            &mut c.plane,
+                            by * 8usize * c.pw + bx * 8usize,
+                            c.pw
+                        );
+                        Ok(())
+                }
+            }
+    }
+}
+
+fn jpeg_scan(
+    data: &Vec<u8>,
+    start: usize,
+    fr: &JFrame,
+    comps: &mut Vec<JComp>,
+    sc: &Vec<usize>,
+    tb: &JTables
+) -> Result<usize, String> {
+    let mut b = JBits {
+        data: data,
+        pos: start,
+        buf: 0u64,
+        cnt: 0u32,
+        stopped: false,
+        pad: 0u32
+    };
+    let mut coef: Vec<i32> = Vec::filled(64usize, 0i32);
+    let mut tmp: Vec<f32> = Vec::filled(64usize, 0.0f32);
+    let ns = Vec::len(sc);
+    for(0usize..ns) { i => Vec::index_mut(comps, sc[i]).pred = 0i32 };
+    let (nbx, total) = if(ns == 1usize) {
+        let c = Vec::index(comps, sc[0]);
+        let cw = (fr.w * c.h + fr.hmax - 1usize) / fr.hmax;
+        let chh = (fr.h * c.v + fr.vmax - 1usize) / fr.vmax;
+        let bxn = (cw + 7usize) / 8usize;
+        (bxn, bxn * ((chh + 7usize) / 8usize))
+    } else { (fr.mcux, fr.mcux * fr.mcuy) };
+    let mut err: Option<String> = None;
+    let mut m = 0usize;
+    while({ m < total and { err.is_none() } }) {
+        if(fr.ri > 0usize and { m > 0usize } and { m % fr.ri == 0usize }) {
+            let p = jpeg_next_marker(data, b.pos);
+            if(p + 1usize >= Vec::len(data) or { data[p + 1usize] < 0xD0u8 }
+                or { data[p + 1usize] > 0xD7u8 }) {
+                err = Some(String::from("JPEG: expected RST marker"))
+            } else {
+                b.pos = p + 2usize;
+                b.buf = 0u64;
+                b.cnt = 0u32;
+                b.stopped = false;
+                b.pad = 0u32;
+                for(0usize..ns) { i => Vec::index_mut(comps, sc[i]).pred = 0i32 };
+            };
+        };
+        if(err.is_none()) {
+            if(ns == 1usize) {
+                let c = Vec::index_mut(comps, sc[0]);
+                match(decode_jblock(&mut b, c, tb, &mut coef, &mut tmp, m % nbx, m / nbx)) {
+                    Ok(_) => (),
+                    Err(e) => err = Some(e)
+                }
+            } else {
+                let mx = m % fr.mcux;
+                let my = m / fr.mcux;
+                let mut i = 0usize;
+                while({ i < ns and { err.is_none() } }) {
+                    let c = Vec::index_mut(comps, sc[i]);
+                    let mut vy = 0usize;
+                    while({ vy < c.v and { err.is_none() } }) {
+                        let mut hx = 0usize;
+                        while({ hx < c.h and { err.is_none() } }) {
+                            match(decode_jblock(
+                                &mut b,
+                                c,
+                                tb,
+                                &mut coef,
+                                &mut tmp,
+                                mx * c.h + hx,
+                                my * c.v + vy
+                            )) {
+                                Ok(_) => (),
+                                Err(e) => err = Some(e)
+                            };
+                            hx = hx + 1usize
+                        };
+                        vy = vy + 1usize
+                    };
+                    i = i + 1usize
+                };
+            };
+            if(err.is_none() and { b.stopped }
+                and { (b.cnt as usize) < (b.pad as usize) * 8usize }) {
+                err = Some(String::from("JPEG: truncated scan"))
+            };
+        };
+        m = m + 1usize
+    };
+    match(err) {
+        Some(e) => Err(e),
+        None =>
+            for(0usize..ns) { i => Vec::index_mut(comps, sc[i]).seen = true };
+            Ok(jpeg_next_marker(data, b.pos))
+    }
+}
+
+fn decode_jpeg_texture(data: &Vec<u8>) -> Result<Texture2D, String> {
+    let n = Vec::len(data);
+    if(n < 4usize or { data[0] != 255u8 } or { data[1] != 0xD8u8 }) {
+        fail("JPEG: missing SOI")
+    } else {
+        let mut huffs: Vec<JHuff> = Vec::new();
+        for(0usize..8usize) { _ => Vec::push(&mut huffs, jhuff_empty()) };
+        let mut tb = JTables {
+            huffs: huffs,
+            qts: Vec::filled(256usize, 0i32),
+            qset: Vec::filled(4usize, false),
+            zz: jpeg_zigzag(),
+            t: dct_table()
+        };
+        let mut comps: Vec<JComp> = Vec::new();
+        let mut fr = JFrame {
+            w: 0usize,
+            h: 0usize,
+            hmax: 1usize,
+            vmax: 1usize,
+            mcux: 0usize,
+            mcuy: 0usize,
+            ri: 0usize
+        };
+        let mut have_frame = false;
+        let mut adobe_transform = -1i32;
+        let mut pos = 2usize;
+        let mut err: Option<String> = None;
+        loop {
+            let p = jpeg_next_marker(data, pos);
+            if(p + 1usize >= n) {
+                if(not(have_frame)) { err = Some(String::from("JPEG: no frame")) };
+                break(())
+            } else {
+                let m = data[p + 1usize] as u32;
+                pos = p + 2usize;
+                if(m == 0xD9u32) {
+                    break(())
+                } else if(m == 0xD8u32 or { m == 1u32 } or { m >= 0xD0u32 and { m <= 0xD7u32 } }) {
+                    ()
+                } else if(pos + 2usize > n) {
+                    err = Some(String::from("JPEG: truncated segment"))
+                } else {
+                    let len = rd_be16(data, pos) as usize;
+                    if(len < 2usize or { pos + len > n }) {
+                        err = Some(String::from("JPEG: truncated segment"))
+                    } else {
+                        let seg = pos + 2usize;
+                        let end = pos + len;
+                        pos = end;
+                        if(m == 0xDBu32) {
+                            let mut q = seg;
+                            while({ q < end and { err.is_none() } }) {
+                                let pq = (data[q] >> 4u8) as usize;
+                                let tq = (data[q] & 15u8) as usize;
+                                if(tq > 3usize or { pq > 1usize }
+                                    or { q + 1usize + 64usize * (pq + 1usize) > end }) {
+                                    err = Some(String::from("JPEG: bad DQT"))
+                                } else {
+                                    for(0usize..64usize) {
+                                        k =>
+                                            tb.qts[tq * 64usize + k] = if(pq == 0usize) {
+                                                data[q + 1usize + k] as i32
+                                            } else {
+                                                rd_be16(data, q + 1usize + 2usize * k) as i32
+                                            }
+                                    };
+                                    tb.qset[tq] = true;
+                                    q = q + 1usize + 64usize * (pq + 1usize)
+                                };
+                            };
+                        } else if(m == 0xC4u32) {
+                            let mut q = seg;
+                            while({ q < end and { err.is_none() } }) {
+                                if(q + 17usize > end) {
+                                    err = Some(String::from("JPEG: bad DHT"))
+                                } else {
+                                    let tc = (data[q] >> 4u8) as usize;
+                                    let th = (data[q] & 15u8) as usize;
+                                    if(tc > 1usize or { th > 3usize }) {
+                                        err = Some(String::from("JPEG: bad DHT"))
+                                    } else {
+                                        let mut counts: Vec<u32> = Vec::filled(16usize, 0u32);
+                                        let mut total = 0usize;
+                                        for(0usize..16usize) {
+                                            i =>
+                                                counts[i] = data[q + 1usize + i] as u32;
+                                                total = total + (counts[i] as usize)
+                                        };
+                                        if(total > 256usize or { q + 17usize + total > end }) {
+                                            err = Some(String::from("JPEG: bad DHT length"))
+                                        } else {
+                                            let vals = clone_bytes(data, q + 17usize, total);
+                                            match(jhuff_build(&counts, vals)) {
+                                                Ok(hv) =>
+                                                    discard(Vec::replace(
+                                                        &mut tb.huffs,
+                                                        tc * 4usize + th,
+                                                        hv
+                                                    )),
+                                                Err(e) => err = Some(e)
+                                            };
+                                            q = q + 17usize + total
+                                        };
+                                    };
+                                };
+                            };
+                        } else if(m == 0xC0u32 or { m == 0xC1u32 }) {
+                            if(have_frame or { len < 8usize } or { data[seg] != 8u8 }) {
+                                err = Some(String::from("JPEG: invalid SOF"))
+                            } else {
+                                fr.h = rd_be16(data, seg + 1usize) as usize;
+                                fr.w = rd_be16(data, seg + 3usize) as usize;
+                                let nf = data[seg + 5usize] as usize;
+                                if(fr.w == 0usize or { fr.h == 0usize }
+                                    or { fr.w > (GLTF_MAX_TEXTURE_DIM as usize) }
+                                    or { fr.h > (GLTF_MAX_TEXTURE_DIM as usize) }) {
+                                    err = Some(String::from("JPEG: dimensions out of bounds"))
+                                } else if(nf != 1usize and { nf != 3usize }) {
+                                    err = Some(
+                                        String::from("JPEG: only 1 or 3 components supported")
+                                    )
+                                } else if(len != 8usize + 3usize * nf) {
+                                    err = Some(String::from("JPEG: bad SOF length"))
+                                } else {
+                                    for(0usize..nf) {
+                                        i =>
+                                            let o = seg + 6usize + 3usize * i;
+                                            let hh = (data[o + 1usize] >> 4u8) as usize;
+                                            let vv = (data[o + 1usize] & 15u8) as usize;
+                                            let tq = data[o + 2usize] as usize;
+                                            if(hh < 1usize or { hh > 4usize } or { vv < 1usize }
+                                                or { vv > 4usize } or { tq > 3usize }) {
+                                                err = Some(String::from("JPEG: bad component"))
+                                            } else {
+                                                if(hh > fr.hmax) { fr.hmax = hh };
+                                                if(vv > fr.vmax) { fr.vmax = vv };
+                                                Vec::push(&mut comps, JComp {
+                                                    id: data[o] as u32,
+                                                    h: hh,
+                                                    v: vv,
+                                                    tq: tq,
+                                                    td: 0usize,
+                                                    ta: 0usize,
+                                                    pred: 0i32,
+                                                    pw: 0usize,
+                                                    plane: Vec::new(),
+                                                    seen: false
+                                                })
+                                            };
+                                    };
+                                    if(err.is_none()) {
+                                        fr.mcux = (fr.w + 8usize * fr.hmax - 1usize)
+                                            / (8usize * fr.hmax);
+                                        fr.mcuy = (fr.h + 8usize * fr.vmax - 1usize)
+                                            / (8usize * fr.vmax);
+                                        for(0usize..nf) {
+                                            i =>
+                                                let c = Vec::index_mut(&mut comps, i);
+                                                c.pw = fr.mcux * c.h * 8usize;
+                                                c.plane = Vec::filled(
+                                                    c.pw * fr.mcuy * c.v * 8usize,
+                                                    0u8
+                                                )
+                                        };
+                                        have_frame = true
+                                    };
+                                };
+                            };
+                        } else if(m >= 0xC2u32 and { m <= 0xCFu32 } and { m != 0xC4u32 }
+                            and { m != 0xC8u32 } and { m != 0xCCu32 }) {
+                            err = Some(String::from("JPEG: non-baseline JPEG unsupported"))
+                        } else if(m == 0xDDu32) {
+                            if(len != 4usize) {
+                                err = Some(String::from("JPEG: bad DRI"))
+                            } else {
+                                fr.ri = rd_be16(data, seg) as usize
+                            };
+                        } else if(m == 0xEEu32) {
+                            if(len >= 14usize and { data[seg] == 65u8 }
+                                and { data[seg + 1usize] == 100u8 }
+                                and { data[seg + 2usize] == 111u8 }
+                                and { data[seg + 3usize] == 98u8 }
+                                and { data[seg + 4usize] == 101u8 }) {
+                                adobe_transform = data[seg + 11usize] as i32
+                            };
+                        } else if(m == 0xDAu32) {
+                            if(not(have_frame)) {
+                                err = Some(String::from("JPEG: SOS before SOF"))
+                            } else {
+                                let ns = data[seg] as usize;
+                                if(ns < 1usize or { ns > 4usize }
+                                    or { len != 6usize + 2usize * ns }) {
+                                    err = Some(String::from("JPEG: bad SOS"))
+                                } else {
+                                    let mut sc: Vec<usize> = Vec::new();
+                                    let mut blocks = 0usize;
+                                    let mut i = 0usize;
+                                    while({ i < ns and { err.is_none() } }) {
+                                        let cid = data[seg + 1usize + 2usize * i] as u32;
+                                        let tdta = data[seg + 2usize + 2usize * i];
+                                        let mut found = Vec::len(&comps);
+                                        for(0usize..Vec::len(&comps)) {
+                                            k =>
+                                                if(Vec::index(&comps, k).id == cid) { found = k };
+                                        };
+                                        if(found == Vec::len(&comps)) {
+                                            err = Some(String::from("JPEG: unknown SOS component"))
+                                        } else {
+                                            let c = Vec::index_mut(&mut comps, found);
+                                            c.td = (tdta >> 4u8) as usize;
+                                            c.ta = (tdta & 15u8) as usize;
+                                            if(c.td > 3usize or { c.ta > 3usize }
+                                                or { not(Vec::index(&tb.huffs, c.td).set) }
+                                                or { not(Vec::index(&tb.huffs, 4usize + c.ta).set) }
+                                                or { not(tb.qset[c.tq]) }) {
+                                                err = Some(String::from(
+                                                    "JPEG: undefined scan table"
+                                                ))
+                                            } else {
+                                                blocks = blocks + c.h * c.v;
+                                                Vec::push(&mut sc, found)
+                                            };
+                                        };
+                                        i = i + 1usize
+                                    };
+                                    if(err.is_none()) {
+                                        if(ns > 1usize and { blocks > 10usize }) {
+                                            err = Some(String::from(
+                                                "JPEG: too many blocks per MCU"
+                                            ))
+                                        } else {
+                                            match(jpeg_scan(data, end, &fr, &mut comps, &sc, &tb)) {
+                                                Ok(np) => pos = np,
+                                                Err(e) => err = Some(e)
+                                            };
+                                        };
+                                    };
+                                };
+                            };
+                        } else { () };
+                    };
+                };
+            };
+            if(err.is_some()) { break(()) };
+        };
+        match(err) {
+            Some(e) => Err(e),
+            None =>
+                if(not(have_frame)) {
+                    fail("JPEG: no frame")
+                } else {
+                    let mut all_seen = true;
+                    for(0usize..Vec::len(&comps)) {
+                        i => if(not(Vec::index(&comps, i).seen)) { all_seen = false };
+                    };
+                    if(not(all_seen)) {
+                        fail("JPEG: missing scan")
+                    } else {
+                        let w = fr.w;
+                        let h = fr.h;
+                        let mut px: Vec<u8> = Vec::filled(w * h * 4usize, 255u8);
+                        if(Vec::len(&comps) == 1usize) {
+                            let c = Vec::index(&comps, 0usize);
+                            for(0usize..h) {
+                                y =>
+                                    for(0usize..w) {
+                                        x =>
+                                            let g = c.plane[y * c.pw + x];
+                                            let o = (y * w + x) * 4usize;
+                                            px[o] = g;
+                                            px[o + 1usize] = g;
+                                            px[o + 2usize] = g
+                                    };
+                            };
+                        } else {
+                            let c0 = Vec::index(&comps, 0usize);
+                            let c1 = Vec::index(&comps, 1usize);
+                            let c2 = Vec::index(&comps, 2usize);
+                            let is_rgb = adobe_transform == 0i32
+                                or {
+                                    adobe_transform < 0i32 and { c0.id == 82u32 }
+                                        and { c1.id == 71u32 } and { c2.id == 66u32 }
+                                };
+                            for(0usize..h) {
+                                y =>
+                                    let r0 = (y * c0.v / fr.vmax) * c0.pw;
+                                    let r1 = (y * c1.v / fr.vmax) * c1.pw;
+                                    let r2 = (y * c2.v / fr.vmax) * c2.pw;
+                                    for(0usize..w) {
+                                        x =>
+                                            let a = c0.plane[r0 + x * c0.h / fr.hmax];
+                                            let b = c1.plane[r1 + x * c1.h / fr.hmax];
+                                            let cc = c2.plane[r2 + x * c2.h / fr.hmax];
+                                            let o = (y * w + x) * 4usize;
+                                            if(is_rgb) {
+                                                px[o] = a;
+                                                px[o + 1usize] = b;
+                                                px[o + 2usize] = cc
+                                            } else {
+                                                let yy = a as f32;
+                                                let cb = (b as f32) - 128.0f32;
+                                                let cr = (cc as f32) - 128.0f32;
+                                                px[o] = clamp_u8(yy + 1.402f32 * cr);
+                                                px[o + 1usize] = clamp_u8(
+                                                    yy - 0.344136f32 * cb - 0.714136f32 * cr
+                                                );
+                                                px[o + 2usize] = clamp_u8(yy + 1.772f32 * cb)
+                                            };
+                                    };
+                            };
+                        };
+                        Ok(Texture2D::new(w as u32, h as u32, px))
+                    }
+                }
+        }
+    }
+}
+
+fn decode_raw_rgba_texture(data: &Vec<u8>) -> Result<Texture2D, String> {
+    let n = Vec::len(data);
+    let mut header_match: Option<Texture2D> = None;
+    if(n >= 12usize) {
+        let w = rd_u32_le(data, 0usize);
+        let h = rd_u32_le(data, 4usize);
+        if(w > 0u32 and { h > 0u32 } and { w <= GLTF_MAX_TEXTURE_DIM }
+            and { h <= GLTF_MAX_TEXTURE_DIM }) {
+            let need = (w as usize) * (h as usize) * 4usize;
+            if(8usize + need == n) {
+                header_match = Some(Texture2D::new(w, h, clone_bytes(data, 8usize, need)))
+            };
+        };
+    };
+    match(header_match) {
+        Some(t) => Ok(t),
+        None =>
+            if(n >= 4usize and { n % 4usize == 0usize }) {
+                let pixels = n / 4usize;
+                let mut s = 1usize;
+                while({ s * s < pixels and { s <= (GLTF_MAX_TEXTURE_DIM as usize) } }) {
+                    s = s + 1usize
+                };
+                if(s * s == pixels and { s <= (GLTF_MAX_TEXTURE_DIM as usize) }) {
+                    Ok(Texture2D::new(s as u32, s as u32, clone_bytes(data, 0usize, n)))
+                } else {
+                    fail("glTF: invalid raw RGBA image dimensions")
+                }
+            } else {
+                fail("glTF: invalid raw RGBA image payload")
+            }
+    }
+}
+
+fn decode_embedded_image(data: &Vec<u8>, mime: &str) -> Result<Texture2D, String> {
+    if(is_png(data)) { decode_png_texture(data) }
+    else if(is_jpeg(data)) { decode_jpeg_texture(data) }
+    else if(mime == "image/rgba" or { mime == "image/x-raw-rgba" }
+        or { mime == "application/octet-stream" }) {
+        decode_raw_rgba_texture(data)
+    } else {
+        fail("glTF: unsupported image format (expected PNG, JPEG, or RGBA)")
+    }
+}
+
+// =========================================================================
+// BufferView & Accessor Parsing
+// =========================================================================
+
+struct BufView {
+    buffer: usize,
+    offset: usize,
+    length: usize,
+    stride: usize
+}
+impl Use<[0, *]> for BufView {}
+
+struct AccessorInfo {
+    view: Option<usize>,
+    offset: usize,
+    comp_type: u32,
+    count: usize,
+    num_comps: usize,
+    normalized: Bool
+}
+impl Use<[0, *]> for AccessorInfo {}
+
+fn comp_byte_size(ct: u32) -> usize {
+    if(ct == COMP_I8 or { ct == COMP_U8 }) { 1usize }
+    else if(ct == COMP_I16 or { ct == COMP_U16 }) { 2usize }
+    else if(ct == COMP_U32 or { ct == COMP_F32 }) { 4usize }
+    else { 0usize }
+}
+
+fn type_comp_count(t: &str) -> usize {
+    if(t == "SCALAR") { 1usize }
+    else if(t == "VEC2") { 2usize }
+    else if(t == "VEC3") { 3usize }
+    else if(t == "VEC4") { 4usize }
+    else if(t == "MAT4") { 16usize }
+    else { 0usize }
+}
+
+fn read_comp_f32(buf: &Vec<u8>, off: usize, ct: u32, norm: Bool) -> f32 {
+    if(ct == COMP_F32) {
+        rd_f32_le(buf, off)
+    } else if(ct == COMP_U8) {
+        let v = buf[off] as f32;
+        if(norm) { v / 255.0f32 } else { v }
+    } else if(ct == COMP_I8) {
+        let raw = buf[off] as i32;
+        let s = if(raw >= 128i32) { raw - 256i32 } else { raw };
+        if(norm) { clamp_f32((s as f32) / 127.0f32, -1.0f32, 1.0f32) } else { s as f32 }
+    } else if(ct == COMP_U16) {
+        let v = rd_u16_le(buf, off) as f32;
+        if(norm) { v / 65535.0f32 } else { v }
+    } else if(ct == COMP_I16) {
+        let raw = rd_u16_le(buf, off) as i32;
+        let s = if(raw >= 32768i32) { raw - 65536i32 } else { raw };
+        if(norm) { clamp_f32((s as f32) / 32767.0f32, -1.0f32, 1.0f32) } else { s as f32 }
+    } else if(ct == COMP_U32) {
+        rd_u32_le(buf, off) as f32
+    } else {
+        0.0f32
+    }
+}
+
+fn read_comp_u32(buf: &Vec<u8>, off: usize, ct: u32) -> Result<u32, String> {
+    if(ct == COMP_U8) { Ok(buf[off] as u32) }
+    else if(ct == COMP_U16) { Ok(rd_u16_le(buf, off)) }
+    else if(ct == COMP_U32) { Ok(rd_u32_le(buf, off)) }
+    else { fail("glTF: index accessor must use u8, u16, or u32") }
+}
+
+fn accessor_bounds_check(
+    acc: AccessorInfo,
+    views: &Vec<BufView>,
+    buffers: &Vec<Vec<u8>>
+) -> Result<(usize, usize, usize), String> {
+    let cs = comp_byte_size(acc.comp_type);
+    if(cs == 0usize or { acc.num_comps == 0usize }) {
+        fail("glTF: invalid accessor componentType or type")
+    } else {
+        let elem_size = cs * acc.num_comps;
+        match(acc.view) {
+            None => Ok((0usize, 0usize, elem_size)),
+            Some(vi) =>
+                if(vi >= Vec::len(views)) {
+                    fail("glTF: accessor bufferView out of range")
+                } else {
+                    let bv = views[vi];
+                    if(bv.buffer >= Vec::len(buffers)) {
+                        fail("glTF: bufferView buffer out of range")
+                    } else {
+                        let stride = if(bv.stride == 0usize) { elem_size } else { bv.stride };
+                        let span_ok = if(acc.count == 0usize) {
+                            true
+                        } else {
+                            let last_span = (acc.count - 1usize) * stride + elem_size;
+                            acc.offset <= bv.length and { last_span <= bv.length - acc.offset }
+                        };
+                        let buf_len = Vec::len(&buffers[bv.buffer]);
+                        if(stride < elem_size) {
+                            fail("glTF: bufferView byteStride < element size")
+                        } else if(not(span_ok)) {
+                            fail("glTF: accessor exceeds bufferView bounds")
+                        } else if(bv.offset > buf_len or { bv.length > buf_len - bv.offset }) {
+                            fail("glTF: bufferView exceeds buffer bounds")
+                        } else {
+                            Ok((bv.buffer, bv.offset + acc.offset, stride))
+                        }
+                    }
+                }
+        }
+    }
+}
+
+fn read_accessor_f32_flat(
+    acc_idx: usize,
+    accessors: &Vec<AccessorInfo>,
+    views: &Vec<BufView>,
+    buffers: &Vec<Vec<u8>>,
+    max_elems: usize
+) -> Result<(usize, usize, Vec<f32>), String> {
+    if(acc_idx >= Vec::len(accessors)) {
+        fail("glTF: accessor index out of range")
+    } else {
+        let acc = accessors[acc_idx];
+        if(acc.count > max_elems) {
+            fail("glTF: accessor count exceeds safety cap")
+        } else {
+            match(accessor_bounds_check(acc, views, buffers)) {
+                Err(e) => Err(e),
+                Ok((bi, base, stride)) =>
+                    let total = acc.count * acc.num_comps;
+                    let mut out: Vec<f32> = Vec::with_capacity(total);
+                    match(acc.view) {
+                        None => for(0usize..total) { _ => Vec::push(&mut out, 0.0f32) },
+                        Some(_) =>
+                            let cs = comp_byte_size(acc.comp_type);
+                            let buf = &buffers[bi];
+                            for(0usize..acc.count) {
+                                i =>
+                                    let eoff = base + i * stride;
+                                    for(0usize..acc.num_comps) {
+                                        c => Vec::push(
+                                            &mut out,
+                                            read_comp_f32(
+                                                buf,
+                                                eoff + c * cs,
+                                                acc.comp_type,
+                                                acc.normalized
+                                            )
+                                        )
+                                    };
+                            }
+                    };
+                    Ok((acc.count, acc.num_comps, out))
+            }
+        }
+    }
+}
+
+fn read_accessor_indices(
+    acc_idx: usize,
+    accessors: &Vec<AccessorInfo>,
+    views: &Vec<BufView>,
+    buffers: &Vec<Vec<u8>>,
+    max_indices: usize
+) -> Result<Vec<u32>, String> {
+    if(acc_idx >= Vec::len(accessors)) {
+        fail("glTF: index accessor out of range")
+    } else {
+        let acc = accessors[acc_idx];
+        if(acc.num_comps != 1usize) {
+            fail("glTF: index accessor must be SCALAR")
+        } else if(acc.count > max_indices) {
+            fail("glTF: index count exceeds safety cap")
+        } else {
+            match(accessor_bounds_check(acc, views, buffers)) {
+                Err(e) => Err(e),
+                Ok((bi, base, stride)) =>
+                    let mut out: Vec<u32> = Vec::with_capacity(acc.count);
+                    let mut err: Option<String> = None;
+                    match(acc.view) {
+                        None => for(0usize..acc.count) { _ => Vec::push(&mut out, 0u32) },
+                        Some(_) =>
+                            let buf = &buffers[bi];
+                            let mut i = 0usize;
+                            while({ i < acc.count and { err.is_none() } }) {
+                                match(read_comp_u32(buf, base + i * stride, acc.comp_type)) {
+                                    Ok(v) => Vec::push(&mut out, v),
+                                    Err(e) => err = Some(e)
+                                };
+                                i = i + 1usize
+                            };
+                    };
+                    match(err) { Some(e) => Err(e), None => Ok(out) }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Auto-generated Normals & Node Hierarchy Propagation
+// =========================================================================
+
+fn generate_smooth_normals(verts: &mut Vec<RenderVertex>, indices: &Vec<u32>) {
+    let vc = Vec::len(verts);
+    let ic = Vec::len(indices);
+    let mut acc: Vec<Vec3> = Vec::filled(vc, Vec3::ZERO);
+    let mut t = 0usize;
+    while({ t + 2usize < ic }) {
+        let i0 = indices[t] as usize;
+        let i1 = indices[t + 1usize] as usize;
+        let i2 = indices[t + 2usize] as usize;
+        let e1 = verts[i1].pos - verts[i0].pos;
+        let e2 = verts[i2].pos - verts[i0].pos;
+        let fnrm = e1.cross(e2);
+        acc[i0] = acc[i0] + fnrm;
+        acc[i1] = acc[i1] + fnrm;
+        acc[i2] = acc[i2] + fnrm;
+        t = t + 3usize
+    };
+    for(0usize..vc) { i => verts[i].normal = acc[i].normalize_or(Vec3::UP) };
+}
+
+fn propagate_node_world(
+    nodes: &mut Vec<GltfNode>,
+    node_idx: usize,
+    parent_world: Mat4,
+    depth: usize
+) -> Result<(), String> {
+    if(depth > GLTF_MAX_HIERARCHY_DEPTH) {
+        fail("glTF: node hierarchy cycle or max depth exceeded")
+    } else if(node_idx >= Vec::len(nodes)) {
+        fail("glTF: node index out of range")
+    } else {
+        let world = parent_world * nodes[node_idx].local_matrix;
+        nodes[node_idx].world_matrix = world;
+        let cc = Vec::len(&nodes[node_idx].children);
+        let mut kids: Vec<usize> = Vec::with_capacity(cc);
+        for(0usize..cc) { k => Vec::push(&mut kids, nodes[node_idx].children[k]) };
+        let mut err: Option<String> = None;
+        let mut k = 0usize;
+        while({ k < cc and { err.is_none() } }) {
+            match(propagate_node_world(nodes, kids[k], world, depth + 1usize)) {
+                Ok(_) => (),
+                Err(e) => err = Some(e)
+            };
+            k = k + 1usize
+        };
+        match(err) { Some(e) => Err(e), None => Ok(()) }
+    }
+}
+
+impl GltfScene {
+    pub fn compute_world_transforms(self: &mut Self) -> Result<(), String> {
+        let rc = Vec::len(&self.root_nodes);
+        let mut err: Option<String> = None;
+        let mut i = 0usize;
+        while({ i < rc and { err.is_none() } }) {
+            let r = self.root_nodes[i];
+            match(propagate_node_world(&mut self.nodes, r, Mat4::IDENTITY, 0usize)) {
+                Ok(_) => (),
+                Err(e) => err = Some(e)
+            };
+            i = i + 1usize
+        };
+        match(err) { Some(e) => Err(e), None => Ok(()) }
+    }
+}
+
+// =========================================================================
+// Modular Section Parsers (zero `return`, zero `@`)
+// =========================================================================
+
+fn parse_buffers(root: &Json, bin_chunk: &Vec<u8>) -> Result<Vec<Vec<u8>>, String> {
+    let buf_count = jarr_len(root, "buffers");
+    let mut buffers: Vec<Vec<u8>> = Vec::with_capacity(buf_count);
+    let mut total_buf_bytes = 0usize;
+    let mut err: Option<String> = None;
+    let mut i = 0usize;
+    while({ i < buf_count and { err.is_none() } }) {
+        match(jarr_at(root, "buffers", i)) {
+            None => err = Some(String::from("glTF: bad buffer entry")),
+            Some(bj) =>
+                let uri = jget_str(bj, "uri");
+                let res: Result<Vec<u8>, String> = if(uri.as_str().len() == 0usize) {
+                    if(i == 0usize) {
+                        Ok(clone_bytes(bin_chunk, 0usize, Vec::len(bin_chunk)))
+                    } else {
+                        fail("glTF: missing URI for non-zero buffer")
+                    }
+                } else {
+                    match(decode_data_uri(uri.as_str(), GLTF_MAX_FILE_BYTES)) {
+                        Ok((_, raw)) => Ok(raw),
+                        Err(e) => Err(e)
+                    }
+                };
+                match(res) {
+                    Err(e) => err = Some(e),
+                    Ok(data) =>
+                        total_buf_bytes = total_buf_bytes + Vec::len(&data);
+                        if(total_buf_bytes > GLTF_MAX_FILE_BYTES) {
+                            err = Some(String::from("glTF: total buffer size exceeds 16 MB cap"))
+                        } else {
+                            Vec::push(&mut buffers, data)
+                        }
+                }
+        };
+        i = i + 1usize
+    };
+    match(err) { Some(e) => Err(e), None => Ok(buffers) }
+}
+
+fn parse_buffer_views(root: &Json, buffers: &Vec<Vec<u8>>) -> Result<Vec<BufView>, String> {
+    let bv_count = jarr_len(root, "bufferViews");
+    let mut views: Vec<BufView> = Vec::with_capacity(bv_count);
+    let mut err: Option<String> = None;
+    let mut i = 0usize;
+    while({ i < bv_count and { err.is_none() } }) {
+        match(jarr_at(root, "bufferViews", i)) {
+            None => err = Some(String::from("glTF: bad bufferView")),
+            Some(vj) =>
+                match(jget_opt_usize(vj, "buffer")) {
+                    None => err = Some(String::from("glTF: bufferView missing buffer index")),
+                    Some(bi) =>
+                        let boff = jget_i64(vj, "byteOffset", 0i64);
+                        let blen = jget_i64(vj, "byteLength", -1i64);
+                        let bstr = jget_i64(vj, "byteStride", 0i64);
+                        if(bi >= Vec::len(buffers) or { boff < 0i64 } or { blen < 0i64 }
+                            or { bstr < 0i64 }) {
+                            err = Some(String::from("glTF: invalid bufferView parameters"))
+                        } else {
+                            let bo = boff as usize;
+                            let bl = blen as usize;
+                            let buf_len = Vec::len(&buffers[bi]);
+                            if(bo > buf_len or { bl > buf_len - bo }) {
+                                err = Some(String::from("glTF: bufferView out of buffer bounds"))
+                            } else {
+                                Vec::push(&mut views, BufView {
+                                    buffer: bi,
+                                    offset: bo,
+                                    length: bl,
+                                    stride: bstr as usize
+                                })
+                            };
+                        }
+                }
+        };
+        i = i + 1usize
+    };
+    match(err) { Some(e) => Err(e), None => Ok(views) }
+}
+
+fn parse_accessors(root: &Json) -> Result<Vec<AccessorInfo>, String> {
+    let acc_count = jarr_len(root, "accessors");
+    let mut accessors: Vec<AccessorInfo> = Vec::with_capacity(acc_count);
+    let mut err: Option<String> = None;
+    let mut i = 0usize;
+    while({ i < acc_count and { err.is_none() } }) {
+        match(jarr_at(root, "accessors", i)) {
+            None => err = Some(String::from("glTF: bad accessor")),
+            Some(aj) =>
+                let view = jget_opt_usize(aj, "bufferView");
+                let boff = jget_i64(aj, "byteOffset", 0i64);
+                let ct = jget_i64(aj, "componentType", 0i64);
+                let cnt = jget_i64(aj, "count", -1i64);
+                let tname = jget_str(aj, "type");
+                let nc = type_comp_count(tname.as_str());
+                if(boff < 0i64 or { ct <= 0i64 } or { cnt < 0i64 } or { nc == 0usize }) {
+                    err = Some(String::from("glTF: invalid accessor fields"))
+                } else {
+                    Vec::push(&mut accessors, AccessorInfo {
+                        view: view,
+                        offset: boff as usize,
+                        comp_type: ct as u32,
+                        count: cnt as usize,
+                        num_comps: nc,
+                        normalized: jget_bool(aj, "normalized", false)
+                    })
+                }
+        };
+        i = i + 1usize
+    };
+    match(err) { Some(e) => Err(e), None => Ok(accessors) }
+}
+
+fn parse_textures(
+    root: &Json,
+    views: &Vec<BufView>,
+    buffers: &Vec<Vec<u8>>
+) -> Result<Vec<Texture2D>, String> {
+    let img_count = jarr_len(root, "images");
+    if(img_count > GLTF_MAX_IMAGES) {
+        fail("glTF: image count exceeds safety cap")
+    } else {
+        let mut images: Vec<Texture2D> = Vec::with_capacity(img_count);
+        let mut err: Option<String> = None;
+        let mut i = 0usize;
+        while({ i < img_count and { err.is_none() } }) {
+            match(jarr_at(root, "images", i)) {
+                None => err = Some(String::from("glTF: bad image entry")),
+                Some(ij) =>
+                    let mime = jget_str(ij, "mimeType");
+                    let uri = jget_str(ij, "uri");
+                    let res = match(jget_opt_usize(ij, "bufferView")) {
+                        Some(vi) =>
+                            if(vi >= Vec::len(views)) {
+                                fail("glTF: image bufferView out of range")
+                            } else {
+                                let bv = views[vi];
+                                let raw = clone_bytes(&buffers[bv.buffer], bv.offset, bv.length);
+                                decode_embedded_image(&raw, mime.as_str())
+                            },
+                        None =>
+                            if(uri.as_str().len() == 0usize) {
+                                fail("glTF: image missing bufferView and uri")
+                            } else {
+                                match(decode_data_uri(uri.as_str(), GLTF_MAX_FILE_BYTES)) {
+                                    Err(e) => Err(e),
+                                    Ok((uri_mime, raw)) =>
+                                        let eff = if(mime.as_str().len() > 0usize) {
+                                            mime
+                                        } else { uri_mime };
+                                        decode_embedded_image(&raw, eff.as_str())
+                                }
+                            }
+                    };
+                    match(res) { Ok(t) => Vec::push(&mut images, t), Err(e) => err = Some(e) }
+            };
+            i = i + 1usize
+        };
+        match(err) {
+            Some(e) => Err(e),
+            None =>
+                let tex_count = jarr_len(root, "textures");
+                if(tex_count > GLTF_MAX_IMAGES) {
+                    fail("glTF: texture count exceeds safety cap")
+                } else {
+                    let mut textures: Vec<Texture2D> = Vec::with_capacity(tex_count);
+                    let mut terr: Option<String> = None;
+                    let mut ti = 0usize;
+                    while({ ti < tex_count and { terr.is_none() } }) {
+                        match(jarr_at(root, "textures", ti)) {
+                            None => terr = Some(String::from("glTF: bad texture entry")),
+                            Some(tj) =>
+                                match(jget_opt_usize(tj, "source")) {
+                                    Some(si) =>
+                                        if(si >= Vec::len(&images)) {
+                                            terr = Some(
+                                                String::from("glTF: texture source out of range")
+                                            )
+                                        } else {
+                                            Vec::push(&mut textures, clone_texture(&images[si]))
+                                        },
+                                    None => Vec::push(&mut textures, Texture2D::solid(Color::WHITE))
+                                }
+                        };
+                        ti = ti + 1usize
+                    };
+                    match(terr) { Some(e) => Err(e), None => Ok(textures) }
+                }
+        }
+    }
+}
+
+fn parse_materials(root: &Json, tex_count: usize) -> Result<Vec<GltfMaterial>, String> {
+    let mat_count = jarr_len(root, "materials");
+    if(mat_count > GLTF_MAX_MATERIALS) {
+        fail("glTF: material count exceeds 64 safety cap")
+    } else {
+        let mut materials: Vec<GltfMaterial> = Vec::with_capacity(mat_count);
+        let mut err: Option<String> = None;
+        let mut i = 0usize;
+        while({ i < mat_count and { err.is_none() } }) {
+            match(jarr_at(root, "materials", i)) {
+                None => err = Some(String::from("glTF: bad material")),
+                Some(mj) =>
+                    let mut base_col = Color::WHITE;
+                    let mut metallic = 1.0f32;
+                    let mut roughness = 1.0f32;
+                    let mut base_tex: Option<usize> = None;
+                    if(Json::get(mj, "pbrMetallicRoughness")) {
+                        pbr =>
+                            let bc = jget_vec4(pbr, "baseColorFactor", Vec4::ONE);
+                            base_col = Color::rgba(bc.x, bc.y, bc.z, bc.w);
+                            metallic = clamp_f32(
+                                jget_f32(pbr, "metallicFactor", 1.0f32),
+                                0.0f32,
+                                1.0f32
+                            );
+                            roughness = clamp_f32(
+                                jget_f32(pbr, "roughnessFactor", 1.0f32),
+                                0.0f32,
+                                1.0f32
+                            );
+                            if(Json::get(pbr, "baseColorTexture")) {
+                                bt =>
+                                    if(jget_opt_usize(bt, "index")) {
+                                        ti =>
+                                            if(ti >= tex_count) {
+                                                err = Some(String::from(
+                                                    "glTF: baseColorTexture index out of range"
+                                                ))
+                                            } else {
+                                                base_tex = Some(ti)
+                                            }
+                                    };
+                            };
+                    };
+                    if(err.is_none()) {
+                        let em = jget_vec3(mj, "emissiveFactor", Vec3::ZERO);
+                        let am_str = jget_str(mj, "alphaMode");
+                        let am = if(am_str.as_str() == "MASK") { GltfAlphaMode::Mask }
+                        else if(am_str.as_str() == "BLEND") { GltfAlphaMode::Blend }
+                        else { GltfAlphaMode::Opaque };
+                        Vec::push(&mut materials, GltfMaterial {
+                            name: jget_str(mj, "name"),
+                            base_color_factor: base_col,
+                            metallic_factor: metallic,
+                            roughness_factor: roughness,
+                            emissive_factor: em,
+                            alpha_mode: am,
+                            alpha_cutoff: clamp_f32(
+                                jget_f32(mj, "alphaCutoff", 0.5f32),
+                                0.0f32,
+                                1.0f32
+                            ),
+                            double_sided: jget_bool(mj, "doubleSided", false),
+                            base_color_texture: base_tex
+                        })
+                    };
+            };
+            i = i + 1usize
+        };
+        match(err) { Some(e) => Err(e), None => Ok(materials) }
+    }
+}
+
+fn parse_primitive(
+    pj: &Json,
+    accessors: &Vec<AccessorInfo>,
+    views: &Vec<BufView>,
+    buffers: &Vec<Vec<u8>>,
+    mat_count: usize,
+    total_verts: &mut usize,
+    total_tris: &mut usize
+) -> Result<GltfPrimitive, String> {
+    let mode = jget_i64(pj, "mode", 4i64);
+    if(mode != 4i64) {
+        fail("glTF: only TRIANGLES primitive mode (4) is supported")
+    } else {
+        match(Json::get(pj, "attributes")) {
+            None => fail("glTF: primitive missing attributes"),
+            Some(attrs) =>
+                match(jget_opt_usize(attrs, "POSITION")) {
+                    None => fail("glTF: primitive missing POSITION attribute"),
+                    Some(pos_idx) =>
+                        let rem_verts = GLTF_MAX_VERTICES - *total_verts;
+                        match(read_accessor_f32_flat(
+                            pos_idx,
+                            accessors,
+                            views,
+                            buffers,
+                            rem_verts
+                        )) {
+                            Err(e) => Err(e),
+                            Ok((vc, pnc, pos_data)) =>
+                                if(pnc != 3usize) {
+                                    fail("glTF: POSITION must be VEC3")
+                                } else if(*total_verts + vc > GLTF_MAX_VERTICES) {
+                                    fail("glTF: vertex count exceeds 100k safety cap")
+                                } else {
+                                    *total_verts = *total_verts + vc;
+                                    let mut err: Option<String> = None;
+                                    let mut has_normals = false;
+                                    let mut nrm_data: Vec<f32> = Vec::new();
+                                    if(jget_opt_usize(attrs, "NORMAL")) {
+                                        nid =>
+                                            match(read_accessor_f32_flat(
+                                                nid,
+                                                accessors,
+                                                views,
+                                                buffers,
+                                                vc
+                                            )) {
+                                                Err(e) => err = Some(e),
+                                                Ok((ncnt, nnc, nd)) =>
+                                                    if(ncnt != vc or { nnc != 3usize }) {
+                                                        err = Some(String::from(
+                                                            "glTF: NORMAL count/type mismatch"
+                                                        ))
+                                                    } else {
+                                                        nrm_data = nd;
+                                                        has_normals = true
+                                                    }
+                                            }
+                                    };
+                                    let mut has_uv = false;
+                                    let mut uv_data: Vec<f32> = Vec::new();
+                                    if(err.is_none()) {
+                                        if(jget_opt_usize(attrs, "TEXCOORD_0")) {
+                                            tid =>
+                                                match(read_accessor_f32_flat(
+                                                    tid,
+                                                    accessors,
+                                                    views,
+                                                    buffers,
+                                                    vc
+                                                )) {
+                                                    Err(e) => err = Some(e),
+                                                    Ok((tcnt, tnc, td)) =>
+                                                        if(tcnt != vc or { tnc != 2usize }) {
+                                                            err = Some(String::from(
+                                                                "glTF: TEXCOORD_0 mismatch"
+                                                            ))
+                                                        } else {
+                                                            uv_data = td;
+                                                            has_uv = true
+                                                        }
+                                                }
+                                        };
+                                    };
+                                    let mut col_comps = 0usize;
+                                    let mut col_data: Vec<f32> = Vec::new();
+                                    if(err.is_none()) {
+                                        if(jget_opt_usize(attrs, "COLOR_0")) {
+                                            cid =>
+                                                match(read_accessor_f32_flat(
+                                                    cid,
+                                                    accessors,
+                                                    views,
+                                                    buffers,
+                                                    vc
+                                                )) {
+                                                    Err(e) => err = Some(e),
+                                                    Ok((ccnt, cnc, cd)) =>
+                                                        if(ccnt != vc
+                                                            or {
+                                                                cnc != 3usize and { cnc != 4usize }
+                                                            }) {
+                                                            err = Some(String::from(
+                                                                "glTF: COLOR_0 mismatch"
+                                                            ))
+                                                        } else {
+                                                            col_data = cd;
+                                                            col_comps = cnc
+                                                        }
+                                                }
+                                        };
+                                    };
+                                    let mut indices: Vec<u32> = Vec::new();
+                                    if(err.is_none()) {
+                                        let rem_inds = (GLTF_MAX_TRIANGLES - *total_tris) * 3usize;
+                                        match(jget_opt_usize(pj, "indices")) {
+                                            Some(iid) =>
+                                                match(read_accessor_indices(
+                                                    iid,
+                                                    accessors,
+                                                    views,
+                                                    buffers,
+                                                    rem_inds
+                                                )) {
+                                                    Err(e) => err = Some(e),
+                                                    Ok(v) => indices = v
+                                                },
+                                            None =>
+                                                if(vc > rem_inds) {
+                                                    err = Some(String::from(
+                                                        "glTF: triangle count exceeds 150k cap"
+                                                    ))
+                                                } else {
+                                                    for(0usize..vc) {
+                                                        k => Vec::push(&mut indices, k as u32)
+                                                    };
+                                                }
+                                        };
+                                    };
+                                    let mut mat_idx: Option<usize> = None;
+                                    if(err.is_none()) {
+                                        let ic = Vec::len(&indices);
+                                        if(ic % 3usize != 0usize) {
+                                            err = Some(String::from(
+                                                "glTF: triangle index count not divisible by 3"
+                                            ))
+                                        } else {
+                                            let tri_count = ic / 3usize;
+                                            if(*total_tris + tri_count > GLTF_MAX_TRIANGLES) {
+                                                err = Some(String::from(
+                                                    "glTF: triangle count exceeds 150k safety cap"
+                                                ))
+                                            } else {
+                                                *total_tris = *total_tris + tri_count;
+                                                for(0usize..ic) {
+                                                    k =>
+                                                        if((indices[k] as usize) >= vc
+                                                            and { err.is_none() }) {
+                                                            err = Some(String::from(
+                                                                "glTF: index out of vertex bounds"
+                                                            ))
+                                                        };
+                                                };
+                                            };
+                                        };
+                                    };
+                                    if(err.is_none()) {
+                                        if(jget_opt_usize(pj, "material")) {
+                                            m_id =>
+                                                if(m_id >= mat_count) {
+                                                    err = Some(String::from(
+                                                        "glTF: primitive material out of range"
+                                                    ))
+                                                } else {
+                                                    mat_idx = Some(m_id)
+                                                }
+                                        };
+                                    };
+                                    match(err) {
+                                        Some(e) => Err(e),
+                                        None =>
+                                            let mut verts: Vec<RenderVertex> = Vec::with_capacity(
+                                                vc
+                                            );
+                                            for(0usize..vc) {
+                                                v =>
+                                                    let pos = Vec3::new(
+                                                        pos_data[v * 3usize],
+                                                        pos_data[v * 3usize + 1usize],
+                                                        pos_data[v * 3usize + 2usize]
+                                                    );
+                                                    let nrm = if(has_normals) {
+                                                        Vec3::new(
+                                                            nrm_data[v * 3usize],
+                                                            nrm_data[v * 3usize + 1usize],
+                                                            nrm_data[v * 3usize + 2usize]
+                                                        ).normalize_or(Vec3::UP)
+                                                    } else { Vec3::UP };
+                                                    let uv = if(has_uv) {
+                                                        Vec2::new(
+                                                            uv_data[v * 2usize],
+                                                            uv_data[v * 2usize + 1usize]
+                                                        )
+                                                    } else { Vec2::ZERO };
+                                                    let col = if(col_comps == 4usize) {
+                                                        Color::rgba(
+                                                            col_data[v * 4usize],
+                                                            col_data[v * 4usize + 1usize],
+                                                            col_data[v * 4usize + 2usize],
+                                                            col_data[v * 4usize + 3usize]
+                                                        )
+                                                    } else if(col_comps == 3usize) {
+                                                        Color::rgb(
+                                                            col_data[v * 3usize],
+                                                            col_data[v * 3usize + 1usize],
+                                                            col_data[v * 3usize + 2usize]
+                                                        )
+                                                    } else { Color::WHITE };
+                                                    Vec::push(
+                                                        &mut verts,
+                                                        RenderVertex::new(pos, nrm, uv, col)
+                                                    )
+                                            };
+                                            if(not(has_normals)) {
+                                                generate_smooth_normals(&mut verts, &indices)
+                                            };
+                                            Ok(GltfPrimitive {
+                                                mesh: MeshData::new(verts, indices),
+                                                material_index: mat_idx
+                                            })
+                                    }
+                                }
+                        }
+                }
+        }
+    }
+}
+
+fn parse_meshes(
+    root: &Json,
+    accessors: &Vec<AccessorInfo>,
+    views: &Vec<BufView>,
+    buffers: &Vec<Vec<u8>>,
+    mat_count: usize
+) -> Result<(Vec<GltfMesh>, usize, usize), String> {
+    let mesh_count = jarr_len(root, "meshes");
+    let mut meshes: Vec<GltfMesh> = Vec::with_capacity(mesh_count);
+    let mut total_verts = 0usize;
+    let mut total_tris = 0usize;
+    let mut err: Option<String> = None;
+    let mut mi = 0usize;
+    while({ mi < mesh_count and { err.is_none() } }) {
+        match(jarr_at(root, "meshes", mi)) {
+            None => err = Some(String::from("glTF: bad mesh")),
+            Some(mj) =>
+                let prim_count = jarr_len(mj, "primitives");
+                let mut prims: Vec<GltfPrimitive> = Vec::with_capacity(prim_count);
+                let mut pi = 0usize;
+                while({ pi < prim_count and { err.is_none() } }) {
+                    match(jarr_at(mj, "primitives", pi)) {
+                        None => err = Some(String::from("glTF: bad primitive")),
+                        Some(pj) =>
+                            match(parse_primitive(
+                                pj,
+                                accessors,
+                                views,
+                                buffers,
+                                mat_count,
+                                &mut total_verts,
+                                &mut total_tris
+                            )) {
+                                Ok(p) => Vec::push(&mut prims, p),
+                                Err(e) => err = Some(e)
+                            }
+                    };
+                    pi = pi + 1usize
+                };
+                if(err.is_none()) {
+                    Vec::push(&mut meshes, GltfMesh {
+                        name: jget_str(mj, "name"),
+                        primitives: prims
+                    })
+                };
+        };
+        mi = mi + 1usize
+    };
+    match(err) { Some(e) => Err(e), None => Ok((meshes, total_verts, total_tris)) }
+}
+
+fn parse_nodes_and_roots(
+    root: &Json,
+    mesh_count: usize
+) -> Result<(Vec<GltfNode>, Vec<usize>), String> {
+    let node_count = jarr_len(root, "nodes");
+    if(node_count > GLTF_MAX_NODES) {
+        fail("glTF: node count exceeds 256 safety cap")
+    } else {
+        let mut nodes: Vec<GltfNode> = Vec::with_capacity(node_count);
+        let mut err: Option<String> = None;
+        let mut ni = 0usize;
+        while({ ni < node_count and { err.is_none() } }) {
+            match(jarr_at(root, "nodes", ni)) {
+                None => err = Some(String::from("glTF: bad node")),
+                Some(nj) =>
+                    let mut has_mat = false;
+                    let mut t = Vec3::ZERO;
+                    let mut r = Quat::IDENTITY;
+                    let mut s = Vec3::ONE;
+                    let mut local_mat = Mat4::IDENTITY;
+                    match(Json::get(nj, "matrix")) {
+                        Some(ma) =>
+                            if(json_len(ma) != 16usize) {
+                                err = Some(String::from("glTF: node matrix must have 16 floats"))
+                            } else {
+                                has_mat = true;
+                                local_mat = Mat4::from_cols(
+                                    Vec4::new(
+                                        json_f32_at(ma, 0usize, 1.0f32),
+                                        json_f32_at(ma, 1usize, 0.0f32),
+                                        json_f32_at(ma, 2usize, 0.0f32),
+                                        json_f32_at(ma, 3usize, 0.0f32)
+                                    ),
+                                    Vec4::new(
+                                        json_f32_at(ma, 4usize, 0.0f32),
+                                        json_f32_at(ma, 5usize, 1.0f32),
+                                        json_f32_at(ma, 6usize, 0.0f32),
+                                        json_f32_at(ma, 7usize, 0.0f32)
+                                    ),
+                                    Vec4::new(
+                                        json_f32_at(ma, 8usize, 0.0f32),
+                                        json_f32_at(ma, 9usize, 0.0f32),
+                                        json_f32_at(ma, 10usize, 1.0f32),
+                                        json_f32_at(ma, 11usize, 0.0f32)
+                                    ),
+                                    Vec4::new(
+                                        json_f32_at(ma, 12usize, 0.0f32),
+                                        json_f32_at(ma, 13usize, 0.0f32),
+                                        json_f32_at(ma, 14usize, 0.0f32),
+                                        json_f32_at(ma, 15usize, 1.0f32)
+                                    )
+                                )
+                            },
+                        None =>
+                            t = jget_vec3(nj, "translation", Vec3::ZERO);
+                            let rv = jget_vec4(
+                                nj,
+                                "rotation",
+                                Vec4::new(0.0f32, 0.0f32, 0.0f32, 1.0f32)
+                            );
+                            r = Quat::from_xyzw(rv.x, rv.y, rv.z, rv.w).normalize();
+                            s = jget_vec3(nj, "scale", Vec3::ONE);
+                            local_mat = Mat4::from_trs(t, r, s)
+                    };
+                    let cc = jarr_len(nj, "children");
+                    let mut kids: Vec<usize> = Vec::with_capacity(cc);
+                    for(0usize..cc) {
+                        k =>
+                            let ci = match(jarr_at(nj, "children", k)) {
+                                Some(v) => json_i64(v, -1i64),
+                                None => -1i64
+                            };
+                            if(ci < 0i64 or { (ci as usize) >= node_count }) {
+                                if(err.is_none()) {
+                                    err = Some(String::from("glTF: child node index out of range"))
+                                };
+                            } else {
+                                Vec::push(&mut kids, ci as usize)
+                            };
+                    };
+                    let mut mesh_idx: Option<usize> = None;
+                    if(jget_opt_usize(nj, "mesh")) {
+                        mid =>
+                            if(mid >= mesh_count) {
+                                if(err.is_none()) {
+                                    err = Some(String::from("glTF: node mesh index out of range"))
+                                };
+                            } else {
+                                mesh_idx = Some(mid)
+                            }
+                    };
+                    if(err.is_none()) {
+                        Vec::push(&mut nodes, GltfNode {
+                            name: jget_str(nj, "name"),
+                            translation: t,
+                            rotation: r,
+                            scale: s,
+                            has_matrix: has_mat,
+                            local_matrix: local_mat,
+                            world_matrix: local_mat,
+                            parent: None,
+                            children: kids,
+                            mesh_index: mesh_idx
+                        })
+                    };
+            };
+            ni = ni + 1usize
+        };
+
+        if(err.is_none()) {
+            for(0usize..node_count) {
+                pi =>
+                    let cc = Vec::len(&nodes[pi].children);
+                    for(0usize..cc) {
+                        k =>
+                            let ci = nodes[pi].children[k];
+                            if(ci == pi) {
+                                if(err.is_none()) {
+                                    err = Some(String::from("glTF: node cannot be its own child"))
+                                };
+                            } else {
+                                match(nodes[ci].parent) {
+                                    Some(_) =>
+                                        if(err.is_none()) {
+                                            err = Some(
+                                                String::from("glTF: node has multiple parents")
+                                            )
+                                        };,
+                                    None => nodes[ci].parent = Some(pi)
+                                }
+                            };
+                    };
+            };
+        };
+
+        let mut root_nodes: Vec<usize> = Vec::new();
+        if(err.is_none()) {
+            let scene_count = jarr_len(root, "scenes");
+            if(scene_count > 0usize) {
+                let def_scene = jget_i64(root, "scene", 0i64);
+                let si = if(def_scene >= 0i64 and { (def_scene as usize) < scene_count }) {
+                    def_scene as usize
+                } else { 0usize };
+                if(jarr_at(root, "scenes", si)) {
+                    sj =>
+                        let rn = jarr_len(sj, "nodes");
+                        for(0usize..rn) {
+                            k =>
+                                let nid = match(jarr_at(sj, "nodes", k)) {
+                                    Some(v) => json_i64(v, -1i64),
+                                    None => -1i64
+                                };
+                                if(nid < 0i64 or { (nid as usize) >= node_count }) {
+                                    if(err.is_none()) {
+                                        err = Some(
+                                            String::from("glTF: scene root node out of range")
+                                        )
+                                    };
+                                } else {
+                                    Vec::push(&mut root_nodes, nid as usize)
+                                };
+                        };
+                };
+            } else {
+                for(0usize..node_count) {
+                    idx =>
+                        match(nodes[idx].parent) {
+                            None => Vec::push(&mut root_nodes, idx),
+                            Some(_) => ()
+                        }
+                };
+            };
+        };
+        match(err) { Some(e) => Err(e), None => Ok((nodes, root_nodes)) }
+    }
+}
+
+fn parse_animations(
+    root: &Json,
+    accessors: &Vec<AccessorInfo>,
+    views: &Vec<BufView>,
+    buffers: &Vec<Vec<u8>>,
+    node_count: usize
+) -> Result<Vec<GltfAnimationClip>, String> {
+    let anim_count = jarr_len(root, "animations");
+    if(anim_count > GLTF_MAX_ANIMATIONS) {
+        fail("glTF: animation count exceeds 32 safety cap")
+    } else {
+        let mut animations: Vec<GltfAnimationClip> = Vec::with_capacity(anim_count);
+        let mut err: Option<String> = None;
+        let mut ai = 0usize;
+        while({ ai < anim_count and { err.is_none() } }) {
+            match(jarr_at(root, "animations", ai)) {
+                None => err = Some(String::from("glTF: bad animation")),
+                Some(aj) =>
+                    let samp_count = jarr_len(aj, "samplers");
+                    let chan_count = jarr_len(aj, "channels");
+                    let mut channels: Vec<GltfAnimChannel> = Vec::with_capacity(chan_count);
+                    let mut duration = 0.0f32;
+                    let mut ci = 0usize;
+                    while({ ci < chan_count and { err.is_none() } }) {
+                        match(jarr_at(aj, "channels", ci)) {
+                            None => err = Some(String::from("glTF: bad animation channel")),
+                            Some(cj) =>
+                                match(jget_opt_usize(cj, "sampler")) {
+                                    None =>
+                                        err = Some(
+                                            String::from("glTF: animation channel missing sampler")
+                                        ),
+                                    Some(samp_idx) =>
+                                        if(samp_idx >= samp_count) {
+                                            err = Some(String::from(
+                                                "glTF: animation sampler index out of range"
+                                            ))
+                                        } else {
+                                            match(Json::get(cj, "target")) {
+                                                None =>
+                                                    err = Some(String::from(
+                                                        "glTF: animation channel missing target"
+                                                    )),
+                                                Some(target) =>
+                                                    if(jget_opt_usize(target, "node")) {
+                                                        target_node =>
+                                                            if(target_node >= node_count) {
+                                                                err = Some(String::from(
+                                                                    "glTF: anim target node OOB"
+                                                                ))
+                                                            } else {
+                                                                let pstr = jget_str(target, "path");
+                                                                let pi = if(pstr.as_str()
+                                                                    == "translation") {
+                                                                    Some((
+                                                                        GltfAnimPath::Translation,
+                                                                        3usize
+                                                                    ))
+                                                                } else if(pstr.as_str()
+                                                                    == "rotation") {
+                                                                    Some((
+                                                                        GltfAnimPath::Rotation,
+                                                                        4usize
+                                                                    ))
+                                                                } else if(pstr.as_str()
+                                                                    == "scale") {
+                                                                    Some((
+                                                                        GltfAnimPath::Scale,
+                                                                        3usize
+                                                                    ))
+                                                                } else { None };
+                                                                if(pi) {
+                                                                    (path, expect_nc) =>
+                                                                        match(parse_anim_channel(
+                                                                            aj,
+                                                                            samp_idx,
+                                                                            target_node,
+                                                                            path,
+                                                                            expect_nc,
+                                                                            accessors,
+                                                                            views,
+                                                                            buffers
+                                                                        )) {
+                                                                            Err(e) => err = Some(e),
+                                                                            Ok((ch, tmax)) =>
+                                                                                if(tmax
+                                                                                    > duration) {
+                                                                                    duration = tmax
+                                                                                };
+                                                                                Vec::push(
+                                                                                    &mut channels,
+                                                                                    ch
+                                                                                )
+                                                                        }
+                                                                };
+                                                            }
+                                                    };
+                                            }
+                                        }
+                                }
+                        };
+                        ci = ci + 1usize
+                    };
+                    if(err.is_none()) {
+                        Vec::push(&mut animations, GltfAnimationClip {
+                            name: jget_str(aj, "name"),
+                            duration: duration,
+                            channels: channels
+                        })
+                    };
+            };
+            ai = ai + 1usize
+        };
+        match(err) { Some(e) => Err(e), None => Ok(animations) }
+    }
+}
+
+fn parse_anim_channel(
+    aj: &Json,
+    samp_idx: usize,
+    target_node: usize,
+    path: GltfAnimPath,
+    expect_nc: usize,
+    accessors: &Vec<AccessorInfo>,
+    views: &Vec<BufView>,
+    buffers: &Vec<Vec<u8>>
+) -> Result<(GltfAnimChannel, f32), String> {
+    match(jarr_at(aj, "samplers", samp_idx)) {
+        None => fail("glTF: bad animation sampler"),
+        Some(sj) =>
+            match((jget_opt_usize(sj, "input"), jget_opt_usize(sj, "output"))) {
+                (Some(in_acc), Some(out_acc)) =>
+                    let istr = jget_str(sj, "interpolation");
+                    let interp = if(istr.as_str() == "STEP") { GltfAnimInterp::Step }
+                    else if(istr.as_str() == "CUBICSPLINE") { GltfAnimInterp::CubicSpline }
+                    else { GltfAnimInterp::Linear };
+                    match(read_accessor_f32_flat(in_acc, accessors, views, buffers, 16384usize)) {
+                        Err(e) => Err(e),
+                        Ok((tcnt, tnc, times)) =>
+                            if(tcnt == 0usize or { tnc != 1usize }) {
+                                fail("glTF: animation input must be non-empty SCALAR")
+                            } else {
+                                match(read_accessor_f32_flat(
+                                    out_acc,
+                                    accessors,
+                                    views,
+                                    buffers,
+                                    49152usize
+                                )) {
+                                    Err(e) => Err(e),
+                                    Ok((ocnt, onc, odata)) =>
+                                        let mult = if(interp == GltfAnimInterp::CubicSpline) {
+                                            3usize
+                                        } else { 1usize };
+                                        if(onc != expect_nc or { ocnt != tcnt * mult }) {
+                                            fail("glTF: animation output count/type mismatch")
+                                        } else {
+                                            let mut values: Vec<Vec4> = Vec::with_capacity(ocnt);
+                                            for(0usize..ocnt) {
+                                                k =>
+                                                    let base = k * onc;
+                                                    let w = if(onc == 4usize) {
+                                                        odata[base + 3usize]
+                                                    } else { 0.0f32 };
+                                                    Vec::push(&mut values, Vec4::new(
+                                                        odata[base],
+                                                        odata[base + 1usize],
+                                                        odata[base + 2usize],
+                                                        w
+                                                    ))
+                                            };
+                                            let tmax = times[tcnt - 1usize];
+                                            Ok((
+                                                GltfAnimChannel {
+                                                    target_node: target_node,
+                                                    path: path,
+                                                    interpolation: interp,
+                                                    times: times,
+                                                    values: values
+                                                },
+                                                tmax
+                                            ))
+                                        }
+                                }
+                            }
+                    },
+                _ => fail("glTF: animation sampler missing input/output")
+            }
+    }
+}
+
+// =========================================================================
+// Main GLB Loader
+// =========================================================================
+
+fn parse_gltf_root(root: &Json, bin_chunk: &Vec<u8>) -> Result<GltfScene, String> {
+    let ver_ok = match(Json::get(root, "asset")) {
+        Some(a) => jget_str(a, "version").as_str().starts_with("2"),
+        None => false
+    };
+    if(not(ver_ok)) {
+        fail("glTF: missing or unsupported asset version (expected 2.x)")
+    } else {
+        match(parse_buffers(root, bin_chunk)) {
+            Err(e) => Err(e),
+            Ok(buffers) =>
+                match(parse_buffer_views(root, &buffers)) {
+                    Err(e) => Err(e),
+                    Ok(views) =>
+                        match(parse_accessors(root)) {
+                            Err(e) => Err(e),
+                            Ok(accessors) =>
+                                match(parse_textures(root, &views, &buffers)) {
+                                    Err(e) => Err(e),
+                                    Ok(textures) =>
+                                        match(parse_materials(root, Vec::len(&textures))) {
+                                            Err(e) => Err(e),
+                                            Ok(materials) =>
+                                                match(parse_meshes(
+                                                    root,
+                                                    &accessors,
+                                                    &views,
+                                                    &buffers,
+                                                    Vec::len(&materials)
+                                                )) {
+                                                    Err(e) => Err(e),
+                                                    Ok((meshes, tv, tt)) =>
+                                                        match(parse_nodes_and_roots(
+                                                            root,
+                                                            Vec::len(&meshes)
+                                                        )) {
+                                                            Err(e) => Err(e),
+                                                            Ok((nodes, roots)) =>
+                                                                match(parse_animations(
+                                                                    root,
+                                                                    &accessors,
+                                                                    &views,
+                                                                    &buffers,
+                                                                    Vec::len(&nodes)
+                                                                )) {
+                                                                    Err(e) => Err(e),
+                                                                    Ok(anims) =>
+                                                                        let mut scene = GltfScene {
+                                                                            meshes: meshes,
+                                                                            materials: materials,
+                                                                            textures: textures,
+                                                                            nodes: nodes,
+                                                                            root_nodes: roots,
+                                                                            animations: anims,
+                                                                            total_vertices: tv,
+                                                                            total_triangles: tt
+                                                                        };
+                                                                        match(scene.compute_world_transforms()) {
+                                                                            Ok(_) => Ok(scene),
+                                                                            Err(e) => Err(e)
+                                                                        }
+                                                                }
+                                                        }
+                                                }
+                                        }
+                                }
+                        }
+                }
+        }
+    }
+}
+
+pub fn load_glb(bytes: &Vec<u8>) -> Result<GltfScene, String> {
+    let total_len = Vec::len(bytes);
+    if(total_len < 20usize) {
+        fail("GLB: file too small (< 20 bytes)")
+    } else if(total_len > GLTF_MAX_FILE_BYTES) {
+        fail("GLB: file exceeds 16 MB safety cap")
+    } else {
+        let magic = rd_u32_le(bytes, 0usize);
+        let version = rd_u32_le(bytes, 4usize);
+        let declared_len = rd_u32_le(bytes, 8usize) as usize;
+        if(magic != GLB_MAGIC) {
+            fail("GLB: bad magic header (expected glTF)")
+        } else if(version != GLB_VERSION) {
+            fail("GLB: unsupported version (expected 2)")
+        } else if(declared_len < 20usize or { declared_len > total_len }
+            or { declared_len > GLTF_MAX_FILE_BYTES }) {
+            fail("GLB: invalid declared total length")
+        } else {
+            let mut off = 12usize;
+            let mut have_json = false;
+            let mut json_bytes: Vec<u8> = Vec::new();
+            let mut bin_chunk: Vec<u8> = Vec::new();
+            let mut chunk_idx = 0usize;
+            let mut err: Option<String> = None;
+            while({ off + 8usize <= declared_len and { err.is_none() } }) {
+                let clen = rd_u32_le(bytes, off) as usize;
+                let ctype = rd_u32_le(bytes, off + 4usize);
+                let start = off + 8usize;
+                if(clen > declared_len or { start + clen > declared_len }) {
+                    err = Some(String::from("GLB: chunk length exceeds container bounds"))
+                } else if(chunk_idx == 0usize and { ctype != GLB_CHUNK_JSON }) {
+                    err = Some(String::from("GLB: first chunk must be JSON (0x4E4F534A)"))
+                } else {
+                    if(ctype == GLB_CHUNK_JSON) {
+                        if(have_json) {
+                            err = Some(String::from("GLB: duplicate JSON chunk"))
+                        } else {
+                            json_bytes = clone_bytes(bytes, start, clen);
+                            have_json = true
+                        };
+                    } else if(ctype == GLB_CHUNK_BIN) {
+                        if(Vec::len(&bin_chunk) == 0usize) {
+                            bin_chunk = clone_bytes(bytes, start, clen)
+                        };
+                    } else { () };
+                    let padded = ((clen + 3usize) / 4usize) * 4usize;
+                    if(padded > declared_len - start) {
+                        off = declared_len
+                    } else {
+                        off = start + padded
+                    };
+                    chunk_idx = chunk_idx + 1usize
+                };
+            };
+            match(err) {
+                Some(e) => Err(e),
+                None =>
+                    if(not(have_json)) {
+                        fail("GLB: missing JSON chunk")
+                    } else {
+                        match(String::from_utf8(json_bytes)) {
+                            Err(_) => fail("GLB: JSON chunk is not valid UTF-8"),
+                            Ok(json_text) =>
+                                match(Json::parse(json_text.as_str())) {
+                                    Err(e) => Err(String::from("GLB: invalid JSON: ") + e.what),
+                                    Ok(root) => parse_gltf_root(&root, &bin_chunk)
+                                }
+                        }
+                    }
+            }
+        }
+    }
+}
+
+// =========================================================================
+// Keyframe TRS Animation Sampling
+// =========================================================================
+
+fn eval_channel_vec4(ch: &GltfAnimChannel, time_s: f32) -> Vec4 {
+    let n = Vec::len(&ch.times);
+    if(n == 0usize) {
+        Vec4::ZERO
+    } else {
+        let is_cubic = ch.interpolation == GltfAnimInterp::CubicSpline;
+        if(n == 1usize or { time_s <= ch.times[0] }) {
+            if(is_cubic) { ch.values[1] } else { ch.values[0] }
+        } else {
+            let last = n - 1usize;
+            if(time_s >= ch.times[last]) {
+                if(is_cubic) { ch.values[last * 3usize + 1usize] } else { ch.values[last] }
+            } else {
+                let mut k0 = 0usize;
+                while({ k0 + 1usize < n and { ch.times[k0 + 1usize] <= time_s } }) {
+                    k0 = k0 + 1usize
+                };
+                let k1 = if(k0 + 1usize < n) { k0 + 1usize } else { last };
+                let t0 = ch.times[k0];
+                let t1 = ch.times[k1];
+                let dt = t1 - t0;
+                let alpha = if(dt > 0.000001f32) {
+                    clamp_f32((time_s - t0) / dt, 0.0f32, 1.0f32)
+                } else { 0.0f32 };
+                if(ch.interpolation == GltfAnimInterp::Step) {
+                    ch.values[k0]
+                } else if(is_cubic) {
+                    let p0 = ch.values[k0 * 3usize + 1usize];
+                    let m0 = ch.values[k0 * 3usize + 2usize].scale(dt);
+                    let a1 = ch.values[k1 * 3usize].scale(dt);
+                    let p1 = ch.values[k1 * 3usize + 1usize];
+                    let t2 = alpha * alpha;
+                    let t3 = t2 * alpha;
+                    let h00 = 2.0f32 * t3 - 3.0f32 * t2 + 1.0f32;
+                    let h10 = t3 - 2.0f32 * t2 + alpha;
+                    let h01 = -2.0f32 * t3 + 3.0f32 * t2;
+                    let h11 = t3 - t2;
+                    p0.scale(h00) + m0.scale(h10) + p1.scale(h01) + a1.scale(h11)
+                } else {
+                    let v0 = ch.values[k0];
+                    let v1 = ch.values[k1];
+                    if(ch.path == GltfAnimPath::Rotation) {
+                        let q0 = Quat::from_xyzw(v0.x, v0.y, v0.z, v0.w).normalize();
+                        let q1 = Quat::from_xyzw(v1.x, v1.y, v1.z, v1.w).normalize();
+                        let qr = q0.slerp(q1, alpha);
+                        Vec4::new(qr.x, qr.y, qr.z, qr.w)
+                    } else {
+                        v0.lerp(v1, alpha)
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn sample_animation(clip: &GltfAnimationClip, time_s: f32) -> Vec<GltfNodePoseSample> {
+    let mut out: Vec<GltfNodePoseSample> = Vec::new();
+    let cc = Vec::len(&clip.channels);
+    for(0usize..cc) {
+        i =>
+            let ch = &clip.channels[i];
+            let v = eval_channel_vec4(ch, time_s);
+            let mut slot = Vec::len(&out);
+            for(0usize..Vec::len(&out)) {
+                j => if(out[j].node_index == ch.target_node) { slot = j };
+            };
+            if(slot == Vec::len(&out)) {
+                Vec::push(&mut out, GltfNodePoseSample {
+                    node_index: ch.target_node,
+                    translation: None,
+                    rotation: None,
+                    scale: None
+                })
+            };
+            match(ch.path) {
+                GltfAnimPath::Translation => out[slot].translation = Some(Vec3::new(v.x, v.y, v.z)),
+                GltfAnimPath::Rotation =>
+                    out[slot].rotation = Some(Quat::from_xyzw(v.x, v.y, v.z, v.w).normalize()),
+                GltfAnimPath::Scale => out[slot].scale = Some(Vec3::new(v.x, v.y, v.z))
+            };
+    };
+    out
+}
+
+pub fn apply_animation_sample(
+    scene: &mut GltfScene,
+    samples: &Vec<GltfNodePoseSample>
+) -> Result<(), String> {
+    let nc = Vec::len(&scene.nodes);
+    for(0usize..Vec::len(samples)) {
+        i =>
+            let s = samples[i];
+            if(s.node_index < nc) {
+                if(s.translation) { t => scene.nodes[s.node_index].translation = t };
+                if(s.rotation) { r => scene.nodes[s.node_index].rotation = r };
+                if(s.scale) { sc => scene.nodes[s.node_index].scale = sc };
+                scene.nodes[s.node_index].has_matrix = false;
+                scene.nodes[s.node_index].local_matrix = Mat4::from_trs(
+                    scene.nodes[s.node_index].translation,
+                    scene.nodes[s.node_index].rotation,
+                    scene.nodes[s.node_index].scale
+                )
+            };
+    };
+    scene.compute_world_transforms()
+}
+
+// =========================================================================
+// SceneDrawList Upload Helper
+// =========================================================================
+
+pub fn upload_gltf_scene(gltf: &GltfScene, scene: &mut SceneDrawList) -> UploadedGltfScene {
+    let tc = Vec::len(&gltf.textures);
+    let mut texture_ids: Vec<usize> = Vec::with_capacity(tc);
+    for(0usize..tc) {
+        i => Vec::push(
+            &mut texture_ids,
+            SceneDrawList::add_texture(scene, clone_texture(&gltf.textures[i]))
+        )
+    };
+
+    let mc = Vec::len(&gltf.materials);
+    let mut material_ids: Vec<usize> = Vec::with_capacity(mc);
+    for(0usize..mc) {
+        i =>
+            let gm = &gltf.materials[i];
+            let tid = match(gm.base_color_texture) {
+                Some(ti) => if(ti < Vec::len(&texture_ids)) { Some(texture_ids[ti]) } else { None },
+                None => None
+            };
+            Vec::push(
+                &mut material_ids,
+                SceneDrawList::add_material(scene, gm.to_render_material(tid))
+            )
+    };
+
+    let mesh_count = Vec::len(&gltf.meshes);
+    let mut mesh_ids: Vec<usize> = Vec::new();
+    let mut mesh_prim_start: Vec<usize> = Vec::with_capacity(mesh_count);
+    let mut mesh_prim_len: Vec<usize> = Vec::with_capacity(mesh_count);
+    let mut prim_mat_opt: Vec<Option<usize>> = Vec::new();
+    let mut need_default_mat = false;
+    for(0usize..mesh_count) {
+        mi =>
+            Vec::push(&mut mesh_prim_start, Vec::len(&mesh_ids));
+            let pc = Vec::len(&gltf.meshes[mi].primitives);
+            Vec::push(&mut mesh_prim_len, pc);
+            for(0usize..pc) {
+                pi =>
+                    let prim = &gltf.meshes[mi].primitives[pi];
+                    let mid = SceneDrawList::add_mesh(scene, clone_mesh(&prim.mesh));
+                    Vec::push(&mut mesh_ids, mid);
+                    Vec::push(&mut prim_mat_opt, prim.material_index);
+                    match(prim.material_index) { None => need_default_mat = true, Some(_) => () }
+            };
+    };
+
+    let default_mat_id = if(need_default_mat) {
+        Some(SceneDrawList::add_material(scene, Material::default_pbr(Color::WHITE)))
+    } else { None };
+
+    let mut draw_ids: Vec<usize> = Vec::new();
+    let mut draws: Vec<UploadedGltfDraw> = Vec::new();
+    let nc = Vec::len(&gltf.nodes);
+    for(0usize..nc) {
+        ni =>
+            if(gltf.nodes[ni].mesh_index) {
+                mi =>
+                    if(mi < mesh_count) {
+                        let start = mesh_prim_start[mi];
+                        let len = mesh_prim_len[mi];
+                        let world = gltf.nodes[ni].world_matrix;
+                        for(0usize..len) {
+                            k =>
+                                let slot = start + k;
+                                let scene_mid = mesh_ids[slot];
+                                let scene_mat = match(prim_mat_opt[slot]) {
+                                    Some(gi) => material_ids[gi],
+                                    None => default_mat_id else { 0usize }
+                                };
+                                let draw_idx = Vec::len(&scene.draws);
+                                SceneDrawList::draw_mesh(scene, scene_mid, scene_mat, world, None);
+                                Vec::push(&mut draw_ids, draw_idx);
+                                Vec::push(&mut draws, UploadedGltfDraw {
+                                    node_index: ni,
+                                    mesh_id: scene_mid,
+                                    material_id: scene_mat,
+                                    draw_index: draw_idx,
+                                    world_matrix: world
+                                })
+                        };
+                    };
+            };
+    };
+
+    UploadedGltfScene {
+        texture_ids: texture_ids,
+        material_ids: material_ids,
+        default_material_id: default_mat_id,
+        mesh_ids: mesh_ids,
+        draw_ids: draw_ids,
+        draws: draws
+    }
+}

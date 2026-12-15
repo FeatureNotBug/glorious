@@ -21,10 +21,14 @@ use nexus_render::raster::{SoftwareRenderer, RenderTarget, ClipVert, SKY_ID, pro
     skin_vertex, clip_near, shade_fragment};
 use nexus_render::webgpu::{CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE, SHADOW_UNIFORM_SIZE,
     UNIFORM_STRIDE, VERTEX_STRIDE, LINE_VERTEX_STRIDE, BONE_MATRIX_SIZE, POINT_LIGHT_SIZE,
-    SKIN_OUTPUT_FLOATS, scene_wgsl, scene_lit_shadow_wgsl, shadow_wgsl, bloom_wgsl, particle_wgsl,
-    skinning_compute_wgsl, pack_frame, pack_shadow_uniforms, pack_skinning_input,
-    emulate_skinning_compute, skinning_workgroups, vertex_layout_json, read_u32_le, read_f32_le,
-    read_u16_le, put_f32, gpu_skin_mesh};
+    SKIN_OUTPUT_FLOATS, scene_wgsl, shadow_wgsl, particle_wgsl, skinning_compute_wgsl, pack_frame,
+    pack_shadow_uniforms, pack_skinning_input, emulate_skinning_compute, skinning_workgroups,
+    vertex_layout_json, read_u32_le, read_f32_le, read_u16_le, put_f32, put_u32, put_u16,
+    gpu_skin_mesh};
+use nexus_render::shaders::{scene_lit_shadow_wgsl, bloom_wgsl, fxaa_glsl_330_helper};
+use nexus_render::gltf_scene::{GLB_MAGIC, GLB_VERSION, GLB_CHUNK_JSON, GLB_CHUNK_BIN,
+    GLTF_MAX_FILE_BYTES, GLTF_MAX_NODES, GLTF_MAX_MATERIALS, GLTF_MAX_ANIMATIONS, GltfAlphaMode,
+    load_glb, sample_animation, apply_animation_sample, upload_gltf_scene};
 use nexus_render::textures::{gen_travertine_tile, gen_cedar_wood, gen_maker_grid, gen_water_surface,
     gen_brushed_slate, gen_soft_particle, gen_compass_mosaic, gen_dark_glass_ui};
 use nexus_render::particles::{MAX_PARTICLES, PARTICLE_VERTEX_STRIDE, ParticlePool, ParticleKind,
@@ -1356,6 +1360,611 @@ fn test_sakura_and_ripple_particles() / Console + Process {
     println("ok: sakura petals + water ripples (O(1) cap, flat ripples, expiry)");
 }
 
+fn test_fxaa_and_crisp_ui_shaders() / Console + Process {
+    let bl = bloom_wgsl();
+    let bs = bl.as_str();
+    check(
+        bs.contains("fn apply_fxaa_311(") and { bs.contains("fn fxaa_luma(") }
+            and { bs.contains("fn tonemap_sample(") }
+            and { bs.contains("textureDimensions(src_tex)") }
+            and { bs.contains("textureSampleLevel(src_tex, lin_sampler") }
+            and { bs.contains("aces_filmic(") }
+            and { bs.contains("@group(0) @binding(0) var<uniform> bloom: BloomParams;") }
+            and { bs.contains("@group(0) @binding(1) var src_tex: texture_2d<f32>;") }
+            and { bs.contains("@group(0) @binding(2) var bloom_tex: texture_2d<f32>;") }
+            and { bs.contains("@group(0) @binding(3) var lin_sampler: sampler;") }
+            and { bs.contains("fn vs_post(") } and { bs.contains("fn fs_bloom_threshold(") }
+            and { bs.contains("fn fs_bloom_blur(") } and { bs.contains("fn fs_bloom_composite(") }
+            and { balanced(bs, 123u8, 125u8) } and { balanced(bs, 40u8, 41u8) },
+        "bloom_wgsl FXAA 3.11 + preserved bindings valid"
+    );
+
+    let glsl = fxaa_glsl_330_helper();
+    let gs = glsl.as_str();
+    check(
+        gs.contains("float fxaa311_luma(vec3 rgb)")
+            and { gs.contains("vec3 fxaa311_sample(sampler2D tex, vec2 uv, vec2 rcpFrame)") }
+            and { balanced(gs, 123u8, 125u8) } and { balanced(gs, 40u8, 41u8) },
+        "fxaa_glsl_330_helper valid"
+    );
+
+    let lit = scene_lit_shadow_wgsl();
+    let ls = lit.as_str();
+    check(
+        ls.contains("fn sample_ui_crisp(") and { ls.contains("fwidth(v.uv)") }
+            and { ls.contains("textureDimensions(base_texture)") }
+            and { ls.contains("(mflags & 8u)") }
+            and { ls.contains("@group(0) @binding(5) var shadow_sampler: sampler_comparison;") }
+            and { ls.contains("@group(1) @binding(2) var base_sampler: sampler;") }
+            and { ls.contains("@group(2) @binding(1) var<storage, read> bones: BoneMatrices;") }
+            and { balanced(ls, 123u8, 125u8) } and { balanced(ls, 40u8, 41u8) },
+        "scene_lit_shadow_wgsl crisp UI + preserved bindings valid"
+    );
+    println("ok: FXAA 3.11 WGSL + GLSL 330 helper + crisp 3D UI shader verified");
+}
+
+fn push_be32(out: &mut Vec<u8>, v: u32) {
+    Vec::push(out, ((v >> 24u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 16u32) & 255u32) as u8);
+    Vec::push(out, ((v >> 8u32) & 255u32) as u8);
+    Vec::push(out, (v & 255u32) as u8)
+}
+
+fn test_crc32(data: &Vec<u8>, from: usize, to: usize) -> u32 {
+    let mut c = 0xFFFFFFFFu32;
+    for(from..to) {
+        i =>
+            c = c ^ (data[i] as u32);
+            for(0usize..8usize) {
+                _ => c = if((c & 1u32) != 0u32) { 0xEDB88320u32 ^ (c >> 1u32) } else { c >> 1u32 }
+            };
+    };
+    c ^ 0xFFFFFFFFu32
+}
+
+fn test_adler32(data: &Vec<u8>) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for(0usize..Vec::len(data)) {
+        i =>
+            a = (a + (data[i] as u32)) % 65521u32;
+            b = (b + a) % 65521u32
+    };
+    (b << 16u32) | a
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, tag: u32, payload: &Vec<u8>) {
+    push_be32(out, Vec::len(payload) as u32);
+    let tag_start = Vec::len(out);
+    push_be32(out, tag);
+    for(0usize..Vec::len(payload)) { i => Vec::push(out, payload[i]) };
+    let crc = test_crc32(out, tag_start, Vec::len(out));
+    push_be32(out, crc)
+}
+
+// Synthesize a minimal valid 2x2 RGBA8 PNG (uncompressed zlib stored block) for GLB testing.
+fn make_test_png_2x2() -> Vec<u8> {
+    let mut png: Vec<u8> = Vec::new();
+    let sig: [u8; 8] = [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8];
+    for(0usize..8usize) { i => Vec::push(&mut png, sig[i]) };
+    // IHDR: 2x2, 8-bit RGBA (ct=6)
+    let mut ihdr: Vec<u8> = Vec::new();
+    push_be32(&mut ihdr, 2u32);
+    push_be32(&mut ihdr, 2u32);
+    Vec::push(&mut ihdr, 8u8);
+    Vec::push(&mut ihdr, 6u8);
+    Vec::push(&mut ihdr, 0u8);
+    Vec::push(&mut ihdr, 0u8);
+    Vec::push(&mut ihdr, 0u8);
+    push_png_chunk(&mut png, 0x49484452u32, &ihdr);
+    // Raw scanlines: 2 rows * (1 filter byte 0 + 2 * 4 RGBA bytes) = 18 bytes
+    let mut raw: Vec<u8> = Vec::new();
+    Vec::push(&mut raw, 0u8);
+    Vec::push(&mut raw, 255u8);
+    Vec::push(&mut raw, 40u8);
+    Vec::push(&mut raw, 20u8);
+    Vec::push(&mut raw, 255u8);
+    Vec::push(&mut raw, 20u8);
+    Vec::push(&mut raw, 240u8);
+    Vec::push(&mut raw, 60u8);
+    Vec::push(&mut raw, 255u8);
+    Vec::push(&mut raw, 0u8);
+    Vec::push(&mut raw, 30u8);
+    Vec::push(&mut raw, 80u8);
+    Vec::push(&mut raw, 250u8);
+    Vec::push(&mut raw, 255u8);
+    Vec::push(&mut raw, 250u8);
+    Vec::push(&mut raw, 220u8);
+    Vec::push(&mut raw, 10u8);
+    Vec::push(&mut raw, 128u8);
+    // Zlib stream: header 0x78 0x01, final stored block (0x01, len, ~len), raw, Adler-32
+    let mut z: Vec<u8> = Vec::new();
+    Vec::push(&mut z, 0x78u8);
+    Vec::push(&mut z, 0x01u8);
+    Vec::push(&mut z, 0x01u8);
+    let rlen = Vec::len(&raw) as u16;
+    put_u16(&mut z, rlen);
+    put_u16(&mut z, rlen ^ 65535u16);
+    for(0usize..Vec::len(&raw)) { i => Vec::push(&mut z, raw[i]) };
+    push_be32(&mut z, test_adler32(&raw));
+    push_png_chunk(&mut png, 0x49444154u32, &z);
+    let empty: Vec<u8> = Vec::new();
+    push_png_chunk(&mut png, 0x49454E44u32, &empty);
+    png
+}
+
+fn pad4_bytes(buf: &mut Vec<u8>, pad_byte: u8) {
+    while({ Vec::len(buf) % 4usize != 0usize }) { Vec::push(buf, pad_byte) };
+}
+
+fn build_glb_bytes(json_str: &str, bin_data: &Vec<u8>) -> Vec<u8> {
+    let jb = json_str.as_bytes();
+    let mut json_chunk: Vec<u8> = Vec::with_capacity(jb.len() + 4usize);
+    for(0usize..jb.len()) { i => Vec::push(&mut json_chunk, jb[i]) };
+    pad4_bytes(&mut json_chunk, 32u8);
+
+    let mut bin_chunk: Vec<u8> = Vec::with_capacity(Vec::len(bin_data) + 4usize);
+    for(0usize..Vec::len(bin_data)) { i => Vec::push(&mut bin_chunk, bin_data[i]) };
+    pad4_bytes(&mut bin_chunk, 0u8);
+
+    let has_bin = Vec::len(&bin_chunk) > 0usize;
+    let bin_part = if(has_bin) { 8usize + Vec::len(&bin_chunk) } else { 0usize };
+    let total = 12usize + 8usize + Vec::len(&json_chunk) + bin_part;
+    let mut glb: Vec<u8> = Vec::with_capacity(total);
+    put_u32(&mut glb, GLB_MAGIC);
+    put_u32(&mut glb, GLB_VERSION);
+    put_u32(&mut glb, total as u32);
+    put_u32(&mut glb, Vec::len(&json_chunk) as u32);
+    put_u32(&mut glb, GLB_CHUNK_JSON);
+    for(0usize..Vec::len(&json_chunk)) { i => Vec::push(&mut glb, json_chunk[i]) };
+    if(has_bin) {
+        put_u32(&mut glb, Vec::len(&bin_chunk) as u32);
+        put_u32(&mut glb, GLB_CHUNK_BIN);
+        for(0usize..Vec::len(&bin_chunk)) { i => Vec::push(&mut glb, bin_chunk[i]) };
+    };
+    glb
+}
+
+fn test_gltf_scene_importer() / Console + Process {
+    // Build a multi-node, multi-mesh, multi-material, animated GLB in memory!
+    let mut bin: Vec<u8> = Vec::new();
+    // BV 0: 3 positions (VEC3 f32 = 36 bytes) at offset 0
+    let pos_off = Vec::len(&bin);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 1.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 1.0f32);
+    put_f32(&mut bin, 0.0f32);
+    let pos_len = Vec::len(&bin) - pos_off;
+
+    // BV 1: 3 normals (VEC3 f32 = 36 bytes)
+    let nrm_off = Vec::len(&bin);
+    for(0usize..3usize) {
+        _ =>
+            put_f32(&mut bin, 0.0f32);
+            put_f32(&mut bin, 0.0f32);
+            put_f32(&mut bin, 1.0f32)
+    };
+    let nrm_len = Vec::len(&bin) - nrm_off;
+
+    // BV 2: 3 UVs (VEC2 f32 = 24 bytes)
+    let uv_off = Vec::len(&bin);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 1.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 1.0f32);
+    let uv_len = Vec::len(&bin) - uv_off;
+
+    // BV 3: 3 COLOR_0 (VEC4 f32 = 48 bytes)
+    let col_off = Vec::len(&bin);
+    for(0usize..3usize) {
+        _ =>
+            put_f32(&mut bin, 0.9f32);
+            put_f32(&mut bin, 0.8f32);
+            put_f32(&mut bin, 0.7f32);
+            put_f32(&mut bin, 1.0f32)
+    };
+    let col_len = Vec::len(&bin) - col_off;
+
+    // BV 4: u16 indices [0, 1, 2] (6 bytes, padded to 8)
+    let idx16_off = Vec::len(&bin);
+    put_u16(&mut bin, 0u16);
+    put_u16(&mut bin, 1u16);
+    put_u16(&mut bin, 2u16);
+    let idx16_len = 6usize;
+    pad4_bytes(&mut bin, 0u8);
+
+    // BV 5: u32 indices [0, 1, 2] (12 bytes)
+    let idx32_off = Vec::len(&bin);
+    put_u32(&mut bin, 0u32);
+    put_u32(&mut bin, 1u32);
+    put_u32(&mut bin, 2u32);
+    let idx32_len = 12usize;
+
+    // BV 6: animation times [0.0, 2.0] (8 bytes)
+    let atime_off = Vec::len(&bin);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 2.0f32);
+    let atime_len = 8usize;
+
+    // BV 7: translation keys [1,2,3] -> [5,6,7] (24 bytes)
+    let atrans_off = Vec::len(&bin);
+    put_f32(&mut bin, 1.0f32);
+    put_f32(&mut bin, 2.0f32);
+    put_f32(&mut bin, 3.0f32);
+    put_f32(&mut bin, 5.0f32);
+    put_f32(&mut bin, 6.0f32);
+    put_f32(&mut bin, 7.0f32);
+    let atrans_len = 24usize;
+
+    // BV 8: rotation keys identity -> 90deg Y (32 bytes)
+    let arot_off = Vec::len(&bin);
+    let q90 = Quat::from_rotation_y(to_radians(90.0f32));
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 0.0f32);
+    put_f32(&mut bin, 1.0f32);
+    put_f32(&mut bin, q90.x);
+    put_f32(&mut bin, q90.y);
+    put_f32(&mut bin, q90.z);
+    put_f32(&mut bin, q90.w);
+    let arot_len = 32usize;
+
+    // BV 9: scale keys [1,1,1] -> [3,3,3] (24 bytes)
+    let ascl_off = Vec::len(&bin);
+    put_f32(&mut bin, 1.0f32);
+    put_f32(&mut bin, 1.0f32);
+    put_f32(&mut bin, 1.0f32);
+    put_f32(&mut bin, 3.0f32);
+    put_f32(&mut bin, 3.0f32);
+    put_f32(&mut bin, 3.0f32);
+    let ascl_len = 24usize;
+
+    // BV 10: embedded 2x2 PNG image
+    let png_off = Vec::len(&bin);
+    let png_bytes = make_test_png_2x2();
+    let png_len = Vec::len(&png_bytes);
+    for(0usize..png_len) { i => Vec::push(&mut bin, png_bytes[i]) };
+    pad4_bytes(&mut bin, 0u8);
+
+    let bin_total = Vec::len(&bin);
+    // Data URI for 1x1 RGBA pixel (20, 180, 240, 255) -> base64 "FLTw/w=="
+    let mut j = String::from("{\"asset\":{\"version\":\"2.0\"},");
+    j.push_str("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],");
+    j.push_str("\"buffers\":[{\"byteLength\":");
+    j.push_str((bin_total as i64).to_string().as_str());
+    j.push_str("}],\"bufferViews\":[");
+    j.push_str("{\"buffer\":0,\"byteOffset\":");
+    j.push_str((pos_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((pos_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((nrm_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((nrm_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((uv_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((uv_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((col_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((col_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((idx16_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((idx16_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((idx32_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((idx32_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((atime_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((atime_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((atrans_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((atrans_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((arot_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((arot_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((ascl_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((ascl_len as i64).to_string().as_str());
+    j.push_str("},{\"buffer\":0,\"byteOffset\":");
+    j.push_str((png_off as i64).to_string().as_str());
+    j.push_str(",\"byteLength\":");
+    j.push_str((png_len as i64).to_string().as_str());
+    j.push_str("}],");
+    j.push_str("\"accessors\":[");
+    j.push_str("{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},");
+    j.push_str("{\"bufferView\":1,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"},");
+    j.push_str("{\"bufferView\":2,\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},");
+    j.push_str("{\"bufferView\":3,\"componentType\":5126,\"count\":3,\"type\":\"VEC4\"},");
+    j.push_str("{\"bufferView\":4,\"componentType\":5123,\"count\":3,\"type\":\"SCALAR\"},");
+    j.push_str("{\"bufferView\":5,\"componentType\":5125,\"count\":3,\"type\":\"SCALAR\"},");
+    j.push_str("{\"bufferView\":6,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\"},");
+    j.push_str("{\"bufferView\":7,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"},");
+    j.push_str("{\"bufferView\":8,\"componentType\":5126,\"count\":2,\"type\":\"VEC4\"},");
+    j.push_str("{\"bufferView\":9,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}");
+    j.push_str("],");
+    j.push_str("\"images\":[{\"bufferView\":10,\"mimeType\":\"image/png\"},");
+    j.push_str("{\"uri\":\"data:image/rgba;base64,FLTw/w==\"}],");
+    j.push_str("\"textures\":[{\"source\":0},{\"source\":1}],");
+    j.push_str("\"materials\":[");
+    j.push_str(
+        "{\"name\":\"Copper\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.8,0.4,0.2,1.0],"
+    );
+    j.push_str(
+        "\"metallicFactor\":0.25,\"roughnessFactor\":0.6,\"baseColorTexture\":{\"index\":0}},"
+    );
+    j.push_str(
+        "\"emissiveFactor\":[0.1,0.2,0.3],\"alphaMode\":\"MASK\",\"alphaCutoff\":0.4,\"doubleSided\":true},"
+    );
+    j.push_str(
+        "{\"name\":\"Glass\",\"pbrMetallicRoughness\":{\"baseColorFactor\":[0.2,0.7,0.9,0.5],"
+    );
+    j.push_str(
+        "\"metallicFactor\":0.85,\"roughnessFactor\":0.2,\"baseColorTexture\":{\"index\":1}},"
+    );
+    j.push_str("\"alphaMode\":\"BLEND\",\"doubleSided\":false}");
+    j.push_str("],");
+    j.push_str("\"meshes\":[");
+    j.push_str("{\"name\":\"MultiPrim\",\"primitives\":[");
+    j.push_str(
+        "{\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2,\"COLOR_0\":3},\"indices\":4,\"material\":0},"
+    );
+    j.push_str("{\"attributes\":{\"POSITION\":0},\"indices\":5,\"material\":1}");
+    j.push_str("]},");
+    j.push_str(
+        "{\"name\":\"ChildMesh\",\"primitives\":[{\"attributes\":{\"POSITION\":0},\"indices\":4}]}"
+    );
+    j.push_str("],");
+    j.push_str("\"nodes\":[");
+    j.push_str(
+        "{\"name\":\"Root\",\"translation\":[10,0,0],\"scale\":[2,2,2],\"mesh\":0,\"children\":[1]},"
+    );
+    j.push_str("{\"name\":\"Child\",\"translation\":[1,2,3],\"mesh\":1,\"children\":[2]},");
+    j.push_str("{\"name\":\"GrandMat\",\"matrix\":[1,0,0,0, 0,1,0,0, 0,0,1,0, 0,5,0,1]}");
+    j.push_str("],");
+    j.push_str("\"animations\":[{\"name\":\"SpinSlide\",\"samplers\":[");
+    j.push_str("{\"input\":6,\"output\":7,\"interpolation\":\"LINEAR\"},");
+    j.push_str("{\"input\":6,\"output\":8,\"interpolation\":\"LINEAR\"},");
+    j.push_str("{\"input\":6,\"output\":9,\"interpolation\":\"STEP\"}");
+    j.push_str("],\"channels\":[");
+    j.push_str("{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"translation\"}},");
+    j.push_str("{\"sampler\":1,\"target\":{\"node\":1,\"path\":\"rotation\"}},");
+    j.push_str("{\"sampler\":2,\"target\":{\"node\":1,\"path\":\"scale\"}}");
+    j.push_str("]}]}");
+
+    let glb = build_glb_bytes(j.as_str(), &bin);
+    match(load_glb(&glb)) {
+        Err(e) =>
+            eprintln("FAIL: load_glb failed on valid GLB: " + e.as_str());
+            exit(1),
+        Ok(mut gltf) =>
+            // Verify meshes, primitives, auto-generated normals, textures, materials
+            check(Vec::len(&gltf.meshes) == 2usize, "glb 2 meshes");
+            check(Vec::len(&gltf.meshes[0].primitives) == 2usize, "mesh 0 has 2 primitives");
+            check(
+                gltf.total_vertices == 9usize and { gltf.total_triangles == 3usize },
+                "glb vert/tri counts"
+            );
+            let auto_n = gltf.meshes[0].primitives[1].mesh.vertices[0].normal;
+            check(approx_eq_f32(auto_n.z, 1.0f32, 0.001f32), "auto-generated normal +Z for XY tri");
+            check(Vec::len(&gltf.textures) == 2usize, "glb 2 embedded textures");
+            check(
+                gltf.textures[0].width == 2u32 and { gltf.textures[0].height == 2u32 }
+                    and { gltf.textures[0].pixels[0] == 255u8 }
+                    and { gltf.textures[0].pixels[1] == 40u8 },
+                "embedded PNG texture decoded"
+            );
+            check(
+                gltf.textures[1].width == 1u32 and { gltf.textures[1].height == 1u32 }
+                    and { gltf.textures[1].pixels[0] == 20u8 }
+                    and { gltf.textures[1].pixels[1] == 180u8 }
+                    and { gltf.textures[1].pixels[2] == 240u8 },
+                "embedded data URI RGBA texture decoded"
+            );
+            check(Vec::len(&gltf.materials) == 2usize, "glb 2 PBR materials");
+            check(
+                approx_eq_f32(gltf.materials[0].metallic_factor, 0.25f32, 0.001f32)
+                    and { approx_eq_f32(gltf.materials[0].roughness_factor, 0.6f32, 0.001f32) }
+                    and { gltf.materials[0].alpha_mode == GltfAlphaMode::Mask }
+                    and { gltf.materials[0].double_sided }
+                    and { gltf.materials[0].base_color_texture == Some(0usize) },
+                "PBR material 0 fields"
+            );
+            check(
+                gltf.materials[1].alpha_mode == GltfAlphaMode::Blend
+                    and { not(gltf.materials[1].double_sided) }
+                    and { gltf.materials[1].base_color_texture == Some(1usize) },
+                "PBR material 1 fields"
+            );
+
+            // Verify full hierarchy world-transform propagation (TRS + matrix)
+            let p0 = gltf.nodes[0].world_matrix.transform_point(Vec3::ZERO);
+            let p1 = gltf.nodes[1].world_matrix.transform_point(Vec3::ZERO);
+            let p2 = gltf.nodes[2].world_matrix.transform_point(Vec3::ZERO);
+            check(
+                approx_eq_f32(p0.x, 10.0f32, 0.001f32)
+                    and { approx_eq_f32(p1.x, 12.0f32, 0.001f32) }
+                    and { approx_eq_f32(p1.y, 4.0f32, 0.001f32) }
+                    and { approx_eq_f32(p1.z, 6.0f32, 0.001f32) }
+                    and { approx_eq_f32(p2.x, 12.0f32, 0.001f32) }
+                    and { approx_eq_f32(p2.y, 14.0f32, 0.001f32) }
+                    and { approx_eq_f32(p2.z, 6.0f32, 0.001f32) },
+                "world-transform hierarchy TRS + matrix propagation"
+            );
+
+            // Verify keyframe animation sampling & application
+            check(
+                Vec::len(&gltf.animations) == 1usize
+                    and { approx_eq_f32(gltf.animations[0].duration, 2.0f32, 0.001f32) },
+                "glb 1 animation clip duration 2.0s"
+            );
+            let mid_samples = sample_animation(&gltf.animations[0], 1.0f32);
+            check(
+                Vec::len(&mid_samples) == 1usize and { mid_samples[0].node_index == 1usize },
+                "1 pose sample"
+            );
+            match(mid_samples[0].translation) {
+                Some(t) => check(
+                    approx_eq_f32(t.x, 3.0f32, 0.001f32)
+                        and { approx_eq_f32(t.y, 4.0f32, 0.001f32) }
+                        and { approx_eq_f32(t.z, 5.0f32, 0.001f32) },
+                    "anim linear translation midpoint"
+                ),
+                None => check(false, "anim missing translation")
+            };
+            match(mid_samples[0].rotation) {
+                Some(r) =>
+                    let q45 = Quat::from_rotation_y(to_radians(45.0f32));
+                    let dot = r.x * q45.x + r.y * q45.y + r.z * q45.z + r.w * q45.w;
+                    check(abs_f32(dot) > 0.999f32, "anim slerp 45deg Y midpoint"),
+                None => check(false, "anim missing rotation")
+            };
+            match(mid_samples[0].scale) {
+                Some(s) =>
+                    check(approx_eq_f32(s.x, 1.0f32, 0.001f32), "anim STEP scale holds key 0"),
+                None => check(false, "anim missing scale")
+            };
+            let end_samples = sample_animation(&gltf.animations[0], 3.0f32);
+            match(end_samples[0].scale) {
+                Some(s) => check(approx_eq_f32(s.x, 3.0f32, 0.001f32), "anim clamps past duration"),
+                None => check(false, "anim end missing scale")
+            };
+            check(
+                apply_animation_sample(&mut gltf, &mid_samples).is_ok(),
+                "apply_animation_sample ok"
+            );
+            let p1_anim = gltf.nodes[1].world_matrix.transform_point(Vec3::ZERO);
+            check(
+                approx_eq_f32(p1_anim.x, 16.0f32, 0.001f32)
+                    and { approx_eq_f32(p1_anim.y, 8.0f32, 0.001f32) }
+                    and { approx_eq_f32(p1_anim.z, 10.0f32, 0.001f32) },
+                "applied animation updates world_matrix"
+            );
+
+            // Verify upload_gltf_scene helper
+            let mut scene = SceneDrawList::new(test_camera());
+            let up = upload_gltf_scene(&gltf, &mut scene);
+            check(
+                Vec::len(&up.texture_ids) == 2usize and { Vec::len(&up.material_ids) == 2usize }
+                    and { up.default_material_id.is_some() }
+                    and { Vec::len(&up.mesh_ids) == 3usize }
+                    and { Vec::len(&up.draw_ids) == 3usize }
+                    and { Vec::len(&scene.draws) == 3usize },
+                "upload_gltf_scene IDs & draws"
+            );
+            check(
+                (scene.materials[up.material_ids[0]].material_flags & MAT_ALPHA_MASK) != 0u32
+                    and {
+                        (scene.materials[up.material_ids[0]].material_flags & MAT_DOUBLE_SIDED)
+                            != 0u32
+                    }
+                    and {
+                        (scene.materials[up.material_ids[1]].material_flags & MAT_ALPHA_BLEND)
+                            != 0u32
+                    },
+                "uploaded material flags preserved"
+            )
+    };
+
+    // Verify malformed & oversized GLB inputs return clean Err(...)
+    let tiny: Vec<u8> = Vec::filled(8usize, 0u8);
+    check(load_glb(&tiny).is_err(), "reject tiny GLB");
+
+    let mut bad_magic = build_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", &Vec::new());
+    bad_magic[0] = 88u8;
+    check(load_glb(&bad_magic).is_err(), "reject bad GLB magic");
+
+    let mut bad_ver = build_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", &Vec::new());
+    bad_ver[4] = 1u8;
+    check(load_glb(&bad_ver).is_err(), "reject GLB version != 2");
+
+    let mut bad_chunk = build_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", &Vec::new());
+    bad_chunk[16] = 66u8;
+    check(load_glb(&bad_chunk).is_err(), "reject non-JSON first chunk");
+
+    let mut oob_chunk = build_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", &Vec::new());
+    oob_chunk[12] = 255u8;
+    oob_chunk[13] = 255u8;
+    check(load_glb(&oob_chunk).is_err(), "reject OOB chunk length");
+
+    let bad_json = build_glb_bytes("{not valid json", &Vec::new());
+    check(load_glb(&bad_json).is_err(), "reject malformed JSON");
+
+    // Declared total length > 16 MB
+    let mut big_hdr = build_glb_bytes("{\"asset\":{\"version\":\"2.0\"}}", &Vec::new());
+    let over = (GLTF_MAX_FILE_BYTES + 4usize) as u32;
+    big_hdr[8] = (over & 255u32) as u8;
+    big_hdr[9] = ((over >> 8u32) & 255u32) as u8;
+    big_hdr[10] = ((over >> 16u32) & 255u32) as u8;
+    big_hdr[11] = ((over >> 24u32) & 255u32) as u8;
+    check(load_glb(&big_hdr).is_err(), "reject oversized declared length");
+
+    // Node cap (> 256)
+    let mut many_nodes = String::from("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[");
+    for(0usize..(GLTF_MAX_NODES + 1usize)) {
+        k =>
+            if(k > 0usize) { many_nodes.push_str(",") };
+            many_nodes.push_str("{}")
+    };
+    many_nodes.push_str("]}");
+    check(
+        load_glb(&build_glb_bytes(many_nodes.as_str(), &Vec::new())).is_err(),
+        "reject >256 nodes"
+    );
+
+    // Material cap (> 64)
+    let mut many_mats = String::from("{\"asset\":{\"version\":\"2.0\"},\"materials\":[");
+    for(0usize..(GLTF_MAX_MATERIALS + 1usize)) {
+        k =>
+            if(k > 0usize) { many_mats.push_str(",") };
+            many_mats.push_str("{}")
+    };
+    many_mats.push_str("]}");
+    check(
+        load_glb(&build_glb_bytes(many_mats.as_str(), &Vec::new())).is_err(),
+        "reject >64 materials"
+    );
+
+    // Animation cap (> 32)
+    let mut many_anims = String::from("{\"asset\":{\"version\":\"2.0\"},\"animations\":[");
+    for(0usize..(GLTF_MAX_ANIMATIONS + 1usize)) {
+        k =>
+            if(k > 0usize) { many_anims.push_str(",") };
+            many_anims.push_str("{\"samplers\":[],\"channels\":[]}")
+    };
+    many_anims.push_str("]}");
+    check(
+        load_glb(&build_glb_bytes(many_anims.as_str(), &Vec::new())).is_err(),
+        "reject >32 animations"
+    );
+
+    // Node hierarchy cycle
+    let cyc = "{\"asset\":{\"version\":\"2.0\"},\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"children\":[1]},{\"children\":[0]}]}";
+    check(load_glb(&build_glb_bytes(cyc, &Vec::new())).is_err(), "reject cyclic node hierarchy");
+
+    // Vertex cap (> 100k)
+    let over_v = "{\"asset\":{\"version\":\"2.0\"},\"accessors\":[{\"componentType\":5126,\"count\":100001,\"type\":\"VEC3\"}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}";
+    check(load_glb(&build_glb_bytes(over_v, &Vec::new())).is_err(), "reject >100k vertices");
+
+    println(
+        "ok: glTF 2.0 / GLB scene importer (multi-mesh, PBR, PNG/RGBA, anim, upload, safety caps)"
+    );
+}
+
 fn main() {
     run_host() {
         test_texture_sampling();
@@ -1371,6 +1980,8 @@ fn main() {
         test_sculpted_primitives_and_next_level_shaders();
         test_world_life_meshes();
         test_sakura_and_ripple_particles();
+        test_fxaa_and_crisp_ui_shaders();
+        test_gltf_scene_importer();
         println("nexus_render: ALL_TESTS_PASSED");
     }
 }

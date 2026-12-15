@@ -1,0 +1,995 @@
+// Upgraded WebGPU/WGSL & GLSL 330 shaders for `nexus_render` (zero `unsafe`).
+// - `bloom_wgsl()`: multi-pass soft bloom + ACES Filmic tonemapping + FXAA 3.11
+//   luma-based edge anti-aliasing (using `textureDimensions`, zero new uniforms).
+// - `fxaa_glsl_330_helper()`: reusable GLSL 330 / WebGL2 FXAA 3.11 edge-smoothing helper.
+// - `scene_lit_shadow_wgsl()`: full 16-tap Poisson PCF shadow + GGX PBR / MToon / terrain /
+//   water / foliage shader with crisp derivative-sharpened 3D UI panel text sampling.
+
+fn ln(out: &mut String, s: &str) {
+    out.push_str(s);
+    out.push_str("\n")
+}
+
+fn emit_structs_lit(o: &mut String) {
+    ln(o, "struct CameraUniforms {");
+    ln(o, "    view_proj: mat4x4<f32>,");
+    ln(o, "    view: mat4x4<f32>,");
+    ln(o, "    eye: vec4<f32>,");
+    ln(o, "    sun_dir: vec4<f32>,");
+    ln(o, "    sun_color: vec4<f32>,");
+    ln(o, "    ambient: vec4<f32>,");
+    ln(o, "    ground: vec4<f32>,");
+    ln(o, "    counts: vec4<u32>,");
+    ln(o, "    clip_plane: vec4<f32>,");
+    ln(o, "    fog_color: vec4<f32>,");
+    ln(o, "    fog_params: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct SkyUniforms {");
+    ln(o, "    inv_view_proj: mat4x4<f32>,");
+    ln(o, "    zenith: vec4<f32>,");
+    ln(o, "    horizon: vec4<f32>,");
+    ln(o, "    ground: vec4<f32>,");
+    ln(o, "    sun_dir: vec4<f32>,");
+    ln(o, "    sun_color: vec4<f32>,");
+    ln(o, "    cloud_params: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct ShadowUniforms {");
+    ln(o, "    light_view_proj: mat4x4<f32>,");
+    ln(o, "    params: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct MaterialUniforms {");
+    ln(o, "    base_color: vec4<f32>,");
+    ln(o, "    shade_color: vec4<f32>,");
+    ln(o, "    rim_color: vec4<f32>,");
+    ln(o, "    params: vec4<f32>,");
+    ln(o, "    flags: vec4<u32>,");
+    ln(o, "    emissive: vec4<f32>,");
+    ln(o, "    extra_flags: vec4<u32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct DrawUniforms {");
+    ln(o, "    model: mat4x4<f32>,");
+    ln(o, "    normal_mat: mat4x4<f32>,");
+    ln(o, "    skin: vec4<u32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct BoneMatrices {");
+    ln(o, "    mats: array<mat4x4<f32>>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct PointLightGpu {");
+    ln(o, "    position_range: vec4<f32>,");
+    ln(o, "    color_intensity: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct PointLights {");
+    ln(o, "    lights: array<PointLightGpu>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "@group(0) @binding(0) var<uniform> camera: CameraUniforms;");
+    ln(o, "@group(0) @binding(1) var<storage, read> point_lights: PointLights;");
+    ln(o, "@group(0) @binding(2) var<uniform> sky: SkyUniforms;");
+    ln(o, "@group(0) @binding(3) var<uniform> shadow_data: ShadowUniforms;");
+    ln(o, "@group(0) @binding(4) var shadow_map: texture_depth_2d;");
+    ln(o, "@group(0) @binding(5) var shadow_sampler: sampler_comparison;");
+    ln(o, "@group(1) @binding(0) var<uniform> material: MaterialUniforms;");
+    ln(o, "@group(1) @binding(1) var base_texture: texture_2d<f32>;");
+    ln(o, "@group(1) @binding(2) var base_sampler: sampler;");
+    ln(o, "@group(2) @binding(0) var<uniform> draw_data: DrawUniforms;");
+    ln(o, "@group(2) @binding(1) var<storage, read> bones: BoneMatrices;");
+    ln(o, "")
+}
+
+fn emit_mesh_vertex_lit(o: &mut String) {
+    ln(o, "struct VertexInput {");
+    ln(o, "    @location(0) position: vec3<f32>,");
+    ln(o, "    @location(1) normal: vec3<f32>,");
+    ln(o, "    @location(2) uv: vec2<f32>,");
+    ln(o, "    @location(3) color: vec4<f32>,");
+    ln(o, "    @location(4) joints: vec4<u32>,");
+    ln(o, "    @location(5) weights: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct VertexOutput {");
+    ln(o, "    @builtin(position) clip_position: vec4<f32>,");
+    ln(o, "    @location(0) world_pos: vec3<f32>,");
+    ln(o, "    @location(1) world_normal: vec3<f32>,");
+    ln(o, "    @location(2) uv: vec2<f32>,");
+    ln(o, "    @location(3) color: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "fn identity_mat4() -> mat4x4<f32> {");
+    ln(o, "    return mat4x4<f32>(");
+    ln(o, "        vec4<f32>(1.0, 0.0, 0.0, 0.0),");
+    ln(o, "        vec4<f32>(0.0, 1.0, 0.0, 0.0),");
+    ln(o, "        vec4<f32>(0.0, 0.0, 1.0, 0.0),");
+    ln(o, "        vec4<f32>(0.0, 0.0, 0.0, 1.0)");
+    ln(o, "    );");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn bone_matrix(joint: u32) -> mat4x4<f32> {");
+    ln(o, "    let j = min(joint, draw_data.skin.y - 1u);");
+    ln(o, "    return bones.mats[draw_data.skin.x + j];");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn skin_matrix(joints: vec4<u32>, weights: vec4<f32>) -> mat4x4<f32> {");
+    ln(o, "    let count = draw_data.skin.y;");
+    ln(o, "    if (count == 0u) {");
+    ln(o, "        return identity_mat4();");
+    ln(o, "    }");
+    ln(o, "    let valid = vec4<f32>(");
+    ln(o, "        select(0.0, 1.0, joints.x < count),");
+    ln(o, "        select(0.0, 1.0, joints.y < count),");
+    ln(o, "        select(0.0, 1.0, joints.z < count),");
+    ln(o, "        select(0.0, 1.0, joints.w < count)");
+    ln(o, "    );");
+    ln(o, "    let w = max(weights, vec4<f32>(0.0)) * valid;");
+    ln(o, "    let total = w.x + w.y + w.z + w.w;");
+    ln(o, "    if (total < 0.000001) {");
+    ln(o, "        return identity_mat4();");
+    ln(o, "    }");
+    ln(o, "    let nw = w / total;");
+    ln(o, "    return bone_matrix(joints.x) * nw.x + bone_matrix(joints.y) * nw.y");
+    ln(o, "        + bone_matrix(joints.z) * nw.z + bone_matrix(joints.w) * nw.w;");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "@vertex");
+    ln(o, "fn vs_main(input: VertexInput) -> VertexOutput {");
+    ln(o, "    let skin = skin_matrix(input.joints, input.weights);");
+    ln(o, "    let local_pos = skin * vec4<f32>(input.position, 1.0);");
+    ln(o, "    let local_nrm = (skin * vec4<f32>(input.normal, 0.0)).xyz;");
+    ln(o, "    var world = draw_data.model * vec4<f32>(local_pos.xyz, 1.0);");
+    ln(o, "    if ((material.extra_flags.x & 32u) != 0u) {");
+    ln(o, "        let t = sky.cloud_params.y;");
+    ln(o, "        let phase = world.x * 0.75 + world.z * 0.65 + t * 1.8;");
+    ln(o, "        let gust = sin(phase) * 0.055 + cos(phase * 1.9 + world.y) * 0.025;");
+    ln(o, "        let sway_w = clamp((world.y - 0.5) * 0.25, 0.0, 1.0);");
+    ln(o, "        world.x = world.x + gust * sway_w;");
+    ln(o, "        world.z = world.z + cos(phase * 0.85) * 0.035 * sway_w;");
+    ln(o, "    }");
+    ln(o, "    var result: VertexOutput;");
+    ln(o, "    result.clip_position = camera.view_proj * world;");
+    ln(o, "    result.world_pos = world.xyz;");
+    ln(
+        o,
+        "    result.world_normal = normalize((draw_data.normal_mat * vec4<f32>(local_nrm, 0.0)).xyz);"
+    );
+    ln(o, "    result.uv = input.uv;");
+    ln(o, "    result.color = input.color;");
+    ln(o, "    return result;");
+    ln(o, "}");
+    ln(o, "")
+}
+
+fn emit_mesh_fragment_lit(o: &mut String) {
+    ln(o, "fn toon_step(x: f32) -> f32 {");
+    ln(o, "    let f = material.params.z;");
+    ln(o, "    return smoothstep(-f, f, x);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn aces_filmic(x: vec3<f32>) -> vec3<f32> {");
+    ln(o, "    let a = 2.51;");
+    ln(o, "    let b = 0.03;");
+    ln(o, "    let c = 2.43;");
+    ln(o, "    let d = 0.59;");
+    ln(o, "    let e = 0.14;");
+    ln(o, "    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn frag_hash(p: vec2<f32>) -> f32 {");
+    ln(o, "    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453123);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn frag_noise(p: vec2<f32>) -> f32 {");
+    ln(o, "    let i = floor(p);");
+    ln(o, "    let f = fract(p);");
+    ln(o, "    let u = f * f * (3.0 - 2.0 * f);");
+    ln(o, "    return mix(mix(frag_hash(i), frag_hash(i + vec2<f32>(1.0, 0.0)), u.x),");
+    ln(
+        o,
+        "        mix(frag_hash(i + vec2<f32>(0.0, 1.0)), frag_hash(i + vec2<f32>(1.0, 1.0)), u.x), u.y);"
+    );
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn frag_fbm(p: vec2<f32>) -> f32 {");
+    ln(o, "    var v = 0.0;");
+    ln(o, "    var amp = 0.5;");
+    ln(o, "    var q = p;");
+    ln(o, "    for (var i = 0u; i < 4u; i = i + 1u) {");
+    ln(o, "        v = v + amp * frag_noise(q);");
+    ln(o, "        q = q * 2.03 + vec2<f32>(11.7, -5.3);");
+    ln(o, "        amp = amp * 0.5;");
+    ln(o, "    }");
+    ln(o, "    return v;");
+    ln(o, "}");
+    ln(o, "");
+    ln(
+        o,
+        "fn ggx_specular(n: vec3<f32>, l: vec3<f32>, v: vec3<f32>, rough: f32, f0: f32) -> f32 {"
+    );
+    ln(o, "    let ndl = dot(n, l);");
+    ln(o, "    if (ndl <= 0.0) { return 0.0; }");
+    ln(o, "    let ndv = max(dot(n, v), 0.001);");
+    ln(o, "    let h = normalize(l + v);");
+    ln(o, "    let ndh = saturate(dot(n, h));");
+    ln(o, "    let vdh = saturate(dot(v, h));");
+    ln(o, "    let a = rough * rough;");
+    ln(o, "    let a2 = a * a;");
+    ln(o, "    let denom = ndh * ndh * (a2 - 1.0) + 1.0;");
+    ln(o, "    let d_ggx = a2 / (3.14159265 * denom * denom + 0.0001);");
+    ln(o, "    let fres = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);");
+    ln(o, "    let vis = 1.0 / (4.0 * ndl * ndv + 0.12);");
+    ln(o, "    return clamp(d_ggx * fres * vis * ndl, 0.0, 3.5);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn eval_terrain_albedo(world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {");
+    ln(o, "    let slope = clamp(1.0 - n.y, 0.0, 1.0);");
+    ln(o, "    let macro_n = frag_fbm(world_pos.xz * 0.045);");
+    ln(o, "    let detail_n = frag_fbm(world_pos.xz * 0.24 + vec2<f32>(5.1, -3.7));");
+    ln(
+        o,
+        "    let blade = 0.5 + 0.5 * sin(world_pos.x * 3.1 + detail_n * 4.5) * cos(world_pos.z * 2.9);"
+    );
+    ln(o, "    let grass_rich = vec3<f32>(0.24, 0.44, 0.19);");
+    ln(o, "    let grass_sun = vec3<f32>(0.42, 0.56, 0.24);");
+    ln(o, "    let grass_clover = vec3<f32>(0.29, 0.50, 0.26);");
+    ln(o, "    var albedo = mix(grass_rich, grass_sun, smoothstep(0.32, 0.74, macro_n));");
+    ln(o, "    albedo = mix(albedo, grass_clover, detail_n * 0.45 + blade * 0.12);");
+    ln(
+        o,
+        "    let shore_t = 1.0 - smoothstep(-0.95, -0.30, world_pos.y + (detail_n - 0.5) * 0.25);"
+    );
+    ln(
+        o,
+        "    let sand = vec3<f32>(0.79, 0.71, 0.54) + vec3<f32>(0.08, 0.07, 0.05) * (detail_n - 0.5);"
+    );
+    ln(o, "    albedo = mix(albedo, sand, shore_t);");
+    ln(o, "    let strata = 0.5 + 0.5 * sin(world_pos.y * 2.8 + macro_n * 3.5);");
+    ln(
+        o,
+        "    let cliff = mix(vec3<f32>(0.42, 0.39, 0.36), vec3<f32>(0.62, 0.56, 0.48), strata * 0.65 + detail_n * 0.35);"
+    );
+    ln(o, "    albedo = mix(albedo, cliff, smoothstep(0.18, 0.44, slope));");
+    ln(o, "    let peak_t = smoothstep(8.5, 16.0, world_pos.y + (macro_n - 0.5) * 2.5);");
+    ln(o, "    return mix(albedo, vec3<f32>(0.76, 0.75, 0.74), peak_t * 0.75);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn eval_sky_reflection(dir: vec3<f32>) -> vec3<f32> {");
+    ln(o, "    let e = clamp(dir.y, 0.0, 1.0);");
+    ln(o, "    let mid_sky = mix(sky.horizon.rgb, sky.zenith.rgb, 0.50);");
+    ln(
+        o,
+        "    var c = mix(mix(sky.horizon.rgb, mid_sky, smoothstep(0.0, 0.28, e)), sky.zenith.rgb, smoothstep(0.18, 0.88, e));"
+    );
+    ln(o, "    let sdir = normalize(sky.sun_dir.xyz);");
+    ln(o, "    let cs = clamp(dot(dir, sdir), 0.0, 1.0);");
+    ln(o, "    c = c + sky.sun_color.rgb * (pow(cs, 6.0) * 0.45 + pow(cs, 64.0) * 1.4);");
+    ln(o, "    return c;");
+    ln(o, "}");
+    ln(o, "");
+    ln(
+        o,
+        "// Derivative-guided crisp 3D UI panel text sampling with bounded CAS micro-contrast."
+    );
+    ln(o, "fn sample_ui_crisp(uv: vec2<f32>, uv_fw: vec2<f32>) -> vec4<f32> {");
+    ln(o, "    let tdim = vec2<f32>(textureDimensions(base_texture));");
+    ln(o, "    let inv_t = vec2<f32>(1.0, 1.0) / max(tdim, vec2<f32>(1.0, 1.0));");
+    ln(o, "    let tc = uv * tdim;");
+    ln(o, "    let tc_fw = clamp(uv_fw * tdim, vec2<f32>(0.22, 0.22), vec2<f32>(1.0, 1.0));");
+    ln(o, "    let f = fract(tc) - vec2<f32>(0.5, 0.5);");
+    ln(
+        o,
+        "    let snapped = floor(tc) + vec2<f32>(0.5, 0.5) + clamp(f / tc_fw, vec2<f32>(-0.5, -0.5), vec2<f32>(0.5, 0.5));"
+    );
+    ln(o, "    let u = clamp(snapped * inv_t, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));");
+    ln(o, "    let c0 = textureSampleLevel(base_texture, base_sampler, u, 0.0);");
+    ln(
+        o,
+        "    let cn = textureSampleLevel(base_texture, base_sampler, u + vec2<f32>(0.0, -inv_t.y), 0.0).rgb;"
+    );
+    ln(
+        o,
+        "    let cs = textureSampleLevel(base_texture, base_sampler, u + vec2<f32>(0.0, inv_t.y), 0.0).rgb;"
+    );
+    ln(
+        o,
+        "    let cw = textureSampleLevel(base_texture, base_sampler, u + vec2<f32>(-inv_t.x, 0.0), 0.0).rgb;"
+    );
+    ln(
+        o,
+        "    let ce = textureSampleLevel(base_texture, base_sampler, u + vec2<f32>(inv_t.x, 0.0), 0.0).rgb;"
+    );
+    ln(o, "    let avg = (cn + cs + cw + ce) * 0.25;");
+    ln(o, "    let mn = min(c0.rgb, min(min(cn, cs), min(cw, ce)));");
+    ln(o, "    let mx = max(c0.rgb, max(max(cn, cs), max(cw, ce)));");
+    ln(o, "    let sharp = clamp(c0.rgb + (c0.rgb - avg) * 0.28, mn, mx);");
+    ln(o, "    return vec4<f32>(sharp, c0.a);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn sample_shadow_pcf(world_pos: vec3<f32>, world_normal: vec3<f32>) -> f32 {");
+    ln(o, "    if (shadow_data.params.w < 0.5) {");
+    ln(o, "        return 1.0;");
+    ln(o, "    }");
+    ln(o, "    let l = normalize(camera.sun_dir.xyz);");
+    ln(o, "    let slope_bias = clamp(1.0 - saturate(dot(world_normal, l)), 0.0, 1.0);");
+    ln(o, "    let offset_pos = world_pos + world_normal * (0.025 + slope_bias * 0.055);");
+    ln(o, "    let lp = shadow_data.light_view_proj * vec4<f32>(offset_pos, 1.0);");
+    ln(o, "    let ndc = lp.xyz / max(lp.w, 0.00001);");
+    ln(o, "    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);");
+    ln(
+        o,
+        "    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {"
+    );
+    ln(o, "        return 1.0;");
+    ln(o, "    }");
+    ln(o, "    let bias = shadow_data.params.x * (1.0 + slope_bias * 1.5);");
+    ln(o, "    let radius = shadow_data.params.y * 2.2;");
+    ln(o, "    var poisson = array<vec2<f32>, 16>(");
+    ln(o, "        vec2<f32>(-0.94201624, -0.39906216), vec2<f32>(0.94558609, -0.76890725),");
+    ln(o, "        vec2<f32>(-0.09418410, -0.92938870), vec2<f32>(0.34495938, 0.29387760),");
+    ln(o, "        vec2<f32>(-0.91588581, 0.45771432), vec2<f32>(-0.81544232, -0.87912464),");
+    ln(o, "        vec2<f32>(-0.38277543, 0.27676845), vec2<f32>(0.97484398, 0.75648379),");
+    ln(o, "        vec2<f32>(0.44323325, -0.97511554), vec2<f32>(0.53742981, -0.47373420),");
+    ln(o, "        vec2<f32>(-0.26496911, -0.41893023), vec2<f32>(0.79197514, 0.19090188),");
+    ln(o, "        vec2<f32>(-0.24188840, 0.99706507), vec2<f32>(-0.81409955, 0.91437590),");
+    ln(o, "        vec2<f32>(0.19984126, 0.78641367), vec2<f32>(0.14383161, -0.14100790)");
+    ln(o, "    );");
+    ln(o, "    let ang = frag_hash(floor(world_pos.xz * 12.0)) * 6.2831853;");
+    ln(o, "    let sa = sin(ang);");
+    ln(o, "    let ca = cos(ang);");
+    ln(o, "    var vis = 0.0;");
+    ln(o, "    for (var k = 0u; k < 16u; k = k + 1u) {");
+    ln(o, "        let p = poisson[k];");
+    ln(o, "        let rot = vec2<f32>(p.x * ca - p.y * sa, p.x * sa + p.y * ca) * radius;");
+    ln(
+        o,
+        "        vis = vis + textureSampleCompare(shadow_map, shadow_sampler, uv + rot, ndc.z - bias);"
+    );
+    ln(o, "    }");
+    ln(o, "    let pcf = vis / 16.0;");
+    ln(o, "    return mix(1.0 - shadow_data.params.z, 1.0, pcf);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "@fragment");
+    ln(
+        o,
+        "fn fs_main(v: VertexOutput, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {"
+    );
+    ln(o, "    let uv_fw = fwidth(v.uv);");
+    ln(o, "    if (dot(camera.clip_plane.xyz, camera.clip_plane.xyz) > 0.0001) {");
+    ln(o, "        if (dot(v.world_pos, camera.clip_plane.xyz) + camera.clip_plane.w < 0.0) {");
+    ln(o, "            discard;");
+    ln(o, "        }");
+    ln(o, "    }");
+    ln(o, "    let mflags = material.extra_flags.x;");
+    ln(o, "    var sample_uv = v.uv;");
+    ln(o, "    if ((mflags & 2u) != 0u) {");
+    ln(o, "        let mp = camera.view_proj * vec4<f32>(v.world_pos, 1.0);");
+    ln(o, "        let mndc = mp.xy / max(mp.w, 0.00001);");
+    ln(
+        o,
+        "        sample_uv = vec2<f32>(clamp(mndc.x * 0.5 + 0.5, 0.0, 1.0), clamp(0.5 - mndc.y * 0.5, 0.0, 1.0));"
+    );
+    ln(o, "    }");
+    ln(o, "    let is_ui_panel = (mflags & 8u) != 0u;");
+    ln(o, "    let base_sample = textureSample(base_texture, base_sampler, sample_uv);");
+    ln(o, "    var texel = base_sample;");
+    ln(o, "    if (is_ui_panel && material.flags.x != 0u) {");
+    ln(o, "        texel = sample_ui_crisp(sample_uv, uv_fw);");
+    ln(o, "    }");
+    ln(o, "    let tex = select(vec4<f32>(1.0), texel, material.flags.x != 0u);");
+    ln(o, "    let surface = tex * v.color;");
+    ln(o, "    var base = material.base_color * surface;");
+    ln(o, "    if ((mflags & 256u) != 0u && base.a < material.params.w) {");
+    ln(o, "        discard;");
+    ln(o, "    }");
+    ln(o, "    let emissive_add = material.emissive.rgb * material.emissive.w;");
+    ln(o, "    let out_a = select(1.0, base.a, (mflags & 512u) != 0u);");
+    ln(o, "    if (material.flags.w != 0u || (mflags & 1u) != 0u) {");
+    ln(o, "        if (is_ui_panel) {");
+    ln(o, "            return vec4<f32>(saturate(base.rgb + emissive_add), out_a);");
+    ln(o, "        }");
+    ln(o, "        return vec4<f32>(aces_filmic(base.rgb + emissive_add), out_a);");
+    ln(o, "    }");
+    ln(o, "    let shade = material.shade_color * surface;");
+    ln(o, "    var n = normalize(v.world_normal);");
+    ln(o, "    let is_mirror_cam = dot(camera.clip_plane.xyz, camera.clip_plane.xyz) > 0.0001;");
+    ln(o, "    let is_front = select(front, !front, is_mirror_cam);");
+    ln(o, "    if (!is_front) {");
+    ln(o, "        n = -n;");
+    ln(o, "    }");
+    ln(o, "    let l = normalize(camera.sun_dir.xyz);");
+    ln(o, "    let view_vec = camera.eye.xyz - v.world_pos;");
+    ln(o, "    let cam_dist = length(view_vec);");
+    ln(o, "    let view_dir = view_vec / max(cam_dist, 0.00001);");
+    ln(o, "    let sun_rgb = camera.sun_color.rgb * camera.sun_dir.w;");
+    ln(o, "    let shadow_vis = sample_shadow_pcf(v.world_pos, n);");
+    ln(o, "    if ((mflags & 16u) != 0u) {");
+    ln(o, "        base = vec4<f32>(eval_terrain_albedo(v.world_pos, n) * v.color.rgb, base.a);");
+    ln(o, "    }");
+    ln(o, "    var color = vec3<f32>(0.0);");
+    ln(o, "    if ((mflags & 2u) != 0u) {");
+    ln(o, "        let ndv_m = saturate(dot(n, view_dir));");
+    ln(o, "        let edge_f = pow(1.0 - ndv_m, 4.0) * 0.14;");
+    ln(
+        o,
+        "        color = tex.rgb * vec3<f32>(0.95, 0.97, 1.0) + vec3<f32>(0.82, 0.90, 1.0) * edge_f;"
+    );
+    ln(o, "    } else if ((mflags & 4u) != 0u) {");
+    ln(o, "        let t = sky.cloud_params.y;");
+    ln(o, "        let wx = sin(v.world_pos.x * 1.45 + v.world_pos.z * 0.95 + t * 1.35) * 0.045");
+    ln(o, "            + cos(v.world_pos.x * 3.10 - v.world_pos.z * 2.40 - t * 1.85) * 0.022;");
+    ln(o, "        let wz = cos(v.world_pos.z * 1.65 - v.world_pos.x * 0.85 - t * 1.10) * 0.045");
+    ln(o, "            + sin(v.world_pos.z * 3.40 + v.world_pos.x * 2.10 + t * 1.60) * 0.022;");
+    ln(o, "        let nw = normalize(vec3<f32>(n.x + wx, n.y, n.z + wz));");
+    ln(o, "        let ndv = saturate(dot(nw, view_dir));");
+    ln(o, "        let fres = clamp(0.05 + 0.95 * pow(1.0 - ndv, 4.0), 0.05, 0.92);");
+    ln(o, "        let refl_d = normalize(reflect(-view_dir, nw));");
+    ln(
+        o,
+        "        let sky_r = eval_sky_reflection(vec3<f32>(refl_d.x, max(refl_d.y, 0.02), refl_d.z));"
+    );
+    ln(o, "        let depth_t = smoothstep(3.0, 34.0, cam_dist);");
+    ln(
+        o,
+        "        let body = mix(vec3<f32>(0.10, 0.50, 0.56), vec3<f32>(0.05, 0.18, 0.34), depth_t) * (0.76 + 0.38 * base.g);"
+    );
+    ln(o, "        color = mix(body, sky_r, fres * 0.80);");
+    ln(
+        o,
+        "        let glint = (ggx_specular(nw, l, view_dir, 0.16, 0.04) * 0.55 + ggx_specular(nw, l, view_dir, 0.055, 0.06) * 0.95) * shadow_vis;"
+    );
+    ln(o, "        color = color + sun_rgb * glint;");
+    ln(o, "        let edge_r = length(v.world_pos.xz - vec2<f32>(0.0, 11.4));");
+    ln(o, "        let foam_w = 0.5 + 0.5 * sin(edge_r * 3.8 - t * 2.1);");
+    ln(
+        o,
+        "        let foam = smoothstep(8.4, 10.6, edge_r) * (1.0 - smoothstep(10.6, 12.2, edge_r)) * smoothstep(0.55, 0.92, foam_w) * 0.42;"
+    );
+    ln(o, "        color = mix(color, vec3<f32>(0.95, 0.96, 0.98), foam);");
+    ln(o, "    } else if ((mflags & 32u) != 0u) {");
+    ln(o, "        let ndl = dot(n, l);");
+    ln(o, "        let wrap_ndl = saturate((ndl + 0.35) / 1.35);");
+    ln(o, "        let lit_t = smoothstep(0.10, 0.65, wrap_ndl) * (0.35 + 0.65 * shadow_vis);");
+    ln(o, "        let hemi = mix(camera.ground.rgb, camera.ambient.rgb, n.y * 0.5 + 0.5);");
+    ln(o, "        let back_dot = saturate(dot(view_dir, -l));");
+    ln(
+        o,
+        "        let sss = pow(back_dot, 2.5) * (0.45 + 0.55 * saturate(1.0 - ndl)) * 0.48 * shadow_vis;"
+    );
+    ln(
+        o,
+        "        color = mix(shade.rgb, base.rgb, lit_t) * sun_rgb + base.rgb * sun_rgb * vec3<f32>(1.18, 1.12, 0.72) * sss + base.rgb * hemi * (camera.ambient.w * 0.92);"
+    );
+    ln(o, "    } else if (material.flags.z != 0u || (mflags & 64u) != 0u) {");
+    ln(o, "        let ndl = dot(n, l);");
+    ln(o, "        let lit_t = toon_step(ndl + material.params.y) * shadow_vis;");
+    ln(
+        o,
+        "        color = mix(shade.rgb, base.rgb, lit_t) * sun_rgb + base.rgb * camera.ambient.rgb * camera.ambient.w;"
+    );
+    ln(o, "    } else {");
+    ln(o, "        let ndl = dot(n, l);");
+    ln(o, "        let ndl_c = saturate(ndl) * shadow_vis;");
+    ln(o, "        let rough = select(0.40, 0.84, (mflags & 16u) != 0u);");
+    ln(o, "        let spec_mul = select(0.36, 0.14, (mflags & 16u) != 0u);");
+    ln(o, "        let spec = ggx_specular(n, l, view_dir, rough, 0.04) * spec_mul * shadow_vis;");
+    ln(o, "        let hemi = mix(camera.ground.rgb, camera.ambient.rgb, n.y * 0.5 + 0.5);");
+    ln(
+        o,
+        "        let glaze = select(pow(1.0 - saturate(dot(n, view_dir)), 4.2) * 0.08 * saturate(n.y * 0.5 + 0.5), 0.0, (mflags & 16u) != 0u);"
+    );
+    ln(
+        o,
+        "        color = base.rgb * sun_rgb * ndl_c + sun_rgb * spec + base.rgb * hemi * camera.ambient.w + camera.ambient.rgb * glaze;"
+    );
+    ln(o, "    }");
+    ln(o, "    let light_count = camera.counts.x;");
+    ln(o, "    for (var i = 0u; i < light_count; i = i + 1u) {");
+    ln(o, "        let pl = point_lights.lights[i];");
+    ln(o, "        let d = pl.position_range.xyz - v.world_pos;");
+    ln(o, "        let dist = length(d);");
+    ln(o, "        let range = pl.position_range.w;");
+    ln(o, "        if (dist < range && dist > 0.00001) {");
+    ln(o, "            let falloff = 1.0 - dist / range;");
+    ln(o, "            let att = falloff * falloff * pl.color_intensity.w;");
+    ln(o, "            let pndl = dot(n, d / dist);");
+    ln(
+        o,
+        "            let term = select(saturate(pndl), toon_step(pndl), material.flags.z != 0u || (mflags & 64u) != 0u);"
+    );
+    ln(o, "            color = color + base.rgb * pl.color_intensity.rgb * (att * term);");
+    ln(o, "        }");
+    ln(o, "    }");
+    ln(o, "    if (material.params.x > 0.0) {");
+    ln(
+        o,
+        "        let rim = pow(1.0 - saturate(dot(n, view_dir)), material.params.x) * material.rim_color.a;"
+    );
+    ln(o, "        color = color + material.rim_color.rgb * rim;");
+    ln(o, "    }");
+    ln(o, "    color = color + emissive_add;");
+    ln(o, "    if (camera.fog_color.w > 0.0001) {");
+    ln(o, "        let fog_d = max(cam_dist - camera.fog_params.x, 0.0);");
+    ln(o, "        let fog_t = 1.0 - exp(-fog_d * camera.fog_color.w);");
+    ln(o, "        let sun_sc = pow(saturate(dot(-view_dir, l)), 4.0) * 0.35;");
+    ln(
+        o,
+        "        let aerial = mix(camera.fog_color.rgb, camera.sun_color.rgb * vec3<f32>(1.0, 0.92, 0.80), sun_sc);"
+    );
+    ln(o, "        color = mix(color, aerial, clamp(fog_t, 0.0, 0.92));");
+    ln(o, "    }");
+    ln(o, "    return vec4<f32>(aces_filmic(color), out_a);");
+    ln(o, "}");
+    ln(o, "")
+}
+
+fn emit_sky_and_lines_lit(o: &mut String) {
+    ln(o, "struct SkyOutput {");
+    ln(o, "    @builtin(position) clip_position: vec4<f32>,");
+    ln(o, "    @location(0) ndc: vec2<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "fn sky_hash(p: vec2<f32>) -> f32 {");
+    ln(o, "    let h = dot(p, vec2<f32>(127.1, 311.7));");
+    ln(o, "    return fract(sin(h) * 43758.5453123);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn sky_noise(p: vec2<f32>) -> f32 {");
+    ln(o, "    let i = floor(p);");
+    ln(o, "    let f = fract(p);");
+    ln(o, "    let u = f * f * (3.0 - 2.0 * f);");
+    ln(o, "    let a = sky_hash(i);");
+    ln(o, "    let b = sky_hash(i + vec2<f32>(1.0, 0.0));");
+    ln(o, "    let c = sky_hash(i + vec2<f32>(0.0, 1.0));");
+    ln(o, "    let d = sky_hash(i + vec2<f32>(1.0, 1.0));");
+    ln(o, "    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "fn sky_fbm(p: vec2<f32>) -> f32 {");
+    ln(o, "    var v = 0.0;");
+    ln(o, "    var amp = 0.5;");
+    ln(o, "    var q = p;");
+    ln(o, "    for (var i = 0u; i < 4u; i = i + 1u) {");
+    ln(o, "        v = v + amp * sky_noise(q);");
+    ln(o, "        q = q * 2.03 + vec2<f32>(11.7, -5.3);");
+    ln(o, "        amp = amp * 0.5;");
+    ln(o, "    }");
+    ln(o, "    return v;");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "@vertex");
+    ln(o, "fn vs_sky(@builtin(vertex_index) vi: u32) -> SkyOutput {");
+    ln(o, "    let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;");
+    ln(o, "    let y = f32(vi & 2u) * 2.0 - 1.0;");
+    ln(o, "    var result: SkyOutput;");
+    ln(o, "    result.clip_position = vec4<f32>(x, y, 1.0, 1.0);");
+    ln(o, "    result.ndc = vec2<f32>(x, y);");
+    ln(o, "    return result;");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "@fragment");
+    ln(o, "fn fs_sky(s: SkyOutput) -> @location(0) vec4<f32> {");
+    ln(o, "    let near_h = sky.inv_view_proj * vec4<f32>(s.ndc.x, s.ndc.y, 0.0, 1.0);");
+    ln(o, "    let far_h = sky.inv_view_proj * vec4<f32>(s.ndc.x, s.ndc.y, 1.0, 1.0);");
+    ln(o, "    let dir = normalize(far_h.xyz / far_h.w - near_h.xyz / near_h.w);");
+    ln(o, "    let e = clamp(dir.y, -1.0, 1.0);");
+    ln(o, "    var c = vec3<f32>(0.0);");
+    ln(o, "    if (e >= 0.0) {");
+    ln(
+        o,
+        "        let mid_sky = mix(sky.horizon.rgb, sky.zenith.rgb, vec3<f32>(0.58, 0.48, 0.40)) * vec3<f32>(0.94, 1.02, 1.10);"
+    );
+    ln(
+        o,
+        "        c = mix(mix(sky.horizon.rgb, mid_sky, smoothstep(0.0, 0.28, e)), sky.zenith.rgb, smoothstep(0.18, 0.88, e));"
+    );
+    ln(o, "    } else {");
+    ln(o, "        c = mix(sky.horizon.rgb, sky.ground.rgb, clamp(-e * 3.5, 0.0, 1.0));");
+    ln(o, "    }");
+    ln(o, "    let sun_dir = normalize(sky.sun_dir.xyz);");
+    ln(o, "    let sun_size = sky.sun_dir.w;");
+    ln(o, "    let cos_ang = clamp(dot(dir, sun_dir), -1.0, 1.0);");
+    ln(o, "    if (sun_size > 0.0001 && dir.y > -0.15) {");
+    ln(o, "        let disk_edge = 1.0 - sun_size * sun_size * 0.5;");
+    ln(o, "        let disk = smoothstep(disk_edge - 0.0018, disk_edge + 0.0007, cos_ang);");
+    ln(o, "        let halo_wide = pow(clamp((cos_ang + 0.30) / 1.30, 0.0, 1.0), 3.0) * 0.34;");
+    ln(o, "        let halo_tight = pow(clamp((cos_ang - 0.80) / 0.20, 0.0, 1.0), 3.0) * 0.65;");
+    ln(o, "        let h_boost = (1.0 - smoothstep(0.0, 0.45, max(dir.y, 0.0))) * 0.24;");
+    ln(o, "        let glow = halo_wide * (1.0 + h_boost) + halo_tight;");
+    ln(
+        o,
+        "        c = c + sky.sun_color.rgb * vec3<f32>(1.0, 0.86, 0.64) * glow + sky.sun_color.rgb * (disk * 2.4);"
+    );
+    ln(o, "    }");
+    ln(o, "    let tod = sky.sun_color.w;");
+    ln(o, "    if ((tod >= 18.8 || tod <= 6.2) && dir.y > 0.08) {");
+    ln(o, "        let sg = floor((dir.xz / (dir.y + 0.25)) * 42.0);");
+    ln(o, "        let sh = sky_hash(sg);");
+    ln(o, "        if (sh > 0.986) {");
+    ln(o, "            let tw = 0.65 + 0.35 * sin(sky.cloud_params.y * 2.4 + sh * 180.0);");
+    ln(
+        o,
+        "            let sb = ((sh - 0.986) / 0.014) * smoothstep(0.08, 0.38, dir.y) * tw * 0.85;"
+    );
+    ln(o, "            c = c + vec3<f32>(0.92, 0.95, 1.0) * sb;");
+    ln(o, "        }");
+    ln(o, "    }");
+    ln(o, "    let coverage = sky.cloud_params.x;");
+    ln(o, "    if (coverage > 0.001 && dir.y > 0.025) {");
+    ln(o, "        let inv_y = 1.0 / (dir.y + 0.17);");
+    ln(o, "        let drift = sky.cloud_params.y * 0.032;");
+    ln(
+        o,
+        "        let uv = vec2<f32>(dir.x * inv_y * 1.25 + drift, dir.z * inv_y * 1.25 + drift * 0.35);"
+    );
+    ln(o, "        let fbm1 = sky_fbm(uv);");
+    ln(o, "        let fbm2 = sky_fbm(uv * 1.85 + vec2<f32>(7.3 - drift * 0.4, 3.1));");
+    ln(o, "        let combined = fbm1 * 0.72 + fbm2 * 0.28;");
+    ln(o, "        let thresh = 1.0 - clamp(coverage, 0.0, 0.92);");
+    ln(
+        o,
+        "        let dens = smoothstep(thresh, thresh + 0.32, combined) * smoothstep(0.025, 0.22, dir.y);"
+    );
+    ln(o, "        let sun_fwd = clamp((cos_ang + 0.25) / 1.25, 0.0, 1.0);");
+    ln(o, "        let rim = sun_fwd * sun_fwd * (1.0 - dens * 0.45);");
+    ln(o, "        let c_top = mix(sky.horizon.rgb, sky.sun_color.rgb, 0.55 + rim * 0.45);");
+    ln(o, "        let c_belly = mix(sky.zenith.rgb, sky.horizon.rgb, 0.45);");
+    ln(o, "        let lit_mix = clamp(0.40 + (fbm1 - thresh) * 1.15 + rim * 0.45, 0.15, 1.0);");
+    ln(o, "        c = mix(c, mix(c_belly, c_top, lit_mix), clamp(dens * 0.84, 0.0, 0.88));");
+    ln(o, "    }");
+    ln(o, "    return vec4<f32>(saturate(c), 1.0);");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "struct LineInput {");
+    ln(o, "    @location(0) position: vec3<f32>,");
+    ln(o, "    @location(1) color: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "struct LineOutput {");
+    ln(o, "    @builtin(position) clip_position: vec4<f32>,");
+    ln(o, "    @location(0) color: vec4<f32>,");
+    ln(o, "};");
+    ln(o, "");
+    ln(o, "@vertex");
+    ln(o, "fn vs_line(input: LineInput) -> LineOutput {");
+    ln(o, "    var result: LineOutput;");
+    ln(o, "    result.clip_position = camera.view_proj * vec4<f32>(input.position, 1.0);");
+    ln(o, "    result.color = input.color;");
+    ln(o, "    return result;");
+    ln(o, "}");
+    ln(o, "");
+    ln(o, "@fragment");
+    ln(o, "fn fs_line(l: LineOutput) -> @location(0) vec4<f32> {");
+    ln(o, "    return l.color;");
+    ln(o, "}")
+}
+
+// Full WGSL scene module with 16-tap Poisson PCF shadows, GGX PBR, MToon, terrain splat,
+// Fresnel water, foliage sway, and derivative-sharpened crisp 3D UI panel text sampling.
+// Preserves 100% of existing `@group(0..2)` bindings and uniform layouts.
+pub fn scene_lit_shadow_wgsl() -> String {
+    let mut o = String::new();
+    ln(
+        &mut o,
+        "// nexus_render WebGPU backend: 16-tap PCF shadows + GGX/MToon + crisp 3D UI + ACES."
+    );
+    ln(&mut o, "");
+    emit_structs_lit(&mut o);
+    emit_mesh_vertex_lit(&mut o);
+    emit_mesh_fragment_lit(&mut o);
+    emit_sky_and_lines_lit(&mut o);
+    o
+}
+
+// Multi-pass soft emissive bloom + ACES Filmic tonemapping + FXAA 3.11 luma-based
+// edge anti-aliasing + subtle cinematic vignette WGSL.
+// Uses `textureDimensions(src_tex)` so zero new uniform fields are required (100% drop-in).
+pub fn bloom_wgsl() -> String {
+    let mut o = String::new();
+    ln(
+        &mut o,
+        "// nexus_render soft bloom + ACES filmic + FXAA 3.11 edge AA + vignette post-process."
+    );
+    ln(&mut o, "");
+    ln(&mut o, "struct BloomParams {");
+    ln(&mut o, "    dir_and_texel: vec4<f32>,");
+    ln(&mut o, "    threshold_intensity: vec4<f32>,");
+    ln(&mut o, "};");
+    ln(&mut o, "");
+    ln(&mut o, "@group(0) @binding(0) var<uniform> bloom: BloomParams;");
+    ln(&mut o, "@group(0) @binding(1) var src_tex: texture_2d<f32>;");
+    ln(&mut o, "@group(0) @binding(2) var bloom_tex: texture_2d<f32>;");
+    ln(&mut o, "@group(0) @binding(3) var lin_sampler: sampler;");
+    ln(&mut o, "");
+    ln(&mut o, "struct PostOut {");
+    ln(&mut o, "    @builtin(position) pos: vec4<f32>,");
+    ln(&mut o, "    @location(0) uv: vec2<f32>,");
+    ln(&mut o, "};");
+    ln(&mut o, "");
+    ln(&mut o, "@vertex");
+    ln(&mut o, "fn vs_post(@builtin(vertex_index) vi: u32) -> PostOut {");
+    ln(&mut o, "    let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;");
+    ln(&mut o, "    let y = f32(vi & 2u) * 2.0 - 1.0;");
+    ln(&mut o, "    var out: PostOut;");
+    ln(&mut o, "    out.pos = vec4<f32>(x, y, 0.0, 1.0);");
+    ln(&mut o, "    out.uv = vec2<f32>(x * 0.5 + 0.5, 0.5 - y * 0.5);");
+    ln(&mut o, "    return out;");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "fn aces_filmic(x: vec3<f32>) -> vec3<f32> {");
+    ln(&mut o, "    return saturate((x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14));");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "fn fxaa_luma(rgb: vec3<f32>) -> f32 {");
+    ln(&mut o, "    return dot(rgb, vec3<f32>(0.299, 0.587, 0.114));");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "fn tonemap_sample(uv: vec2<f32>) -> vec3<f32> {");
+    ln(&mut o, "    let u = clamp(uv, vec2<f32>(0.0, 0.0), vec2<f32>(1.0, 1.0));");
+    ln(&mut o, "    let hdr = textureSampleLevel(src_tex, lin_sampler, u, 0.0).rgb;");
+    ln(&mut o, "    let glow = textureSampleLevel(bloom_tex, lin_sampler, u, 0.0).rgb;");
+    ln(&mut o, "    let combined = hdr + glow * bloom.threshold_intensity.y;");
+    ln(&mut o, "    return aces_filmic(combined * max(bloom.threshold_intensity.z, 0.01));");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "// FXAA 3.11 quality luma-based edge anti-aliasing over ACES-tonemapped color.");
+    ln(&mut o, "fn apply_fxaa_311(uv: vec2<f32>) -> vec3<f32> {");
+    ln(&mut o, "    let dim = vec2<f32>(textureDimensions(src_tex));");
+    ln(&mut o, "    let rcp = vec2<f32>(1.0, 1.0) / max(dim, vec2<f32>(1.0, 1.0));");
+    ln(&mut o, "    let rgb_m = tonemap_sample(uv);");
+    ln(&mut o, "    let luma_m = fxaa_luma(rgb_m);");
+    ln(&mut o, "    let luma_n = fxaa_luma(tonemap_sample(uv + vec2<f32>(0.0, -rcp.y)));");
+    ln(&mut o, "    let luma_s = fxaa_luma(tonemap_sample(uv + vec2<f32>(0.0, rcp.y)));");
+    ln(&mut o, "    let luma_w = fxaa_luma(tonemap_sample(uv + vec2<f32>(-rcp.x, 0.0)));");
+    ln(&mut o, "    let luma_e = fxaa_luma(tonemap_sample(uv + vec2<f32>(rcp.x, 0.0)));");
+    ln(&mut o, "    let luma_min = min(luma_m, min(min(luma_n, luma_s), min(luma_w, luma_e)));");
+    ln(&mut o, "    let luma_max = max(luma_m, max(max(luma_n, luma_s), max(luma_w, luma_e)));");
+    ln(&mut o, "    let luma_range = luma_max - luma_min;");
+    ln(&mut o, "    if (luma_range < max(0.0312, luma_max * 0.0625)) {");
+    ln(&mut o, "        return rgb_m;");
+    ln(&mut o, "    }");
+    ln(&mut o, "    let luma_nw = fxaa_luma(tonemap_sample(uv + vec2<f32>(-rcp.x, -rcp.y)));");
+    ln(&mut o, "    let luma_ne = fxaa_luma(tonemap_sample(uv + vec2<f32>(rcp.x, -rcp.y)));");
+    ln(&mut o, "    let luma_sw = fxaa_luma(tonemap_sample(uv + vec2<f32>(-rcp.x, rcp.y)));");
+    ln(&mut o, "    let luma_se = fxaa_luma(tonemap_sample(uv + vec2<f32>(rcp.x, rcp.y)));");
+    ln(&mut o, "    let luma_ns = luma_n + luma_s;");
+    ln(&mut o, "    let luma_we = luma_w + luma_e;");
+    ln(
+        &mut o,
+        "    let luma_l = (2.0 * (luma_ns + luma_we) + luma_nw + luma_ne + luma_sw + luma_se) / 12.0;"
+    );
+    ln(
+        &mut o,
+        "    let subpix_a = clamp(abs(luma_l - luma_m) / max(luma_range, 0.0001), 0.0, 1.0);"
+    );
+    ln(&mut o, "    let subpix_b = (-2.0 * subpix_a + 3.0) * subpix_a * subpix_a;");
+    ln(&mut o, "    let subpix_offset = subpix_b * subpix_b * 0.75;");
+    ln(
+        &mut o,
+        "    let edge_h = abs(-2.0 * luma_w + luma_nw + luma_sw) + abs(-2.0 * luma_m + luma_ns) * 2.0 + abs(-2.0 * luma_e + luma_ne + luma_se);"
+    );
+    ln(
+        &mut o,
+        "    let edge_v = abs(-2.0 * luma_n + luma_nw + luma_ne) + abs(-2.0 * luma_m + luma_we) * 2.0 + abs(-2.0 * luma_s + luma_sw + luma_se);"
+    );
+    ln(&mut o, "    let is_horiz = edge_h >= edge_v;");
+    ln(&mut o, "    let luma_neg = select(luma_w, luma_n, is_horiz);");
+    ln(&mut o, "    let luma_pos = select(luma_e, luma_s, is_horiz);");
+    ln(&mut o, "    let grad_neg = abs(luma_neg - luma_m);");
+    ln(&mut o, "    let grad_pos = abs(luma_pos - luma_m);");
+    ln(&mut o, "    let neg_steepest = grad_neg >= grad_pos;");
+    ln(&mut o, "    let grad_scaled = 0.25 * max(grad_neg, grad_pos);");
+    ln(&mut o, "    let step_len = select(rcp.x, rcp.y, is_horiz);");
+    ln(&mut o, "    let step_signed = select(step_len, -step_len, neg_steepest);");
+    ln(
+        &mut o,
+        "    let luma_local_avg = 0.5 * (select(luma_pos, luma_neg, neg_steepest) + luma_m);"
+    );
+    ln(&mut o, "    var cur_uv = uv;");
+    ln(&mut o, "    if (is_horiz) {");
+    ln(&mut o, "        cur_uv.y = cur_uv.y + step_signed * 0.5;");
+    ln(&mut o, "    } else {");
+    ln(&mut o, "        cur_uv.x = cur_uv.x + step_signed * 0.5;");
+    ln(&mut o, "    }");
+    ln(&mut o, "    let off = select(vec2<f32>(0.0, rcp.y), vec2<f32>(rcp.x, 0.0), is_horiz);");
+    ln(&mut o, "    var uv1 = cur_uv - off;");
+    ln(&mut o, "    var uv2 = cur_uv + off;");
+    ln(&mut o, "    var end1 = fxaa_luma(tonemap_sample(uv1)) - luma_local_avg;");
+    ln(&mut o, "    var end2 = fxaa_luma(tonemap_sample(uv2)) - luma_local_avg;");
+    ln(&mut o, "    var reached1 = abs(end1) >= grad_scaled;");
+    ln(&mut o, "    var reached2 = abs(end2) >= grad_scaled;");
+    ln(&mut o, "    var steps = array<f32, 6>(1.0, 1.5, 2.0, 2.0, 4.0, 8.0);");
+    ln(&mut o, "    for (var i = 0u; i < 6u; i = i + 1u) {");
+    ln(&mut o, "        if (reached1 && reached2) {");
+    ln(&mut o, "            break;");
+    ln(&mut o, "        }");
+    ln(&mut o, "        let s = steps[i];");
+    ln(&mut o, "        if (!reached1) {");
+    ln(&mut o, "            uv1 = uv1 - off * s;");
+    ln(&mut o, "            end1 = fxaa_luma(tonemap_sample(uv1)) - luma_local_avg;");
+    ln(&mut o, "            reached1 = abs(end1) >= grad_scaled;");
+    ln(&mut o, "        }");
+    ln(&mut o, "        if (!reached2) {");
+    ln(&mut o, "            uv2 = uv2 + off * s;");
+    ln(&mut o, "            end2 = fxaa_luma(tonemap_sample(uv2)) - luma_local_avg;");
+    ln(&mut o, "            reached2 = abs(end2) >= grad_scaled;");
+    ln(&mut o, "        }");
+    ln(&mut o, "    }");
+    ln(&mut o, "    let dist1 = select(uv.y - uv1.y, uv.x - uv1.x, is_horiz);");
+    ln(&mut o, "    let dist2 = select(uv2.y - uv.y, uv2.x - uv.x, is_horiz);");
+    ln(&mut o, "    let dir1 = dist1 < dist2;");
+    ln(&mut o, "    let dist_min = min(dist1, dist2);");
+    ln(&mut o, "    let span = max(dist1 + dist2, 0.0001);");
+    ln(&mut o, "    let edge_offset = -dist_min / span + 0.5;");
+    ln(&mut o, "    let m_smaller = luma_m < luma_local_avg;");
+    ln(&mut o, "    let correct_var = (select(end2, end1, dir1) < 0.0) != m_smaller;");
+    ln(&mut o, "    let final_edge = select(0.0, edge_offset, correct_var);");
+    ln(&mut o, "    let final_offset = max(final_edge, subpix_offset);");
+    ln(&mut o, "    var final_uv = uv;");
+    ln(&mut o, "    if (is_horiz) {");
+    ln(&mut o, "        final_uv.y = final_uv.y + final_offset * step_signed;");
+    ln(&mut o, "    } else {");
+    ln(&mut o, "        final_uv.x = final_uv.x + final_offset * step_signed;");
+    ln(&mut o, "    }");
+    ln(&mut o, "    return tonemap_sample(final_uv);");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "@fragment");
+    ln(&mut o, "fn fs_bloom_threshold(p: PostOut) -> @location(0) vec4<f32> {");
+    ln(&mut o, "    let c = textureSample(src_tex, lin_sampler, p.uv).rgb;");
+    ln(&mut o, "    let lum = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));");
+    ln(&mut o, "    let thresh = bloom.threshold_intensity.x;");
+    ln(&mut o, "    let soft = clamp(lum - thresh + 0.25, 0.0, 0.50);");
+    ln(&mut o, "    let contrib = max(lum - thresh, soft * soft / 1.0) / max(lum, 0.0001);");
+    ln(&mut o, "    return vec4<f32>(c * saturate(contrib), 1.0);");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "@fragment");
+    ln(&mut o, "fn fs_bloom_blur(p: PostOut) -> @location(0) vec4<f32> {");
+    ln(&mut o, "    let step = bloom.dir_and_texel.xy * bloom.dir_and_texel.zw;");
+    ln(&mut o, "    var acc = textureSample(src_tex, lin_sampler, p.uv).rgb * 0.204164;");
+    ln(
+        &mut o,
+        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv + step * 1.407333).rgb * 0.304005;"
+    );
+    ln(
+        &mut o,
+        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv - step * 1.407333).rgb * 0.304005;"
+    );
+    ln(
+        &mut o,
+        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv + step * 3.294215).rgb * 0.093913;"
+    );
+    ln(
+        &mut o,
+        "    acc = acc + textureSample(src_tex, lin_sampler, p.uv - step * 3.294215).rgb * 0.093913;"
+    );
+    ln(&mut o, "    return vec4<f32>(acc, 1.0);");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "@fragment");
+    ln(&mut o, "fn fs_bloom_composite(p: PostOut) -> @location(0) vec4<f32> {");
+    ln(&mut o, "    var mapped = apply_fxaa_311(p.uv);");
+    ln(&mut o, "    let vig_str = clamp(bloom.threshold_intensity.w, 0.0, 0.5);");
+    ln(&mut o, "    let d = p.uv * 2.0 - vec2<f32>(1.0, 1.0);");
+    ln(&mut o, "    let vig = 1.0 - clamp(dot(d, d) * 0.42, 0.0, 1.0) * vig_str;");
+    ln(&mut o, "    mapped = mapped * vig;");
+    ln(&mut o, "    return vec4<f32>(saturate(mapped), 1.0);");
+    ln(&mut o, "}");
+    o
+}
+
+// Reusable GLSL 330 core / WebGL2 (`#version 300 es`) FXAA 3.11 edge-smoothing helper
+// matching the WGSL `apply_fxaa_311` quality parameters for Desktop GL & WebGL2 parity.
+pub fn fxaa_glsl_330_helper() -> String {
+    let mut o = String::new();
+    ln(&mut o, "// FXAA 3.11 luma-based edge anti-aliasing helper (GLSL 330 / WebGL2).");
+    ln(&mut o, "float fxaa311_luma(vec3 rgb) {");
+    ln(&mut o, "    return dot(rgb, vec3(0.299, 0.587, 0.114));");
+    ln(&mut o, "}");
+    ln(&mut o, "");
+    ln(&mut o, "vec3 fxaa311_sample(sampler2D tex, vec2 uv, vec2 rcpFrame) {");
+    ln(&mut o, "    vec3 rgbM = texture(tex, uv).rgb;");
+    ln(&mut o, "    float lumaM = fxaa311_luma(rgbM);");
+    ln(&mut o, "    float lumaN = fxaa311_luma(texture(tex, uv + vec2(0.0, -rcpFrame.y)).rgb);");
+    ln(&mut o, "    float lumaS = fxaa311_luma(texture(tex, uv + vec2(0.0, rcpFrame.y)).rgb);");
+    ln(&mut o, "    float lumaW = fxaa311_luma(texture(tex, uv + vec2(-rcpFrame.x, 0.0)).rgb);");
+    ln(&mut o, "    float lumaE = fxaa311_luma(texture(tex, uv + vec2(rcpFrame.x, 0.0)).rgb);");
+    ln(&mut o, "    float lumaMin = min(lumaM, min(min(lumaN, lumaS), min(lumaW, lumaE)));");
+    ln(&mut o, "    float lumaMax = max(lumaM, max(max(lumaN, lumaS), max(lumaW, lumaE)));");
+    ln(&mut o, "    float lumaRange = lumaMax - lumaMin;");
+    ln(&mut o, "    if (lumaRange < max(0.0312, lumaMax * 0.0625)) {");
+    ln(&mut o, "        return rgbM;");
+    ln(&mut o, "    }");
+    ln(
+        &mut o,
+        "    float lumaNW = fxaa311_luma(texture(tex, uv + vec2(-rcpFrame.x, -rcpFrame.y)).rgb);"
+    );
+    ln(
+        &mut o,
+        "    float lumaNE = fxaa311_luma(texture(tex, uv + vec2(rcpFrame.x, -rcpFrame.y)).rgb);"
+    );
+    ln(
+        &mut o,
+        "    float lumaSW = fxaa311_luma(texture(tex, uv + vec2(-rcpFrame.x, rcpFrame.y)).rgb);"
+    );
+    ln(
+        &mut o,
+        "    float lumaSE = fxaa311_luma(texture(tex, uv + vec2(rcpFrame.x, rcpFrame.y)).rgb);"
+    );
+    ln(&mut o, "    float lumaNS = lumaN + lumaS;");
+    ln(&mut o, "    float lumaWE = lumaW + lumaE;");
+    ln(
+        &mut o,
+        "    float lumaL = (2.0 * (lumaNS + lumaWE) + lumaNW + lumaNE + lumaSW + lumaSE) / 12.0;"
+    );
+    ln(&mut o, "    float subpixA = clamp(abs(lumaL - lumaM) / max(lumaRange, 0.0001), 0.0, 1.0);");
+    ln(&mut o, "    float subpixB = (-2.0 * subpixA + 3.0) * subpixA * subpixA;");
+    ln(&mut o, "    float subpixOffset = subpixB * subpixB * 0.75;");
+    ln(
+        &mut o,
+        "    float edgeH = abs(-2.0 * lumaW + lumaNW + lumaSW) + abs(-2.0 * lumaM + lumaNS) * 2.0 + abs(-2.0 * lumaE + lumaNE + lumaSE);"
+    );
+    ln(
+        &mut o,
+        "    float edgeV = abs(-2.0 * lumaN + lumaNW + lumaNE) + abs(-2.0 * lumaM + lumaWE) * 2.0 + abs(-2.0 * lumaS + lumaSW + lumaSE);"
+    );
+    ln(&mut o, "    bool isHoriz = edgeH >= edgeV;");
+    ln(&mut o, "    float lumaNeg = isHoriz ? lumaN : lumaW;");
+    ln(&mut o, "    float lumaPos = isHoriz ? lumaS : lumaE;");
+    ln(&mut o, "    float gradNeg = abs(lumaNeg - lumaM);");
+    ln(&mut o, "    float gradPos = abs(lumaPos - lumaM);");
+    ln(&mut o, "    bool negSteepest = gradNeg >= gradPos;");
+    ln(&mut o, "    float gradScaled = 0.25 * max(gradNeg, gradPos);");
+    ln(&mut o, "    float stepLen = isHoriz ? rcpFrame.y : rcpFrame.x;");
+    ln(&mut o, "    float stepSigned = negSteepest ? -stepLen : stepLen;");
+    ln(&mut o, "    float lumaLocalAvg = 0.5 * ((negSteepest ? lumaNeg : lumaPos) + lumaM);");
+    ln(&mut o, "    vec2 curUv = uv;");
+    ln(
+        &mut o,
+        "    if (isHoriz) { curUv.y += stepSigned * 0.5; } else { curUv.x += stepSigned * 0.5; }"
+    );
+    ln(&mut o, "    vec2 off = isHoriz ? vec2(rcpFrame.x, 0.0) : vec2(0.0, rcpFrame.y);");
+    ln(&mut o, "    vec2 uv1 = curUv - off;");
+    ln(&mut o, "    vec2 uv2 = curUv + off;");
+    ln(&mut o, "    float end1 = fxaa311_luma(texture(tex, uv1).rgb) - lumaLocalAvg;");
+    ln(&mut o, "    float end2 = fxaa311_luma(texture(tex, uv2).rgb) - lumaLocalAvg;");
+    ln(&mut o, "    bool reached1 = abs(end1) >= gradScaled;");
+    ln(&mut o, "    bool reached2 = abs(end2) >= gradScaled;");
+    ln(&mut o, "    float steps[6] = float[6](1.0, 1.5, 2.0, 2.0, 4.0, 8.0);");
+    ln(&mut o, "    for (int i = 0; i < 6; ++i) {");
+    ln(&mut o, "        if (reached1 && reached2) { break; }");
+    ln(&mut o, "        float s = steps[i];");
+    ln(&mut o, "        if (!reached1) {");
+    ln(&mut o, "            uv1 -= off * s;");
+    ln(&mut o, "            end1 = fxaa311_luma(texture(tex, uv1).rgb) - lumaLocalAvg;");
+    ln(&mut o, "            reached1 = abs(end1) >= gradScaled;");
+    ln(&mut o, "        }");
+    ln(&mut o, "        if (!reached2) {");
+    ln(&mut o, "            uv2 += off * s;");
+    ln(&mut o, "            end2 = fxaa311_luma(texture(tex, uv2).rgb) - lumaLocalAvg;");
+    ln(&mut o, "            reached2 = abs(end2) >= gradScaled;");
+    ln(&mut o, "        }");
+    ln(&mut o, "    }");
+    ln(&mut o, "    float dist1 = isHoriz ? (uv.x - uv1.x) : (uv.y - uv1.y);");
+    ln(&mut o, "    float dist2 = isHoriz ? (uv2.x - uv.x) : (uv2.y - uv.y);");
+    ln(&mut o, "    bool dir1 = dist1 < dist2;");
+    ln(&mut o, "    float distMin = min(dist1, dist2);");
+    ln(&mut o, "    float span = max(dist1 + dist2, 0.0001);");
+    ln(&mut o, "    float edgeOffset = -distMin / span + 0.5;");
+    ln(&mut o, "    bool mSmaller = lumaM < lumaLocalAvg;");
+    ln(&mut o, "    bool correctVar = ((dir1 ? end1 : end2) < 0.0) != mSmaller;");
+    ln(&mut o, "    float finalOffset = max(correctVar ? edgeOffset : 0.0, subpixOffset);");
+    ln(&mut o, "    vec2 finalUv = uv;");
+    ln(
+        &mut o,
+        "    if (isHoriz) { finalUv.y += finalOffset * stepSigned; } else { finalUv.x += finalOffset * stepSigned; }"
+    );
+    ln(&mut o, "    return texture(tex, clamp(finalUv, vec2(0.0), vec2(1.0))).rgb;");
+    ln(&mut o, "}");
+    o
+}

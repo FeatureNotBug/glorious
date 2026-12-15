@@ -1,13 +1,14 @@
 // Living World Atmosphere (`nexus_client::world_life`), 100% safe (zero `unsafe`).
-// Owns shared procedural foliage & volumetric sun-shaft mesh/material IDs and drives
-// zero-allocation per-frame meadow grass tufts, drifting sakura petals, water wading
-// ripples, and daytime Sanctuary Pavilion sun shafts.
+// Owns shared pre-batched procedural foliage patches & merged volumetric sun-shaft clusters,
+// driving zero-allocation per-frame meadow grass, drifting sakura petals, water wading
+// ripples, and daytime Sanctuary Pavilion sun shafts with 3x fewer draw calls.
 
 use std::vec::{Vec};
 use covey_math::{Vec3, Color, Quat, Mat4, AABB, sin, cos};
-use nexus_render::{Material, SceneDrawList, ParticlePool, make_grass_tuft_cluster,
-    make_sun_shaft_quad, MAT_UNLIT, MAT_FOLIAGE, MAT_DOUBLE_SIDED, MAT_ALPHA_BLEND};
-use nexus_terrain::{TerrainStreamer, NEAR_CHUNK_COUNT, GRASS_VARIANT_COUNT, WATER_LEVEL, PropKind};
+use nexus_render::{RenderVertex, MeshData, Material, SceneDrawList, ParticlePool,
+    make_grass_tuft_cluster, make_sun_shaft_quad, MAT_UNLIT, MAT_FOLIAGE, MAT_DOUBLE_SIDED,
+    MAT_ALPHA_BLEND};
+use nexus_terrain::{TerrainStreamer, NEAR_CHUNK_COUNT, WATER_LEVEL, PropKind};
 use nexus_homeworld::{TimeOfDay};
 use super::archipelago_bridge::{ArchipelagoBridge};
 
@@ -15,11 +16,82 @@ pub const GRASS_CULL_DIST_HIGH: f32 = 42.0f32;
 pub const GRASS_CULL_DIST_MED: f32 = 34.0f32;
 pub const GRASS_CULL_DIST_LOW: f32 = 26.0f32;
 
+// Merge `src` transformed by `model` into `(dst_verts, dst_indices)`.
+fn append_transformed_mesh(
+    dst_verts: &mut Vec<RenderVertex>,
+    dst_indices: &mut Vec<u32>,
+    src: &MeshData,
+    model: Mat4
+) {
+    let base = Vec::len(dst_verts) as u32;
+    let vc = Vec::len(&src.vertices);
+    for(0usize..vc) {
+        i =>
+            let v = src.vertices[i];
+            let p = model.transform_point(v.pos);
+            let n = model.transform_dir(v.normal).normalize_or(Vec3::UP);
+            Vec::push(dst_verts, RenderVertex::new(p, n, v.uv, v.color))
+    };
+    let ic = Vec::len(&src.indices);
+    for(0usize..ic) { i => Vec::push(dst_indices, base + src.indices[i]) };
+}
+
+// Pre-batch 3 varied meadow grass tufts into a single `MeshData` patch (~3x fewer grass draws
+// for identical meadow foliage density, zero per-frame allocations or GPU re-uploads).
+fn make_batched_grass_patch(seed: u32, variant: usize) -> MeshData {
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(96usize);
+    let mut indices: Vec<u32> = Vec::with_capacity(288usize);
+    let ang_off = (variant as f32) * 0.785398f32;
+    let offsets = [
+        Vec3::ZERO,
+        Vec3::new(cos(ang_off + 0.4f32) * 0.62f32, -0.035f32, sin(ang_off + 0.4f32) * 0.62f32),
+        Vec3::new(cos(ang_off + 2.65f32) * 0.56f32, -0.035f32, sin(ang_off + 2.65f32) * 0.56f32)
+    ];
+    let yaws = [0.0f32, 2.094395f32 + ang_off, 4.188790f32 + ang_off];
+    let scales = [1.0f32, 0.92f32, 0.86f32];
+    for(0usize..3usize) {
+        k =>
+            let tuft = make_grass_tuft_cluster(seed + (k as u32) * 13u32);
+            let xform = Mat4::from_trs(
+                offsets[k],
+                Quat::from_rotation_y(yaws[k]),
+                Vec3::splat(scales[k])
+            );
+            append_transformed_mesh(&mut verts, &mut indices, &tuft, xform)
+    };
+    MeshData::new(verts, indices)
+}
+
+// Pre-batch `count` (2 or 3) Sanctuary Pavilion volumetric sun shafts into 1 `MeshData` draw.
+fn make_batched_sun_shafts(base_shaft: &MeshData, count: usize, tilt_z: f32) -> MeshData {
+    let tilt_x = 0.14f32;
+    let rot_base = Quat::from_rotation_y(0.45f32) * Quat::from_rotation_z(tilt_z)
+        * Quat::from_rotation_x(tilt_x);
+    let shaft_positions = [
+        Vec3::new(0.0f32, 7.6f32, 2.0f32),
+        Vec3::new(-4.8f32, 7.4f32, 5.2f32),
+        Vec3::new(4.8f32, 7.4f32, -1.2f32)
+    ];
+    let n = if(count > 3usize) { 3usize } else { count };
+    let mut verts: Vec<RenderVertex> = Vec::with_capacity(n * Vec::len(&base_shaft.vertices));
+    let mut indices: Vec<u32> = Vec::with_capacity(n * Vec::len(&base_shaft.indices));
+    for(0usize..n) {
+        si =>
+            let model = Mat4::from_trs(shaft_positions[si], rot_base, Vec3::ONE);
+            append_transformed_mesh(&mut verts, &mut indices, base_shaft, model)
+    };
+    MeshData::new(verts, indices)
+}
+
 pub struct WorldLife {
     pub grass_mesh_ids: [usize; 4],
     pub grass_mat_id: usize,
     pub sun_shaft_mesh_id: usize,
     pub sun_shaft_mat_id: usize,
+    pub sun_shaft_batch_day_2: usize,
+    pub sun_shaft_batch_day_3: usize,
+    pub sun_shaft_batch_gold_2: usize,
+    pub sun_shaft_batch_gold_3: usize,
     pub quality: u32,
     pub petal_accum: f32,
     pub ripple_accum: f32,
@@ -30,10 +102,10 @@ pub struct WorldLife {
 
 impl WorldLife {
     pub fn new(scene: &mut SceneDrawList) -> WorldLife {
-        let g0 = SceneDrawList::add_mesh(scene, make_grass_tuft_cluster(3u32));
-        let g1 = SceneDrawList::add_mesh(scene, make_grass_tuft_cluster(20u32));
-        let g2 = SceneDrawList::add_mesh(scene, make_grass_tuft_cluster(37u32));
-        let g3 = SceneDrawList::add_mesh(scene, make_grass_tuft_cluster(54u32));
+        let g0 = SceneDrawList::add_mesh(scene, make_batched_grass_patch(3u32, 0usize));
+        let g1 = SceneDrawList::add_mesh(scene, make_batched_grass_patch(20u32, 1usize));
+        let g2 = SceneDrawList::add_mesh(scene, make_batched_grass_patch(37u32, 2usize));
+        let g3 = SceneDrawList::add_mesh(scene, make_batched_grass_patch(54u32, 3usize));
 
         let grass_mat = Material::default_toon(
                 Color::WHITE,
@@ -43,10 +115,18 @@ impl WorldLife {
             .with_flags(MAT_FOLIAGE | MAT_DOUBLE_SIDED);
         let grass_mat_id = SceneDrawList::add_material(scene, grass_mat);
 
-        let sun_shaft_mesh_id = SceneDrawList::add_mesh(
-            scene,
-            make_sun_shaft_quad(2.8f32, 8.2f32)
-        );
+        let base_shaft = make_sun_shaft_quad(2.8f32, 8.2f32);
+        let day_2 = make_batched_sun_shafts(&base_shaft, 2usize, 0.16f32);
+        let day_3 = make_batched_sun_shafts(&base_shaft, 3usize, 0.16f32);
+        let gold_2 = make_batched_sun_shafts(&base_shaft, 2usize, 0.34f32);
+        let gold_3 = make_batched_sun_shafts(&base_shaft, 3usize, 0.34f32);
+
+        let sun_shaft_mesh_id = SceneDrawList::add_mesh(scene, base_shaft);
+        let sun_shaft_batch_day_2 = SceneDrawList::add_mesh(scene, day_2);
+        let sun_shaft_batch_day_3 = SceneDrawList::add_mesh(scene, day_3);
+        let sun_shaft_batch_gold_2 = SceneDrawList::add_mesh(scene, gold_2);
+        let sun_shaft_batch_gold_3 = SceneDrawList::add_mesh(scene, gold_3);
+
         let sun_shaft_mat = Material::unlit_color(Color::rgba(1.0f32, 0.94f32, 0.78f32, 0.85f32))
             .with_emissive(Vec3::new(1.0f32, 0.92f32, 0.72f32), 1.35f32)
             .with_double_sided(true)
@@ -58,6 +138,10 @@ impl WorldLife {
             grass_mat_id: grass_mat_id,
             sun_shaft_mesh_id: sun_shaft_mesh_id,
             sun_shaft_mat_id: sun_shaft_mat_id,
+            sun_shaft_batch_day_2: sun_shaft_batch_day_2,
+            sun_shaft_batch_day_3: sun_shaft_batch_day_3,
+            sun_shaft_batch_gold_2: sun_shaft_batch_gold_2,
+            sun_shaft_batch_gold_3: sun_shaft_batch_gold_3,
             quality: 2u32,
             petal_accum: 0.0f32,
             ripple_accum: 0.0f32,
@@ -68,10 +152,10 @@ impl WorldLife {
     }
 
     // Per-frame zero-allocation world-life step:
-    //  1. Distance (<= 42m) + frustum culled meadow grass tufts & wildflowers from `terrain.near_slots[i].grass`
+    //  1. Distance (<= 42m) + frustum culled pre-batched 3-tuft meadow grass patches (<= 16 draws)
     //  2. Rate-limited drifting sakura petals near sanctuary & canopy trees
     //  3. Water wading ripples when the character is in water
-    //  4. Sanctuary Pavilion volumetric sun shafts (near sanctuary & daytime only)
+    //  4. Single-draw batched Sanctuary Pavilion volumetric sun shafts (near sanctuary & daytime)
     pub fn step_and_draw(
         self: &mut Self,
         scene: &mut SceneDrawList,
@@ -97,8 +181,9 @@ impl WorldLife {
             GRASS_CULL_DIST_HIGH
         };
         let cull_dist_sq = cull_dist * cull_dist;
-        let stride = if(q == 0u32) { 6usize } else if(q == 1u32) { 4usize } else { 3usize };
-        let max_grass = if(q == 0u32) { 20u32 } else if(q == 1u32) { 36u32 } else { 48u32 };
+        // Each grass draw renders a pre-batched 3-tuft patch: 3x fewer draws for equal coverage!
+        let stride = if(q == 0u32) { 18usize } else if(q == 1u32) { 12usize } else { 9usize };
+        let max_grass = if(q == 0u32) { 7u32 } else if(q == 1u32) { 12u32 } else { 16u32 };
 
         let px = char_pos.x;
         let pz = char_pos.z;
@@ -108,7 +193,7 @@ impl WorldLife {
         let fz = cam_fwd.z;
         let frustum = scene.camera.frustum;
 
-        // 1. Meadow grass tufts & wildflowers (zero per-frame allocations)
+        // 1. Batched meadow grass patches & wildflowers (zero per-frame allocations)
         let mut grass_drawn = 0u32;
         let mut sakura_tree_pos = Vec3::new(-9.0f32, 4.4f32, 7.5f32);
         let mut found_sakura_tree = false;
@@ -242,7 +327,7 @@ impl WorldLife {
             self.ripple_accum = 0.25f32
         };
 
-        // 4. Sanctuary Pavilion volumetric sun shafts (near sanctuary & daytime only)
+        // 4. Batched Sanctuary Pavilion volumetric sun shafts (1 single draw call!)
         let mut shafts_drawn = 0u32;
         let is_daytime = match(time_of_day) {
             TimeOfDay::Twilight => false,
@@ -254,32 +339,45 @@ impl WorldLife {
                 Vec3::new(12.0f32, 10.0f32, 14.0f32)
             );
             if(near_sanc_sq < 22.0f32 * 22.0f32 or { frustum.intersects_aabb(shaft_box) }) {
-                let tilt_z = match(time_of_day) {
-                    TimeOfDay::GoldenHour => 0.34f32,
-                    _ => 0.16f32
+                let is_golden = match(time_of_day) {
+                    TimeOfDay::GoldenHour => true,
+                    _ => false
                 };
-                let tilt_x = 0.14f32;
-                let rot_base = Quat::from_rotation_y(0.45f32) * Quat::from_rotation_z(tilt_z)
-                    * Quat::from_rotation_x(tilt_x);
-                let shaft_positions = [
-                    Vec3::new(0.0f32, 7.6f32, 2.0f32),
-                    Vec3::new(-4.8f32, 7.4f32, 5.2f32),
-                    Vec3::new(4.8f32, 7.4f32, -1.2f32)
-                ];
-                let shaft_count = if(q == 0u32) { 1usize }
-                else if(q == 1u32) { 2usize } else { 3usize };
-                for(0usize..shaft_count) {
-                    si =>
-                        let model = Mat4::from_trs(shaft_positions[si], rot_base, Vec3::ONE);
-                        SceneDrawList::draw_mesh(
-                            scene,
-                            self.sun_shaft_mesh_id,
-                            self.sun_shaft_mat_id,
-                            model,
-                            None
-                        );
-                        shafts_drawn = shafts_drawn + 1u32
+                if(q == 0u32) {
+                    let tilt_z = if(is_golden) { 0.34f32 } else { 0.16f32 };
+                    let rot_base = Quat::from_rotation_y(0.45f32) * Quat::from_rotation_z(tilt_z)
+                        * Quat::from_rotation_x(0.14f32);
+                    let model = Mat4::from_trs(
+                        Vec3::new(0.0f32, 7.6f32, 2.0f32),
+                        rot_base,
+                        Vec3::ONE
+                    );
+                    SceneDrawList::draw_mesh(
+                        scene,
+                        self.sun_shaft_mesh_id,
+                        self.sun_shaft_mat_id,
+                        model,
+                        None
+                    )
+                } else {
+                    let batch_id = if(q == 1u32) {
+                        if(is_golden) { self.sun_shaft_batch_gold_2 } else {
+                            self.sun_shaft_batch_day_2
+                        }
+                    } else {
+                        if(is_golden) { self.sun_shaft_batch_gold_3 } else {
+                            self.sun_shaft_batch_day_3
+                        }
+                    };
+                    SceneDrawList::draw_mesh(
+                        scene,
+                        batch_id,
+                        self.sun_shaft_mat_id,
+                        Mat4::IDENTITY,
+                        None
+                    )
                 };
+                shafts_drawn = 1u32
             };
         };
         self.last_shafts_drawn = shafts_drawn
