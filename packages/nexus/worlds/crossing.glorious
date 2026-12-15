@@ -1,0 +1,372 @@
+// Seamless Archipelago Island-Crossing Controller (`nexus_worlds::crossing`).
+// Pure Glorious, zero `unsafe`, Native + WASM.
+//
+// Tracks the local avatar's position relative to the active island and all mounted neighbor
+// islands (`LOD 0/1/2`). A spatial hysteresis band (`ENTER_MARGIN_M` vs `EXIT_MARGIN_M`) plus a
+// minimum handover cooldown (`CROSSING_COOLDOWN_MS = 1500ms`) guarantees that walking, hovering,
+// or oscillating across a floating island bridge never flickers authority back and forth.
+// Avatar world-space position, velocity, and camera yaw are preserved seamlessly on handover.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, sqrt_f32};
+use super::archipelago::{WorldLod};
+use super::wire::{zero_key, clone_str};
+
+// =========================================================================
+// Constants
+// =========================================================================
+
+// Penetration distance inside a target island's perimeter required to commit handover.
+pub const ENTER_MARGIN_M: f32 = 4.0f32;
+// Clearance distance outside the active island's perimeter required before leaving it.
+pub const EXIT_MARGIN_M: f32 = 6.0f32;
+// Distance outside a neighbor island's perimeter where bridge approach notifications begin.
+pub const BRIDGE_APPROACH_M: f32 = 18.0f32;
+// Minimum time between consecutive `HandoverCommit` transitions (anti-flicker cooldown).
+pub const CROSSING_COOLDOWN_MS: u64 = 1500u64;
+// Upper bound on simultaneously tracked island zones (active + mounted neighbors).
+pub const MAX_CROSSING_ISLANDS: usize = 32usize;
+
+// =========================================================================
+// Types
+// =========================================================================
+
+pub struct AvatarMotion {
+    pub pos: Vec3,
+    pub vel: Vec3,
+    pub yaw: f32
+}
+impl Use<[0, *]> for AvatarMotion {}
+
+pub struct IslandZone {
+    pub world_id: String,
+    pub room_slug: String,
+    pub anchor: Vec3,
+    pub radius: f32,
+    pub lod: WorldLod,
+    pub host_node_id: [u8; 32],
+    pub merkle_root: [u8; 32],
+    pub mounted: Bool
+}
+
+pub fn clone_island_zone(z: &IslandZone) -> IslandZone {
+    IslandZone {
+        world_id: clone_str(&z.world_id),
+        room_slug: clone_str(&z.room_slug),
+        anchor: z.anchor,
+        radius: z.radius,
+        lod: z.lod,
+        host_node_id: z.host_node_id,
+        merkle_root: z.merkle_root,
+        mounted: z.mounted
+    }
+}
+
+pub struct BridgeApproach {
+    pub target_world_id: String,
+    pub dist_m: f32
+}
+
+pub struct HandoverCommitInfo {
+    pub from_world_id: String,
+    pub to_world_id: String,
+    pub new_room_slug: String,
+    pub new_host_node_id: [u8; 32],
+    pub target_merkle_root: [u8; 32]
+}
+
+pub enum CrossingEvent {
+    None,
+    ApproachingBridge(BridgeApproach),
+    HandoverCommit(HandoverCommitInfo)
+}
+
+pub fn crossing_event_tag(ev: &CrossingEvent) -> u8 {
+    match(ev) {
+        CrossingEvent::None => 0u8,
+        CrossingEvent::ApproachingBridge(_) => 1u8,
+        CrossingEvent::HandoverCommit(_) => 2u8
+    }
+}
+
+fn horiz_dist(a: Vec3, b: Vec3) -> f32 {
+    let dx = a.x - b.x;
+    let dz = a.z - b.z;
+    sqrt_f32(dx * dx + dz * dz)
+}
+
+fn str_less(a: &String, b: &String) -> Bool {
+    let x = String::as_bytes(a);
+    let y = String::as_bytes(b);
+    let n = if(x.len() < y.len()) { x.len() } else { y.len() };
+    match(find_idx(n) { i => x[i] != y[i] }) {
+        Some(i) => x[i] < y[i],
+        Option::None => x.len() < y.len()
+    }
+}
+
+fn effective_enter_radius(radius: f32, enter_margin_m: f32) -> f32 {
+    if(radius > enter_margin_m) { radius - enter_margin_m } else { radius * 0.5f32 }
+}
+
+// =========================================================================
+// CrossingController
+// =========================================================================
+
+pub struct CrossingController {
+    pub active_world_id: String,
+    pub islands: Vec<IslandZone>,
+    pub enter_margin_m: f32,
+    pub exit_margin_m: f32,
+    pub approach_margin_m: f32,
+    pub cooldown_ms: u64,
+    pub last_commit_ms: u64,
+    pub has_committed: Bool,
+    pub approaching_world_id: String,
+    pub handover_count: u64,
+    pub avatar_motion: AvatarMotion
+}
+
+impl CrossingController {
+    pub fn new(active_world_id: &str) -> CrossingController {
+        CrossingController {
+            active_world_id: String::from(active_world_id),
+            islands: Vec::with_capacity(16usize),
+            enter_margin_m: ENTER_MARGIN_M,
+            exit_margin_m: EXIT_MARGIN_M,
+            approach_margin_m: BRIDGE_APPROACH_M,
+            cooldown_ms: CROSSING_COOLDOWN_MS,
+            last_commit_ms: 0u64,
+            has_committed: false,
+            approaching_world_id: String::from(""),
+            handover_count: 0u64,
+            avatar_motion: AvatarMotion { pos: Vec3::ZERO, vel: Vec3::ZERO, yaw: 0.0f32 }
+        }
+    }
+
+    pub fn len(self: &Self) -> usize { self.islands.len() }
+
+    pub fn find_island(self: &Self, world_id: &str) -> Option<usize> {
+        let mut found: Option<usize> = Option::None;
+        for(0usize..self.islands.len()) {
+            i => {
+                if(found.is_none() and { String::as_str(&self.islands[i].world_id) == world_id }) {
+                    found = Some(i)
+                };
+            }
+        };
+        found
+    }
+
+    pub fn set_active_world(self: &mut Self, world_id: &str) {
+        if(String::as_str(&self.active_world_id) != world_id) {
+            self.active_world_id = String::from(world_id);
+            self.approaching_world_id = String::from("")
+        };
+    }
+
+    pub fn upsert_island(self: &mut Self, zone: IslandZone) -> Bool {
+        match(self.find_island(String::as_str(&zone.world_id))) {
+            Some(i) => {
+                self.islands[i] = zone;
+                true
+            },
+            Option::None => {
+                if(self.islands.len() >= MAX_CROSSING_ISLANDS) {
+                    false
+                } else {
+                    Vec::push(&mut self.islands, zone);
+                    true
+                }
+            }
+        }
+    }
+
+    pub fn remove_island(self: &mut Self, world_id: &str) -> Bool {
+        match(self.find_island(world_id)) {
+            Some(i) => {
+                let _ = Vec::remove(&mut self.islands, i);
+                if(String::as_str(&self.approaching_world_id) == world_id) {
+                    self.approaching_world_id = String::from("")
+                };
+                true
+            },
+            Option::None => false
+        }
+    }
+
+    pub fn in_cooldown(self: &Self, now_ms: u64) -> Bool {
+        if(not(self.has_committed)) {
+            false
+        } else if(now_ms < self.last_commit_ms) {
+            true
+        } else {
+            (now_ms - self.last_commit_ms) < self.cooldown_ms
+        }
+    }
+
+    // Record continuous avatar world-space motion without ever resetting or teleporting it.
+    pub fn sync_avatar_motion(self: &mut Self, pos: Vec3, vel: Vec3, yaw: f32) {
+        self.avatar_motion = AvatarMotion { pos: pos, vel: vel, yaw: yaw }
+    }
+
+    // Evaluate island-crossing state for `avatar_pos` at `now_ms`.
+    // Preserves avatar position, velocity, and yaw seamlessly across every transition.
+    pub fn step(self: &mut Self, avatar_pos: Vec3, now_ms: u64) -> CrossingEvent {
+        self.avatar_motion.pos = avatar_pos;
+        if(self.in_cooldown(now_ms)) {
+            self.approaching_world_id = String::from("");
+            CrossingEvent::None
+        } else {
+            let active_idx = self.find_island(String::as_str(&self.active_world_id));
+            let left_active = match(active_idx) {
+                Some(ai) => {
+                    let ad = horiz_dist(avatar_pos, self.islands[ai].anchor);
+                    ad >= self.islands[ai].radius + self.exit_margin_m
+                },
+                Option::None => true
+            };
+
+            let mut best_commit_idx: Option<usize> = Option::None;
+            let mut best_commit_dist = 1000000000.0f32;
+            let mut best_approach_idx: Option<usize> = Option::None;
+            let mut best_approach_dist = 1000000000.0f32;
+            let mut best_approach_edge = 1000000000.0f32;
+
+            for(0usize..self.islands.len()) {
+                i => {
+                    let z = &self.islands[i];
+                    if(z.mounted
+                        and {
+                            String::as_str(&z.world_id) != String::as_str(&self.active_world_id)
+                        }) {
+                        let d = horiz_dist(avatar_pos, z.anchor);
+                        let enter_r = effective_enter_radius(z.radius, self.enter_margin_m);
+                        if(left_active and { d <= enter_r }) {
+                            let better = match(best_commit_idx) {
+                                Option::None => true,
+                                Some(bi) => {
+                                    d < best_commit_dist
+                                        or {
+                                            d == best_commit_dist
+                                                and {
+                                                    str_less(
+                                                        &z.world_id,
+                                                        &self.islands[bi].world_id
+                                                    )
+                                                }
+                                        }
+                                }
+                            };
+                            if(better) {
+                                best_commit_idx = Some(i);
+                                best_commit_dist = d
+                            };
+                        };
+
+                        let approach_r = z.radius + self.approach_margin_m;
+                        if(d <= approach_r) {
+                            let edge_raw = d - z.radius;
+                            let edge_d = if(edge_raw < 0.0f32) { 0.0f32 } else { edge_raw };
+                            let better_ap = match(best_approach_idx) {
+                                Option::None => true,
+                                Some(bi) => {
+                                    d < best_approach_dist
+                                        or {
+                                            d == best_approach_dist
+                                                and {
+                                                    str_less(
+                                                        &z.world_id,
+                                                        &self.islands[bi].world_id
+                                                    )
+                                                }
+                                        }
+                                }
+                            };
+                            if(better_ap) {
+                                best_approach_idx = Some(i);
+                                best_approach_dist = d;
+                                best_approach_edge = edge_d
+                            };
+                        };
+                    };
+                }
+            };
+
+            match(best_commit_idx) {
+                Some(hi) => {
+                    let from_world_id = clone_str(&self.active_world_id);
+                    let to_world_id = clone_str(&self.islands[hi].world_id);
+                    let new_room_slug = if(String::as_bytes(&self.islands[hi].room_slug).len()
+                        > 0usize) {
+                        clone_str(&self.islands[hi].room_slug)
+                    } else {
+                        clone_str(&self.islands[hi].world_id)
+                    };
+                    let new_host_node_id = self.islands[hi].host_node_id;
+                    let target_merkle_root = self.islands[hi].merkle_root;
+
+                    if(active_idx) { ai => self.islands[ai].lod = WorldLod::NeighborLod1 };
+                    self.islands[hi].lod = WorldLod::FullLod0;
+                    self.active_world_id = clone_str(&to_world_id);
+                    self.last_commit_ms = now_ms;
+                    self.has_committed = true;
+                    self.handover_count = self.handover_count + 1u64;
+                    self.approaching_world_id = String::from("");
+
+                    CrossingEvent::HandoverCommit(HandoverCommitInfo {
+                        from_world_id: from_world_id,
+                        to_world_id: to_world_id,
+                        new_room_slug: new_room_slug,
+                        new_host_node_id: new_host_node_id,
+                        target_merkle_root: target_merkle_root
+                    })
+                },
+                Option::None => match(best_approach_idx) {
+                    Some(bi) => {
+                        let target_id = clone_str(&self.islands[bi].world_id);
+                        self.approaching_world_id = clone_str(&target_id);
+                        CrossingEvent::ApproachingBridge(BridgeApproach {
+                            target_world_id: target_id,
+                            dist_m: best_approach_edge
+                        })
+                    },
+                    Option::None => {
+                        self.approaching_world_id = String::from("");
+                        CrossingEvent::None
+                    }
+                }
+            }
+        }
+    }
+
+    // Convenience helper to build a default zone for an island anchor.
+    pub fn make_zone(
+        world_id: &str,
+        room_slug: &str,
+        anchor: Vec3,
+        radius: f32,
+        lod: WorldLod,
+        host_node_id: [u8; 32],
+        merkle_root: [u8; 32],
+        mounted: Bool
+    ) -> IslandZone {
+        IslandZone {
+            world_id: String::from(world_id),
+            room_slug: String::from(room_slug),
+            anchor: anchor,
+            radius: radius,
+            lod: lod,
+            host_node_id: host_node_id,
+            merkle_root: merkle_root,
+            mounted: mounted
+        }
+    }
+
+    pub fn active_zone_merkle_root(self: &Self) -> [u8; 32] {
+        match(self.find_island(String::as_str(&self.active_world_id))) {
+            Some(i) => self.islands[i].merkle_root,
+            Option::None => zero_key()
+        }
+    }
+}

@@ -9,6 +9,9 @@
 //   6. Deterministic seamless host handoff
 //   7. Zero-server Commons directory search/filter/sort + Saved Worlds Library & Bookmarks
 //   8. 1,000-tick O(1) bounded churn across router, archipelago and directory
+//   9. Seamless archipelago island-crossing bridge walk (ApproachingBridge -> HandoverCommit)
+//  10. Island border oscillation hysteresis + 1500ms anti-flicker cooldown
+//  11. Cryptographically signed SignedWorldAd codec, forgery rejection, LWW, TTL & multi-hop sync
 
 use std::vec::{Vec};
 use std::host::{run_host, println, eprintln, exit, Console, Process};
@@ -17,16 +20,19 @@ use nexus_terrain::{WATER_LEVEL, sample_terrain_height};
 use nexus_db::{ComponentKind};
 use nexus_worlds::{MAX_ACTIVE_WORLDS, MAX_HOPS, MAX_BLIPS_PER_WORLD, MAX_DIGEST_BYTES,
     MAX_RELAY_NEIGHBORS, DEDUP_RING_SIZE, MAX_DIRECTORY_LISTINGS, NXWORLD_HEADER_BYTES,
-    COMMONS_DIRECTORY_SLUG, LOD0_ENTER_M, LOD1_ENTER_M, WorldTemplate, WorldVisibility, DefaultRole,
+    COMMONS_DIRECTORY_SLUG, LOD0_ENTER_M, LOD1_ENTER_M, ENTER_MARGIN_M, EXIT_MARGIN_M,
+    CROSSING_COOLDOWN_MS, MAX_WORLD_AD_BYTES, WorldTemplate, WorldVisibility, DefaultRole,
     WorldSnapshot, WorldScript, WorldShader, WorldLod, ArchipelagoState, ArchipelagoWorldInfo,
     LodTransitionPlan, LandmarkBlip, AvatarBlip, WorldDigest, IngestResult, SpatialRelayRouter,
-    RelayDatagram, WorldListing, ListingSort, WorldQuery, WorldDirectory, SavedWorldsLibrary,
-    zero_key, key_eq, blake3_32, mix64, template_name, template_tag, template_landmark_id,
-    all_world_templates, owner_pubkey_from_seed, create_world_from_template, fork_world,
-    refresh_merkle_root, encode_nxworld, decode_nxworld, nxworld_content_hash, lod_name, next_lod,
+    RelayDatagram, SignedWorldAd, WorldListing, ListingSort, WorldQuery, WorldDirectory,
+    SavedWorldsLibrary, CrossingEvent, CrossingController, zero_key, key_eq, sig_eq, blake3_32,
+    mix64, template_name, template_tag, template_landmark_id, all_world_templates,
+    owner_pubkey_from_seed, create_world_from_template, fork_world, refresh_merkle_root,
+    encode_nxworld, decode_nxworld, nxworld_content_hash, lod_name, next_lod,
     compute_all_archipelago_slots, assign_archipelago_slots, step_archipelago_lod, encode_digest,
     decode_digest, clone_digest, elect_next_host, feed_archipelago, commons_discovery_key,
-    listing_from_manifest, listing_from_digest, clone_snapshot};
+    listing_from_manifest, listing_from_digest, clone_snapshot, clone_world_ad, sign_world_ad,
+    verify_world_ad, is_world_ad_packet, encode_world_ad, decode_world_ad, crossing_event_tag};
 
 fn check(cond: Bool, label: &str) / Console + Process {
     if(not(cond)) {
@@ -52,9 +58,13 @@ fn node(seed: u8) -> [u8; 32] {
 }
 
 fn bytes_eq(a: &Vec<u8>, b: &Vec<u8>) -> Bool {
-    if(a.len() != b.len()) { return(false, @bytes_eq) };
-    for(0usize..a.len()) { i => if(a[i] != b[i]) { return(false, @bytes_eq) }; };
-    true
+    if(a.len() != b.len()) {
+        false
+    } else {
+        let mut eq = true;
+        for(0usize..a.len()) { i => if(eq and { a[i] != b[i] }) { eq = false }; };
+        eq
+    }
 }
 
 fn flip_byte(b: &Vec<u8>, idx: usize) -> Vec<u8> {
@@ -604,8 +614,11 @@ fn make_digest(
 }
 
 fn index_of(ids: &Vec<[u8; 32]>, k: &[u8; 32]) -> usize {
-    for(0usize..ids.len()) { i => if(key_eq(&ids[i], k)) { return(i, @index_of) }; };
-    ids.len()
+    let mut found = ids.len();
+    for(0usize..ids.len()) {
+        i => if(found == ids.len() and { key_eq(&ids[i], k) }) { found = i };
+    };
+    found
 }
 
 // Deliver one round of datagrams across all routers; returns datagrams delivered.
@@ -854,25 +867,22 @@ fn test_host_handoff() / Console + Process {
             "peer learns hosted world"
         )
     };
-    let h0 = views[0].handle_host_departure("w-hand", &host, &peers_a) else {
-        check(false, "handoff 0");
-        return((), @test_host_handoff)
+    let h0_opt = views[0].handle_host_departure("w-hand", &host, &peers_a);
+    let h1_opt = views[1].handle_host_departure("w-hand", &host, &peers_b);
+    let h2_opt = views[2].handle_host_departure("w-hand", &host, &peers_a);
+    check(h0_opt.is_some() and { h1_opt.is_some() } and { h2_opt.is_some() }, "all handoffs");
+    match((h0_opt, h1_opt, h2_opt)) {
+        (Some(h0), Some(h1), Some(h2)) => {
+            check(
+                key_eq(&h0.new_host, &p2) and { key_eq(&h1.new_host, &p2) }
+                    and { key_eq(&h2.new_host, &p2) },
+                "all peers agree on the same successor (lowest remaining NodeId)"
+            );
+            check(h0.resume_seq == 42u64, "successor resumes digest sequence");
+            check(key_eq(&h0.previous_host, &host), "previous host recorded");
+        },
+        _ => check(false, "handoffs present")
     };
-    let h1 = views[1].handle_host_departure("w-hand", &host, &peers_b) else {
-        check(false, "handoff 1");
-        return((), @test_host_handoff)
-    };
-    let h2 = views[2].handle_host_departure("w-hand", &host, &peers_a) else {
-        check(false, "handoff 2");
-        return((), @test_host_handoff)
-    };
-    check(
-        key_eq(&h0.new_host, &p2) and { key_eq(&h1.new_host, &p2) }
-            and { key_eq(&h2.new_host, &p2) },
-        "all peers agree on the same successor (lowest remaining NodeId)"
-    );
-    check(h0.resume_seq == 42u64, "successor resumes digest sequence");
-    check(key_eq(&h0.previous_host, &host), "previous host recorded");
     let i1 = views[1].find("w-hand") else { check(false, "find"); 0usize };
     check(views[1].entries[i1].local, "successor now publishes the world locally");
     let i0 = views[0].find("w-hand") else { check(false, "find"); 0usize };
@@ -1246,6 +1256,489 @@ fn test_1000_tick_churn() / Console + Process {
     println("  ok: 1000 ticks, all tables stayed within their O(1) bounds");
 }
 
+// =========================================================================
+// 9. Seamless archipelago island-crossing bridge walk
+// =========================================================================
+
+fn test_island_crossing_bridge() / Console + Process {
+    println(
+        "[9/11] Testing seamless island-crossing bridge walk (ApproachingBridge -> HandoverCommit)..."
+    );
+    let home_host = node(80u8);
+    let sky_host = node(81u8);
+    let home_root = make_key(91u8);
+    let sky_root = make_key(92u8);
+
+    let mut ctrl = CrossingController::new("w-sanctuary");
+    check(
+        ctrl.upsert_island(CrossingController::make_zone(
+            "w-sanctuary",
+            "sanctuary-home",
+            Vec3::new(0.0f32, 0.0f32, 0.0f32),
+            22.0f32,
+            WorldLod::FullLod0,
+            home_host,
+            home_root,
+            true
+        )),
+        "mount home island"
+    );
+    check(
+        ctrl.upsert_island(CrossingController::make_zone(
+            "w-sky-isles",
+            "sky-isles-room",
+            Vec3::new(75.0f32, 2.0f32, 0.0f32),
+            22.0f32,
+            WorldLod::NeighborLod1,
+            sky_host,
+            sky_root,
+            true
+        )),
+        "mount neighbor island"
+    );
+
+    // Avatar walks east across the bridge from x=0m -> x=70m with steady velocity and yaw.
+    let vel = Vec3::new(4.5f32, 0.0f32, 0.25f32);
+    let yaw = 1.5708f32;
+    ctrl.sync_avatar_motion(Vec3::new(0.0f32, 1.0f32, 0.0f32), vel, yaw);
+
+    let ev_home = ctrl.step(Vec3::new(10.0f32, 1.0f32, 0.0f32), 1000u64);
+    check(crossing_event_tag(&ev_home) == 0u8, "inside home island => CrossingEvent::None");
+
+    // Mid-bridge (x = 42m, dist to sky center = 33m, edge_dist = 11m <= BRIDGE_APPROACH_M).
+    let ev_ap1 = ctrl.step(Vec3::new(42.0f32, 1.0f32, 0.0f32), 1200u64);
+    match(ev_ap1) {
+        CrossingEvent::ApproachingBridge(ap) => {
+            check(String::as_str(&ap.target_world_id) == "w-sky-isles", "approaching sky isles");
+            check(abs_f32(ap.dist_m - 11.0f32) < 0.01f32, "bridge approach distance accurate")
+        },
+        _ => check(false, "expected ApproachingBridge at mid-bridge")
+    };
+
+    // Closer on bridge (x = 51m, dist to sky center = 24m, edge_dist = 2m; not yet past ENTER_MARGIN_M).
+    let ev_ap2 = ctrl.step(Vec3::new(51.0f32, 1.0f32, 0.0f32), 1400u64);
+    match(ev_ap2) {
+        CrossingEvent::ApproachingBridge(ap) => {
+            check(String::as_str(&ap.target_world_id) == "w-sky-isles", "still approaching");
+            check(abs_f32(ap.dist_m - 2.0f32) < 0.01f32, "approach distance shrinks")
+        },
+        _ => check(false, "expected ApproachingBridge right before island rim")
+    };
+
+    // Step across perimeter past ENTER_MARGIN_M (x = 57m => dist to sky = 18m <= 22 - 4).
+    let commit_pos = Vec3::new(57.0f32, 1.5f32, 0.0f32);
+    ctrl.sync_avatar_motion(commit_pos, vel, yaw);
+    let ev_commit = ctrl.step(commit_pos, 1600u64);
+    match(ev_commit) {
+        CrossingEvent::HandoverCommit(h) => {
+            check(String::as_str(&h.from_world_id) == "w-sanctuary", "handover from home");
+            check(String::as_str(&h.to_world_id) == "w-sky-isles", "handover to sky isles");
+            check(String::as_str(&h.new_room_slug) == "sky-isles-room", "handover room slug");
+            check(key_eq(&h.new_host_node_id, &sky_host), "handover host node id");
+            check(key_eq(&h.target_merkle_root, &sky_root), "handover merkle root")
+        },
+        _ => check(false, "expected HandoverCommit after entering target margin")
+    };
+
+    // Verify authority swap, LOD promotion/demotion, and seamless pose preservation (NO teleport!).
+    check(String::as_str(&ctrl.active_world_id) == "w-sky-isles", "active world switched");
+    check(ctrl.handover_count == 1u64, "exactly one handover committed");
+    let home_i = ctrl.find_island("w-sanctuary") else { check(false, "home zone exists"); 0usize };
+    let sky_i = ctrl.find_island("w-sky-isles") else { check(false, "sky zone exists"); 0usize };
+    check(ctrl.islands[home_i].lod == WorldLod::NeighborLod1, "previous active demoted to LOD 1");
+    check(ctrl.islands[sky_i].lod == WorldLod::FullLod0, "target island promoted to LOD 0");
+    check(
+        abs_f32(ctrl.avatar_motion.pos.x - commit_pos.x) < 0.0001f32
+            and { abs_f32(ctrl.avatar_motion.pos.y - commit_pos.y) < 0.0001f32 }
+            and { abs_f32(ctrl.avatar_motion.vel.x - vel.x) < 0.0001f32 }
+            and { abs_f32(ctrl.avatar_motion.yaw - yaw) < 0.0001f32 },
+        "avatar world-space position, velocity, and camera yaw preserved seamlessly"
+    );
+    println("  ok: bridge walk ApproachingBridge -> HandoverCommit + LOD promote/demote");
+}
+
+// =========================================================================
+// 10. Border oscillation hysteresis & anti-flicker cooldown
+// =========================================================================
+
+fn test_crossing_hysteresis_and_cooldown() / Console + Process {
+    println(
+        "[10/11] Testing border oscillation hysteresis (ENTER/EXIT margins) & 1500ms cooldown..."
+    );
+    check(CROSSING_COOLDOWN_MS == 1500u64, "crossing cooldown is 1500ms");
+    check(EXIT_MARGIN_M > ENTER_MARGIN_M, "exit margin wider than enter margin");
+
+    // Two adjacent islands touching at x = 22m (A at x=0 r=22, B at x=44 r=22).
+    let mut ctrl = CrossingController::new("island-a");
+    let _ = ctrl.upsert_island(CrossingController::make_zone(
+        "island-a",
+        "room-a",
+        Vec3::new(0.0f32, 0.0f32, 0.0f32),
+        22.0f32,
+        WorldLod::FullLod0,
+        node(82u8),
+        make_key(82u8),
+        true
+    ));
+    let _ = ctrl.upsert_island(CrossingController::make_zone(
+        "island-b",
+        "room-b",
+        Vec3::new(44.0f32, 0.0f32, 0.0f32),
+        22.0f32,
+        WorldLod::NeighborLod1,
+        node(83u8),
+        make_key(83u8),
+        true
+    ));
+
+    // Oscillating around the shared border x = 22m ([19m..27m]) does NOT commit early because
+    // leaving island-a requires dist >= 22 + EXIT_MARGIN_M (28m).
+    let mut now = 5000u64;
+    for(0usize..40usize) {
+        k => {
+            let x = if(k % 2usize == 0usize) { 21.0f32 } else { 27.0f32 };
+            let ev = ctrl.step(Vec3::new(x, 0.0f32, 0.0f32), now);
+            check(crossing_event_tag(&ev) != 2u8, "no premature handover while oscillating border");
+            now = now + 200u64
+        }
+    };
+    check(String::as_str(&ctrl.active_world_id) == "island-a", "still on island-a");
+
+    // Cross cleanly into island-b (x = 29m => dist_a = 29 >= 28, dist_b = 15 <= 18).
+    let commit_t = now;
+    let ev1 = ctrl.step(Vec3::new(29.0f32, 0.0f32, 0.0f32), commit_t);
+    check(crossing_event_tag(&ev1) == 2u8, "clean commit A -> B");
+    check(String::as_str(&ctrl.active_world_id) == "island-b", "active is island-b");
+
+    // Immediately sprint back deep into island-a BEFORE 1500ms cooldown expires -> blocked!
+    for(0usize..14usize) {
+        k => {
+            let t = commit_t + ((k as u64 + 1u64) * 100u64);
+            let ev = ctrl.step(Vec3::new(5.0f32, 0.0f32, 0.0f32), t);
+            check(crossing_event_tag(&ev) == 0u8, "cooldown suppresses handover flicker (< 1500ms)")
+        }
+    };
+    check(ctrl.handover_count == 1u64, "zero flicker during 1500ms cooldown");
+
+    // After cooldown expires, oscillate 100 times in the deadband [17m..27m] -> STILL zero flicker!
+    now = commit_t + CROSSING_COOLDOWN_MS + 100u64;
+    for(0usize..100usize) {
+        k => {
+            let x = 17.0f32 + ((k % 11usize) as f32);
+            let ev = ctrl.step(Vec3::new(x, 0.0f32, 0.0f32), now);
+            check(crossing_event_tag(&ev) != 2u8, "spatial hysteresis deadband prevents flicker");
+            now = now + 250u64
+        }
+    };
+    check(String::as_str(&ctrl.active_world_id) == "island-b", "remained stably on island-b");
+    check(ctrl.handover_count == 1u64, "still 1 handover after 100 border oscillations");
+
+    // Walk firmly back into island-a (x = 15m => dist_b = 29 >= 28, dist_a = 15 <= 18) -> commits!
+    let ev2 = ctrl.step(Vec3::new(15.0f32, 0.0f32, 0.0f32), now);
+    match(ev2) {
+        CrossingEvent::HandoverCommit(h) => {
+            check(String::as_str(&h.from_world_id) == "island-b", "return from B");
+            check(String::as_str(&h.to_world_id) == "island-a", "return to A")
+        },
+        _ => check(false, "expected clean return handover B -> A after deadband + cooldown")
+    };
+    check(ctrl.handover_count == 2u64, "exactly 2 handovers total");
+    println("  ok: border hysteresis deadband + 1500ms cooldown prevent all flicker");
+}
+
+// =========================================================================
+// 11. Signed Zero-Server Public World Directory (`SignedWorldAd`)
+// =========================================================================
+
+fn test_signed_world_ad_directory() / Console + Process {
+    println(
+        "[11/11] Testing SignedWorldAd Ed25519 codec, forgery rejection, TTL, LWW & multi-hop sync..."
+    );
+    let seed_a = make_key(101u8);
+    let seed_b = make_key(102u8);
+    let seed_c = make_key(103u8);
+    let host_a = node(111u8);
+    let host_b = node(112u8);
+    let host_c = node(113u8);
+    let root_a = make_key(121u8);
+    let root_b = make_key(122u8);
+    let root_c = make_key(123u8);
+
+    // 1. Sign, verify, encode, decode roundtrip.
+    let ad_a = sign_world_ad(
+        &seed_a,
+        "w-aurora-spire",
+        "aurora-spire",
+        "Aurora Spire Commons",
+        template_tag(WorldTemplate::FloatingSkyIslands),
+        host_a,
+        14u16,
+        root_a,
+        10000u64
+    );
+    check(verify_world_ad(&ad_a), "freshly signed world ad verifies");
+    check(
+        key_eq(&ad_a.owner_pubkey, &owner_pubkey_from_seed(&seed_a)),
+        "owner_pubkey derived from Ed25519 seed"
+    );
+
+    let wire_a = encode_world_ad(&ad_a);
+    check(is_world_ad_packet(&wire_a), "NXAD wire packet magic recognized");
+    check(wire_a.len() < MAX_WORLD_AD_BYTES, "compact wire format fits pkarr / single relay frame");
+
+    let dec_a = decode_world_ad(&wire_a) else {
+        check(false, "decode_world_ad failed");
+        clone_world_ad(&ad_a)
+    };
+    check(String::as_str(&dec_a.world_id) == "w-aurora-spire", "world_id roundtrip");
+    check(String::as_str(&dec_a.room_slug) == "aurora-spire", "room_slug roundtrip");
+    check(String::as_str(&dec_a.title) == "Aurora Spire Commons", "title roundtrip");
+    check(
+        dec_a.template_id == template_tag(WorldTemplate::FloatingSkyIslands),
+        "template roundtrip"
+    );
+    check(key_eq(&dec_a.host_node_id, &host_a), "host_node_id roundtrip");
+    check(key_eq(&dec_a.owner_pubkey, &ad_a.owner_pubkey), "owner_pubkey roundtrip");
+    check(dec_a.player_count == 14u16, "player_count roundtrip");
+    check(key_eq(&dec_a.merkle_root, &root_a), "merkle_root roundtrip");
+    check(dec_a.ts_ms == 10000u64, "ts_ms roundtrip");
+    check(sig_eq(&dec_a.sig, &ad_a.sig), "Ed25519 signature roundtrip");
+
+    // 2. Forged / tampered signature rejection.
+    check(decode_world_ad(&flip_byte(&wire_a, 8usize)).is_none(), "tampered payload rejected");
+    check(
+        decode_world_ad(&flip_byte(&wire_a, wire_a.len() - 1usize)).is_none(),
+        "tampered signature byte rejected"
+    );
+    check(
+        decode_world_ad(&truncate_bytes(&wire_a, wire_a.len() - 1usize)).is_none(),
+        "truncated world ad rejected"
+    );
+    let mut with_trailing = encode_world_ad(&ad_a);
+    Vec::push(&mut with_trailing, 0u8);
+    check(decode_world_ad(&with_trailing).is_none(), "trailing garbage byte rejected");
+
+    let mut forged_count = clone_world_ad(&ad_a);
+    forged_count.player_count = 999u16;
+    check(not(verify_world_ad(&forged_count)), "tampered player_count fails verify_world_ad");
+
+    let mut forged_key = clone_world_ad(&ad_a);
+    forged_key.owner_pubkey = owner_pubkey_from_seed(&seed_b);
+    check(not(verify_world_ad(&forged_key)), "swapped owner_pubkey fails verify_world_ad");
+
+    let mut forged_title = clone_world_ad(&ad_a);
+    forged_title.title = String::from("Spoofed Official Hub");
+    check(not(verify_world_ad(&forged_title)), "tampered title fails verify_world_ad");
+
+    // 3. LWW merge by (world_id, ts_ms) + forged rejection in WorldDirectory.
+    let mut dir = WorldDirectory::new();
+    check(not(dir.upsert_signed_ad(forged_count, 10050u64)), "directory rejects forged ad");
+    check(dir.signed_ad_count() == 0usize, "no forged ads stored");
+
+    let ad_a_v1 = sign_world_ad(
+        &seed_a,
+        "w-aurora-spire",
+        "aurora-spire",
+        "Aurora Spire v1",
+        template_tag(WorldTemplate::FloatingSkyIslands),
+        host_a,
+        5u16,
+        root_a,
+        10000u64
+    );
+    let ad_a_v2 = sign_world_ad(
+        &seed_a,
+        "w-aurora-spire",
+        "aurora-spire",
+        "Aurora Spire v2",
+        template_tag(WorldTemplate::FloatingSkyIslands),
+        host_a,
+        22u16,
+        root_b,
+        12000u64
+    );
+    check(dir.upsert_signed_ad(clone_world_ad(&ad_a_v2), 12500u64), "accept v2");
+    check(not(dir.upsert_signed_ad(clone_world_ad(&ad_a_v1), 12600u64)), "reject older v1 (LWW)");
+    let stored = dir.get_signed_ad("w-aurora-spire") else {
+        check(false, "stored ad found");
+        clone_world_ad(&ad_a_v2)
+    };
+    check(
+        stored.ts_ms == 12000u64 and { stored.player_count == 22u16 },
+        "LWW retained newer ad"
+    );
+
+    // 4. Stale TTL expiry (both on ingest and via prune_expired).
+    let stale_ad = sign_world_ad(
+        &seed_b,
+        "w-stale-island",
+        "stale-room",
+        "Expired Ruins",
+        template_tag(WorldTemplate::SanctuaryValley),
+        host_b,
+        3u16,
+        root_b,
+        1000u64
+    );
+    let ttl = dir.ttl_ms;
+    check(
+        not(dir.upsert_signed_ad(stale_ad, 1000u64 + ttl)),
+        "already-expired ad rejected at ingest"
+    );
+
+    // 5. Sorting & filtering over signed public ads (distance, player count, recent, search text).
+    let ad_b = sign_world_ad(
+        &seed_b,
+        "w-alpine-haven",
+        "alpine-haven",
+        "Alpine Haven Lodge",
+        template_tag(WorldTemplate::TwilightAlpineLake),
+        host_b,
+        8u16,
+        root_b,
+        14000u64
+    );
+    let ad_c = sign_world_ad(
+        &seed_c,
+        "w-maker-foundry",
+        "maker-foundry",
+        "Maker Foundry Grid",
+        template_tag(WorldTemplate::StudioBuildGrid),
+        host_c,
+        35u16,
+        root_c,
+        13000u64
+    );
+    check(dir.upsert_signed_ad(clone_world_ad(&ad_b), 14500u64), "upsert alpine");
+    check(dir.upsert_signed_ad(clone_world_ad(&ad_c), 14500u64), "upsert foundry");
+    // Assign spatial anchors so distance sorting can be verified.
+    if(dir.find("w-aurora-spire")) { i => dir.listings[i].anchor_x = 200.0f32 };
+    if(dir.find("w-alpine-haven")) { i => dir.listings[i].anchor_x = 40.0f32 };
+    if(dir.find("w-maker-foundry")) { i => dir.listings[i].anchor_x = 120.0f32 };
+
+    let mut q_peers = WorldQuery::all();
+    q_peers.sort = ListingSort::LivePeers;
+    let by_peers = dir.search(&q_peers);
+    check(
+        by_peers.len() == 3usize and { String::as_str(&by_peers[0].world_id) == "w-maker-foundry" }
+            and { String::as_str(&by_peers[2].world_id) == "w-alpine-haven" },
+        "sorted by player_count desc"
+    );
+
+    let mut q_dist = WorldQuery::all();
+    q_dist.sort = ListingSort::Distance;
+    let by_dist = dir.search(&q_dist);
+    check(
+        String::as_str(&by_dist[0].world_id) == "w-alpine-haven"
+            and { String::as_str(&by_dist[2].world_id) == "w-aurora-spire" },
+        "sorted by distance asc"
+    );
+
+    let mut q_recent = WorldQuery::all();
+    q_recent.sort = ListingSort::Recent;
+    let by_recent = dir.search(&q_recent);
+    check(
+        String::as_str(&by_recent[0].world_id) == "w-alpine-haven"
+            and { String::as_str(&by_recent[1].world_id) == "w-maker-foundry" }
+            and { String::as_str(&by_recent[2].world_id) == "w-aurora-spire" },
+        "sorted by recent ts_ms desc"
+    );
+
+    let mut q_text = WorldQuery::all();
+    q_text.text = String::from("foundry");
+    let found_text = dir.search(&q_text);
+    check(
+        found_text.len() == 1usize
+            and { String::as_str(&found_text[0].world_id) == "w-maker-foundry" },
+        "search text filter matches signed ad"
+    );
+
+    // Prune expired removes all 3 once TTL elapses.
+    check(dir.prune_expired(14000u64 + ttl) == 3usize, "TTL prune expires all signed ads");
+    check(dir.signed_ad_count() == 0usize and { dir.len() == 0usize }, "directory empty post-TTL");
+
+    // 6. Multi-hop gossip convergence across a 4-peer chain (P0 - P1 - P2 - P3) with competing
+    //    timestamps, equal-timestamp tie-break, and injected forged frames.
+    let mut peers: Vec<WorldDirectory> = Vec::with_capacity(4usize);
+    for(0usize..4usize) { _ => Vec::push(&mut peers, WorldDirectory::new()) };
+    let now_g = 20000u64;
+    let tie_1 = sign_world_ad(
+        &seed_a,
+        "w-tie-world",
+        "tie-room",
+        "Tie Variant A",
+        template_tag(WorldTemplate::SanctuaryValley),
+        host_a,
+        4u16,
+        root_a,
+        19000u64
+    );
+    let tie_2 = sign_world_ad(
+        &seed_b,
+        "w-tie-world",
+        "tie-room",
+        "Tie Variant B",
+        template_tag(WorldTemplate::SanctuaryValley),
+        host_b,
+        9u16,
+        root_b,
+        19000u64
+    );
+    check(peers[0].upsert_signed_ad(clone_world_ad(&ad_a_v1), now_g), "P0 seeds v1");
+    check(peers[0].upsert_signed_ad(clone_world_ad(&tie_1), now_g), "P0 seeds tie_1");
+    check(peers[1].upsert_signed_ad(clone_world_ad(&ad_b), now_g), "P1 seeds B");
+    check(peers[2].upsert_signed_ad(clone_world_ad(&ad_c), now_g), "P2 seeds C");
+    check(peers[3].upsert_signed_ad(clone_world_ad(&ad_a_v2), now_g), "P3 seeds newer v2");
+    check(peers[3].upsert_signed_ad(clone_world_ad(&tie_2), now_g), "P3 seeds tie_2");
+
+    // Inject a forged wire frame into P1 and P2; must be ignored cleanly.
+    let forged_wire = flip_byte(&wire_a, 12usize);
+    check(not(peers[1].ingest_world_ad_bytes(&forged_wire, now_g)), "P1 rejects forged wire ad");
+    check(not(peers[2].ingest_world_ad_bytes(&forged_wire, now_g)), "P2 rejects forged wire ad");
+
+    // 4 multi-hop bidirectional gossip rounds along chain 0 <-> 1 <-> 2 <-> 3.
+    for(0usize..4usize) {
+        _ => {
+            for(0usize..3usize) {
+                k => {
+                    let b_fwd = peers[k].export_signed_ads();
+                    let _ = peers[k + 1usize].merge_world_ad_batch(&b_fwd, now_g);
+                    let b_rev = peers[k + 1usize].export_signed_ads();
+                    let _ = peers[k].merge_world_ad_batch(&b_rev, now_g);
+                }
+            };
+        }
+    };
+
+    // All 4 peers must converge to the exact same 4 worlds, same LWW winners, same tie winner!
+    let ref_tie = peers[0].get_signed_ad("w-tie-world") else {
+        check(false, "P0 has tie world");
+        clone_world_ad(&tie_1)
+    };
+    for(0usize..4usize) {
+        pi => {
+            check(peers[pi].signed_ad_count() == 4usize, "all peers converged to 4 signed worlds");
+            let a_view = peers[pi].get_signed_ad("w-aurora-spire") else {
+                check(false, "peer has aurora");
+                clone_world_ad(&ad_a_v2)
+            };
+            check(
+                a_view.ts_ms == 12000u64 and { a_view.player_count == 22u16 },
+                "all peers converged to newer v2 over multi-hop gossip"
+            );
+            let t_view = peers[pi].get_signed_ad("w-tie-world") else {
+                check(false, "peer has tie");
+                clone_world_ad(&tie_1)
+            };
+            check(
+                sig_eq(&t_view.sig, &ref_tie.sig),
+                "equal-timestamp concurrent ads converged deterministically across all hops"
+            );
+        }
+    };
+    println("  ok: SignedWorldAd Ed25519 roundtrip, forgery reject, TTL, LWW & 4-peer convergence");
+}
+
 fn main() {
     run_host(
         fn() {
@@ -1257,7 +1750,10 @@ fn main() {
             test_host_handoff();
             test_directory_and_library();
             test_1000_tick_churn();
-            println("ALL nexus_worlds TESTS PASSED (8/8)!")
+            test_island_crossing_bridge();
+            test_crossing_hysteresis_and_cooldown();
+            test_signed_world_ad_directory();
+            println("ALL nexus_worlds TESTS PASSED (11/11)!")
         }
     )
 }

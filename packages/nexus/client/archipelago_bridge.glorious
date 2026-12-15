@@ -10,13 +10,14 @@ use nexus_db::{NexusDb, RefId, FieldVal, register_builtin_schemas, table_id_from
 use nexus_worlds::{WorldTemplate, WorldVisibility, DefaultRole, WorldManifest, WorldScript,
     WorldShader, WorldSnapshot, WorldLod, ArchipelagoWorldInfo, ArchipelagoState, LodTransitionPlan,
     WorldDigest, LandmarkBlip, AvatarBlip, RelayDatagram, SpatialRelayRouter, WorldDirectory,
-    WorldQuery, WorldListing, SavedWorldsLibrary, template_tag, template_from_tag, template_name,
-    template_landmark_id, template_footprint_radius, all_world_templates, visibility_from_tag,
-    role_from_tag, clone_manifest, clone_world_db, create_world_from_template, fork_world,
-    refresh_merkle_root, encode_nxworld, decode_nxworld, nxworld_content_hash, lod_tag,
-    step_archipelago_lod, encode_digest, feed_archipelago, listing_from_manifest,
-    listing_from_digest, quantize_dm, zero_key, key_eq, blake3_32, DIGEST_WIRE_MAGIC,
-    LANDMARK_SPIRE, AVATAR_FLAG_SPEAKING};
+    WorldQuery, WorldListing, SavedWorldsLibrary, SignedWorldAd, IslandZone, CrossingEvent,
+    CrossingController, template_tag, template_from_tag, template_name, template_landmark_id,
+    template_footprint_radius, all_world_templates, visibility_from_tag, role_from_tag,
+    clone_manifest, clone_world_db, create_world_from_template, fork_world, refresh_merkle_root,
+    encode_nxworld, decode_nxworld, nxworld_content_hash, lod_tag, step_archipelago_lod,
+    encode_digest, feed_archipelago, listing_from_manifest, listing_from_digest, sign_world_ad,
+    encode_world_ad, decode_world_ad, clone_world_ad, is_world_ad_packet, quantize_dm, zero_key,
+    key_eq, blake3_32, DIGEST_WIRE_MAGIC, LANDMARK_SPIRE, AVATAR_FLAG_SPEAKING};
 
 pub struct AmbientWorldMeta {
     pub world_id: String,
@@ -75,7 +76,9 @@ pub struct ArchipelagoBridge {
     pub relay_router: SpatialRelayRouter,
     pub directory: WorldDirectory,
     pub saved_library: SavedWorldsLibrary,
+    pub crossing: CrossingController,
     pub current_manifest: WorldManifest,
+    pub home_world_id: String,
     pub current_owned: Bool,
     pub autosave_dirty: Bool,
     pub last_autosave_hash: [u8; 32],
@@ -295,6 +298,17 @@ impl ArchipelagoBridge {
         };
 
         let last_plan = step_archipelago_lod(&mut archipelago, Vec3::ZERO, 1u64);
+        let mut crossing = CrossingController::new(room_slug);
+        let _ = crossing.upsert_island(CrossingController::make_zone(
+            room_slug,
+            room_slug,
+            Vec3::ZERO,
+            template_footprint_radius(current_manifest.template),
+            WorldLod::FullLod0,
+            self_node_id,
+            zero_key(),
+            true
+        ));
         let mut mounted_dbs: Vec<MountedIslandDb> = Vec::with_capacity(ambient_worlds.len());
         for(0usize..ambient_worlds.len()) {
             i => {
@@ -303,12 +317,25 @@ impl ArchipelagoBridge {
                     ambient_worlds[i].title.as_str(),
                     i
                 );
+                let mut lod_enum = WorldLod::HorizonLod2;
                 if(last_plan.find_anchor(mi.world_id.as_str())) {
                     ai => {
                         mi.anchor = last_plan.anchors[ai].pos;
-                        mi.lod = lod_tag(last_plan.anchors[ai].lod);
+                        lod_enum = last_plan.anchors[ai].lod;
+                        mi.lod = lod_tag(lod_enum);
                     }
                 };
+                let mk = mi.db.world_merkle_root();
+                let _ = crossing.upsert_island(CrossingController::make_zone(
+                    mi.world_id.as_str(),
+                    mi.world_id.as_str(),
+                    mi.anchor,
+                    template_footprint_radius(ambient_worlds[i].template),
+                    lod_enum,
+                    zero_key(),
+                    mk,
+                    true
+                ));
                 Vec::push(&mut mounted_dbs, mi);
             }
         };
@@ -317,7 +344,9 @@ impl ArchipelagoBridge {
             relay_router: relay_router,
             directory: directory,
             saved_library: saved_library,
+            crossing: crossing,
             current_manifest: current_manifest,
+            home_world_id: String::from(room_slug),
             current_owned: false,
             autosave_dirty: false,
             last_autosave_hash: zero_key(),
@@ -351,6 +380,9 @@ impl ArchipelagoBridge {
     pub fn set_current_room(self: &mut Self, room_slug: &str) {
         if(self.current_manifest.world_id.as_str() != room_slug) {
             self.current_manifest.world_id = String::from(room_slug);
+            self.home_world_id = String::from(room_slug);
+            self.active_world_id = String::from(room_slug);
+            self.crossing.set_active_world(room_slug);
             if(self.saved_library.find_saved(room_slug)) {
                 si =>
                     self.current_manifest.title = String::from(
@@ -381,6 +413,163 @@ impl ArchipelagoBridge {
 
     pub fn is_digest_packet(payload: &Vec<u8>) -> Bool {
         payload.len() >= 4usize and { payload[0] == DIGEST_WIRE_MAGIC }
+    }
+
+    pub fn is_world_ad_packet(payload: &Vec<u8>) -> Bool {
+        is_world_ad_packet(payload)
+    }
+
+    // Sign and publish our local public world advertisement for Iroh relay gossip / pkarr.
+    pub fn publish_local_world_ad(
+        self: &mut Self,
+        owner_seed: &[u8; 32],
+        room_slug: &str,
+        player_count: u16,
+        merkle_root: [u8; 32],
+        now_ms: u64
+    ) -> Vec<u8> {
+        let wid = String::from(self.current_manifest.world_id.as_str());
+        let title = String::from(self.current_manifest.title.as_str());
+        let tid = template_tag(self.current_manifest.template);
+        let ad = sign_world_ad(
+            owner_seed,
+            wid.as_str(),
+            room_slug,
+            title.as_str(),
+            tid,
+            self.archipelago.self_node_id,
+            player_count,
+            merkle_root,
+            now_ms
+        );
+        if(self.current_manifest.visibility == WorldVisibility::Public) {
+            let _ = self.directory.upsert_signed_ad(clone_world_ad(&ad), now_ms);
+        };
+        encode_world_ad(&ad)
+    }
+
+    // Verify, LWW-merge, and ingest a remote `SignedWorldAd` binary gossip/pkarr packet.
+    pub fn ingest_remote_world_ad(
+        self: &mut Self,
+        payload: &Vec<u8>,
+        now_ms: u64
+    ) -> Option<SignedWorldAd> {
+        match(decode_world_ad(payload)) {
+            None => None,
+            Some(ad) => {
+                if(not(self.directory.upsert_signed_ad(clone_world_ad(&ad), now_ms))) {
+                    None
+                } else {
+                    if(ad.world_id.as_str() != self.current_manifest.world_id.as_str()) {
+                        let tmpl = template_from_tag(ad.template_id) else {
+                            WorldTemplate::SanctuaryValley
+                        };
+                        let _ = self.archipelago.upsert_world(
+                            ArchipelagoWorldInfo {
+                                world_id: String::from(ad.world_id.as_str()),
+                                template: tmpl,
+                                peer_count: ad.player_count as u32,
+                                host_node_id: ad.host_node_id
+                            },
+                            now_ms
+                        );
+                    };
+                    Some(ad)
+                }
+            }
+        }
+    }
+
+    pub fn export_directory_ads(self: &Self) -> Vec<Vec<u8>> {
+        self.directory.export_signed_ads()
+    }
+
+    fn sync_crossing_zones(self: &mut Self) {
+        let home_wid = String::from(self.home_world_id.as_str());
+        let home_active = home_wid.as_str() == self.active_world_id.as_str();
+        let home_lod = if(home_active) { WorldLod::FullLod0 } else { WorldLod::NeighborLod1 };
+        let mut home_is_mounted_db = false;
+        for(0usize..self.mounted_dbs.len()) {
+            mi => if(self.mounted_dbs[mi].world_id.as_str() == home_wid.as_str()) {
+                home_is_mounted_db = true
+            };
+        };
+        if(not(home_is_mounted_db)) {
+            let _ = self.crossing.upsert_island(CrossingController::make_zone(
+                home_wid.as_str(),
+                home_wid.as_str(),
+                Vec3::ZERO,
+                template_footprint_radius(self.current_manifest.template),
+                home_lod,
+                self.archipelago.self_node_id,
+                self.current_manifest.merkle_root,
+                true
+            ));
+        };
+        for(0usize..self.mounted_dbs.len()) {
+            mi => {
+                let wid = String::from(self.mounted_dbs[mi].world_id.as_str());
+                let anc = self.mounted_dbs[mi].anchor;
+                let lod_num = self.mounted_dbs[mi].lod;
+                let lod_enum = if(lod_num == 0u8) { WorldLod::FullLod0 }
+                else if(lod_num == 1u8) { WorldLod::NeighborLod1 }
+                else { WorldLod::HorizonLod2 };
+                let mut rad = 22.0f32;
+                let mut host = zero_key();
+                if(self.archipelago.find(wid.as_str())) {
+                    wi => {
+                        rad = self.archipelago.worlds[wi].radius;
+                        host = self.archipelago.worlds[wi].host_node_id
+                    }
+                };
+                let mut slug = String::from(wid.as_str());
+                if(self.directory.get_signed_ad(wid.as_str())) {
+                    ad => {
+                        slug = ad.room_slug;
+                        host = ad.host_node_id
+                    }
+                };
+                let mk = self.mounted_dbs[mi].db.world_merkle_root();
+                let _ = self.crossing.upsert_island(IslandZone {
+                    world_id: wid,
+                    room_slug: slug,
+                    anchor: anc,
+                    radius: rad,
+                    lod: lod_enum,
+                    host_node_id: host,
+                    merkle_root: mk,
+                    mounted: true
+                });
+            }
+        };
+    }
+
+    // Seamless island-crossing evaluation with hysteresis + cooldown.
+    // On `HandoverCommit`, promotes the target island's mounted `NexusDb` to active (`LOD 0`)
+    // and demotes the previous active island to `LOD 1` neighbor without resetting avatar pose.
+    pub fn step_crossing(self: &mut Self, avatar_pos: Vec3, now_ms: u64) -> Option<CrossingEvent> {
+        self.sync_crossing_zones();
+        let ev = self.crossing.step(avatar_pos, now_ms);
+        match(ev) {
+            CrossingEvent::None => None,
+            CrossingEvent::ApproachingBridge(ap) => Some(CrossingEvent::ApproachingBridge(ap)),
+            CrossingEvent::HandoverCommit(info) => {
+                for(0usize..self.mounted_dbs.len()) {
+                    mi => {
+                        let mwid = self.mounted_dbs[mi].world_id.as_str();
+                        if(mwid == info.to_world_id.as_str()) {
+                            self.mounted_dbs[mi].lod = 0u8
+                        } else if(mwid == info.from_world_id.as_str()) {
+                            self.mounted_dbs[mi].lod = 1u8
+                        } else {
+                            ()
+                        };
+                    }
+                };
+                self.active_world_id = String::from(info.to_world_id.as_str());
+                Some(CrossingEvent::HandoverCommit(info))
+            }
+        }
     }
 
     pub fn on_digest_packet(
@@ -452,7 +641,6 @@ impl ArchipelagoBridge {
                 }
             };
             // Sync mounted multi-world NexusDb island anchors, LOD rates, and active island handoff!
-            let mut nearest_active = String::from(self.current_manifest.world_id.as_str());
             for(0usize..self.mounted_dbs.len()) {
                 mi => {
                     let wid = String::from(self.mounted_dbs[mi].world_id.as_str());
@@ -461,16 +649,16 @@ impl ArchipelagoBridge {
                             let anc = self.last_plan.anchors[ai].pos;
                             self.mounted_dbs[mi].anchor = anc;
                             let d = (player_pos - anc).length();
-                            let nl = if(d < 42.0f32) { 0u8 }
+                            let nl = if(wid.as_str() == self.active_world_id.as_str()) { 0u8 }
+                            else if(d < 42.0f32) { 0u8 }
                             else if(d < 110.0f32) { 1u8 }
                             else { 2u8 };
                             self.mounted_dbs[mi].lod = nl;
-                            if(d < 34.0f32) { nearest_active = wid; };
                         }
                     };
                 }
             };
-            self.active_world_id = nearest_active;
+            let _ = self.step_crossing(player_pos, now_ms);
         };
 
         // Step mounted neighbor NexusDb worlds at their distance-tiered LOD cadence!
@@ -550,9 +738,10 @@ impl ArchipelagoBridge {
                     now_ms
                 );
             };
-            return(self.relay_router.collect_forwards(now_ms), @step)
-        };
-        Vec::new()
+            self.relay_router.collect_forwards(now_ms)
+        } else {
+            Vec::new()
+        }
     }
 
     // Encode our local digest right now (e.g. for newly connected peers).
@@ -617,31 +806,34 @@ impl ArchipelagoBridge {
 
     // Returns true if `(x, z)` lies within `margin` meters of any mounted Archipelago island footprint.
     pub fn is_inside_island_footprint(self: &Self, x: f32, z: f32, margin: f32) -> Bool {
+        let mut hit = false;
         for(0usize..self.last_plan.anchors.len()) {
             ai => {
-                let a = &self.last_plan.anchors[ai];
-                if(a.world_id.as_str() != self.current_manifest.world_id.as_str()) {
-                    let mut tmpl = WorldTemplate::SanctuaryValley;
-                    if(self.archipelago.find(a.world_id.as_str())) {
-                        wi => tmpl = self.archipelago.worlds[wi].template
+                if(not(hit)) {
+                    let a = &self.last_plan.anchors[ai];
+                    if(a.world_id.as_str() != self.current_manifest.world_id.as_str()) {
+                        let mut tmpl = WorldTemplate::SanctuaryValley;
+                        if(self.archipelago.find(a.world_id.as_str())) {
+                            wi => tmpl = self.archipelago.worlds[wi].template
+                        };
+                        let lid = (template_landmark_id(tmpl) as usize) % 4usize;
+                        let dx = x - a.pos.x;
+                        let dz = z - a.pos.z;
+                        let inside = if(lid == 3usize) {
+                            let inv_q = Quat::from_rotation_y(0.0f32 - a.yaw);
+                            let loc = inv_q.mul_vec3(Vec3::new(dx, 0.0f32, dz));
+                            abs_f32(loc.x) <= 16.5f32 + margin
+                                and { abs_f32(loc.z) <= 12.5f32 + margin }
+                        } else {
+                            let rad = (if(lid == 1usize) { 15.0f32 } else { 15.5f32 }) + margin;
+                            dx * dx + dz * dz <= rad * rad
+                        };
+                        if(inside) { hit = true };
                     };
-                    let lid = (template_landmark_id(tmpl) as usize) % 4usize;
-                    let dx = x - a.pos.x;
-                    let dz = z - a.pos.z;
-                    let inside = if(lid == 3usize) {
-                        let inv_q = Quat::from_rotation_y(0.0f32 - a.yaw);
-                        let loc = inv_q.mul_vec3(Vec3::new(dx, 0.0f32, dz));
-                        abs_f32(loc.x) <= 16.5f32 + margin
-                            and { abs_f32(loc.z) <= 12.5f32 + margin }
-                    } else {
-                        let rad = (if(lid == 1usize) { 15.0f32 } else { 15.5f32 }) + margin;
-                        dx * dx + dz * dz <= rad * rad
-                    };
-                    if(inside) { return(true, @is_inside_island_footprint) };
                 };
             }
         };
-        false
+        hit
     }
 
     // Sample top elevation of any mounted Archipelago island deck covering `(x, z)`, or `-9999.0`.
@@ -852,28 +1044,42 @@ impl ArchipelagoBridge {
             seed,
             now_ms
         );
-        let bytes = encode_nxworld(&snap, owner_seed) else { return(None, @create_world) };
-        let _ = self.saved_library.save_world(&snap.manifest, &bytes, now_ms);
-        let wid = String::from(snap.manifest.world_id.as_str());
-        let ttl = String::from(snap.manifest.title.as_str());
-        self.current_manifest = clone_manifest(&snap.manifest);
-        self.current_owned = true;
-        self.autosave_dirty = false;
-        self.last_autosave_hash = blake3_32(&bytes);
-        if(vis == WorldVisibility::Public) {
-            let _ = self.directory.upsert(
-                listing_from_manifest(
-                    &snap.manifest,
-                    self.archipelago.self_node_id,
-                    1u32,
-                    relay_url,
-                    1u64,
-                    now_ms
-                ),
-                now_ms
-            );
-        };
-        Some((wid, ttl))
+        match(encode_nxworld(&snap, owner_seed)) {
+            None => None,
+            Some(bytes) => {
+                let _ = self.saved_library.save_world(&snap.manifest, &bytes, now_ms);
+                let wid = String::from(snap.manifest.world_id.as_str());
+                let ttl = String::from(snap.manifest.title.as_str());
+                self.current_manifest = clone_manifest(&snap.manifest);
+                self.home_world_id = String::from(wid.as_str());
+                self.active_world_id = String::from(wid.as_str());
+                self.crossing.set_active_world(wid.as_str());
+                self.current_owned = true;
+                self.autosave_dirty = false;
+                self.last_autosave_hash = blake3_32(&bytes);
+                if(vis == WorldVisibility::Public) {
+                    let _ = self.directory.upsert(
+                        listing_from_manifest(
+                            &snap.manifest,
+                            self.archipelago.self_node_id,
+                            1u32,
+                            relay_url,
+                            1u64,
+                            now_ms
+                        ),
+                        now_ms
+                    );
+                    let _ = self.publish_local_world_ad(
+                        owner_seed,
+                        wid.as_str(),
+                        1u16,
+                        snap.manifest.merkle_root,
+                        now_ms
+                    );
+                };
+                Some((wid, ttl))
+            }
+        }
     }
 
     pub fn export_world_bytes(self: &Self, world_id: &str) -> Option<Vec<u8>> {
@@ -885,12 +1091,16 @@ impl ArchipelagoBridge {
         bytes: &Vec<u8>,
         now_ms: u64
     ) -> Option<(String, String)> {
-        let snap = decode_nxworld(bytes) else { return(None, @import_world_bytes) };
-        let _ = self.saved_library.save_world(&snap.manifest, bytes, now_ms);
-        Some((
-            String::from(snap.manifest.world_id.as_str()),
-            String::from(snap.manifest.title.as_str())
-        ))
+        match(decode_nxworld(bytes)) {
+            None => None,
+            Some(snap) => {
+                let _ = self.saved_library.save_world(&snap.manifest, bytes, now_ms);
+                Some((
+                    String::from(snap.manifest.world_id.as_str()),
+                    String::from(snap.manifest.title.as_str())
+                ))
+            }
+        }
     }
 
     pub fn fork_saved_world(
@@ -906,19 +1116,23 @@ impl ArchipelagoBridge {
             None => self.snapshot_current(db, now_ms)
         };
         let new_title = String::from(src_snap.manifest.title.as_str()) + " (Fork)";
-        let forked = fork_world(&src_snap, owner_pubkey, new_title.as_str(), now_ms) else {
-            return(None, @fork_saved_world)
-        };
-        let bytes = encode_nxworld(&forked, owner_seed) else { return(None, @fork_saved_world) };
-        let _ = self.saved_library.save_world(&forked.manifest, &bytes, now_ms);
-        self.current_manifest = clone_manifest(&forked.manifest);
-        self.current_owned = true;
-        self.autosave_dirty = false;
-        self.last_autosave_hash = blake3_32(&bytes);
-        Some((
-            String::from(forked.manifest.world_id.as_str()),
-            String::from(forked.manifest.title.as_str())
-        ))
+        match(fork_world(&src_snap, owner_pubkey, new_title.as_str(), now_ms)) {
+            None => None,
+            Some(forked) => match(encode_nxworld(&forked, owner_seed)) {
+                None => None,
+                Some(bytes) => {
+                    let _ = self.saved_library.save_world(&forked.manifest, &bytes, now_ms);
+                    self.current_manifest = clone_manifest(&forked.manifest);
+                    self.current_owned = true;
+                    self.autosave_dirty = false;
+                    self.last_autosave_hash = blake3_32(&bytes);
+                    Some((
+                        String::from(forked.manifest.world_id.as_str()),
+                        String::from(forked.manifest.title.as_str())
+                    ))
+                }
+            }
+        }
     }
 
     pub fn delete_saved_world(self: &mut Self, world_id: &str) -> Bool {
@@ -946,22 +1160,26 @@ impl ArchipelagoBridge {
         now_ms: u64
     ) -> Option<String> {
         if(not(self.current_owned) or { not(self.autosave_dirty) }) {
-            return(None, @maybe_autosave)
-        };
-        let snap = self.snapshot_current(db, now_ms);
-        let bytes = encode_nxworld(&snap, owner_seed) else { return(None, @maybe_autosave) };
-        let h = blake3_32(&bytes);
-        if(key_eq(&h, &self.last_autosave_hash)) {
-            self.autosave_dirty = false;
-            return(None, @maybe_autosave)
-        };
-        if(self.saved_library.save_world(&snap.manifest, &bytes, now_ms)) {
-            self.current_manifest = clone_manifest(&snap.manifest);
-            self.last_autosave_hash = h;
-            self.autosave_dirty = false;
-            Some(String::from(snap.manifest.world_id.as_str()))
-        } else {
             None
+        } else {
+            let snap = self.snapshot_current(db, now_ms);
+            match(encode_nxworld(&snap, owner_seed)) {
+                None => None,
+                Some(bytes) => {
+                    let h = blake3_32(&bytes);
+                    if(key_eq(&h, &self.last_autosave_hash)) {
+                        self.autosave_dirty = false;
+                        None
+                    } else if(self.saved_library.save_world(&snap.manifest, &bytes, now_ms)) {
+                        self.current_manifest = clone_manifest(&snap.manifest);
+                        self.last_autosave_hash = h;
+                        self.autosave_dirty = false;
+                        Some(String::from(snap.manifest.world_id.as_str()))
+                    } else {
+                        None
+                    }
+                }
+            }
         }
     }
 
@@ -1103,43 +1321,47 @@ impl ArchipelagoBridge {
         self: &mut Self,
         idx: usize
     ) -> Option<(String, String, u8, usize, String, f32, f32, f32)> {
-        if(idx >= self.mounted_dbs.len()) { return(None, @mounted_island_info) };
-        let root = self.mounted_dbs[idx].db.world_merkle_root();
-        let mut rows = 0usize;
-        for(0usize..self.mounted_dbs[idx].db.tables.len()) {
-            ti => rows = rows + self.mounted_dbs[idx].db.tables[ti].len();
-        };
-        let anc = self.mounted_dbs[idx].anchor;
-        let mut spawn_x = anc.x;
-        let mut spawn_z = anc.z + 9.5f32;
-        let mut spawn_yaw = 0.0f32;
-        if(self.last_plan.find_anchor(self.mounted_dbs[idx].world_id.as_str())) {
-            ai => {
-                let a = &self.last_plan.anchors[ai];
-                let mut lid = 0usize;
-                if(self.archipelago.find(a.world_id.as_str())) {
-                    wi =>
-                        lid = (template_landmark_id(self.archipelago.worlds[wi].template) as usize)
-                            % 4usize
-                };
-                let sp = a.pos + Quat::from_rotation_y(a.yaw).mul_vec3(island_local_spawn(lid));
-                spawn_x = sp.x;
-                spawn_z = sp.z;
-                spawn_yaw = a.yaw;
-            }
-        };
-        let hx = hex_of_32(&root);
-        let mk = String::from(hx.as_str().slice(0usize, 12usize));
-        Some((
-            String::from(self.mounted_dbs[idx].world_id.as_str()),
-            String::from(self.mounted_dbs[idx].title.as_str()),
-            self.mounted_dbs[idx].lod,
-            rows,
-            mk,
-            spawn_x,
-            spawn_z,
-            spawn_yaw
-        ))
+        if(idx >= self.mounted_dbs.len()) {
+            None
+        } else {
+            let root = self.mounted_dbs[idx].db.world_merkle_root();
+            let mut rows = 0usize;
+            for(0usize..self.mounted_dbs[idx].db.tables.len()) {
+                ti => rows = rows + self.mounted_dbs[idx].db.tables[ti].len();
+            };
+            let anc = self.mounted_dbs[idx].anchor;
+            let mut spawn_x = anc.x;
+            let mut spawn_z = anc.z + 9.5f32;
+            let mut spawn_yaw = 0.0f32;
+            if(self.last_plan.find_anchor(self.mounted_dbs[idx].world_id.as_str())) {
+                ai => {
+                    let a = &self.last_plan.anchors[ai];
+                    let mut lid = 0usize;
+                    if(self.archipelago.find(a.world_id.as_str())) {
+                        wi =>
+                            lid = (template_landmark_id(
+                                self.archipelago.worlds[wi].template
+                            ) as usize) % 4usize
+                    };
+                    let sp = a.pos + Quat::from_rotation_y(a.yaw).mul_vec3(island_local_spawn(lid));
+                    spawn_x = sp.x;
+                    spawn_z = sp.z;
+                    spawn_yaw = a.yaw;
+                }
+            };
+            let hx = hex_of_32(&root);
+            let mk = String::from(hx.as_str().slice(0usize, 12usize));
+            Some((
+                String::from(self.mounted_dbs[idx].world_id.as_str()),
+                String::from(self.mounted_dbs[idx].title.as_str()),
+                self.mounted_dbs[idx].lod,
+                rows,
+                mk,
+                spawn_x,
+                spawn_z,
+                spawn_yaw
+            ))
+        }
     }
 
     pub fn mounted_worlds_json(self: &mut Self) -> String {

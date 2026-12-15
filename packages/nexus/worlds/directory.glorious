@@ -2,15 +2,22 @@
 // Pure Glorious, zero `unsafe`, Native + WASM.
 //
 // Every client derives the same well-known discovery key from `COMMONS_DIRECTORY_SLUG`
-// ("nexus-commons-v1") and announces / gossips `WorldListing`s under it; there is no central
-// server. Listings are bounded, TTL-expired and seq-ordered; Private worlds never enter the
-// directory and Unlisted worlds are reachable by id but hidden from search. A local
-// `SavedWorldsLibrary` keeps "My Saved Worlds" (`.nxworld` blobs for IndexedDB) and Bookmarks.
+// ("nexus-commons-v1") and announces / gossips cryptographically signed `SignedWorldAd`s
+// (over multi-hop Iroh relay gossip & pkarr records) and `WorldListing`s under it; there is
+// no central server. Signed ads are verified with Ed25519, merged deterministically by LWW
+// `(world_id, ts_ms)`, bounded, and TTL-expired. Private worlds never enter the directory and
+// Unlisted worlds are reachable by id but hidden from search. A local `SavedWorldsLibrary`
+// keeps "My Saved Worlds" (`.nxworld` blobs for IndexedDB) and Bookmarks.
 
+use std::intrinsics::{int_and};
 use std::vec::{Vec};
-use super::template::{WorldTemplate, WorldVisibility, DefaultRole, WorldManifest, template_name};
+use iroh::crypto::{ed25519_public, ed25519_sign, ed25519_verify};
+use super::template::{WorldTemplate, WorldVisibility, DefaultRole, WorldManifest, template_name,
+    template_from_tag};
 use super::relay_gossip::{WorldDigest};
-use super::wire::{zero_key, key_eq, clone_str, clone_byte_vec, blake3_32};
+use super::wire::{WireReader, zero_key, key_eq, key_is_zero, key_cmp, key_to_vec, vec_to_key,
+    clone_str, clone_byte_vec, blake3_32, push_u8, push_u16, push_u64, push_key, push_str_u8,
+    read_u8, read_u16, read_u64, read_key, read_str_u8};
 
 // =========================================================================
 // Constants & discovery key
@@ -23,6 +30,17 @@ pub const MAX_SAVED_WORLDS: usize = 64usize;
 pub const MAX_SAVED_WORLD_BYTES: usize = 67108864usize;
 pub const MAX_BOOKMARKS: usize = 128usize;
 
+// Compact binary gossip / pkarr wire format constants for `SignedWorldAd`.
+pub const WORLD_AD_WIRE_MAGIC_0: u8 = 78u8; // 'N'
+pub const WORLD_AD_WIRE_MAGIC_1: u8 = 88u8; // 'X'
+pub const WORLD_AD_WIRE_MAGIC_2: u8 = 65u8; // 'A'
+pub const WORLD_AD_WIRE_MAGIC_3: u8 = 68u8; // 'D'
+pub const WORLD_AD_WIRE_VERSION: u8 = 1u8;
+pub const MAX_WORLD_AD_ID_BYTES: usize = 64usize;
+pub const MAX_WORLD_AD_SLUG_BYTES: usize = 64usize;
+pub const MAX_WORLD_AD_TITLE_BYTES: usize = 64usize;
+pub const MAX_WORLD_AD_BYTES: usize = 512usize;
+
 // Well-known 32-byte discovery key: BLAKE3("nexus-commons-v1").
 pub fn commons_discovery_key() -> [u8; 32] {
     let s = String::from(COMMONS_DIRECTORY_SLUG);
@@ -30,6 +48,276 @@ pub fn commons_discovery_key() -> [u8; 32] {
     let mut v: Vec<u8> = Vec::with_capacity(bs.len());
     for(0usize..bs.len()) { i => Vec::push(&mut v, bs[i]) };
     blake3_32(&v)
+}
+
+// =========================================================================
+// Cryptographically Signed Public World Advertisements (`SignedWorldAd`)
+// =========================================================================
+
+pub fn zero_sig() -> [u8; 64] {
+    [0u8; 64]
+}
+
+pub fn sig_eq(a: &[u8; 64], b: &[u8; 64]) -> Bool {
+    let mut eq = true;
+    for(0usize..64usize) {
+        i => if(eq and { a[i] != b[i] }) { eq = false };
+    };
+    eq
+}
+
+fn sig_cmp(a: &[u8; 64], b: &[u8; 64]) -> i32 {
+    let mut res = 0i32;
+    for(0usize..64usize) {
+        i => if(res == 0i32) {
+            if(a[i] < b[i]) { res = -1i32 }
+            else if(a[i] > b[i]) { res = 1i32 }
+            else { () };
+        };
+    };
+    res
+}
+
+fn sig_to_vec(s: &[u8; 64]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(64usize);
+    for(0usize..64usize) { i => Vec::push(&mut out, s[i]) };
+    out
+}
+
+fn vec_to_sig(v: &Vec<u8>) -> [u8; 64] {
+    let mut out = zero_sig();
+    let n = if(v.len() < 64usize) { v.len() } else { 64usize };
+    for(0usize..n) { i => out[i] = v[i] };
+    out
+}
+
+fn push_sig(out: &mut Vec<u8>, s: &[u8; 64]) {
+    for(0usize..64usize) { i => Vec::push(out, s[i]) };
+}
+
+fn read_sig(b: &Vec<u8>, r: &mut WireReader) -> Option<[u8; 64]> {
+    if(r.pos + 64usize > b.len()) {
+        None
+    } else {
+        let mut out = zero_sig();
+        for(0usize..64usize) { i => out[i] = b[r.pos + i] };
+        r.pos = r.pos + 64usize;
+        Some(out)
+    }
+}
+
+fn clamp_utf8(s: &str, max_len: usize) -> String {
+    let src = String::from(s);
+    let bs = String::as_bytes(&src);
+    let cap = if(max_len > 255usize) { 255usize } else { max_len };
+    let mut n = if(bs.len() > cap) { cap } else { bs.len() };
+    while({ n > 0usize and { n < bs.len() } and { int_and(bs[n], 192u8) == 128u8 } }) {
+        n = n - 1usize
+    };
+    let mut raw: Vec<u8> = Vec::with_capacity(n);
+    for(0usize..n) { i => Vec::push(&mut raw, bs[i]) };
+    String::from_utf8(raw) else { String::from("") }
+}
+
+pub struct SignedWorldAd {
+    pub world_id: String,
+    pub room_slug: String,
+    pub title: String,
+    pub template_id: u8,
+    pub host_node_id: [u8; 32],
+    pub owner_pubkey: [u8; 32],
+    pub player_count: u16,
+    pub merkle_root: [u8; 32],
+    pub ts_ms: u64,
+    pub sig: [u8; 64]
+}
+
+pub fn clone_world_ad(ad: &SignedWorldAd) -> SignedWorldAd {
+    SignedWorldAd {
+        world_id: clone_str(&ad.world_id),
+        room_slug: clone_str(&ad.room_slug),
+        title: clone_str(&ad.title),
+        template_id: ad.template_id,
+        host_node_id: ad.host_node_id,
+        owner_pubkey: ad.owner_pubkey,
+        player_count: ad.player_count,
+        merkle_root: ad.merkle_root,
+        ts_ms: ad.ts_ms,
+        sig: ad.sig
+    }
+}
+
+fn push_ad_payload(out: &mut Vec<u8>, ad: &SignedWorldAd) {
+    push_str_u8(out, &ad.world_id, MAX_WORLD_AD_ID_BYTES);
+    push_str_u8(out, &ad.room_slug, MAX_WORLD_AD_SLUG_BYTES);
+    push_str_u8(out, &ad.title, MAX_WORLD_AD_TITLE_BYTES);
+    push_u8(out, ad.template_id);
+    push_key(out, &ad.host_node_id);
+    push_key(out, &ad.owner_pubkey);
+    push_u16(out, ad.player_count);
+    push_key(out, &ad.merkle_root);
+    push_u64(out, ad.ts_ms)
+}
+
+fn world_ad_signable_bytes(ad: &SignedWorldAd) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(256usize);
+    let domain = String::from("nexus-world-ad-v1");
+    let dbs = String::as_bytes(&domain);
+    for(0usize..dbs.len()) { i => Vec::push(&mut out, dbs[i]) };
+    push_u8(&mut out, WORLD_AD_WIRE_VERSION);
+    push_ad_payload(&mut out, ad);
+    out
+}
+
+// Create and Ed25519-sign a public world advertisement from the owner's 32-byte secret seed.
+pub fn sign_world_ad(
+    seed: &[u8; 32],
+    world_id: &str,
+    room_slug: &str,
+    title: &str,
+    template_id: u8,
+    host_node_id: [u8; 32],
+    player_count: u16,
+    merkle_root: [u8; 32],
+    ts_ms: u64
+) -> SignedWorldAd {
+    let seed_vec = key_to_vec(seed);
+    let owner_pubkey = vec_to_key(&ed25519_public(&seed_vec));
+    let mut ad = SignedWorldAd {
+        world_id: clamp_utf8(world_id, MAX_WORLD_AD_ID_BYTES),
+        room_slug: clamp_utf8(room_slug, MAX_WORLD_AD_SLUG_BYTES),
+        title: clamp_utf8(title, MAX_WORLD_AD_TITLE_BYTES),
+        template_id: template_id,
+        host_node_id: host_node_id,
+        owner_pubkey: owner_pubkey,
+        player_count: player_count,
+        merkle_root: merkle_root,
+        ts_ms: ts_ms,
+        sig: zero_sig()
+    };
+    let msg = world_ad_signable_bytes(&ad);
+    let sig_vec = ed25519_sign(&seed_vec, &msg);
+    ad.sig = vec_to_sig(&sig_vec);
+    ad
+}
+
+// Cryptographically verify a `SignedWorldAd` via Ed25519 over its canonical domain-separated payload.
+pub fn verify_world_ad(ad: &SignedWorldAd) -> Bool {
+    let wid_len = String::as_bytes(&ad.world_id).len();
+    let slug_len = String::as_bytes(&ad.room_slug).len();
+    let title_len = String::as_bytes(&ad.title).len();
+    if(wid_len == 0usize or { wid_len > MAX_WORLD_AD_ID_BYTES } or { slug_len == 0usize }
+        or { slug_len > MAX_WORLD_AD_SLUG_BYTES } or { title_len > MAX_WORLD_AD_TITLE_BYTES }
+        or { key_is_zero(&ad.owner_pubkey) } or { template_from_tag(ad.template_id).is_none() }) {
+        false
+    } else {
+        let msg = world_ad_signable_bytes(ad);
+        ed25519_verify(&key_to_vec(&ad.owner_pubkey), &msg, &sig_to_vec(&ad.sig))
+    }
+}
+
+pub fn is_world_ad_packet(payload: &Vec<u8>) -> Bool {
+    payload.len() >= 5usize and { payload[0] == WORLD_AD_WIRE_MAGIC_0 }
+        and { payload[1] == WORLD_AD_WIRE_MAGIC_1 } and { payload[2] == WORLD_AD_WIRE_MAGIC_2 }
+        and { payload[3] == WORLD_AD_WIRE_MAGIC_3 } and { payload[4] == WORLD_AD_WIRE_VERSION }
+}
+
+// Encode a `SignedWorldAd` into a compact binary frame (< 512B) for Iroh relay gossip & pkarr.
+pub fn encode_world_ad(ad: &SignedWorldAd) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(256usize);
+    push_u8(&mut out, WORLD_AD_WIRE_MAGIC_0);
+    push_u8(&mut out, WORLD_AD_WIRE_MAGIC_1);
+    push_u8(&mut out, WORLD_AD_WIRE_MAGIC_2);
+    push_u8(&mut out, WORLD_AD_WIRE_MAGIC_3);
+    push_u8(&mut out, WORLD_AD_WIRE_VERSION);
+    push_ad_payload(&mut out, ad);
+    push_sig(&mut out, &ad.sig);
+    out
+}
+
+// Decode AND cryptographically verify a `SignedWorldAd` binary packet.
+// Rejects malformed, truncated, trailing-garbage, or forged/tampered advertisements.
+pub fn decode_world_ad(bytes: &Vec<u8>) -> Option<SignedWorldAd> {
+    if(bytes.len() > MAX_WORLD_AD_BYTES or { not(is_world_ad_packet(bytes)) }) {
+        None
+    } else {
+        let mut r = WireReader::at(5usize);
+        let world_id_opt = read_str_u8(bytes, &mut r, MAX_WORLD_AD_ID_BYTES);
+        match(world_id_opt) {
+            None => None,
+            Some(world_id) => match(read_str_u8(bytes, &mut r, MAX_WORLD_AD_SLUG_BYTES)) {
+                None => None,
+                Some(room_slug) => match(read_str_u8(bytes, &mut r, MAX_WORLD_AD_TITLE_BYTES)) {
+                    None => None,
+                    Some(title) => match(read_u8(bytes, &mut r)) {
+                        None => None,
+                        Some(template_id) => match(read_key(bytes, &mut r)) {
+                            None => None,
+                            Some(host_node_id) => match(read_key(bytes, &mut r)) {
+                                None => None,
+                                Some(owner_pubkey) => match(read_u16(bytes, &mut r)) {
+                                    None => None,
+                                    Some(player_count) => match(read_key(bytes, &mut r)) {
+                                        None => None,
+                                        Some(merkle_root) => match(read_u64(bytes, &mut r)) {
+                                            None => None,
+                                            Some(ts_ms) => match(read_sig(bytes, &mut r)) {
+                                                None => None,
+                                                Some(sig) => {
+                                                    if(r.pos != bytes.len()) {
+                                                        None
+                                                    } else {
+                                                        let ad = SignedWorldAd {
+                                                            world_id: world_id,
+                                                            room_slug: room_slug,
+                                                            title: title,
+                                                            template_id: template_id,
+                                                            host_node_id: host_node_id,
+                                                            owner_pubkey: owner_pubkey,
+                                                            player_count: player_count,
+                                                            merkle_root: merkle_root,
+                                                            ts_ms: ts_ms,
+                                                            sig: sig
+                                                        };
+                                                        if(verify_world_ad(&ad)) {
+                                                            Some(ad)
+                                                        } else {
+                                                            None
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Deterministic tie-breaker when two verified ads share the exact same `(world_id, ts_ms)`.
+// Returns true strictly when `incoming` beats `existing` (false for identical duplicates).
+fn signed_ad_tie_wins(incoming: &SignedWorldAd, existing: &SignedWorldAd) -> Bool {
+    let c_pk = key_cmp(&incoming.owner_pubkey, &existing.owner_pubkey);
+    if(c_pk != 0i32) {
+        c_pk > 0i32
+    } else {
+        let c_host = key_cmp(&incoming.host_node_id, &existing.host_node_id);
+        if(c_host != 0i32) {
+            c_host > 0i32
+        } else {
+            let c_root = key_cmp(&incoming.merkle_root, &existing.merkle_root);
+            if(c_root != 0i32) {
+                c_root > 0i32
+            } else {
+                sig_cmp(&incoming.sig, &existing.sig) > 0i32
+            }
+        }
+    }
 }
 
 // =========================================================================
@@ -125,11 +413,34 @@ pub fn listing_from_digest(d: &WorldDigest, now_ms: u64) -> WorldListing {
     }
 }
 
+// Build a Public listing from a verified `SignedWorldAd`.
+pub fn listing_from_signed_ad(ad: &SignedWorldAd, now_ms: u64) -> WorldListing {
+    let tmpl = template_from_tag(ad.template_id) else { WorldTemplate::SanctuaryValley };
+    let seen = if(ad.ts_ms <= now_ms) { ad.ts_ms } else { now_ms };
+    WorldListing {
+        world_id: clone_str(&ad.world_id),
+        title: clone_str(&ad.title),
+        template: tmpl,
+        visibility: WorldVisibility::Public,
+        default_role: DefaultRole::Builder,
+        owner_pubkey: ad.owner_pubkey,
+        host_node_id: ad.host_node_id,
+        peer_count: ad.player_count as u32,
+        anchor_x: 0.0f32,
+        anchor_z: 0.0f32,
+        relay_url: String::from(""),
+        created_ms: ad.ts_ms,
+        last_seen_ms: seen,
+        seq: ad.ts_ms
+    }
+}
+
 pub enum ListingSort {
     Distance,
     LivePeers,
     Title,
-    Newest
+    Newest,
+    Recent
 }
 impl Use<[0, *]> for ListingSort {}
 
@@ -167,33 +478,56 @@ fn ascii_lower(b: u8) -> u8 {
 pub fn contains_ci(hay: &String, needle: &String) -> Bool {
     let h = String::as_bytes(hay);
     let n = String::as_bytes(needle);
-    if(n.len() == 0usize) { return(true, @contains_ci) };
-    if(n.len() > h.len()) { return(false, @contains_ci) };
-    for(0usize..(h.len() - n.len() + 1usize)) {
-        i => {
-            let mut ok = true;
-            for(0usize..n.len()) {
-                j => if(ok and { ascii_lower(h[i + j]) != ascii_lower(n[j]) }) { ok = false };
-            };
-            if(ok) { return(true, @contains_ci) };
-        }
-    };
-    false
+    if(n.len() == 0usize) {
+        true
+    } else if(n.len() > h.len()) {
+        false
+    } else {
+        let mut matched = false;
+        let limit = h.len() - n.len() + 1usize;
+        for(0usize..limit) {
+            i => {
+                if(not(matched)) {
+                    let mut ok = true;
+                    for(0usize..n.len()) {
+                        j =>
+                            if(ok and { ascii_lower(h[i + j]) != ascii_lower(n[j]) }) {
+                                ok = false
+                            };
+                    };
+                    if(ok) { matched = true };
+                };
+            }
+        };
+        matched
+    }
 }
 
 fn str_cmp(a: &String, b: &String) -> i32 {
     let x = String::as_bytes(a);
     let y = String::as_bytes(b);
     let n = if(x.len() < y.len()) { x.len() } else { y.len() };
+    let mut res = 0i32;
     for(0usize..n) {
         i => {
-            let cx = ascii_lower(x[i]);
-            let cy = ascii_lower(y[i]);
-            if(cx < cy) { return(-1i32, @str_cmp) };
-            if(cx > cy) { return(1i32, @str_cmp) };
+            if(res == 0i32) {
+                let cx = ascii_lower(x[i]);
+                let cy = ascii_lower(y[i]);
+                if(cx < cy) { res = -1i32 }
+                else if(cx > cy) { res = 1i32 }
+                else { () };
+            };
         }
     };
-    if(x.len() < y.len()) { -1i32 } else if(x.len() > y.len()) { 1i32 } else { 0i32 }
+    if(res != 0i32) {
+        res
+    } else if(x.len() < y.len()) {
+        -1i32
+    } else if(x.len() > y.len()) {
+        1i32
+    } else {
+        0i32
+    }
 }
 
 fn dist2(l: &WorldListing, ox: f32, oz: f32) -> f32 {
@@ -218,14 +552,18 @@ fn listing_before(a: &WorldListing, b: &WorldListing, q: &WorldQuery) -> Bool {
         ListingSort::Newest => {
             if(a.created_ms > b.created_ms) { -1i32 }
             else if(a.created_ms < b.created_ms) { 1i32 } else { 0i32 }
+        },
+        ListingSort::Recent => {
+            if(a.last_seen_ms > b.last_seen_ms) { -1i32 }
+            else if(a.last_seen_ms < b.last_seen_ms) { 1i32 } else { 0i32 }
         }
     };
-    if(primary != 0i32) { return(primary < 0i32, @listing_before) };
-    str_cmp(&a.world_id, &b.world_id) < 0i32
+    if(primary != 0i32) { primary < 0i32 } else { str_cmp(&a.world_id, &b.world_id) < 0i32 }
 }
 
 pub struct WorldDirectory {
     pub listings: Vec<WorldListing>,
+    pub signed_ads: Vec<SignedWorldAd>,
     pub ttl_ms: u64,
     pub discovery_key: [u8; 32]
 }
@@ -234,6 +572,7 @@ impl WorldDirectory {
     pub fn new() -> WorldDirectory {
         WorldDirectory {
             listings: Vec::with_capacity(64usize),
+            signed_ads: Vec::with_capacity(64usize),
             ttl_ms: DEFAULT_LISTING_TTL_MS,
             discovery_key: commons_discovery_key()
         }
@@ -241,34 +580,179 @@ impl WorldDirectory {
 
     pub fn len(self: &Self) -> usize { self.listings.len() }
 
+    pub fn signed_ad_count(self: &Self) -> usize { self.signed_ads.len() }
+
     pub fn find(self: &Self, world_id: &str) -> Option<usize> {
+        let mut found: Option<usize> = None;
         for(0usize..self.listings.len()) {
-            i =>
-                if(String::as_str(&self.listings[i].world_id) == world_id) {
-                    return(Some(i), @find)
+            i => {
+                if(found.is_none() and { String::as_str(&self.listings[i].world_id) == world_id }) {
+                    found = Some(i)
                 };
+            }
         };
-        None
+        found
+    }
+
+    pub fn find_signed_ad(self: &Self, world_id: &str) -> Option<usize> {
+        let mut found: Option<usize> = None;
+        for(0usize..self.signed_ads.len()) {
+            i => {
+                if(found.is_none()
+                    and { String::as_str(&self.signed_ads[i].world_id) == world_id }) {
+                    found = Some(i)
+                };
+            }
+        };
+        found
     }
 
     pub fn get(self: &Self, world_id: &str) -> Option<WorldListing> {
-        let i = self.find(world_id) else { return(None, @get) };
-        Some(clone_listing(&self.listings[i]))
+        match(self.find(world_id)) {
+            Some(i) => Some(clone_listing(&self.listings[i])),
+            None => None
+        }
+    }
+
+    pub fn get_signed_ad(self: &Self, world_id: &str) -> Option<SignedWorldAd> {
+        match(self.find_signed_ad(world_id)) {
+            Some(i) => Some(clone_world_ad(&self.signed_ads[i])),
+            None => None
+        }
     }
 
     pub fn prune_expired(self: &mut Self, now_ms: u64) -> usize {
-        let mut removed = 0usize;
+        let mut removed_listings = 0usize;
         let mut i = 0usize;
         while({ i < self.listings.len() }) {
             let ls = self.listings[i].last_seen_ms;
             if(now_ms >= ls and { now_ms - ls >= self.ttl_ms }) {
                 let _ = Vec::remove(&mut self.listings, i);
-                removed = removed + 1usize
+                removed_listings = removed_listings + 1usize
             } else {
                 i = i + 1usize
             };
         };
-        removed
+        let mut removed_ads = 0usize;
+        let mut j = 0usize;
+        while({ j < self.signed_ads.len() }) {
+            let ts = self.signed_ads[j].ts_ms;
+            if(now_ms >= ts and { now_ms - ts >= self.ttl_ms }) {
+                let _ = Vec::remove(&mut self.signed_ads, j);
+                removed_ads = removed_ads + 1usize
+            } else {
+                j = j + 1usize
+            };
+        };
+        if(removed_listings >= removed_ads) { removed_listings } else { removed_ads }
+    }
+
+    // Verify and deterministically LWW-merge a `SignedWorldAd` by `(world_id, ts_ms)`.
+    // Rejects forged/tampered signatures, stale timestamps, and TTL-expired ads.
+    pub fn upsert_signed_ad(self: &mut Self, ad: SignedWorldAd, now_ms: u64) -> Bool {
+        let expired = now_ms >= ad.ts_ms and { now_ms - ad.ts_ms >= self.ttl_ms };
+        if(expired or { not(verify_world_ad(&ad)) }) {
+            false
+        } else {
+            let accepted = match(self.find_signed_ad(String::as_str(&ad.world_id))) {
+                Some(si) => {
+                    let cur_ts = self.signed_ads[si].ts_ms;
+                    if(ad.ts_ms < cur_ts) {
+                        false
+                    } else if(ad.ts_ms == cur_ts
+                        and { not(signed_ad_tie_wins(&ad, &self.signed_ads[si])) }) {
+                        false
+                    } else {
+                        self.signed_ads[si] = clone_world_ad(&ad);
+                        true
+                    }
+                },
+                None => {
+                    if(self.signed_ads.len() >= MAX_DIRECTORY_LISTINGS) {
+                        let _ = self.prune_expired(now_ms);
+                    };
+                    if(self.signed_ads.len() >= MAX_DIRECTORY_LISTINGS) {
+                        let mut wi = 0usize;
+                        for(1usize..self.signed_ads.len()) {
+                            i => {
+                                let a = &self.signed_ads[i];
+                                let w = &self.signed_ads[wi];
+                                if(a.player_count < w.player_count
+                                    or {
+                                        a.player_count == w.player_count and { a.ts_ms < w.ts_ms }
+                                    }) {
+                                    wi = i
+                                };
+                            }
+                        };
+                        if(ad.player_count <= self.signed_ads[wi].player_count) {
+                            false
+                        } else {
+                            let _ = Vec::remove(&mut self.signed_ads, wi);
+                            Vec::push(&mut self.signed_ads, clone_world_ad(&ad));
+                            true
+                        }
+                    } else {
+                        Vec::push(&mut self.signed_ads, clone_world_ad(&ad));
+                        true
+                    }
+                }
+            };
+            if(accepted) {
+                let mut listing = listing_from_signed_ad(&ad, now_ms);
+                match(self.find(String::as_str(&ad.world_id))) {
+                    Some(li) => {
+                        let prev_ax = self.listings[li].anchor_x;
+                        let prev_az = self.listings[li].anchor_z;
+                        let prev_relay = clone_str(&self.listings[li].relay_url);
+                        listing.anchor_x = prev_ax;
+                        listing.anchor_z = prev_az;
+                        if(String::as_bytes(&prev_relay).len() > 0usize) {
+                            listing.relay_url = prev_relay
+                        };
+                        self.listings[li] = listing
+                    },
+                    None => {
+                        if(self.listings.len() >= MAX_DIRECTORY_LISTINGS) {
+                            let _ = self.prune_expired(now_ms);
+                        };
+                        if(self.listings.len() < MAX_DIRECTORY_LISTINGS) {
+                            Vec::push(&mut self.listings, listing)
+                        };
+                    }
+                };
+            };
+            accepted
+        }
+    }
+
+    pub fn ingest_world_ad_bytes(self: &mut Self, bytes: &Vec<u8>, now_ms: u64) -> Bool {
+        match(decode_world_ad(bytes)) {
+            Some(ad) => self.upsert_signed_ad(ad, now_ms),
+            None => false
+        }
+    }
+
+    // Export all active verified `SignedWorldAd`s as compact binary frames for gossip forwarding.
+    pub fn export_signed_ads(self: &Self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(self.signed_ads.len());
+        for(0usize..self.signed_ads.len()) {
+            i => Vec::push(&mut out, encode_world_ad(&self.signed_ads[i]))
+        };
+        out
+    }
+
+    // Merge a batch of gossiped `SignedWorldAd` wire frames (multi-hop directory sync).
+    pub fn merge_world_ad_batch(self: &mut Self, batch: &Vec<Vec<u8>>, now_ms: u64) -> usize {
+        let mut accepted = 0usize;
+        for(0usize..batch.len()) {
+            i => {
+                if(self.ingest_world_ad_bytes(&batch[i], now_ms)) {
+                    accepted = accepted + 1usize
+                };
+            }
+        };
+        accepted
     }
 
     // Insert / refresh a listing. Stale seqs are rejected; switching to Private removes it;
@@ -278,53 +762,79 @@ impl WorldDirectory {
         listing.last_seen_ms = now_ms;
         match(self.find(String::as_str(&listing.world_id))) {
             Some(i) => {
-                if(listing.seq < self.listings[i].seq) { return(false, @upsert) };
-                if(listing.visibility == WorldVisibility::Private) {
+                if(listing.seq < self.listings[i].seq) {
+                    false
+                } else if(listing.visibility == WorldVisibility::Private) {
+                    let wid = clone_str(&listing.world_id);
                     let _ = Vec::remove(&mut self.listings, i);
-                    return(true, @upsert)
-                };
-                if(key_eq(&listing.owner_pubkey, &zero_key())) {
-                    listing.owner_pubkey = self.listings[i].owner_pubkey;
-                    listing.created_ms = self.listings[i].created_ms;
-                    listing.visibility = self.listings[i].visibility;
-                    listing.default_role = self.listings[i].default_role
-                };
-                self.listings[i] = listing;
-                true
+                    if(self.find_signed_ad(String::as_str(&wid))) {
+                        si => { let _ = Vec::remove(&mut self.signed_ads, si); }
+                    };
+                    true
+                } else {
+                    if(key_eq(&listing.owner_pubkey, &zero_key())) {
+                        listing.owner_pubkey = self.listings[i].owner_pubkey;
+                        listing.created_ms = self.listings[i].created_ms;
+                        listing.visibility = self.listings[i].visibility;
+                        listing.default_role = self.listings[i].default_role
+                    };
+                    self.listings[i] = listing;
+                    true
+                }
             },
             None => {
-                if(listing.visibility == WorldVisibility::Private) { return(false, @upsert) };
-                if(self.listings.len() >= MAX_DIRECTORY_LISTINGS) { self.prune_expired(now_ms); };
-                if(self.listings.len() >= MAX_DIRECTORY_LISTINGS) {
-                    let mut wi = 0usize;
-                    for(1usize..self.listings.len()) {
-                        i => {
-                            let a = &self.listings[i];
-                            let w = &self.listings[wi];
-                            if(a.peer_count < w.peer_count
-                                or {
-                                    a.peer_count == w.peer_count
-                                        and { a.last_seen_ms < w.last_seen_ms }
-                                }) {
-                                wi = i
-                            };
+                if(listing.visibility == WorldVisibility::Private) {
+                    false
+                } else {
+                    if(self.listings.len() >= MAX_DIRECTORY_LISTINGS) {
+                        let _ = self.prune_expired(now_ms);
+                    };
+                    if(self.listings.len() >= MAX_DIRECTORY_LISTINGS) {
+                        let mut wi = 0usize;
+                        for(1usize..self.listings.len()) {
+                            i => {
+                                let a = &self.listings[i];
+                                let w = &self.listings[wi];
+                                if(a.peer_count < w.peer_count
+                                    or {
+                                        a.peer_count == w.peer_count
+                                            and { a.last_seen_ms < w.last_seen_ms }
+                                    }) {
+                                    wi = i
+                                };
+                            }
+                        };
+                        if(listing.peer_count <= self.listings[wi].peer_count) {
+                            false
+                        } else {
+                            let _ = Vec::remove(&mut self.listings, wi);
+                            Vec::push(&mut self.listings, listing);
+                            true
                         }
-                    };
-                    if(listing.peer_count <= self.listings[wi].peer_count) {
-                        return(false, @upsert)
-                    };
-                    let _ = Vec::remove(&mut self.listings, wi);
-                };
-                Vec::push(&mut self.listings, listing);
-                true
+                    } else {
+                        Vec::push(&mut self.listings, listing);
+                        true
+                    }
+                }
             }
         }
     }
 
     pub fn remove(self: &mut Self, world_id: &str) -> Bool {
-        let i = self.find(world_id) else { return(false, @remove) };
-        let _ = Vec::remove(&mut self.listings, i);
-        true
+        let mut removed = false;
+        if(self.find(world_id)) {
+            i => {
+                let _ = Vec::remove(&mut self.listings, i);
+                removed = true
+            }
+        };
+        if(self.find_signed_ad(world_id)) {
+            si => {
+                let _ = Vec::remove(&mut self.signed_ads, si);
+                removed = true
+            }
+        };
+        removed
     }
 
     // Search / filter / sort. Only Public listings appear; Unlisted are reachable via `get`.
@@ -341,8 +851,8 @@ impl WorldDirectory {
                 };
                 if(keep and { String::as_bytes(&q.text).len() > 0usize }) {
                     let tname = String::from(template_name(l.template));
-                    if(not(contains_ci(&l.title, &q.text))
-                        and { not(contains_ci(&tname, &q.text)) }) {
+                    if(not(contains_ci(&l.title, &q.text)) and { not(contains_ci(&tname, &q.text)) }
+                        and { not(contains_ci(&l.world_id, &q.text)) }) {
                         keep = false
                     };
                 };
@@ -409,13 +919,15 @@ impl SavedWorldsLibrary {
     }
 
     pub fn find_saved(self: &Self, world_id: &str) -> Option<usize> {
+        let mut found: Option<usize> = None;
         for(0usize..self.saved.len()) {
-            i =>
-                if(String::as_str(&self.saved[i].world_id) == world_id) {
-                    return(Some(i), @find_saved)
+            i => {
+                if(found.is_none() and { String::as_str(&self.saved[i].world_id) == world_id }) {
+                    found = Some(i)
                 };
+            }
         };
-        None
+        found
     }
 
     // Save (or overwrite) a world's `.nxworld` blob. Bounded by count and total bytes.
@@ -425,52 +937,64 @@ impl SavedWorldsLibrary {
         nxworld: &Vec<u8>,
         now_ms: u64
     ) -> Bool {
-        if(nxworld.len() > MAX_SAVED_WORLD_BYTES) { return(false, @save_world) };
-        let existing = self.find_saved(String::as_str(&manifest.world_id));
-        let freed = match(existing) { Some(i) => self.saved[i].nxworld.len(), None => 0usize };
-        if(self.total_bytes - freed + nxworld.len() > MAX_SAVED_WORLD_BYTES) {
-            return(false, @save_world)
-        };
-        if(existing.is_none() and { self.saved.len() >= MAX_SAVED_WORLDS }) {
-            return(false, @save_world)
-        };
-        let entry = SavedWorldEntry {
-            world_id: clone_str(&manifest.world_id),
-            title: clone_str(&manifest.title),
-            template: manifest.template,
-            content_hash: blake3_32(nxworld),
-            saved_ms: now_ms,
-            nxworld: clone_byte_vec(nxworld)
-        };
-        match(existing) {
-            Some(i) => self.saved[i] = entry,
-            None => Vec::push(&mut self.saved, entry)
-        };
-        self.total_bytes = self.total_bytes - freed + nxworld.len();
-        true
+        if(nxworld.len() > MAX_SAVED_WORLD_BYTES) {
+            false
+        } else {
+            let existing = self.find_saved(String::as_str(&manifest.world_id));
+            let freed = match(existing) { Some(i) => self.saved[i].nxworld.len(), None => 0usize };
+            if(self.total_bytes - freed + nxworld.len() > MAX_SAVED_WORLD_BYTES) {
+                false
+            } else if(existing.is_none() and { self.saved.len() >= MAX_SAVED_WORLDS }) {
+                false
+            } else {
+                let entry = SavedWorldEntry {
+                    world_id: clone_str(&manifest.world_id),
+                    title: clone_str(&manifest.title),
+                    template: manifest.template,
+                    content_hash: blake3_32(nxworld),
+                    saved_ms: now_ms,
+                    nxworld: clone_byte_vec(nxworld)
+                };
+                match(existing) {
+                    Some(i) => self.saved[i] = entry,
+                    None => Vec::push(&mut self.saved, entry)
+                };
+                self.total_bytes = self.total_bytes - freed + nxworld.len();
+                true
+            }
+        }
     }
 
     pub fn load_world_bytes(self: &Self, world_id: &str) -> Option<Vec<u8>> {
-        let i = self.find_saved(world_id) else { return(None, @load_world_bytes) };
-        Some(clone_byte_vec(&self.saved[i].nxworld))
+        match(self.find_saved(world_id)) {
+            Some(i) => Some(clone_byte_vec(&self.saved[i].nxworld)),
+            None => None
+        }
     }
 
     pub fn delete_world(self: &mut Self, world_id: &str) -> Bool {
-        let i = self.find_saved(world_id) else { return(false, @delete_world) };
-        let n = self.saved[i].nxworld.len();
-        let _ = Vec::remove(&mut self.saved, i);
-        self.total_bytes = self.total_bytes - n;
-        true
+        match(self.find_saved(world_id)) {
+            Some(i) => {
+                let n = self.saved[i].nxworld.len();
+                let _ = Vec::remove(&mut self.saved, i);
+                self.total_bytes = self.total_bytes - n;
+                true
+            },
+            None => false
+        }
     }
 
     pub fn find_bookmark(self: &Self, world_id: &str) -> Option<usize> {
+        let mut found: Option<usize> = None;
         for(0usize..self.bookmarks.len()) {
-            i =>
-                if(String::as_str(&self.bookmarks[i].world_id) == world_id) {
-                    return(Some(i), @find_bookmark)
+            i => {
+                if(found.is_none()
+                    and { String::as_str(&self.bookmarks[i].world_id) == world_id }) {
+                    found = Some(i)
                 };
+            }
         };
-        None
+        found
     }
 
     pub fn is_bookmarked(self: &Self, world_id: &str) -> Bool {
@@ -478,19 +1002,25 @@ impl SavedWorldsLibrary {
     }
 
     pub fn bookmark(self: &mut Self, world_id: &str, title: &str, now_ms: u64) -> Bool {
-        if(self.is_bookmarked(world_id)) { return(false, @bookmark) };
-        if(self.bookmarks.len() >= MAX_BOOKMARKS) { return(false, @bookmark) };
-        Vec::push(&mut self.bookmarks, WorldBookmark {
-            world_id: String::from(world_id),
-            title: String::from(title),
-            added_ms: now_ms
-        });
-        true
+        if(self.is_bookmarked(world_id) or { self.bookmarks.len() >= MAX_BOOKMARKS }) {
+            false
+        } else {
+            Vec::push(&mut self.bookmarks, WorldBookmark {
+                world_id: String::from(world_id),
+                title: String::from(title),
+                added_ms: now_ms
+            });
+            true
+        }
     }
 
     pub fn unbookmark(self: &mut Self, world_id: &str) -> Bool {
-        let i = self.find_bookmark(world_id) else { return(false, @unbookmark) };
-        let _ = Vec::remove(&mut self.bookmarks, i);
-        true
+        match(self.find_bookmark(world_id)) {
+            Some(i) => {
+                let _ = Vec::remove(&mut self.bookmarks, i);
+                true
+            },
+            None => false
+        }
     }
 }
