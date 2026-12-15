@@ -118,6 +118,8 @@ extern void      nexus_native_toggle_mirror(uintptr_t ctx);
 extern float     nexus_native_fps(uintptr_t ctx);
 extern uint32_t  nexus_native_mcp_port(uintptr_t ctx);
 extern size_t    nexus_native_e2e_state_json(uintptr_t ctx);
+extern size_t    nexus_native_archipelago_json(uintptr_t ctx);
+extern size_t    nexus_native_take_room_switch(uintptr_t ctx);
 extern int32_t   nexus_native_undo(uintptr_t ctx);
 extern int32_t   nexus_native_redo(uintptr_t ctx);
 extern void      nexus_native_mcp_poll(uintptr_t ctx);
@@ -2516,8 +2518,26 @@ static void host_poll_file_picker(NexusHostState *h) {
     }
 }
 
+static void host_apply_seamless_room_switch(NexusHostState *h, const char *slug, size_t rlen) {
+    if (!h || !slug || rlen == 0 || rlen >= sizeof(h->room_slug)) return;
+    if (strlen(h->room_slug) == rlen && memcmp(h->room_slug, slug, rlen) == 0) return;
+    memcpy(h->room_slug, slug, rlen);
+    h->room_slug[rlen] = '\0';
+    // Keep existing relay WebSocket & peers alive; immediately re-publish PKARR for the new room!
+    h->last_pkarr_step_ms = 0;
+    h->last_pkarr_publish_ms = 0;
+}
+
 static void host_check_room_switch(NexusHostState *h) {
     if (!h || !h->ctx) return;
+    size_t sw_len = nexus_native_take_room_switch(h->ctx);
+    if (sw_len > 0 && sw_len < sizeof(h->room_slug)) {
+        const char *sw_ptr = (const char *)nexus_native_out_buf_ptr(h->ctx);
+        if (sw_ptr) {
+            host_apply_seamless_room_switch(h, sw_ptr, sw_len);
+            return;
+        }
+    }
     size_t rlen = nexus_native_room_slug(h->ctx);
     const char *rptr = (const char *)nexus_native_out_buf_ptr(h->ctx);
     if (!rptr || rlen == 0 || rlen >= sizeof(h->room_slug)) return;
@@ -2736,6 +2756,8 @@ static void drain_host_actions(NexusHostState *h) {
             (void)host_toggle_screen(h);
         } else if (act_len == 8 && memcmp(act_ptr, "enter_vr", 8) == 0) {
             (void)host_toggle_vr(h);
+        } else if (act_len > 12 && memcmp(act_ptr, "room_switch:", 12) == 0) {
+            host_apply_seamless_room_switch(h, act_ptr + 12, act_len - 12);
         }
     }
 }

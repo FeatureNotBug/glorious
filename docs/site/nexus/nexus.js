@@ -709,6 +709,24 @@ export class NexusWasmHost {
     return n > 0 ? (this.readOutJson() || { activeWorld: "", islands: [] }) : { activeWorld: "", islands: [] };
   }
 
+  archipelagoJson() {
+    if (typeof this.ex.nexus_archipelago_json !== "function") return null;
+    const n = this.ex.nexus_archipelago_json();
+    return n > 0 ? this.readOutJson() : null;
+  }
+
+  worldsDirectoryJson() {
+    if (typeof this.ex.nexus_worlds_directory_json !== "function") return [];
+    const n = this.ex.nexus_worlds_directory_json();
+    return n > 0 ? (this.readOutJson() || []) : [];
+  }
+
+  takeRoomSwitch() {
+    if (typeof this.ex.nexus_take_room_switch !== "function") return "";
+    const n = this.ex.nexus_take_room_switch();
+    return n > 0 ? this.readOutText() : "";
+  }
+
   // Settings
   setQuality(level) {
     if (typeof this.ex.nexus_set_quality === "function") {
@@ -4419,6 +4437,9 @@ async function bootBrowserApp() {
     ? joinParams.roomSlug
     : (urlParams.get("room") || "lobby");
   const initialRelayUrl = joinParams.relayUrl || DEFAULT_PUBLIC_IROH_RELAYS[0];
+  const pkarrBaseOverride = (urlParams.get("pkarr") || "").trim().replace(/\/+$/, "");
+  const pkarrPublishedRooms = [];
+  let lastRoomSwitch = "";
   wasm.relaySetUrl(initialRelayUrl);
   wasm.setRoom(initialRoom);
 
@@ -4496,7 +4517,18 @@ async function bootBrowserApp() {
   let xrController = null;
   const presetCache = new Map();
 
-  // ---- Room Switching Helper ----
+  // ---- Room Switching Helpers ----
+  function resolvePkarrUrl(slug) {
+    const raw = wasm.roomPkarrUrl(slug);
+    if (!raw) return "";
+    if (!pkarrBaseOverride) return raw;
+    const idx = raw.indexOf("/pkarr/");
+    if (idx >= 0) {
+      return `${pkarrBaseOverride}/${raw.slice(idx + 7)}`;
+    }
+    return raw;
+  }
+
   function switchRoom(slug, explicitHostHex = "") {
     const norm = (slug || "lobby").trim() || "lobby";
     activeRoomSlug = norm;
@@ -4504,6 +4536,26 @@ async function bootBrowserApp() {
     if (rtc) rtc.hangupAll();
     discoverOrHostRoom(norm, explicitHostHex || "");
     showToast(`Joined room ?room=${norm}`);
+  }
+
+  // Seamless Archipelago bridge crossing: update activeRoomSlug & re-publish PKARR for the
+  // new room topic while keeping existing relay/peer connections alive & preserving avatar motion!
+  function switchRoomSeamless(slug) {
+    const norm = (slug || "").trim();
+    if (!norm) return;
+    activeRoomSlug = norm;
+    lastRoomSwitch = norm;
+    if (window.__nexusState) {
+      window.__nexusState.room = activeRoomSlug;
+      window.__nexusState.lastRoomSwitch = lastRoomSwitch;
+    }
+    setupRoomBroadcastChannel(norm);
+    flushRelayTxQueue();
+    const hud = wasm.hudJson();
+    const gPeerIds = hud && Array.isArray(hud.gossipPeerIds) ? hud.gossipPeerIds.slice(0, 3) : [];
+    lastPkarrPublishMs = 0;
+    publishRoomPkarr(norm, gPeerIds).catch(() => {});
+    showToast(`Crossed bridge -> ${norm}`);
   }
 
   // Boot-time IndexedDB saved worlds load + 10s autosave poll
@@ -4737,7 +4789,7 @@ async function bootBrowserApp() {
 
   async function publishRoomPkarr(slug, extraPeers = []) {
     if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
-    const pkarrUrl = wasm.roomPkarrUrl(slug);
+    const pkarrUrl = resolvePkarrUrl(slug);
     if (!pkarrUrl) return false;
     // Strictly monotonic microsecond timestamp (BEP 44 / dns.iroh.link rejects ts <= prev)
     const tsUs = Math.max(Date.now() * 1000, lastSeenPkarrTsUs + 1000);
@@ -4748,6 +4800,8 @@ async function bootBrowserApp() {
       const resp = await fetch(pkarrUrl, { method: "PUT", body: payload, cache: "no-store" });
       if (resp.ok) {
         lastPkarrPublishMs = Date.now();
+        pkarrPublishedRooms.push(String(slug || activeRoomSlug));
+        if (pkarrPublishedRooms.length > 32) pkarrPublishedRooms.shift();
         return true;
       }
     } catch (_err) {
@@ -4827,7 +4881,7 @@ async function bootBrowserApp() {
         nextDelayMs = 5000;
         return;
       }
-      const pkarrUrl = wasm.roomPkarrUrl(slug);
+      const pkarrUrl = resolvePkarrUrl(slug);
       if (!pkarrUrl) return;
 
       let rec = null;
@@ -5298,6 +5352,8 @@ async function bootBrowserApp() {
         saveNexusDbSnapshot(false);
       } else if (act === "enter_vr") {
         startXrSession();
+      } else if (act.startsWith("room_switch:")) {
+        switchRoomSeamless(act.slice(12));
       }
       if (act.startsWith("toast:Tool:") || act === "toast:Updated 3D brush color") {
         const stHud = wasm.hudJson();
@@ -5748,7 +5804,11 @@ async function bootBrowserApp() {
     }
 
     hudTick++;
-    const needEventCheck = acts !== 0 || (hudTick & 7) === 0;
+    const seamlessRoom = wasm.takeRoomSwitch();
+    if (seamlessRoom) {
+      switchRoomSeamless(seamlessRoom);
+    }
+    const needEventCheck = acts !== 0 || Boolean(seamlessRoom) || (hudTick & 7) === 0;
     if (needEventCheck) {
       const hud = wasm.hudJson();
       if (hud) {
@@ -5763,11 +5823,15 @@ async function bootBrowserApp() {
           fps: Number(hud.fps || 0),
           frame: Number(hud.frame || 0),
           room: activeRoomSlug,
+          lastRoomSwitch,
+          pkarrPublishedRooms: pkarrPublishedRooms.slice(),
           nodeId: String(hud.nodeId || ""),
           hoverLabel: String(hud.hoverLabel || ""),
           wasmMemMB: Number(((wasm.mem ? wasm.mem.buffer.byteLength : 0) / 1048576).toFixed(2)),
           dbStats: () => (typeof wasm.dbStats === "function" ? wasm.dbStats() : null),
           mountedWorlds: () => (typeof wasm.mountedWorldsJson === "function" ? wasm.mountedWorldsJson() : null),
+          archipelago: () => (typeof wasm.archipelagoJson === "function" ? wasm.archipelagoJson() : null),
+          worldsDirectory: () => (typeof wasm.worldsDirectoryJson === "function" ? wasm.worldsDirectoryJson() : []),
           saveSnapshot: () => saveNexusDbSnapshot(true),
           restoreSnapshot: () => restoreNexusDbSnapshot(),
           scriptGraph: () => (typeof wasm.scriptGraphJson === "function" ? wasm.scriptGraphJson() : null),

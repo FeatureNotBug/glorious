@@ -19,7 +19,7 @@ use nexus_db::auth::{WorldRole, AuthError, SignedWireOp, verify_wire_op_with_rep
     WIRE_OP_BAN_PEER, WIRE_OP_SCRIPT_UPDATE};
 use nexus_homeworld::{TimeOfDay, refresh_welcome_board};
 use nexus_social::{PermissionAction};
-use super::archipelago_bridge::{ArchipelagoBridge};
+use super::archipelago_bridge::{ArchipelagoBridge, NX_MSG_ISLAND_DB_SYNC, NX_MSG_ISLAND_DB_DELTA};
 use super::social_bridge::{SocialBridge};
 use super::db_bridge::{NexusDbBridge, NX_MSG_DB_DELTA, NX_MSG_DB_MOVE, NX_MSG_DB_MERKLE,
     NX_MSG_LASER_BEAM, NX_MSG_SCRIPT_SYNC};
@@ -424,6 +424,14 @@ fn required_role_for_wire_op(op_kind: u8) -> WorldRole {
     }
 }
 
+fn is_zero_node_vec(v: &Vec<u8>) -> Bool {
+    if(v.len() != 32usize) { return(true, @is_zero_node_vec) };
+    for(0usize..32usize) {
+        i => if(v[i] != 0u8) { return(false, @is_zero_node_vec) };
+    };
+    true
+}
+
 impl NexusApp {
     pub(crate) fn bootstrap_nexus_db(self: &mut Self) {
         self.sync_new_props_to_db();
@@ -475,6 +483,139 @@ impl NexusApp {
         self.sync_screen_texture_to_scene(0usize);
         self.archipelago.set_current_room(self.room.slug.as_str());
         self.status_msg = String::from("Room: ?room=") + self.room.slug.as_str()
+    }
+
+    // Seamless bridge-crossing room handoff: switches active room/gossip topic without
+    // resetting avatar position, velocity, relay peer links, or `home_world_id`.
+    pub fn set_room_slug_seamless(self: &mut Self, slug: &str) {
+        let norm = normalize_room_slug(slug);
+        self.room = RoomConfig::from_slug(norm.as_str(), self.public_relay_url.as_str());
+        self.gossip.room_topic = clone_rgba_bytes(&self.room.topic_id);
+        self.homeworld.welcome_state.room_code = clone(&self.room.slug);
+        refresh_welcome_board(&mut self.homeworld);
+        self.sync_screen_texture_to_scene(0usize);
+        self.archipelago.set_active_room_seamless(self.room.slug.as_str());
+        if(self.public_relay.is_connected()) {
+            let hello = self.gossip.make_hello();
+            let pose = self.make_live_pose_packet();
+            let peers = self.collect_archipelago_peer_ids();
+            for(0usize..peers.len()) {
+                pi => {
+                    let _ = self.public_relay.send_packet(&peers[pi], &hello);
+                    let _ = self.public_relay.send_packet(&peers[pi], &pose);
+                }
+            };
+            if(peers.len() > 0usize) { self.drain_public_relay_tx() };
+        };
+    }
+
+    pub fn take_room_switch_slug(self: &mut Self) -> Option<String> {
+        replace(&mut self.pending_room_switch, None)
+    }
+
+    fn signing_seed32(self: &Self) -> [u8; 32] {
+        let z = zero_bytes32();
+        if(not(key_eq(&self.social.profile.root_seed, &z))) {
+            return(self.social.profile.root_seed, @signing_seed32)
+        };
+        let id_s = vec_to_bytes32(&self.identity_seed);
+        if(not(key_eq(&id_s, &z))) { id_s } else { [7u8; 32] }
+    }
+
+    fn collect_archipelago_peer_ids(self: &Self) -> Vec<Vec<u8>> {
+        let mut out: Vec<Vec<u8>> = Vec::with_capacity(16);
+        let gpeers = self.gossip.peers();
+        for(0usize..gpeers.len()) {
+            gi => {
+                let nid = &gpeers[gi].node_id;
+                if(not(is_zero_node_vec(nid))
+                    and { not(bytes_eq_local(nid, &self.public_relay.node_id)) }) {
+                    Vec::push(&mut out, clone_rgba_bytes(nid));
+                };
+            }
+        };
+        for(0usize..self.archipelago.relay_router.neighbors.len()) {
+            ni => {
+                let k = self.archipelago.relay_router.neighbors[ni].node_id;
+                let mut nv: Vec<u8> = Vec::with_capacity(32);
+                for(0usize..32usize) { b => Vec::push(&mut nv, k[b]) };
+                if(not(is_zero_node_vec(&nv))
+                    and { not(bytes_eq_local(&nv, &self.public_relay.node_id)) }) {
+                    let mut dup = false;
+                    for(0usize..out.len()) {
+                        oi => if(bytes_eq_local(&out[oi], &nv)) { dup = true };
+                    };
+                    if(not(dup)) { Vec::push(&mut out, nv) };
+                };
+            }
+        };
+        let host_opt = match(&self.relay_host_node_id) {
+            Some(h) => Some(clone_rgba_bytes(h)),
+            None => None
+        };
+        if(host_opt) {
+            h => if(not(is_zero_node_vec(&h))
+                and { not(bytes_eq_local(&h, &self.public_relay.node_id)) }) {
+                let mut dup = false;
+                for(0usize..out.len()) {
+                    oi => if(bytes_eq_local(&out[oi], &h)) { dup = true };
+                };
+                if(not(dup)) { Vec::push(&mut out, h) };
+            };
+        };
+        out
+    }
+
+    fn ensure_local_world_ad_published(self: &mut Self, now_ms: u64) -> Vec<u8> {
+        let seed = self.signing_seed32();
+        let slug = String::from(self.archipelago.home_world_id.as_str());
+        let peer_cnt = (1usize + self.gossip.peer_count()) as u16;
+        let mk = self.nexus_db.db.world_merkle_root();
+        let ts = if(now_ms == 0u64) { 1u64 } else { now_ms };
+        self.archipelago.publish_local_world_ad(&seed, slug.as_str(), peer_cnt, mk, ts)
+    }
+
+    fn send_archipelago_ads_and_digest_to(self: &mut Self, dst_id: &Vec<u8>, now_ms: u64) {
+        if(not(self.public_relay.is_connected()) or { is_zero_node_vec(dst_id) }
+            or { bytes_eq_local(dst_id, &self.public_relay.node_id) }) {
+            return((), @send_archipelago_ads_and_digest_to)
+        };
+        let local_ad = self.ensure_local_world_ad_published(now_ms);
+        let _ = self.public_relay.send_packet(dst_id, &local_ad);
+        let ads = self.archipelago.export_directory_ads();
+        for(0usize..ads.len()) {
+            ai => let _ = self.public_relay.send_packet(dst_id, &ads[ai]);
+        };
+        if(self.archipelago.encode_local_digest_opt()) {
+            dpkt => let _ = self.public_relay.send_packet(dst_id, &dpkt);
+        };
+    }
+
+    pub(crate) fn push_home_island_deltas_to_neighbors(self: &mut Self) {
+        if(not(self.public_relay.is_connected())) {
+            return((), @push_home_island_deltas_to_neighbors)
+        };
+        self.sync_new_props_to_db();
+        let peers = self.collect_archipelago_peer_ids();
+        if(peers.len() == 0usize) {
+            return((), @push_home_island_deltas_to_neighbors)
+        };
+        let wid = String::from(self.archipelago.home_world_id.as_str());
+        let pkts = ArchipelagoBridge::encode_island_db_delta_packets(
+            wid.as_str(),
+            &self.nexus_db.db
+        );
+        if(pkts.len() == 0usize) {
+            return((), @push_home_island_deltas_to_neighbors)
+        };
+        for(0usize..peers.len()) {
+            pi => {
+                for(0usize..pkts.len()) {
+                    ki => let _ = self.public_relay.send_packet(&peers[pi], &pkts[ki]);
+                };
+            }
+        };
+        self.drain_public_relay_tx()
     }
 
     pub fn set_identity_seed(self: &mut Self, seed32: &Vec<u8>) {
@@ -1326,10 +1467,15 @@ impl NexusApp {
         };
         self.relay_host_node_id = Some(clone_rgba_bytes(host_node_id));
         if(self.public_relay.is_connected()) {
+            let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
+            if(not(is_zero_node_vec(host_node_id))) {
+                self.archipelago.on_neighbor_pose(host_node_id, Vec3::ZERO, now_ms);
+            };
             let hello = self.gossip.make_hello();
             let pose = self.make_live_pose_packet();
             let _ = self.public_relay.send_packet(host_node_id, &hello);
             let _ = self.public_relay.send_packet(host_node_id, &pose);
+            self.send_archipelago_ads_and_digest_to(host_node_id, now_ms);
             self.drain_public_relay_tx()
         } else {
             let mut dup = false;
@@ -1397,6 +1543,7 @@ impl NexusApp {
         let now_conn = self.public_relay.is_connected();
         self.relay_connected = now_conn;
         if(not(was_conn) and { now_conn }) {
+            let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
             self.status_msg = String::from("Public Iroh Relay connected!");
             let hello = self.gossip.make_hello();
             let pose = self.make_live_pose_packet();
@@ -1408,8 +1555,12 @@ impl NexusApp {
             if(hid_opt) {
                 hid =>
                     if(not(bytes_eq_local(&hid, &self.public_relay.node_id))) {
+                        if(not(is_zero_node_vec(&hid))) {
+                            self.archipelago.on_neighbor_pose(&hid, Vec3::ZERO, now_ms);
+                        };
                         let _ = self.public_relay.send_packet(&hid, &hello);
                         let _ = self.public_relay.send_packet(&hid, &pose);
+                        self.send_archipelago_ads_and_digest_to(&hid, now_ms);
                         Vec::push(&mut dialed_any, hid)
                     };
             };
@@ -1430,8 +1581,12 @@ impl NexusApp {
                         and {
                             not(bytes_eq_local(&queued[qi], &self.public_relay.node_id))
                         }) {
+                        if(not(is_zero_node_vec(&queued[qi]))) {
+                            self.archipelago.on_neighbor_pose(&queued[qi], Vec3::ZERO, now_ms);
+                        };
                         let _ = self.public_relay.send_packet(&queued[qi], &hello);
                         let _ = self.public_relay.send_packet(&queued[qi], &pose);
+                        self.send_archipelago_ads_and_digest_to(&queued[qi], now_ms);
                         Vec::push(&mut dialed_any, clone_rgba_bytes(&queued[qi]))
                     };
             };
@@ -1505,27 +1660,49 @@ impl NexusApp {
             return((), @handle_public_relay_packet)
         };
         if(is_gossip_msg(payload)) {
-            let is_hello = match(decode_gossip_msg(payload)) {
-                Some(GossipMsg::Hello(_, _)) => true,
-                _ => false
+            let (is_hello, same_topic) = match(decode_gossip_msg(payload)) {
+                Some(GossipMsg::Hello(_, topic)) => {
+                    (true, bytes_eq_local(&topic, &self.room.topic_id))
+                },
+                Some(GossipMsg::PeerList(topic, _)) => {
+                    (false, bytes_eq_local(&topic, &self.room.topic_id))
+                },
+                Some(GossipMsg::Heartbeat(topic, _, _)) => {
+                    (false, bytes_eq_local(&topic, &self.room.topic_id))
+                },
+                _ => (false, false)
             };
-            let replies = self.gossip.on_gossip_packet(src_id, payload, now_ms);
-            for(0usize..replies.len()) {
-                i =>
-                    let pair = &replies[i];
-                    let _ = self.public_relay.send_packet(&pair.0, &pair.1);
-            };
-            // Immediately share our live avatar pose & identity so new peers render us within <100ms!
-            let pose_pkt = self.make_live_pose_packet();
-            let _ = self.public_relay.send_packet(src_id, &pose_pkt);
-            let id_pkt = self.make_identity_packet();
-            let _ = self.public_relay.send_packet(src_id, &id_pkt);
-            if(is_hello) {
-                self.send_late_join_snapshot(src_id);
-                self.social.asset_stream.on_peer_joined(src_id);
-                if(self.archipelago.encode_local_digest_opt()) {
-                    dpkt => let _ = self.public_relay.send_packet(src_id, &dpkt);
+            self.archipelago.on_neighbor_pose(src_id, Vec3::ZERO, now_ms);
+            if(same_topic) {
+                let replies = self.gossip.on_gossip_packet(src_id, payload, now_ms);
+                for(0usize..replies.len()) {
+                    i =>
+                        let pair = &replies[i];
+                        let _ = self.public_relay.send_packet(&pair.0, &pair.1);
                 };
+                // Immediately share our live avatar pose & identity so new peers render us within <100ms!
+                let pose_pkt = self.make_live_pose_packet();
+                let _ = self.public_relay.send_packet(src_id, &pose_pkt);
+                let id_pkt = self.make_identity_packet();
+                let _ = self.public_relay.send_packet(src_id, &id_pkt);
+                if(is_hello) {
+                    self.send_late_join_snapshot(src_id);
+                    self.social.asset_stream.on_peer_joined(src_id);
+                    self.send_archipelago_ads_and_digest_to(src_id, now_ms);
+                };
+            } else if(is_hello) {
+                // Cross-world peer on the Archipelago: exchange SignedWorldAd + WorldDigest
+                // without polluting our room's local world state!
+                self.send_archipelago_ads_and_digest_to(src_id, now_ms);
+            } else {};
+            return((), @handle_public_relay_packet)
+        };
+        if(ArchipelagoBridge::is_world_ad_packet(payload)) {
+            let was_known = self.archipelago.relay_router.find_neighbor(&peer_id).is_some();
+            let _ = self.archipelago.ingest_remote_world_ad(payload, &peer_id, now_ms);
+            if(not(was_known)) {
+                self.send_archipelago_ads_and_digest_to(src_id, now_ms);
+                self.drain_public_relay_tx()
             };
             return((), @handle_public_relay_packet)
         };
@@ -1811,6 +1988,37 @@ impl NexusApp {
                             self.apply_remote_world_op(src_id, &op.payload, now_ms)
                         };
                 };
+            };
+        } else if(msg_type == NX_MSG_ISLAND_DB_SYNC) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                if(ArchipelagoBridge::decode_island_db_sync(payload)) {
+                    req => {
+                        let req_wid = req.0;
+                        let peer_mk = req.1;
+                        if(req_wid.as_str() == self.archipelago.home_world_id.as_str()
+                            or { req_wid.as_str() == self.room.slug.as_str() }) {
+                            self.sync_new_props_to_db();
+                            let my_mk = self.nexus_db.db.world_merkle_root();
+                            if(not(key_eq(&my_mk, &peer_mk))) {
+                                let reply_pkts = ArchipelagoBridge::encode_island_db_delta_packets(
+                                    req_wid.as_str(),
+                                    &self.nexus_db.db
+                                );
+                                for(0usize..reply_pkts.len()) {
+                                    ri => let _ = self.public_relay.send_packet(
+                                        src_id,
+                                        &reply_pkts[ri]
+                                    );
+                                };
+                                if(reply_pkts.len() > 0usize) { self.drain_public_relay_tx() };
+                            };
+                        };
+                    }
+                };
+            };
+        } else if(msg_type == NX_MSG_ISLAND_DB_DELTA) {
+            if(not(self.social.is_peer_banned(src_id))) {
+                let _ = self.archipelago.apply_island_db_delta_packet(&peer_id, payload);
             };
         } else {};
     }
@@ -2191,7 +2399,8 @@ impl NexusApp {
             let pkts = NexusDbBridge::encode_delta_packets(&all_deltas);
             for(0usize..pkts.len()) { pi => self.broadcast_to_gossip_peers(&pkts[pi]); };
         };
-        self.archipelago.mark_world_mutated()
+        self.archipelago.mark_world_mutated();
+        self.push_home_island_deltas_to_neighbors()
     }
 
     pub(crate) fn step_archipelago_and_assets(self: &mut Self, dt: f32, now_ms: u64) {
@@ -2212,6 +2421,7 @@ impl NexusApp {
             dt,
             now_ms
         );
+        let mut need_tx_drain = false;
         if(forwards.len() > 0usize and { self.public_relay.is_connected() }) {
             for(0usize..forwards.len()) {
                 fi => {
@@ -2221,8 +2431,48 @@ impl NexusApp {
                     let _ = self.public_relay.send_packet(&dst, fwd_payload);
                 }
             };
-            self.drain_public_relay_tx()
+            need_tx_drain = true;
         };
+
+        // Periodically broadcast signed `SignedWorldAd`s (`NXAD`) + local `WorldDigest` (~0.85 Hz)
+        self.archipelago.ad_broadcast_accum = self.archipelago.ad_broadcast_accum + dt;
+        if(self.archipelago.ad_broadcast_accum >= 1.15f32
+            and { self.public_relay.is_connected() }) {
+            self.archipelago.ad_broadcast_accum = 0.0f32;
+            let _ = self.ensure_local_world_ad_published(now_ms);
+            let peers = self.collect_archipelago_peer_ids();
+            if(peers.len() > 0usize) {
+                let mut ads = self.archipelago.export_directory_ads();
+                if(self.archipelago.encode_local_digest_opt()) {
+                    dpkt => Vec::push(&mut ads, dpkt);
+                };
+                for(0usize..peers.len()) {
+                    pi => {
+                        for(0usize..ads.len()) {
+                            ai => let _ = self.public_relay.send_packet(&peers[pi], &ads[ai]);
+                        };
+                    }
+                };
+                need_tx_drain = true;
+            };
+        };
+
+        // Periodically request per-island CRDT ECS deltas for live neighbor islands at LOD <= 1
+        self.archipelago.island_sync_accum = self.archipelago.island_sync_accum + dt;
+        if(self.archipelago.island_sync_accum >= 0.75f32 and { self.public_relay.is_connected() }) {
+            self.archipelago.island_sync_accum = 0.0f32;
+            let reqs = self.archipelago.collect_island_sync_requests(now_ms);
+            for(0usize..reqs.len()) {
+                ri => {
+                    let mut dst: Vec<u8> = Vec::with_capacity(32);
+                    for(0usize..32usize) { k => Vec::push(&mut dst, reqs[ri].0 [k]) };
+                    let req_payload = &reqs[ri].1;
+                    let _ = self.public_relay.send_packet(&dst, req_payload);
+                    need_tx_drain = true;
+                }
+            };
+        };
+        if(need_tx_drain) { self.drain_public_relay_tx() };
 
         // Drain outbound P2P asset streaming packets (~20 Hz)
         self.social.asset_poll_accum = self.social.asset_poll_accum + dt;
