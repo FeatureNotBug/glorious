@@ -1,31 +1,29 @@
-// `nexus_db::store` — Unified `NexusDb` Spatial ECS + Scene-Graph + Component Store.
-// Single source of truth for Slots (`Slots` CRDT table + Kleppmann `MoveTree`),
-// Components (`Components` CRDT table), Predicted/Interpolated tables, Auth DAG,
-// Reactive Triggers, Transactions, and 64-Bucket BLAKE3 Merkle Anti-Entropy.
-// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+// `nexus_db::store` — Unified Pure CRDT-Native Spatial ECS Database (`NexusDb`).
+// Every entity is a `RefId` with its parent & local transform in Kleppmann's `MoveTree`,
+// metadata in the `EntityMeta` table, and every component in its own typed
+// `#[nexus::component]` SoA table (zero opaque blob tables, zero `unsafe`).
 
 use std::reflect::{Reflect};
 use std::vec::{Vec};
-use covey_math::{Vec3, Quat, Color};
+use covey_math::{Vec3, Quat};
 use nexus_net::{blake3};
 
 use super::index::{U64Map};
-use super::schema::{RefId, TableId, LamportStamp, ColPolicy, TablePolicy, FieldVal, ColDef,
-    TableSchema, FT_BOOL, FT_I64, FT_F32, FT_VEC3, FT_QUAT, FT_COLOR, FT_STRING, FT_REF_ID,
-    ROLE_POS, ROLE_ROT, ROLE_VEL, table_id_from_name, clone_val, val_approx_eq};
+use super::schema::{RefId, TableId, LamportStamp, ColPolicy, FieldVal, TableSchema,
+    table_id_from_name, clone_val, val_approx_eq};
 use super::predict::{PredictInput, PredictState, ReconcileOutcome};
 use super::table::{CellDelta, Table, clone_cell_delta};
 use super::reflect_schema::{component_table_id, schema_from_type, write_struct_to_table_row,
     read_struct_from_table_row, read_struct_visual_from_table_row};
 use super::tree::{MoveOp, MoveTree};
 use super::auth::{WorldAuthDag, key_eq};
-use super::scene::{SlotId, ComponentId, WorldTransform, ComponentKind, Component, COL_SLOT_NAME,
-    COL_SLOT_ACTIVE, COL_SLOT_PERSISTENT, COL_COMP_SLOT, COL_COMP_ENABLED, COL_COMP_KIND,
-    COL_COMP_PAYLOAD, compose_world_transform, clone_string, component_kind_name,
-    encode_component_kind, decode_component_kind, schema_components};
+use super::scene::{COL_ENTITY_NAME, COL_ENTITY_ACTIVE, COL_ENTITY_PERSISTENT, WorldTransform,
+    EntityMeta, MeshRenderer, Collider, RigidBody, PointLight, Joint, ScriptComp, DynamicBody,
+    AvatarPose, ScriptTiles, LocalEditorState, SpawnPoint, AudioSource, UiScreen, ParticleEmitter,
+    MirrorSurface, compose_world_transform, clone_string};
 
 // =========================================================================
-// Reactive Triggers, Transactions & Bounded Undo/Redo
+// Reactive Triggers, Transactions & Component Row Snapshots
 // =========================================================================
 
 pub const TRIG_INSERT: u8 = 1u8;
@@ -56,6 +54,24 @@ pub fn clone_tx(tx: &TxRecord) -> TxRecord {
     TxRecord { forward: f, inverse: inv }
 }
 
+// Generic typed-row snapshot for any `NexusDb` component table (used by Undo/Redo,
+// subtree duplication, `.nxslot` prefabs, and `.nxworld` serialization).
+pub struct ComponentRowSnapshot {
+    pub table_name: String,
+    pub table_id: TableId,
+    pub values: Vec<FieldVal>
+}
+
+pub fn clone_component_row_snapshot(s: &ComponentRowSnapshot) -> ComponentRowSnapshot {
+    let mut vals: Vec<FieldVal> = Vec::with_capacity(s.values.len());
+    for(0usize..s.values.len()) { i => Vec::push(&mut vals, clone_val(&s.values[i])); };
+    ComponentRowSnapshot {
+        table_name: clone_string(&s.table_name),
+        table_id: s.table_id,
+        values: vals
+    }
+}
+
 // =========================================================================
 // Spatial LOD 0 / 1 / 2 Projection Query Results
 // =========================================================================
@@ -73,20 +89,18 @@ pub struct SpatialRowView {
 impl Use<[0, *]> for SpatialRowView {}
 
 // =========================================================================
-// Unified NexusDb
+// Unified Pure-ECS NexusDb
 // =========================================================================
 
 pub struct NexusDb {
     pub local_peer: u32,
     pub local_pubkey: [u8; 32],
     pub next_counter: u64,
-    pub next_slot_raw: u64,
-    pub next_component_raw: u64,
+    pub next_entity_raw: u64,
     pub revision: u64,
     pub clock: u64,
     pub tick: u64,
-    pub slots_tid: TableId,
-    pub components_tid: TableId,
+    pub entity_meta_tid: TableId,
     pub tables: Vec<Table>,
     pub table_map: U64Map,
     pub tree: MoveTree,
@@ -98,19 +112,16 @@ pub struct NexusDb {
 
 impl NexusDb {
     pub fn new(local_peer: u32, local_pubkey: [u8; 32]) -> NexusDb {
-        let slots_tid = table_id_from_name(&String::from("Slots"));
-        let components_tid = table_id_from_name(&String::from("Components"));
+        let entity_meta_tid = table_id_from_name(&String::from("EntityMeta"));
         NexusDb {
             local_peer: local_peer,
             local_pubkey: local_pubkey,
             next_counter: 1u64,
-            next_slot_raw: 1u64,
-            next_component_raw: 1u64,
+            next_entity_raw: 1u64,
             revision: 0u64,
             clock: 0u64,
             tick: 0u64,
-            slots_tid: slots_tid,
-            components_tid: components_tid,
+            entity_meta_tid: entity_meta_tid,
             tables: Vec::new(),
             table_map: U64Map::new(),
             tree: MoveTree::new(),
@@ -129,21 +140,12 @@ impl NexusDb {
         id
     }
 
-    pub fn alloc_slot_id(self: &mut Self) -> SlotId {
-        while({ self.slot_exists(SlotId::new(self.next_slot_raw)) }) {
-            self.next_slot_raw = self.next_slot_raw + 1u64;
+    pub fn alloc_entity_id(self: &mut Self) -> RefId {
+        while({ self.entity_exists(RefId::new(self.next_entity_raw)) }) {
+            self.next_entity_raw = self.next_entity_raw + 1u64;
         };
-        let id = SlotId::new(self.next_slot_raw);
-        self.next_slot_raw = self.next_slot_raw + 1u64;
-        id
-    }
-
-    pub fn alloc_component_id(self: &mut Self) -> ComponentId {
-        while({ self.component_exists(ComponentId::new(self.next_component_raw)) }) {
-            self.next_component_raw = self.next_component_raw + 1u64;
-        };
-        let id = ComponentId::new(self.next_component_raw);
-        self.next_component_raw = self.next_component_raw + 1u64;
+        let id = RefId::new(self.next_entity_raw);
+        self.next_entity_raw = self.next_entity_raw + 1u64;
         id
     }
 
@@ -184,26 +186,41 @@ impl NexusDb {
         tid
     }
 
-    pub fn ensure_slots_table(self: &mut Self) -> TableId {
-        if(self.table_map.get(self.slots_tid.raw).is_none()) {
-            let _ = self.register_table(schema_slots());
+    pub fn ensure_entity_meta_table(self: &mut Self) -> TableId {
+        if(self.table_map.get(self.entity_meta_tid.raw).is_none()) {
+            let _ = self.register_component::<EntityMeta>();
         };
-        self.slots_tid
+        self.entity_meta_tid
     }
 
-    pub fn ensure_components_table(self: &mut Self) -> TableId {
-        if(self.table_map.get(self.components_tid.raw).is_none()) {
-            let _ = self.register_table(schema_components());
+    pub fn entity_meta_table_index(self: &Self) -> Option<usize> {
+        self.table_map.get(self.entity_meta_tid.raw)
+    }
+
+    // Register a built-in typed component table by its schema name (zero blob fallback).
+    pub fn register_builtin_table_by_name(self: &mut Self, name: &str) -> Option<TableId> {
+        let tid = table_id_from_name(&String::from(name));
+        if(self.table_map.get(tid.raw).is_some()) {
+            return(Some(tid), @register_builtin_table_by_name)
         };
-        self.components_tid
-    }
-
-    pub fn slots_table_index(self: &Self) -> Option<usize> {
-        self.table_map.get(self.slots_tid.raw)
-    }
-
-    pub fn components_table_index(self: &Self) -> Option<usize> {
-        self.table_map.get(self.components_tid.raw)
+        if(name == "EntityMeta") { Some(self.register_component::<EntityMeta>()) }
+        else if(name == "MeshRenderer") { Some(self.register_component::<MeshRenderer>()) }
+        else if(name == "Collider") { Some(self.register_component::<Collider>()) }
+        else if(name == "RigidBody") { Some(self.register_component::<RigidBody>()) }
+        else if(name == "PointLight") { Some(self.register_component::<PointLight>()) }
+        else if(name == "Joint") { Some(self.register_component::<Joint>()) }
+        else if(name == "Script" or { name == "ScriptRunner" }) {
+            Some(self.register_component::<ScriptComp>())
+        } else if(name == "DynamicBody") { Some(self.register_component::<DynamicBody>()) }
+        else if(name == "AvatarPose") { Some(self.register_component::<AvatarPose>()) }
+        else if(name == "ScriptTiles") { Some(self.register_component::<ScriptTiles>()) }
+        else if(name == "LocalEditorState") { Some(self.register_component::<LocalEditorState>()) }
+        else if(name == "SpawnPoint") { Some(self.register_component::<SpawnPoint>()) }
+        else if(name == "AudioSource") { Some(self.register_component::<AudioSource>()) }
+        else if(name == "UiScreen") { Some(self.register_component::<UiScreen>()) }
+        else if(name == "ParticleEmitter") { Some(self.register_component::<ParticleEmitter>()) }
+        else if(name == "MirrorSurface") { Some(self.register_component::<MirrorSurface>()) }
+        else { None }
     }
 
     // Idiomatic Glorious component registration via `Reflect` + `#[nexus::...]` attributes.
@@ -450,92 +467,88 @@ impl NexusDb {
     }
 
     // =========================================================================
-    // Unified Scene-Graph & Component API (Directly Backed by `Slots`,
-    // `Components`, and `MoveTree` — Zero Mirroring!)
+    // Pure ECS Entity & MoveTree API (RefId + EntityMeta + Typed SoA Tables)
     // =========================================================================
 
-    pub fn slot_exists(self: &Self, id: SlotId) -> Bool {
-        match(self.slots_table_index()) {
-            Some(ti) => self.tables[ti].row_of(id.to_ref()).is_some(),
+    pub fn entity_exists(self: &Self, id: RefId) -> Bool {
+        match(self.entity_meta_table_index()) {
+            Some(ti) => self.tables[ti].row_of(id).is_some(),
             None => false
         }
     }
 
-    pub fn slot_count(self: &Self) -> usize {
-        match(self.slots_table_index()) {
+    pub fn entity_count(self: &Self) -> usize {
+        match(self.entity_meta_table_index()) {
             Some(ti) => self.tables[ti].len(),
             None => 0usize
         }
     }
 
-    pub fn slot_ids(self: &Self) -> Vec<SlotId> {
-        let mut out: Vec<SlotId> = Vec::new();
-        if(self.slots_table_index()) {
+    pub fn entity_ids(self: &Self) -> Vec<RefId> {
+        let mut out: Vec<RefId> = Vec::new();
+        if(self.entity_meta_table_index()) {
             ti => {
                 let n = self.tables[ti].refs.len();
-                for(0usize..n) {
-                    i => Vec::push(&mut out, SlotId::from_ref(self.tables[ti].refs[i]));
-                };
+                for(0usize..n) { i => Vec::push(&mut out, self.tables[ti].refs[i]); };
             }
         };
         out
     }
 
-    pub fn slot_name(self: &Self, id: SlotId) -> Option<String> {
-        let ti = self.slots_table_index() else { return(None, @slot_name) };
-        match(self.tables[ti].get_cell(id.to_ref(), COL_SLOT_NAME)) {
+    pub fn entity_name(self: &Self, id: RefId) -> Option<String> {
+        let ti = self.entity_meta_table_index() else { return(None, @entity_name) };
+        match(self.tables[ti].get_cell(id, COL_ENTITY_NAME)) {
             Some(FieldVal::String(s)) => Some(s),
             _ => None
         }
     }
 
-    pub fn slot_active(self: &Self, id: SlotId) -> Bool {
-        let ti = self.slots_table_index() else { return(false, @slot_active) };
-        match(self.tables[ti].get_cell(id.to_ref(), COL_SLOT_ACTIVE)) {
+    pub fn entity_active(self: &Self, id: RefId) -> Bool {
+        let ti = self.entity_meta_table_index() else { return(false, @entity_active) };
+        match(self.tables[ti].get_cell(id, COL_ENTITY_ACTIVE)) {
             Some(FieldVal::Bool(b)) => b,
             _ => false
         }
     }
 
-    pub fn slot_persistent(self: &Self, id: SlotId) -> Bool {
-        let ti = self.slots_table_index() else { return(false, @slot_persistent) };
-        match(self.tables[ti].get_cell(id.to_ref(), COL_SLOT_PERSISTENT)) {
+    pub fn entity_persistent(self: &Self, id: RefId) -> Bool {
+        let ti = self.entity_meta_table_index() else { return(false, @entity_persistent) };
+        match(self.tables[ti].get_cell(id, COL_ENTITY_PERSISTENT)) {
             Some(FieldVal::Bool(b)) => b,
             _ => false
         }
     }
 
-    pub fn slot_owner_peer(self: &Self, id: SlotId) -> u64 {
+    pub fn entity_owner_peer(self: &Self, id: RefId) -> u64 {
         match(self.tree.ref_to_node.get(id.raw)) {
             Some(ni) => self.tree.nodes[ni].owner_peer,
             None => 0u64
         }
     }
 
-    pub fn slot_parent(self: &Self, id: SlotId) -> Option<SlotId> {
-        if(not(self.slot_exists(id))) { return(None, @slot_parent) };
-        match(self.tree.parent_of(id.to_ref())) {
-            Some(p) => if(self.slot_exists(SlotId::from_ref(p))) { Some(SlotId::from_ref(p)) }
-            else { None },
+    pub fn entity_parent(self: &Self, id: RefId) -> Option<RefId> {
+        if(not(self.entity_exists(id))) { return(None, @entity_parent) };
+        match(self.tree.parent_of(id)) {
+            Some(p) => if(self.entity_exists(p)) { Some(p) } else { None },
             None => None
         }
     }
 
-    pub fn slot_children(self: &Self, id: SlotId) -> Vec<SlotId> {
-        let mut out: Vec<SlotId> = Vec::new();
-        if(not(self.slot_exists(id))) { return(out, @slot_children) };
-        let raw_kids = self.tree.children_of(id.to_ref());
+    pub fn entity_children(self: &Self, id: RefId) -> Vec<RefId> {
+        let mut out: Vec<RefId> = Vec::new();
+        if(not(self.entity_exists(id))) { return(out, @entity_children) };
+        let raw_kids = self.tree.children_of(id);
         for(0usize..raw_kids.len()) {
             i => {
-                let cid = SlotId::from_ref(raw_kids[i]);
-                if(self.slot_exists(cid)) { Vec::push(&mut out, cid); };
+                let cid = raw_kids[i];
+                if(self.entity_exists(cid)) { Vec::push(&mut out, cid); };
             }
         };
         out
     }
 
-    pub fn slot_local_transform(self: &Self, id: SlotId) -> Option<(Vec3, Quat, Vec3)> {
-        if(not(self.slot_exists(id))) { return(None, @slot_local_transform) };
+    pub fn entity_local_transform(self: &Self, id: RefId) -> Option<(Vec3, Quat, Vec3)> {
+        if(not(self.entity_exists(id))) { return(None, @entity_local_transform) };
         match(self.tree.ref_to_node.get(id.raw)) {
             Some(ni) => {
                 let n = &self.tree.nodes[ni];
@@ -545,15 +558,15 @@ impl NexusDb {
         }
     }
 
-    pub fn is_ancestor_or_self(self: &Self, ancestor: SlotId, node: SlotId) -> Bool {
-        self.tree.is_ancestor(ancestor.to_ref(), node.to_ref())
+    pub fn is_ancestor_or_self(self: &Self, ancestor: RefId, node: RefId) -> Bool {
+        self.tree.is_ancestor(ancestor, node)
     }
 
-    pub fn create_slot_with_id(
+    pub fn create_entity_with_id(
         self: &mut Self,
-        id: SlotId,
+        id: RefId,
         name: String,
-        parent: Option<SlotId>,
+        parent: Option<RefId>,
         local_pos: Vec3,
         local_rot: Quat,
         local_scale: Vec3,
@@ -561,66 +574,65 @@ impl NexusDb {
         persistent: Bool,
         owner_peer: u64
     ) -> Bool {
-        let stid = self.ensure_slots_table();
-        if(self.slot_exists(id)) { return(false, @create_slot_with_id) };
+        let etid = self.ensure_entity_meta_table();
+        if(self.entity_exists(id)) { return(false, @create_entity_with_id) };
         let valid_parent = match(parent) {
             Some(pid) => {
                 if(pid.raw == id.raw) { None }
-                else if(self.slot_exists(pid)) { Some(pid) }
+                else if(self.entity_exists(pid)) { Some(pid) }
                 else { None }
             },
             None => None
         };
-        if(id.raw >= self.next_slot_raw) { self.next_slot_raw = id.raw + 1u64; };
-        let ti = self.table_map.get(stid.raw) else { return(false, @create_slot_with_id) };
-        let sref = id.to_ref();
+        if(id.raw >= self.next_entity_raw) { self.next_entity_raw = id.raw + 1u64; };
+        let ti = self.table_map.get(etid.raw) else { return(false, @create_entity_with_id) };
         let st = self.next_stamp();
         let tick = self.tick;
         let peer = self.local_peer;
-        let _ = self.tables[ti].insert_row(sref, peer, LamportStamp::zero(), tick);
-        let _ = self.tables[ti].set_cell_lww(sref, COL_SLOT_NAME, FieldVal::String(name), st, tick);
+        let _ = self.tables[ti].insert_row(id, peer, LamportStamp::zero(), tick);
+        let _ = self.tables[ti].set_cell_lww(id, COL_ENTITY_NAME, FieldVal::String(name), st, tick);
         let _ = self.tables[ti].set_cell_lww(
-            sref,
-            COL_SLOT_ACTIVE,
+            id,
+            COL_ENTITY_ACTIVE,
             FieldVal::Bool(active),
             st,
             tick
         );
         let _ = self.tables[ti].set_cell_lww(
-            sref,
-            COL_SLOT_PERSISTENT,
+            id,
+            COL_ENTITY_PERSISTENT,
             FieldVal::Bool(persistent),
             st,
             tick
         );
-        let _ = self.tree.ensure_node(sref);
-        self.tree.set_owner_peer(sref, owner_peer);
-        self.tree.set_local_transform(sref, local_pos, local_rot.normalize(), local_scale);
-        self.tree.set_local_active(sref, active);
+        let _ = self.tree.ensure_node(id);
+        self.tree.set_owner_peer(id, owner_peer);
+        self.tree.set_local_transform(id, local_pos, local_rot.normalize(), local_scale);
+        self.tree.set_local_active(id, active);
         if(valid_parent) {
             pid => {
                 let mst = self.next_stamp();
                 let _ = self.tree.apply_move(MoveOp {
                     stamp: mst,
-                    child: sref,
-                    new_parent: Some(pid.to_ref())
+                    child: id,
+                    new_parent: Some(pid)
                 });
             }
         };
-        self.emit_trigger(TRIG_INSERT, stid, sref, 0u16);
+        self.emit_trigger(TRIG_INSERT, etid, id, 0u16);
         self.revision = self.revision + 1u64;
         true
     }
 
-    pub fn create_slot(
+    pub fn create_entity(
         self: &mut Self,
         name: &str,
-        parent: Option<SlotId>,
+        parent: Option<RefId>,
         persistent: Bool,
         owner_peer: u64
-    ) -> SlotId {
-        let id = self.alloc_slot_id();
-        let _ = self.create_slot_with_id(
+    ) -> RefId {
+        let id = self.alloc_entity_id();
+        let _ = self.create_entity_with_id(
             id,
             String::from(name),
             parent,
@@ -634,136 +646,115 @@ impl NexusDb {
         id
     }
 
-    pub fn reparent_slot_move(
+    pub fn reparent_entity_move(
         self: &mut Self,
-        slot: SlotId,
-        new_parent: Option<SlotId>
+        entity: RefId,
+        new_parent: Option<RefId>
     ) -> Option<MoveOp> {
-        if(not(self.slot_exists(slot))) { return(None, @reparent_slot_move) };
+        if(not(self.entity_exists(entity))) { return(None, @reparent_entity_move) };
         let np_ref = match(new_parent) {
             Some(np) => {
-                if(not(self.slot_exists(np))) { return(None, @reparent_slot_move) };
-                if(self.tree.is_ancestor(slot.to_ref(), np.to_ref())) {
-                    return(None, @reparent_slot_move)
-                };
-                Some(np.to_ref())
+                if(not(self.entity_exists(np))) { return(None, @reparent_entity_move) };
+                if(self.tree.is_ancestor(entity, np)) { return(None, @reparent_entity_move) };
+                Some(np)
             },
             None => None
         };
-        let op = MoveOp { stamp: self.next_stamp(), child: slot.to_ref(), new_parent: np_ref };
+        let op = MoveOp { stamp: self.next_stamp(), child: entity, new_parent: np_ref };
         let _ = self.tree.apply_move(op);
         self.revision = self.revision + 1u64;
         Some(op)
     }
 
-    pub fn reparent_slot(self: &mut Self, slot: SlotId, new_parent: Option<SlotId>) -> Bool {
-        self.reparent_slot_move(slot, new_parent).is_some()
+    pub fn reparent_entity(self: &mut Self, entity: RefId, new_parent: Option<RefId>) -> Bool {
+        self.reparent_entity_move(entity, new_parent).is_some()
     }
 
-    pub fn set_slot_transform(
+    pub fn set_entity_transform(
         self: &mut Self,
-        slot: SlotId,
+        entity: RefId,
         pos: Vec3,
         rot: Quat,
         scale: Vec3
     ) -> Bool {
-        if(not(self.slot_exists(slot))) { return(false, @set_slot_transform) };
-        self.tree.set_local_transform(slot.to_ref(), pos, rot.normalize(), scale);
+        if(not(self.entity_exists(entity))) { return(false, @set_entity_transform) };
+        self.tree.set_local_transform(entity, pos, rot.normalize(), scale);
         self.revision = self.revision + 1u64;
         true
     }
 
-    pub fn set_slot_active(self: &mut Self, slot: SlotId, active: Bool) -> Bool {
-        let ti = self.slots_table_index() else { return(false, @set_slot_active) };
-        let sref = slot.to_ref();
-        if(self.tables[ti].row_of(sref).is_none()) { return(false, @set_slot_active) };
+    pub fn set_entity_active(self: &mut Self, entity: RefId, active: Bool) -> Bool {
+        let ti = self.entity_meta_table_index() else { return(false, @set_entity_active) };
+        if(self.tables[ti].row_of(entity).is_none()) { return(false, @set_entity_active) };
         let st = self.next_stamp();
         let tick = self.tick;
         let _ = self.tables[ti].set_cell_lww(
-            sref,
-            COL_SLOT_ACTIVE,
+            entity,
+            COL_ENTITY_ACTIVE,
             FieldVal::Bool(active),
             st,
             tick
         );
-        self.tree.set_local_active(sref, active);
-        let stid = self.slots_tid;
-        self.emit_trigger(TRIG_UPDATE, stid, sref, COL_SLOT_ACTIVE);
+        self.tree.set_local_active(entity, active);
+        let etid = self.entity_meta_tid;
+        self.emit_trigger(TRIG_UPDATE, etid, entity, COL_ENTITY_ACTIVE);
         self.revision = self.revision + 1u64;
         true
     }
 
-    pub fn set_slot_name(self: &mut Self, slot: SlotId, name: String) -> Bool {
-        let ti = self.slots_table_index() else { return(false, @set_slot_name) };
-        let sref = slot.to_ref();
-        if(self.tables[ti].row_of(sref).is_none()) { return(false, @set_slot_name) };
+    pub fn set_entity_name(self: &mut Self, entity: RefId, name: String) -> Bool {
+        let ti = self.entity_meta_table_index() else { return(false, @set_entity_name) };
+        if(self.tables[ti].row_of(entity).is_none()) { return(false, @set_entity_name) };
         let st = self.next_stamp();
         let tick = self.tick;
-        let _ = self.tables[ti].set_cell_lww(sref, COL_SLOT_NAME, FieldVal::String(name), st, tick);
-        let stid = self.slots_tid;
-        self.emit_trigger(TRIG_UPDATE, stid, sref, COL_SLOT_NAME);
+        let _ = self.tables[ti].set_cell_lww(
+            entity,
+            COL_ENTITY_NAME,
+            FieldVal::String(name),
+            st,
+            tick
+        );
+        let etid = self.entity_meta_tid;
+        self.emit_trigger(TRIG_UPDATE, etid, entity, COL_ENTITY_NAME);
         self.revision = self.revision + 1u64;
         true
     }
 
-    pub fn delete_slot(self: &mut Self, slot: SlotId) -> Bool {
-        if(not(self.slot_exists(slot))) { return(false, @delete_slot) };
-        // Collect entire descendant subtree via BFS before mutating.
-        let mut to_delete: Vec<SlotId> = Vec::new();
-        Vec::push(&mut to_delete, slot);
+    // Destroy an entity and its entire descendant subtree across ALL component tables.
+    pub fn destroy_entity(self: &mut Self, entity: RefId) -> Bool {
+        if(not(self.entity_exists(entity))) { return(false, @destroy_entity) };
+        let mut to_delete: Vec<RefId> = Vec::new();
+        Vec::push(&mut to_delete, entity);
         let mut cursor = 0usize;
         while({ cursor < to_delete.len() }) {
             let cur = to_delete[cursor];
             cursor = cursor + 1usize;
-            let kids = self.slot_children(cur);
+            let kids = self.entity_children(cur);
             for(0usize..kids.len()) { k => Vec::push(&mut to_delete, kids[k]); };
         };
-        let cti_opt = self.components_table_index();
-        let sti = self.slots_table_index() else { return(false, @delete_slot) };
-        let stid = self.slots_tid;
-        let ctid = self.components_tid;
+        let n_tables = self.tables.len();
         for(0usize..to_delete.len()) {
             d => {
-                let sid = to_delete[d];
-                let sref = sid.to_ref();
-                if(cti_opt) {
-                    cti => {
-                        let mut comp_refs: Vec<RefId> = Vec::new();
-                        let cn = self.tables[cti].refs.len();
-                        for(0usize..cn) {
-                            ci => {
-                                let cref = self.tables[cti].refs[ci];
-                                match(self.tables[cti].get_cell(cref, COL_COMP_SLOT)) {
-                                    Some(FieldVal::RefId(owner_r)) => {
-                                        if(owner_r.raw == sref.raw) {
-                                            Vec::push(&mut comp_refs, cref);
-                                        };
-                                    },
-                                    _ => {}
-                                };
-                            }
-                        };
-                        for(0usize..comp_refs.len()) {
-                            k => {
-                                let _ = self.tables[cti].remove_row(comp_refs[k]);
-                                self.emit_trigger(TRIG_DELETE, ctid, comp_refs[k], 0u16);
-                            }
+                let eid = to_delete[d];
+                for(0usize..n_tables) {
+                    ti => {
+                        let tid = self.tables[ti].schema.id;
+                        if(self.tables[ti].remove_row(eid)) {
+                            self.emit_trigger(TRIG_DELETE, tid, eid, 0u16);
                         };
                     }
                 };
-                let _ = self.tables[sti].remove_row(sref);
-                let _ = self.tree.remove_node(sref);
-                self.emit_trigger(TRIG_DELETE, stid, sref, 0u16);
+                let _ = self.tree.remove_node(eid);
             }
         };
         self.revision = self.revision + 1u64;
         true
     }
 
-    pub fn compute_world_transform(self: &Self, slot: SlotId) -> Option<WorldTransform> {
-        if(not(self.slot_exists(slot))) { return(None, @compute_world_transform) };
+    pub fn entity_world_transform(self: &Self, entity: RefId) -> Option<WorldTransform> {
+        if(not(self.entity_exists(entity))) { return(None, @entity_world_transform) };
         let mut chain: Vec<usize> = Vec::new();
-        let mut cur = Some(slot.to_ref());
+        let mut cur = Some(entity);
         let limit = self.tree.nodes.len() + 1usize;
         while({ cur.is_some() and { chain.len() < limit } }) {
             let cid = cur else { RefId::zero() };
@@ -776,7 +767,7 @@ impl NexusDb {
             };
         };
         if(chain.len() == 0usize) {
-            return(Some(WorldTransform::identity(slot)), @compute_world_transform)
+            return(Some(WorldTransform::identity(entity)), @entity_world_transform)
         };
         let mut pos = Vec3::ZERO;
         let mut rot = Quat::IDENTITY;
@@ -801,7 +792,7 @@ impl NexusDb {
             active = active and { n.local_active };
         };
         Some(WorldTransform {
-            slot: slot,
+            entity: entity,
             position: pos,
             rotation: rot,
             scale: scale,
@@ -811,13 +802,13 @@ impl NexusDb {
     }
 
     pub fn compute_world_transforms(self: &Self) -> Vec<WorldTransform> {
-        let ids = self.slot_ids();
+        let ids = self.entity_ids();
         let n = ids.len();
         let mut out: Vec<WorldTransform> = Vec::with_capacity(n);
-        let mut queue: Vec<(SlotId, Vec3, Quat, Vec3, Bool, u32)> = Vec::new();
+        let mut queue: Vec<(RefId, Vec3, Quat, Vec3, Bool, u32)> = Vec::new();
         for(0usize..n) {
             i => {
-                if(self.slot_parent(ids[i]).is_none()) {
+                if(self.entity_parent(ids[i]).is_none()) {
                     Vec::push(
                         &mut queue,
                         (ids[i], Vec3::ZERO, Quat::IDENTITY, Vec3::ONE, true, 0u32)
@@ -827,9 +818,9 @@ impl NexusDb {
         };
         let mut head = 0usize;
         while({ head < queue.len() and { out.len() < n } }) {
-            let (sid, p_pos, p_rot, p_scale, p_act, depth) = queue[head];
+            let (eid, p_pos, p_rot, p_scale, p_act, depth) = queue[head];
             head = head + 1usize;
-            let (lp, lr, ls) = self.slot_local_transform(sid) else {
+            let (lp, lr, ls) = self.entity_local_transform(eid) else {
                 (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
             };
             let (w_pos, w_rot, w_scale) = compose_world_transform(
@@ -840,16 +831,16 @@ impl NexusDb {
                 lr,
                 ls
             );
-            let w_act = p_act and { self.slot_active(sid) };
+            let w_act = p_act and { self.entity_active(eid) };
             Vec::push(&mut out, WorldTransform {
-                slot: sid,
+                entity: eid,
                 position: w_pos,
                 rotation: w_rot,
                 scale: w_scale,
                 active: w_act,
                 depth: depth
             });
-            let kids = self.slot_children(sid);
+            let kids = self.entity_children(eid);
             for(0usize..kids.len()) {
                 c => Vec::push(&mut queue, (kids[c], w_pos, w_rot, w_scale, w_act, depth + 1u32));
             };
@@ -857,211 +848,192 @@ impl NexusDb {
         out
     }
 
-    // ---------------------------------------------------------------- Components API
+    // =========================================================================
+    // Typed Component Attachment, Query, Removal & Generic Row Snapshots
+    // =========================================================================
 
-    pub fn component_exists(self: &Self, comp_id: ComponentId) -> Bool {
-        match(self.components_table_index()) {
-            Some(ti) => self.tables[ti].row_of(comp_id.to_ref()).is_some(),
-            None => false
-        }
-    }
-
-    pub fn component_count(self: &Self) -> usize {
-        match(self.components_table_index()) {
-            Some(ti) => self.tables[ti].len(),
-            None => 0usize
-        }
-    }
-
-    pub fn attach_component_with_id(
-        self: &mut Self,
-        comp_id: ComponentId,
-        slot: SlotId,
-        enabled: Bool,
-        kind: ComponentKind
-    ) -> Bool {
-        if(not(self.slot_exists(slot))) { return(false, @attach_component_with_id) };
-        let ctid = self.ensure_components_table();
-        if(self.component_exists(comp_id)) { return(false, @attach_component_with_id) };
-        if(comp_id.raw >= self.next_component_raw) {
-            self.next_component_raw = comp_id.raw + 1u64;
+    pub fn attach_component_row<T>(self: &mut Self, entity: RefId, val: &T) -> Bool
+    where T: Reflect {
+        if(not(self.entity_exists(entity))) { return(false, @attach_component_row) };
+        let tid = self.register_component::<T>();
+        let ti = self.table_map.get(tid.raw) else { return(false, @attach_component_row) };
+        let existed = self.tables[ti].row_of(entity).is_some();
+        if(not(existed)) {
+            let _ = self.tables[ti].insert_row(
+                entity,
+                self.local_peer,
+                LamportStamp::zero(),
+                self.tick
+            );
         };
-        let ti = self.table_map.get(ctid.raw) else { return(false, @attach_component_with_id) };
-        let cref = comp_id.to_ref();
         let st = self.next_stamp();
         let tick = self.tick;
-        let peer = self.local_peer;
-        let kname = String::from(component_kind_name(&kind));
-        let payload = encode_component_kind(&kind);
-        let _ = self.tables[ti].insert_row(cref, peer, LamportStamp::zero(), tick);
-        let _ = self.tables[ti].set_cell_lww(
-            cref,
-            COL_COMP_SLOT,
-            FieldVal::RefId(slot.to_ref()),
-            st,
-            tick
-        );
-        let _ = self.tables[ti].set_cell_lww(
-            cref,
-            COL_COMP_ENABLED,
-            FieldVal::Bool(enabled),
-            st,
-            tick
-        );
-        let _ = self.tables[ti].set_cell_lww(
-            cref,
-            COL_COMP_KIND,
-            FieldVal::String(kname),
-            st,
-            tick
-        );
-        let _ = self.tables[ti].set_cell_lww(
-            cref,
-            COL_COMP_PAYLOAD,
-            FieldVal::Bytes(payload),
-            st,
-            tick
-        );
-        self.emit_trigger(TRIG_INSERT, ctid, cref, 0u16);
+        let _ = write_struct_to_table_row::<T>(&mut self.tables[ti], entity, val, st, tick);
+        self.emit_trigger(if(existed) { TRIG_UPDATE } else { TRIG_INSERT }, tid, entity, 0u16);
         self.revision = self.revision + 1u64;
         true
     }
 
-    pub fn attach_component(
-        self: &mut Self,
-        slot: SlotId,
-        kind: ComponentKind
-    ) -> Option<ComponentId> {
-        let cid = self.alloc_component_id();
-        if(self.attach_component_with_id(cid, slot, true, kind)) { Some(cid) } else { None }
+    pub fn attach_mesh_renderer(self: &mut Self, entity: RefId, comp: &MeshRenderer) -> Bool {
+        self.attach_component_row::<MeshRenderer>(entity, comp)
     }
 
-    pub fn update_component(
-        self: &mut Self,
-        comp_id: ComponentId,
-        enabled: Bool,
-        kind: ComponentKind
-    ) -> Bool {
-        let ti = self.components_table_index() else { return(false, @update_component) };
-        let cref = comp_id.to_ref();
-        if(self.tables[ti].row_of(cref).is_none()) { return(false, @update_component) };
-        let st = self.next_stamp();
-        let tick = self.tick;
-        let kname = String::from(component_kind_name(&kind));
-        let payload = encode_component_kind(&kind);
-        let _ = self.tables[ti].set_cell_lww(
-            cref,
-            COL_COMP_ENABLED,
-            FieldVal::Bool(enabled),
-            st,
-            tick
-        );
-        let _ = self.tables[ti].set_cell_lww(
-            cref,
-            COL_COMP_KIND,
-            FieldVal::String(kname),
-            st,
-            tick
-        );
-        let _ = self.tables[ti].set_cell_lww(
-            cref,
-            COL_COMP_PAYLOAD,
-            FieldVal::Bytes(payload),
-            st,
-            tick
-        );
-        let ctid = self.components_tid;
-        self.emit_trigger(TRIG_UPDATE, ctid, cref, COL_COMP_PAYLOAD);
-        self.revision = self.revision + 1u64;
-        true
+    pub fn attach_collider(self: &mut Self, entity: RefId, comp: &Collider) -> Bool {
+        self.attach_component_row::<Collider>(entity, comp)
     }
 
-    pub fn remove_component(self: &mut Self, comp_id: ComponentId) -> Bool {
-        let ti = self.components_table_index() else { return(false, @remove_component) };
-        let cref = comp_id.to_ref();
-        let removed = self.tables[ti].remove_row(cref);
+    pub fn attach_rigidbody(self: &mut Self, entity: RefId, comp: &RigidBody) -> Bool {
+        self.attach_component_row::<RigidBody>(entity, comp)
+    }
+
+    pub fn attach_point_light(self: &mut Self, entity: RefId, comp: &PointLight) -> Bool {
+        self.attach_component_row::<PointLight>(entity, comp)
+    }
+
+    pub fn attach_joint(self: &mut Self, entity: RefId, comp: &Joint) -> Bool {
+        self.attach_component_row::<Joint>(entity, comp)
+    }
+
+    pub fn attach_script(self: &mut Self, entity: RefId, comp: &ScriptComp) -> Bool {
+        self.attach_component_row::<ScriptComp>(entity, comp)
+    }
+
+    pub fn remove_component_by_tid(self: &mut Self, entity: RefId, tid: TableId) -> Bool {
+        if(tid.raw == self.entity_meta_tid.raw) { return(false, @remove_component_by_tid) };
+        let ti = self.table_map.get(tid.raw) else { return(false, @remove_component_by_tid) };
+        let removed = self.tables[ti].remove_row(entity);
         if(removed) {
-            let ctid = self.components_tid;
-            self.emit_trigger(TRIG_DELETE, ctid, cref, 0u16);
+            self.emit_trigger(TRIG_DELETE, tid, entity, 0u16);
             self.revision = self.revision + 1u64;
         };
         removed
     }
 
-    pub fn get_component(self: &Self, comp_id: ComponentId) -> Option<Component> {
-        let ti = self.components_table_index() else { return(None, @get_component) };
-        let cref = comp_id.to_ref();
-        if(self.tables[ti].row_of(cref).is_none()) { return(None, @get_component) };
-        let slot = match(self.tables[ti].get_cell(cref, COL_COMP_SLOT)) {
-            Some(FieldVal::RefId(r)) => SlotId::from_ref(r),
-            _ => return(None, @get_component)
+    pub fn remove_component_table(self: &mut Self, entity: RefId, table_name: &str) -> Bool {
+        let tid = table_id_from_name(&String::from(table_name));
+        self.remove_component_by_tid(entity, tid)
+    }
+
+    pub fn has_component_table(self: &Self, entity: RefId, table_name: &str) -> Bool {
+        let tid = table_id_from_name(&String::from(table_name));
+        match(self.table_map.get(tid.raw)) {
+            Some(ti) => self.tables[ti].row_of(entity).is_some(),
+            None => false
+        }
+    }
+
+    // List all typed component table names attached to `entity` (excluding `EntityMeta`).
+    pub fn entity_component_tables(self: &Self, entity: RefId) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for(0usize..self.tables.len()) {
+            ti => {
+                let tbl = &self.tables[ti];
+                if(tbl.schema.id.raw != self.entity_meta_tid.raw
+                    and { tbl.row_of(entity).is_some() }) {
+                    Vec::push(&mut out, clone_string(&tbl.schema.name));
+                };
+            }
         };
-        let enabled = match(self.tables[ti].get_cell(cref, COL_COMP_ENABLED)) {
-            Some(FieldVal::Bool(b)) => b,
-            _ => true
+        out
+    }
+
+    // Total number of component rows across all non-EntityMeta tables.
+    pub fn total_component_rows(self: &Self) -> usize {
+        let mut total = 0usize;
+        for(0usize..self.tables.len()) {
+            ti => {
+                if(self.tables[ti].schema.id.raw != self.entity_meta_tid.raw) {
+                    total = total + self.tables[ti].len();
+                };
+            }
         };
-        let payload = match(self.tables[ti].get_cell(cref, COL_COMP_PAYLOAD)) {
-            Some(FieldVal::Bytes(bs)) => bs,
-            _ => return(None, @get_component)
-        };
-        let kind = decode_component_kind(&payload) else { return(None, @get_component) };
-        Some(Component {
-            id: comp_id,
-            slot: slot,
-            enabled: enabled,
-            version: 1u64,
-            kind: kind
+        total
+    }
+
+    pub fn snapshot_component_row(
+        self: &Self,
+        entity: RefId,
+        table_name: &str
+    ) -> Option<ComponentRowSnapshot> {
+        let tid = table_id_from_name(&String::from(table_name));
+        let ti = self.table_map.get(tid.raw) else { return(None, @snapshot_component_row) };
+        let tbl = &self.tables[ti];
+        let r = tbl.row_of(entity) else { return(None, @snapshot_component_row) };
+        let mut vals: Vec<FieldVal> = Vec::with_capacity(tbl.cols.len());
+        for(0usize..tbl.cols.len()) { ci => Vec::push(&mut vals, tbl.cols[ci].get_val(r)); };
+        Some(ComponentRowSnapshot {
+            table_name: clone_string(&tbl.schema.name),
+            table_id: tid,
+            values: vals
         })
     }
 
-    pub fn slot_component_ids(self: &Self, slot: SlotId) -> Vec<ComponentId> {
-        let mut out: Vec<ComponentId> = Vec::new();
-        if(self.components_table_index()) {
+    pub fn snapshot_entity_components(self: &Self, entity: RefId) -> Vec<ComponentRowSnapshot> {
+        let mut out: Vec<ComponentRowSnapshot> = Vec::new();
+        for(0usize..self.tables.len()) {
             ti => {
-                let n = self.tables[ti].refs.len();
-                for(0usize..n) {
-                    i => {
-                        let cref = self.tables[ti].refs[i];
-                        match(self.tables[ti].get_cell(cref, COL_COMP_SLOT)) {
-                            Some(FieldVal::RefId(r)) => {
-                                if(r.raw == slot.raw) {
-                                    Vec::push(&mut out, ComponentId::from_ref(cref));
-                                };
-                            },
-                            _ => {}
-                        };
-                    }
+                let tbl = &self.tables[ti];
+                if(tbl.schema.id.raw != self.entity_meta_tid.raw) {
+                    if(tbl.row_of(entity)) {
+                        r => {
+                            let mut vals: Vec<FieldVal> = Vec::with_capacity(tbl.cols.len());
+                            for(0usize..tbl.cols.len()) {
+                                ci => Vec::push(&mut vals, tbl.cols[ci].get_val(r));
+                            };
+                            Vec::push(&mut out, ComponentRowSnapshot {
+                                table_name: clone_string(&tbl.schema.name),
+                                table_id: tbl.schema.id,
+                                values: vals
+                            });
+                        }
+                    };
                 };
             }
         };
         out
     }
 
-    pub fn slot_components(self: &Self, slot: SlotId) -> Vec<Component> {
-        let cids = self.slot_component_ids(slot);
-        let mut out: Vec<Component> = Vec::with_capacity(cids.len());
-        for(0usize..cids.len()) {
-            i => {
-                if(self.get_component(cids[i])) { c => Vec::push(&mut out, c); };
+    pub fn restore_component_row(
+        self: &mut Self,
+        entity: RefId,
+        snap: &ComponentRowSnapshot
+    ) -> Bool {
+        if(not(self.entity_exists(entity))) { return(false, @restore_component_row) };
+        let tid = if(self.table_map.get(snap.table_id.raw).is_some()) {
+            snap.table_id
+        } else {
+            self.register_builtin_table_by_name(String::as_str(&snap.table_name)) else {
+                return(false, @restore_component_row)
             }
         };
-        out
-    }
-
-    pub fn all_components(self: &Self) -> Vec<Component> {
-        let mut out: Vec<Component> = Vec::new();
-        if(self.components_table_index()) {
-            ti => {
-                let n = self.tables[ti].refs.len();
-                for(0usize..n) {
-                    i => {
-                        let cid = ComponentId::from_ref(self.tables[ti].refs[i]);
-                        if(self.get_component(cid)) { c => Vec::push(&mut out, c); };
-                    }
-                };
+        let ti = self.table_map.get(tid.raw) else { return(false, @restore_component_row) };
+        let existed = self.tables[ti].row_of(entity).is_some();
+        if(not(existed)) {
+            let _ = self.tables[ti].insert_row(
+                entity,
+                self.local_peer,
+                LamportStamp::zero(),
+                self.tick
+            );
+        };
+        let st = self.next_stamp();
+        let tick = self.tick;
+        let ncols = self.tables[ti].cols.len();
+        let lim = if(snap.values.len() < ncols) { snap.values.len() } else { ncols };
+        for(0usize..lim) {
+            ci => {
+                let _ = self.tables[ti].set_cell_lww(
+                    entity,
+                    ci as u16,
+                    clone_val(&snap.values[ci]),
+                    st,
+                    tick
+                );
             }
         };
-        out
+        self.emit_trigger(if(existed) { TRIG_UPDATE } else { TRIG_INSERT }, tid, entity, 0u16);
+        self.revision = self.revision + 1u64;
+        true
     }
 
     pub fn export_row_deltas(self: &Self, tid: TableId, row_ref: RefId) -> Vec<CellDelta> {
@@ -1090,54 +1062,51 @@ impl NexusDb {
     pub fn clone_scene_db(self: &Self) -> NexusDb {
         let mut dst = NexusDb::new(self.local_peer, self.local_pubkey);
         dst.next_counter = self.next_counter;
-        dst.next_slot_raw = self.next_slot_raw;
-        dst.next_component_raw = self.next_component_raw;
+        dst.next_entity_raw = self.next_entity_raw;
         dst.revision = self.revision;
         dst.clock = self.clock;
         dst.tick = self.tick;
-        // Recreate slots in parent-before-child BFS order so parent links resolve cleanly.
-        let ids = self.slot_ids();
-        let mut ordered: Vec<SlotId> = Vec::with_capacity(ids.len());
-        let mut queue: Vec<SlotId> = Vec::new();
+        for(0usize..self.tables.len()) {
+            ti => {
+                let _ = dst.register_builtin_table_by_name(
+                    String::as_str(&self.tables[ti].schema.name)
+                );
+            }
+        };
+        // Recreate entities in parent-before-child BFS order so parent links resolve cleanly.
+        let ids = self.entity_ids();
+        let mut ordered: Vec<RefId> = Vec::with_capacity(ids.len());
+        let mut queue: Vec<RefId> = Vec::new();
         for(0usize..ids.len()) {
-            i => if(self.slot_parent(ids[i]).is_none()) { Vec::push(&mut queue, ids[i]); };
+            i => if(self.entity_parent(ids[i]).is_none()) { Vec::push(&mut queue, ids[i]); };
         };
         let mut head = 0usize;
         while({ head < queue.len() }) {
-            let sid = queue[head];
+            let eid = queue[head];
             head = head + 1usize;
-            Vec::push(&mut ordered, sid);
-            let kids = self.slot_children(sid);
+            Vec::push(&mut ordered, eid);
+            let kids = self.entity_children(eid);
             for(0usize..kids.len()) { k => Vec::push(&mut queue, kids[k]); };
         };
         for(0usize..ordered.len()) {
             i => {
-                let sid = ordered[i];
-                let nm = self.slot_name(sid) else { String::from("Slot") };
-                let par = self.slot_parent(sid);
-                let (lp, lr, ls) = self.slot_local_transform(sid) else {
+                let eid = ordered[i];
+                let nm = self.entity_name(eid) else { String::from("Entity") };
+                let par = self.entity_parent(eid);
+                let (lp, lr, ls) = self.entity_local_transform(eid) else {
                     (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
                 };
-                let act = self.slot_active(sid);
-                let pers = self.slot_persistent(sid);
-                let own = self.slot_owner_peer(sid);
-                let _ = dst.create_slot_with_id(sid, nm, par, lp, lr, ls, act, pers, own);
+                let act = self.entity_active(eid);
+                let pers = self.entity_persistent(eid);
+                let own = self.entity_owner_peer(eid);
+                let _ = dst.create_entity_with_id(eid, nm, par, lp, lr, ls, act, pers, own);
+                let comps = self.snapshot_entity_components(eid);
+                for(0usize..comps.len()) {
+                    c => { let _ = dst.restore_component_row(eid, &comps[c]); }
+                };
             }
         };
-        let comps = self.all_components();
-        for(0usize..comps.len()) {
-            i => {
-                let c = &comps[i];
-                let _ = dst.attach_component_with_id(
-                    c.id,
-                    c.slot,
-                    c.enabled,
-                    super::scene::clone_component_kind(&c.kind)
-                );
-            }
-        };
-        dst.next_slot_raw = self.next_slot_raw;
-        dst.next_component_raw = self.next_component_raw;
+        dst.next_entity_raw = self.next_entity_raw;
         dst.revision = self.revision;
         dst
     }
@@ -1146,7 +1115,6 @@ impl NexusDb {
     // FieldDrives, Frame Stepping, BLAKE3 Merkle Anti-Entropy & Spatial LOD
     // =========================================================================
 
-    // Evaluate all Resonite FieldDrive links (1-hop copy from source cell into driven cell).
     pub fn evaluate_field_drives(self: &mut Self) -> usize {
         let mut pending: Vec<(usize, usize, usize, FieldVal)> = Vec::new();
         for(0usize..self.tables.len()) {
@@ -1217,7 +1185,6 @@ impl NexusDb {
         count
     }
 
-    // Advance one frame: step Predicted tables, evaluate FieldDrives, propagate dirty WorldTransforms.
     pub fn step_frame(self: &mut Self, dt: f32) -> Vec<CellDelta> {
         self.tick = self.tick + 1u64;
         let mut all_settled: Vec<CellDelta> = Vec::new();
@@ -1243,7 +1210,6 @@ impl NexusDb {
         all_settled
     }
 
-    // Combined BLAKE3 Merkle Root across all tables (sorted by TableId) for 1-RTT anti-entropy.
     pub fn world_merkle_root(self: &mut Self) -> [u8; 32] {
         let n = self.tables.len();
         let mut order: Vec<usize> = Vec::with_capacity(n);
@@ -1273,7 +1239,6 @@ impl NexusDb {
         out
     }
 
-    // Anti-entropy catch-up: compute only the CRDT deltas from `self` that `other` needs.
     pub fn diff_crdt_against(self: &mut Self, other: &mut NexusDb) -> Vec<CellDelta> {
         let mut out: Vec<CellDelta> = Vec::new();
         for(0usize..self.tables.len()) {
@@ -1317,7 +1282,6 @@ impl NexusDb {
         out
     }
 
-    // Apply incoming CRDT anti-entropy deltas (ignores unknown tables/columns for schema evolution).
     pub fn apply_crdt_deltas(
         self: &mut Self,
         actor_pubkey: &[u8; 32],
@@ -1347,13 +1311,9 @@ impl NexusDb {
                                     self.tick
                                 );
                                 let _ = self.tree.ensure_node(d.row_ref);
-                                if(d.table_id.raw == self.slots_tid.raw
-                                    and { d.row_ref.raw >= self.next_slot_raw }) {
-                                    self.next_slot_raw = d.row_ref.raw + 1u64;
-                                };
-                                if(d.table_id.raw == self.components_tid.raw
-                                    and { d.row_ref.raw >= self.next_component_raw }) {
-                                    self.next_component_raw = d.row_ref.raw + 1u64;
+                                if(d.table_id.raw == self.entity_meta_tid.raw
+                                    and { d.row_ref.raw >= self.next_entity_raw }) {
+                                    self.next_entity_raw = d.row_ref.raw + 1u64;
                                 };
                             };
                             if(self.set_cell_checked(
@@ -1373,7 +1333,6 @@ impl NexusDb {
         applied
     }
 
-    // Spatial LOD 0/1/2 subscription query around a viewer position.
     pub fn query_spatial_lod(
         self: &Self,
         viewer_pos: Vec3,
@@ -1410,59 +1369,8 @@ impl NexusDb {
 }
 
 // =========================================================================
-// Built-In Standard Nexus Table Schemas
+// Typed Component Convenience Functions & Built-In Schema Registration
 // =========================================================================
-
-pub fn schema_slots() -> TableSchema {
-    let mut s = TableSchema::new("Slots", TablePolicy::Standard);
-    let _ = s.add_col(ColDef::crdt("name", FT_STRING, FieldVal::String(String::from("Slot"))));
-    let _ = s.add_col(ColDef::crdt("active", FT_BOOL, FieldVal::Bool(true)));
-    let _ = s.add_col(ColDef::crdt("persistent", FT_BOOL, FieldVal::Bool(true)));
-    s
-}
-
-pub fn schema_point_light() -> TableSchema {
-    let mut s = TableSchema::new("PointLight", TablePolicy::Standard);
-    let _ = s.add_col(ColDef::crdt("color", FT_COLOR, FieldVal::Color(Color::WHITE)));
-    let _ = s.add_col(ColDef::crdt("intensity", FT_F32, FieldVal::F32(1.5f32)));
-    let _ = s.add_col(ColDef::crdt("range", FT_F32, FieldVal::F32(12.0f32)));
-    s
-}
-
-pub fn schema_dynamic_body() -> TableSchema {
-    let mut s = TableSchema::new(
-        "DynamicBody",
-        TablePolicy::Predicted(120u16, 12.0f32, 0.05f32, 400u16, true)
-    );
-    let _ = s.add_col(ColDef::crdt_spatial("pos", FT_VEC3, ROLE_POS, FieldVal::Vec3(Vec3::ZERO)));
-    let _ = s.add_col(ColDef::crdt_spatial(
-        "rot",
-        FT_QUAT,
-        ROLE_ROT,
-        FieldVal::Quat(Quat::IDENTITY)
-    ));
-    let _ = s.add_col(ColDef::volatile("vel", FT_VEC3, ROLE_VEL, FieldVal::Vec3(Vec3::ZERO)));
-    s
-}
-
-pub fn schema_avatar_pose() -> TableSchema {
-    let mut s = TableSchema::new("AvatarPose", TablePolicy::Standard);
-    let _ = s.add_col(ColDef::interpolated("pos", FT_VEC3, 80u16, FieldVal::Vec3(Vec3::ZERO)));
-    let _ = s.add_col(ColDef::interpolated("rot", FT_QUAT, 80u16, FieldVal::Quat(Quat::IDENTITY)));
-    let _ = s.add_col(ColDef::interpolated("voice_rms", FT_F32, 60u16, FieldVal::F32(0.0f32)));
-    s
-}
-
-pub fn schema_script_tiles() -> TableSchema {
-    let mut s = TableSchema::new("ScriptTiles", TablePolicy::Standard);
-    let _ = s.add_col(ColDef::crdt("slot_ref", FT_REF_ID, FieldVal::RefId(RefId::zero())));
-    let _ = s.add_col(ColDef::crdt("name", FT_STRING, FieldVal::String(String::from("on_update"))));
-    let _ = s.add_col(ColDef::crdt("kind", FT_STRING, FieldVal::String(String::from("fn"))));
-    let _ = s.add_col(ColDef::crdt("source", FT_STRING, FieldVal::String(String::new())));
-    let _ = s.add_col(ColDef::crdt("column", FT_I64, FieldVal::I64(1i64)));
-    let _ = s.add_col(ColDef::crdt("pinned", FT_BOOL, FieldVal::Bool(false)));
-    s
-}
 
 pub fn insert_component<T>(db: &mut NexusDb, ref_id: RefId, val: &T) -> Option<usize>
 where T: Reflect { db.insert_component::<T>(ref_id, val) }
@@ -1481,10 +1389,15 @@ pub fn read_component_visual<T>(
 ) -> Bool where T: Reflect { db.read_component_visual::<T>(ref_id, render_ms, out) }
 
 pub fn register_builtin_schemas(db: &mut NexusDb) {
-    let _ = db.register_table(schema_slots());
-    let _ = db.register_table(schema_components());
-    let _ = db.register_table(schema_point_light());
-    let _ = db.register_table(schema_dynamic_body());
-    let _ = db.register_table(schema_avatar_pose());
-    let _ = db.register_table(schema_script_tiles());
+    let _ = db.register_component::<EntityMeta>();
+    let _ = db.register_component::<MeshRenderer>();
+    let _ = db.register_component::<Collider>();
+    let _ = db.register_component::<RigidBody>();
+    let _ = db.register_component::<PointLight>();
+    let _ = db.register_component::<Joint>();
+    let _ = db.register_component::<ScriptComp>();
+    let _ = db.register_component::<DynamicBody>();
+    let _ = db.register_component::<AvatarPose>();
+    let _ = db.register_component::<ScriptTiles>();
+    let _ = db.register_component::<LocalEditorState>();
 }

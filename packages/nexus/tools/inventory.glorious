@@ -1,12 +1,14 @@
-// `nexus_tools::inventory` — Resonite-style Personal Inventory (`.nxslot` binary subtree
-// capture, BLAKE3 content addressing, fresh-ID subtree instantiation with remapped internal
-// joint/parent references, bounded local library, and P2P hand-off packets).
+// `nexus_tools::inventory` — Personal Inventory (`.nxslot` binary entity-subtree
+// capture directly from typed `NexusDb` SoA tables, BLAKE3 content addressing,
+// fresh-ID subtree instantiation with remapped internal `RefId` references,
+// bounded local library, and P2P hand-off packets).
 // Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
 
 use std::intrinsics::{int_and, int_or, int_shl, int_shr, f32_bits, f32_of};
 use std::vec::{Vec};
-use covey_math::{Vec3, Quat, Color};
-use nexus_db::{NexusDb, SlotId, ComponentId, ComponentKind, Component, clone_string};
+use covey_math::{Vec3, Quat};
+use nexus_db::{NexusDb, RefId, FieldVal, ComponentRowSnapshot, table_id_from_name, encode_field_val,
+    decode_field_val, clone_string};
 use nexus_net::{blake3};
 
 // =========================================================================
@@ -17,7 +19,7 @@ pub const NXSLOT_MAGIC_0: u8 = 78u8; // 'N'
 pub const NXSLOT_MAGIC_1: u8 = 88u8; // 'X'
 pub const NXSLOT_MAGIC_2: u8 = 83u8; // 'S'
 pub const NXSLOT_MAGIC_3: u8 = 76u8; // 'L'
-pub const NXSLOT_VERSION: u8 = 1u8;
+pub const NXSLOT_VERSION: u8 = 2u8;
 
 pub const NXHO_MAGIC_0: u8 = 78u8; // 'N'
 pub const NXHO_MAGIC_1: u8 = 88u8; // 'X'
@@ -30,6 +32,11 @@ pub const DEFAULT_MAX_INVENTORY_BYTES: usize = 16777216usize;
 pub const MAX_NXSLOT_SLOTS: usize = 4096usize;
 pub const MAX_NXSLOT_COMPONENTS: usize = 16384usize;
 pub const MAX_NXSLOT_STRING_LEN: usize = 65536usize;
+pub const MAX_NXSLOT_COLS: usize = 64usize;
+
+const CELL_TAG_PLAIN: u8 = 0u8;
+const CELL_TAG_REF_INTERNAL: u8 = 1u8;
+const CELL_TAG_REF_EXTERNAL: u8 = 2u8;
 
 // =========================================================================
 // InventoryItem
@@ -117,6 +124,11 @@ fn push_bool(out: &mut Vec<u8>, b: Bool) {
     Vec::push(out, if(b) { 1u8 } else { 0u8 });
 }
 
+fn push_u16(out: &mut Vec<u8>, v: u16) {
+    Vec::push(out, int_and(shr32(v as u32, 8u32), 255u32) as u8);
+    Vec::push(out, int_and(v as u32, 255u32) as u8);
+}
+
 fn push_u32(out: &mut Vec<u8>, v: u32) {
     Vec::push(out, int_and(shr32(v, 24u32), 255u32) as u8);
     Vec::push(out, int_and(shr32(v, 16u32), 255u32) as u8);
@@ -152,13 +164,6 @@ fn push_quat(out: &mut Vec<u8>, q: Quat) {
     push_f32(out, q.w);
 }
 
-fn push_color(out: &mut Vec<u8>, c: Color) {
-    push_f32(out, c.r);
-    push_f32(out, c.g);
-    push_f32(out, c.b);
-    push_f32(out, c.a);
-}
-
 fn push_string(out: &mut Vec<u8>, s: &String) {
     let b = String::as_bytes(s);
     let n = b.len();
@@ -183,6 +188,13 @@ fn read_bool(b: &Vec<u8>, r: &mut Reader) -> Option<Bool> {
         Some(v) => Some(v != 0u8),
         None => None
     }
+}
+
+fn read_u16(b: &Vec<u8>, r: &mut Reader) -> Option<u16> {
+    if(r.pos + 2usize > b.len()) { return(None, @read_u16) };
+    let o = r.pos;
+    r.pos = o + 2usize;
+    Some(int_or(shl32(b[o] as u32, 8u32), b[o + 1usize] as u32) as u16)
 }
 
 fn read_u32(b: &Vec<u8>, r: &mut Reader) -> Option<u32> {
@@ -229,14 +241,6 @@ fn read_quat(b: &Vec<u8>, r: &mut Reader) -> Option<Quat> {
     Some(Quat { x: x, y: y, z: z, w: w })
 }
 
-fn read_color(b: &Vec<u8>, r: &mut Reader) -> Option<Color> {
-    let cr = read_f32(b, r) else { return(None, @read_color) };
-    let cg = read_f32(b, r) else { return(None, @read_color) };
-    let cb = read_f32(b, r) else { return(None, @read_color) };
-    let ca = read_f32(b, r) else { return(None, @read_color) };
-    Some(Color { r: cr, g: cg, b: cb, a: ca })
-}
-
 fn read_string(b: &Vec<u8>, r: &mut Reader) -> Option<String> {
     let n = match(read_u32(b, r)) {
         Some(v) => v as usize,
@@ -255,264 +259,118 @@ fn read_string(b: &Vec<u8>, r: &mut Reader) -> Option<String> {
 }
 
 // =========================================================================
-// Subtree Component Encoding (with Internal SlotId Remapping)
+// Generic Typed Component Row Codec (with Internal RefId Remapping)
 // =========================================================================
 
-fn find_captured_slot_idx(captured_ids: &Vec<SlotId>, target: SlotId) -> Option<u32> {
+fn find_captured_entity_idx(captured_ids: &Vec<RefId>, target: RefId) -> Option<u32> {
     for(0..captured_ids.len()) {
         i => {
             if(captured_ids[i].raw == target.raw) {
-                return(Some(i as u32), @find_captured_slot_idx)
+                return(Some(i as u32), @find_captured_entity_idx)
             };
         }
     };
     None
 }
 
-fn encode_component_kind_rel(out: &mut Vec<u8>, k: &ComponentKind, captured_ids: &Vec<SlotId>) {
-    match(k) {
-        ComponentKind::MeshRenderer(mesh, col, met, rough, cast) => {
-            Vec::push(out, 1u8);
-            push_string(out, mesh);
-            push_color(out, *col);
-            push_f32(out, *met);
-            push_f32(out, *rough);
-            push_bool(out, *cast);
-        },
-        ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid) => {
-            Vec::push(out, 2u8);
-            push_f32(out, *mass);
-            push_bool(out, *kin);
-            push_bool(out, *grav);
-            push_f32(out, *ld);
-            push_f32(out, *ad);
-            push_u64(out, *bid);
-        },
-        ComponentKind::Collider(sh, ext, trig, fr, rest) => {
-            Vec::push(out, 3u8);
-            Vec::push(out, *sh);
-            push_vec3(out, *ext);
-            push_bool(out, *trig);
-            push_f32(out, *fr);
-            push_f32(out, *rest);
-        },
-        ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest) => {
-            Vec::push(out, 4u8);
-            Vec::push(out, *jk);
-            match(*tgt) {
-                Some(tsid) => {
-                    match(find_captured_slot_idx(captured_ids, tsid)) {
+fn encode_component_row_rel(
+    out: &mut Vec<u8>,
+    snap: &ComponentRowSnapshot,
+    captured_ids: &Vec<RefId>
+) {
+    push_string(out, &snap.table_name);
+    push_u16(out, snap.values.len() as u16);
+    for(0usize..snap.values.len()) {
+        ci => {
+            match(&snap.values[ci]) {
+                FieldVal::RefId(r) => {
+                    match(find_captured_entity_idx(captured_ids, *r)) {
                         Some(rel_idx) => {
-                            Vec::push(out, 1u8);
+                            Vec::push(out, CELL_TAG_REF_INTERNAL);
                             push_u32(out, rel_idx);
                         },
-                        None => { Vec::push(out, 0u8) }
-                    }
+                        None => {
+                            Vec::push(out, CELL_TAG_REF_EXTERNAL);
+                            push_u64(out, r.raw);
+                        }
+                    };
                 },
-                None => { Vec::push(out, 0u8) }
+                other => {
+                    Vec::push(out, CELL_TAG_PLAIN);
+                    encode_field_val(out, other);
+                }
             };
-            push_vec3(out, *aa);
-            push_vec3(out, *ab);
-            push_vec3(out, *ax);
-            push_f32(out, *stiff);
-            push_f32(out, *damp);
-            push_f32(out, *rest);
-        },
-        ComponentKind::PointLight(col, inten, rng) => {
-            Vec::push(out, 5u8);
-            push_color(out, *col);
-            push_f32(out, *inten);
-            push_f32(out, *rng);
-        },
-        ComponentKind::MirrorSurface(w, h, res, refl) => {
-            Vec::push(out, 6u8);
-            push_f32(out, *w);
-            push_f32(out, *h);
-            push_u32(out, *res);
-            push_f32(out, *refl);
-        },
-        ComponentKind::AudioSource(hash, vol, sp, lp, maxd) => {
-            Vec::push(out, 7u8);
-            push_string(out, hash);
-            push_f32(out, *vol);
-            push_bool(out, *sp);
-            push_bool(out, *lp);
-            push_f32(out, *maxd);
-        },
-        ComponentKind::UiScreen(w, h, title, inter) => {
-            Vec::push(out, 8u8);
-            push_f32(out, *w);
-            push_f32(out, *h);
-            push_string(out, title);
-            push_bool(out, *inter);
-        },
-        ComponentKind::ScriptRunner(shash, entry, en) => {
-            Vec::push(out, 9u8);
-            push_string(out, shash);
-            push_string(out, entry);
-            push_bool(out, *en);
-        },
-        ComponentKind::AvatarPedestal(vrm, lbl, sc) => {
-            Vec::push(out, 10u8);
-            push_string(out, vrm);
-            push_string(out, lbl);
-            push_f32(out, *sc);
-        },
-        ComponentKind::ParticleEmitter(col, rate, life, spd, maxp) => {
-            Vec::push(out, 11u8);
-            push_color(out, *col);
-            push_f32(out, *rate);
-            push_f32(out, *life);
-            push_f32(out, *spd);
-            push_u32(out, *maxp);
-        },
-        ComponentKind::Grabbable(prio, two_h, holder) => {
-            Vec::push(out, 12u8);
-            push_i32(out, *prio);
-            push_bool(out, *two_h);
-            push_u64(out, *holder);
-        },
-        ComponentKind::SpawnPoint(rad, prio) => {
-            Vec::push(out, 13u8);
-            push_f32(out, *rad);
-            push_i32(out, *prio);
         }
     };
 }
 
-fn decode_component_kind_rel(
+fn decode_component_row_rel(
     b: &Vec<u8>,
     r: &mut Reader,
-    new_slot_ids: &Vec<SlotId>
-) -> Option<ComponentKind> {
-    let tag = read_u8(b, r) else { return(None, @decode_component_kind_rel) };
-    if(tag == 1u8) {
-        let mesh = read_string(b, r) else { return(None, @decode_component_kind_rel) };
-        let col = read_color(b, r) else { return(None, @decode_component_kind_rel) };
-        let met = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let rough = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let cast = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::MeshRenderer(mesh, col, met, rough, cast))
-    } else if(tag == 2u8) {
-        let mass = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let kin = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
-        let grav = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
-        let ld = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let ad = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let bid = read_u64(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid))
-    } else if(tag == 3u8) {
-        let sh = read_u8(b, r) else { return(None, @decode_component_kind_rel) };
-        let ext = read_vec3(b, r) else { return(None, @decode_component_kind_rel) };
-        let trig = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
-        let fr = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let rest = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::Collider(sh, ext, trig, fr, rest))
-    } else if(tag == 4u8) {
-        let jk = read_u8(b, r) else { return(None, @decode_component_kind_rel) };
-        let ref_tag = read_u8(b, r) else { return(None, @decode_component_kind_rel) };
-        let tgt = if(ref_tag == 0u8) {
-            None
-        } else if(ref_tag == 1u8) {
-            let rel_idx = read_u32(b, r) else { return(None, @decode_component_kind_rel) };
-            let idx = rel_idx as usize;
-            if(idx >= new_slot_ids.len()) { return(None, @decode_component_kind_rel) };
-            Some(new_slot_ids[idx])
-        } else {
-            return(None, @decode_component_kind_rel)
-        };
-        let aa = read_vec3(b, r) else { return(None, @decode_component_kind_rel) };
-        let ab = read_vec3(b, r) else { return(None, @decode_component_kind_rel) };
-        let ax = read_vec3(b, r) else { return(None, @decode_component_kind_rel) };
-        let stiff = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let damp = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let rest = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest))
-    } else if(tag == 5u8) {
-        let col = read_color(b, r) else { return(None, @decode_component_kind_rel) };
-        let inten = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let rng = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::PointLight(col, inten, rng))
-    } else if(tag == 6u8) {
-        let w = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let h = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let res = read_u32(b, r) else { return(None, @decode_component_kind_rel) };
-        let refl = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::MirrorSurface(w, h, res, refl))
-    } else if(tag == 7u8) {
-        let hash = read_string(b, r) else { return(None, @decode_component_kind_rel) };
-        let vol = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let sp = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
-        let lp = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
-        let maxd = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::AudioSource(hash, vol, sp, lp, maxd))
-    } else if(tag == 8u8) {
-        let w = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let h = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let title = read_string(b, r) else { return(None, @decode_component_kind_rel) };
-        let inter = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::UiScreen(w, h, title, inter))
-    } else if(tag == 9u8) {
-        let shash = read_string(b, r) else { return(None, @decode_component_kind_rel) };
-        let entry = read_string(b, r) else { return(None, @decode_component_kind_rel) };
-        let en = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::ScriptRunner(shash, entry, en))
-    } else if(tag == 10u8) {
-        let vrm = read_string(b, r) else { return(None, @decode_component_kind_rel) };
-        let lbl = read_string(b, r) else { return(None, @decode_component_kind_rel) };
-        let sc = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::AvatarPedestal(vrm, lbl, sc))
-    } else if(tag == 11u8) {
-        let col = read_color(b, r) else { return(None, @decode_component_kind_rel) };
-        let rate = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let life = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let spd = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let maxp = read_u32(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::ParticleEmitter(col, rate, life, spd, maxp))
-    } else if(tag == 12u8) {
-        let prio = read_i32(b, r) else { return(None, @decode_component_kind_rel) };
-        let two_h = read_bool(b, r) else { return(None, @decode_component_kind_rel) };
-        let holder = read_u64(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::Grabbable(prio, two_h, holder))
-    } else if(tag == 13u8) {
-        let rad = read_f32(b, r) else { return(None, @decode_component_kind_rel) };
-        let prio = read_i32(b, r) else { return(None, @decode_component_kind_rel) };
-        Some(ComponentKind::SpawnPoint(rad, prio))
-    } else {
-        None
-    }
+    new_entity_ids: &Vec<RefId>
+) -> Option<ComponentRowSnapshot> {
+    let tname = read_string(b, r) else { return(None, @decode_component_row_rel) };
+    let ncols16 = read_u16(b, r) else { return(None, @decode_component_row_rel) };
+    let ncols = ncols16 as usize;
+    if(ncols > MAX_NXSLOT_COLS) { return(None, @decode_component_row_rel) };
+    let mut vals: Vec<FieldVal> = Vec::with_capacity(ncols);
+    for(0usize..ncols) {
+        _ => {
+            let tag = read_u8(b, r) else { return(None, @decode_component_row_rel) };
+            if(tag == CELL_TAG_REF_INTERNAL) {
+                let rel_idx = read_u32(b, r) else { return(None, @decode_component_row_rel) };
+                let idx = rel_idx as usize;
+                if(idx >= new_entity_ids.len()) { return(None, @decode_component_row_rel) };
+                Vec::push(&mut vals, FieldVal::RefId(new_entity_ids[idx]));
+            } else if(tag == CELL_TAG_REF_EXTERNAL) {
+                let raw = read_u64(b, r) else { return(None, @decode_component_row_rel) };
+                Vec::push(&mut vals, FieldVal::RefId(RefId::new(raw)));
+            } else if(tag == CELL_TAG_PLAIN) {
+                let mut pos = r.pos;
+                let fv = decode_field_val(b, &mut pos) else {
+                    return(None, @decode_component_row_rel)
+                };
+                r.pos = pos;
+                Vec::push(&mut vals, fv);
+            } else {
+                return(None, @decode_component_row_rel)
+            };
+        }
+    };
+    let tid = table_id_from_name(&tname);
+    Some(ComponentRowSnapshot { table_name: tname, table_id: tid, values: vals })
 }
 
 // =========================================================================
-// Capture & Spawn (`.nxslot`)
+// Capture & Spawn (`.nxslot`) Directly Over Pure ECS `NexusDb` Tables
 // =========================================================================
 
 pub fn capture_slot_subtree_with_meta(
     world: &NexusDb,
-    root_slot: SlotId,
+    root_entity: RefId,
     name: String,
     category: String,
     created_ms: u64
 ) -> Option<InventoryItem> {
-    if(not(world.slot_exists(root_slot))) {
+    if(not(world.entity_exists(root_entity))) {
         return(None, @capture_slot_subtree_with_meta)
     };
 
-    // Deterministic BFS preorder collection of slots in the subtree.
-    let mut captured_ids: Vec<SlotId> = Vec::new();
+    // Deterministic BFS preorder collection of entities in the subtree.
+    let mut captured_ids: Vec<RefId> = Vec::new();
     let mut parent_indices: Vec<i32> = Vec::new();
-    Vec::push(&mut captured_ids, root_slot);
+    Vec::push(&mut captured_ids, root_entity);
     Vec::push(&mut parent_indices, -1i32);
 
     let mut cursor: usize = 0usize;
     while({ cursor < captured_ids.len() }) {
         let cur_id = captured_ids[cursor];
-        let kids = world.slot_children(cur_id);
+        let kids = world.entity_children(cur_id);
         for(0..kids.len()) {
             c => {
                 let cid = kids[c];
-                if(world.slot_exists(cid)
-                    and { find_captured_slot_idx(&captured_ids, cid).is_none() }) {
+                if(world.entity_exists(cid)
+                    and { find_captured_entity_idx(&captured_ids, cid).is_none() }) {
                     if(captured_ids.len() >= MAX_NXSLOT_SLOTS) {
                         return(None, @capture_slot_subtree_with_meta)
                     };
@@ -524,25 +382,25 @@ pub fn capture_slot_subtree_with_meta(
         cursor = cursor + 1usize;
     };
 
-    // Collect all valid components attached to captured slots in deterministic order.
-    let mut comp_slot_indices: Vec<u32> = Vec::new();
-    let mut comp_records: Vec<Component> = Vec::new();
+    // Collect all typed component rows across all NexusDb tables in deterministic order.
+    let mut comp_entity_indices: Vec<u32> = Vec::new();
+    let mut comp_rows: Vec<ComponentRowSnapshot> = Vec::new();
     for(0..captured_ids.len()) {
         s_ord => {
-            let comps = world.slot_components(captured_ids[s_ord]);
-            let mut rev_c: Vec<Component> = Vec::with_capacity(comps.len());
-            let mut src_c = comps;
-            while({ src_c.len() > 0usize }) {
-                if(Vec::pop(&mut src_c)) { c => Vec::push(&mut rev_c, c); };
+            let rows = world.snapshot_entity_components(captured_ids[s_ord]);
+            let mut rev_r: Vec<ComponentRowSnapshot> = Vec::with_capacity(rows.len());
+            let mut src_r = rows;
+            while({ src_r.len() > 0usize }) {
+                if(Vec::pop(&mut src_r)) { row => Vec::push(&mut rev_r, row); };
             };
-            while({ rev_c.len() > 0usize }) {
-                if(Vec::pop(&mut rev_c)) {
-                    c => {
-                        if(comp_records.len() >= MAX_NXSLOT_COMPONENTS) {
+            while({ rev_r.len() > 0usize }) {
+                if(Vec::pop(&mut rev_r)) {
+                    row => {
+                        if(comp_rows.len() >= MAX_NXSLOT_COMPONENTS) {
                             return(None, @capture_slot_subtree_with_meta)
                         };
-                        Vec::push(&mut comp_slot_indices, s_ord as u32);
-                        Vec::push(&mut comp_records, c);
+                        Vec::push(&mut comp_entity_indices, s_ord as u32);
+                        Vec::push(&mut comp_rows, row);
                     }
                 };
             };
@@ -557,33 +415,31 @@ pub fn capture_slot_subtree_with_meta(
     Vec::push(&mut bytes, NXSLOT_MAGIC_3);
     Vec::push(&mut bytes, NXSLOT_VERSION);
     push_u32(&mut bytes, captured_ids.len() as u32);
-    push_u32(&mut bytes, comp_records.len() as u32);
+    push_u32(&mut bytes, comp_rows.len() as u32);
 
     for(0..captured_ids.len()) {
         s_ord => {
-            let sid = captured_ids[s_ord];
-            let sname = world.slot_name(sid) else {
+            let eid = captured_ids[s_ord];
+            let ename = world.entity_name(eid) else {
                 return(None, @capture_slot_subtree_with_meta)
             };
-            let (lpos, lrot, lscale) = world.slot_local_transform(sid) else {
+            let (lpos, lrot, lscale) = world.entity_local_transform(eid) else {
                 (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
             };
             push_i32(&mut bytes, parent_indices[s_ord]);
-            push_string(&mut bytes, &sname);
+            push_string(&mut bytes, &ename);
             push_vec3(&mut bytes, lpos);
             push_quat(&mut bytes, lrot);
             push_vec3(&mut bytes, lscale);
-            push_bool(&mut bytes, world.slot_active(sid));
-            push_bool(&mut bytes, world.slot_persistent(sid));
+            push_bool(&mut bytes, world.entity_active(eid));
+            push_bool(&mut bytes, world.entity_persistent(eid));
         }
     };
 
-    for(0..comp_records.len()) {
+    for(0..comp_rows.len()) {
         k => {
-            push_u32(&mut bytes, comp_slot_indices[k]);
-            push_bool(&mut bytes, comp_records[k].enabled);
-            let ckind = &comp_records[k].kind;
-            encode_component_kind_rel(&mut bytes, ckind, &captured_ids);
+            push_u32(&mut bytes, comp_entity_indices[k]);
+            encode_component_row_rel(&mut bytes, &comp_rows[k], &captured_ids);
         }
     };
 
@@ -600,13 +456,13 @@ pub fn capture_slot_subtree_with_meta(
 
 pub fn capture_slot_subtree(
     world: &NexusDb,
-    root_slot: SlotId,
+    root_entity: RefId,
     name: String
 ) -> Option<InventoryItem> {
-    capture_slot_subtree_with_meta(world, root_slot, name, String::from("Objects"), 0u64)
+    capture_slot_subtree_with_meta(world, root_entity, name, String::from("Objects"), 0u64)
 }
 
-struct DecodedSlotRecord {
+struct DecodedEntityRecord {
     parent_idx: i32,
     name: String,
     local_pos: Vec3,
@@ -618,8 +474,7 @@ struct DecodedSlotRecord {
 
 struct DecodedCompRecord {
     owner_idx: usize,
-    enabled: Bool,
-    kind: ComponentKind
+    row: ComponentRowSnapshot
 }
 
 pub fn spawn_from_inventory(
@@ -628,7 +483,7 @@ pub fn spawn_from_inventory(
     spawn_pos: Vec3,
     spawn_rot: Quat,
     owner_peer: u64
-) -> Option<SlotId> {
+) -> Option<RefId> {
     if(not(item.verify_hash())) { return(None, @spawn_from_inventory) };
     let b = &item.bytes;
     let mut r = Reader { pos: 0usize };
@@ -644,7 +499,7 @@ pub fn spawn_from_inventory(
     let ver = read_u8(b, &mut r) else { return(None, @spawn_from_inventory) };
     if(ver != NXSLOT_VERSION) { return(None, @spawn_from_inventory) };
 
-    let slot_count = match(read_u32(b, &mut r)) {
+    let entity_count = match(read_u32(b, &mut r)) {
         Some(v) => v as usize,
         None => return(None, @spawn_from_inventory)
     };
@@ -652,14 +507,14 @@ pub fn spawn_from_inventory(
         Some(v) => v as usize,
         None => return(None, @spawn_from_inventory)
     };
-    if(slot_count == 0usize or { slot_count > MAX_NXSLOT_SLOTS }
+    if(entity_count == 0usize or { entity_count > MAX_NXSLOT_SLOTS }
         or { comp_count > MAX_NXSLOT_COMPONENTS }) {
         return(None, @spawn_from_inventory)
     };
 
-    // Decode all slot records first so partial/corrupt streams never mutate `world`.
-    let mut slot_recs: Vec<DecodedSlotRecord> = Vec::with_capacity(slot_count);
-    for(0..slot_count) {
+    // Decode all entity records first so partial/corrupt streams never mutate `world`.
+    let mut ent_recs: Vec<DecodedEntityRecord> = Vec::with_capacity(entity_count);
+    for(0..entity_count) {
         i => {
             let parent_idx = read_i32(b, &mut r) else { return(None, @spawn_from_inventory) };
             if(i == 0usize) {
@@ -669,15 +524,15 @@ pub fn spawn_from_inventory(
                     return(None, @spawn_from_inventory)
                 };
             };
-            let sname = read_string(b, &mut r) else { return(None, @spawn_from_inventory) };
+            let ename = read_string(b, &mut r) else { return(None, @spawn_from_inventory) };
             let lpos = read_vec3(b, &mut r) else { return(None, @spawn_from_inventory) };
             let lrot = read_quat(b, &mut r) else { return(None, @spawn_from_inventory) };
             let lscale = read_vec3(b, &mut r) else { return(None, @spawn_from_inventory) };
             let active = read_bool(b, &mut r) else { return(None, @spawn_from_inventory) };
             let persistent = read_bool(b, &mut r) else { return(None, @spawn_from_inventory) };
-            Vec::push(&mut slot_recs, DecodedSlotRecord {
+            Vec::push(&mut ent_recs, DecodedEntityRecord {
                 parent_idx: parent_idx,
-                name: sname,
+                name: ename,
                 local_pos: lpos,
                 local_rot: lrot,
                 local_scale: lscale,
@@ -687,71 +542,60 @@ pub fn spawn_from_inventory(
         }
     };
 
-    // Pre-allocate fresh SlotIds (starting at `world.next_slot_raw`) for joint remapping.
-    let base_slot_raw = world.next_slot_raw;
-    let mut new_slot_ids: Vec<SlotId> = Vec::with_capacity(slot_count);
-    for(0..slot_count) {
-        i => Vec::push(&mut new_slot_ids, SlotId::new(base_slot_raw + (i as u64)))
+    // Pre-allocate fresh RefIds for internal reference remapping.
+    let base_raw = world.next_entity_raw;
+    let mut new_entity_ids: Vec<RefId> = Vec::with_capacity(entity_count);
+    for(0..entity_count) {
+        i => Vec::push(&mut new_entity_ids, RefId::new(base_raw + (i as u64)))
     };
 
-    // Decode all component records with remapped internal Joint SlotIds.
+    // Decode all typed component rows with remapped internal RefIds.
     let mut comp_recs: Vec<DecodedCompRecord> = Vec::with_capacity(comp_count);
     for(0..comp_count) {
         _ => {
             let owner_u32 = read_u32(b, &mut r) else { return(None, @spawn_from_inventory) };
             let owner_idx = owner_u32 as usize;
-            if(owner_idx >= slot_count) { return(None, @spawn_from_inventory) };
-            let enabled = read_bool(b, &mut r) else { return(None, @spawn_from_inventory) };
-            let kind = decode_component_kind_rel(b, &mut r, &new_slot_ids) else {
+            if(owner_idx >= entity_count) { return(None, @spawn_from_inventory) };
+            let row = decode_component_row_rel(b, &mut r, &new_entity_ids) else {
                 return(None, @spawn_from_inventory)
             };
-            Vec::push(&mut comp_recs, DecodedCompRecord {
-                owner_idx: owner_idx,
-                enabled: enabled,
-                kind: kind
-            });
+            Vec::push(&mut comp_recs, DecodedCompRecord { owner_idx: owner_idx, row: row });
         }
     };
 
-    // Commit decoded slots to `world`.
-    for(0..slot_count) {
+    // Commit decoded entities to `world`.
+    for(0..entity_count) {
         i => {
-            let sid = new_slot_ids[i];
+            let eid = new_entity_ids[i];
             let parent_opt = if(i == 0usize) { None }
-            else { Some(new_slot_ids[slot_recs[i].parent_idx as usize]) };
-            let pos = if(i == 0usize) { spawn_pos } else { slot_recs[i].local_pos };
-            let rot = if(i == 0usize) { spawn_rot.normalize() } else { slot_recs[i].local_rot };
-            let sname = clone_string(&slot_recs[i].name);
-            world.create_slot_with_id(
-                sid,
-                sname,
+            else { Some(new_entity_ids[ent_recs[i].parent_idx as usize]) };
+            let pos = if(i == 0usize) { spawn_pos } else { ent_recs[i].local_pos };
+            let rot = if(i == 0usize) { spawn_rot.normalize() } else { ent_recs[i].local_rot };
+            let ename = clone_string(&ent_recs[i].name);
+            let _ = world.create_entity_with_id(
+                eid,
+                ename,
                 parent_opt,
                 pos,
                 rot,
-                slot_recs[i].local_scale,
-                slot_recs[i].active,
-                slot_recs[i].persistent,
+                ent_recs[i].local_scale,
+                ent_recs[i].active,
+                ent_recs[i].persistent,
                 owner_peer
             );
         }
     };
 
-    // Commit decoded components with fresh ComponentIds in original order without cloning.
-    let mut rev_comps: Vec<DecodedCompRecord> = Vec::with_capacity(comp_count);
-    while({ comp_recs.len() > 0usize }) {
-        if(Vec::pop(&mut comp_recs)) { rec => Vec::push(&mut rev_comps, rec) };
-    };
-    while({ rev_comps.len() > 0usize }) {
-        if(Vec::pop(&mut rev_comps)) {
-            rec => {
-                let cid = world.alloc_component_id();
-                let target_slot = new_slot_ids[rec.owner_idx];
-                world.attach_component_with_id(cid, target_slot, rec.enabled, rec.kind);
-            }
-        };
+    // Commit decoded typed component rows in original order.
+    for(0..comp_recs.len()) {
+        i => {
+            let target_entity = new_entity_ids[comp_recs[i].owner_idx];
+            let row_ref = &comp_recs[i].row;
+            let _ = world.restore_component_row(target_entity, row_ref);
+        }
     };
 
-    Some(new_slot_ids[0usize])
+    Some(new_entity_ids[0usize])
 }
 
 // =========================================================================
@@ -807,7 +651,6 @@ fn remove_item_at_ordered(v: &mut Vec<InventoryItem>, idx: usize) {
         k = k - 1usize;
         if(Vec::pop(v)) { elem => Vec::push(&mut rest, elem) };
     };
-    // Discard the item at `idx` (which is now at the top of `rest`).
     Vec::pop(&mut rest);
     while({ rest.len() > 0usize }) {
         if(Vec::pop(&mut rest)) { elem => Vec::push(v, elem) };
@@ -860,7 +703,6 @@ impl PersonalInventory {
         let item_size = item.bytes.len();
         if(item_size > self.max_bytes) { return(false, @save) };
 
-        // Deduplicate by content hash: replace metadata if already stored.
         if(self.find_index(item.hash)) {
             existing => {
                 let old_size = self.items[existing].bytes.len();
@@ -870,7 +712,6 @@ impl PersonalInventory {
             }
         };
 
-        // Evict oldest items while over count or byte budget.
         while({
             self.items.len() > 0usize
                 and {
