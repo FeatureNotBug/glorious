@@ -26,6 +26,8 @@
 #include <unistd.h>
 
 #define GPUPRES_MAX_SWAP_IMAGES 8
+#define GPUPRES_KEY_QUEUE_CAP   64
+#define GPUPRES_GRAPH_MAX_NODES 64u
 
 typedef struct GpuPresenter {
     GLFWwindow* window;
@@ -70,8 +72,10 @@ typedef struct GpuPresenter {
     // CUDA Green Contexts / Streams (backed by Device Primary Context)
     CUdevice cu_dev;
     CUcontext primary_ctx;
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12040
     CUgreenCtx compute_gctx;
     CUgreenCtx render_gctx;
+#endif
     CUstream compute_stream;
     CUstream render_stream;
     int green_ctx_active;
@@ -110,6 +114,12 @@ typedef struct GpuPresenter {
     GLFWcursor* cursor_crosshair;
     GLFWcursor* cursor_hresize;
     int32_t cursor_mode;
+
+    // Raw GLFW key-press ring queue (reset on each gpupres_poll_events)
+    int32_t key_queue_keys[GPUPRES_KEY_QUEUE_CAP];
+    int32_t key_queue_mods[GPUPRES_KEY_QUEUE_CAP];
+    uint32_t key_queue_head;
+    uint32_t key_queue_count;
 } GpuPresenter;
 
 static GpuPresenter g_pres;
@@ -214,7 +224,19 @@ static uint32_t gpupres_map_glfw_key_ext(int key) {
 static void gpupres_key_cb(GLFWwindow* win, int key, int scancode, int action, int mods) {
     (void)win;
     (void)scancode;
-    (void)mods;
+    if (action == GLFW_PRESS) {
+        if (g_pres.key_queue_count < GPUPRES_KEY_QUEUE_CAP) {
+            uint32_t tail = (g_pres.key_queue_head + g_pres.key_queue_count) % GPUPRES_KEY_QUEUE_CAP;
+            g_pres.key_queue_keys[tail] = (int32_t)key;
+            g_pres.key_queue_mods[tail] = (int32_t)mods;
+            g_pres.key_queue_count++;
+        } else {
+            uint32_t tail = g_pres.key_queue_head;
+            g_pres.key_queue_keys[tail] = (int32_t)key;
+            g_pres.key_queue_mods[tail] = (int32_t)mods;
+            g_pres.key_queue_head = (g_pres.key_queue_head + 1u) % GPUPRES_KEY_QUEUE_CAP;
+        }
+    }
     uint32_t bit = gpupres_map_glfw_key(key);
     if (bit) {
         if (action == GLFW_PRESS) {
@@ -252,6 +274,7 @@ static int gpupres_init_green_contexts(CUdevice dev, uint32_t requested_render_s
     g_pres.compute_sms = 0;
     g_pres.render_sms = 0;
 
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12040
     CUdevResource all_sm;
     memset(&all_sm, 0, sizeof(all_sm));
     CUresult rc = cuDeviceGetDevResource(dev, &all_sm, CU_DEV_RESOURCE_TYPE_SM);
@@ -290,6 +313,9 @@ static int gpupres_init_green_contexts(CUdevice dev, uint32_t requested_render_s
             }
         }
     }
+#else
+    (void)requested_render_sms;
+#endif
 
     // Graceful fallback: two non-blocking async CUDA streams
     if (cuStreamCreate(&g_pres.compute_stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) return -1;
@@ -568,15 +594,18 @@ int32_t gpupres_init_ex(uint32_t width, uint32_t height, int32_t headless, const
 #ifdef GLFW_PLATFORM
     {
         // Prefer X11/XWayland on Linux when DISPLAY is available to avoid libwayland-client
-        // proxy crashes on monitor DPMS sleep/hotplug, unless GPU_PRESENT_WAYLAND=1 or
-        // GLFW_PLATFORM is explicitly set.
+        // proxy crashes on monitor DPMS sleep/hotplug, unless GPU_PRESENT_WAYLAND=1,
+        // PELAGIC_WAYLAND=1, or GLFW_PLATFORM is explicitly set.
         const char* env_plat = getenv("GLFW_PLATFORM");
         const char* force_wl = getenv("GPU_PRESENT_WAYLAND");
+        if (!force_wl || force_wl[0] == '\0') {
+            force_wl = getenv("PELAGIC_WAYLAND");
+        }
         int want_wayland = (force_wl && force_wl[0] != '\0' && strcmp(force_wl, "0") != 0);
         if (!env_plat || env_plat[0] == '\0') {
             if (want_wayland && glfwPlatformSupported(GLFW_PLATFORM_WAYLAND)) {
                 glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_WAYLAND);
-                fprintf(stderr, "[gpu-present] GLFW platform: Wayland (GPU_PRESENT_WAYLAND set)\n");
+                fprintf(stderr, "[gpu-present] GLFW platform: Wayland (WAYLAND env opt-in)\n");
             } else if (!want_wayland && getenv("DISPLAY") != NULL && glfwPlatformSupported(GLFW_PLATFORM_X11)) {
                 glfwInitHint(GLFW_PLATFORM, GLFW_PLATFORM_X11);
                 fprintf(stderr, "[gpu-present] GLFW platform: X11/XWayland (set GPU_PRESENT_WAYLAND=1 for native Wayland)\n");
@@ -756,9 +785,43 @@ int32_t gpupres_init(uint32_t width, uint32_t height, int32_t headless, const ch
     return gpupres_init_ex(width, height, headless, title, 0u);
 }
 
+int32_t gpupres_resize(uint32_t width, uint32_t height) {
+    if (width == 0u || height == 0u) return -1;
+    if (g_pres.headless) {
+        if (g_pres.render_stream) cuStreamSynchronize(g_pres.render_stream);
+        if (g_pres.compute_stream) cuStreamSynchronize(g_pres.compute_stream);
+        size_t new_bytes = (size_t)width * (size_t)height * 4u;
+        CUdeviceptr new_ptr = 0;
+        if (cuMemAlloc(&new_ptr, new_bytes) != CUDA_SUCCESS) return -12;
+        if (g_pres.cu_fb_dptr) cuMemFree(g_pres.cu_fb_dptr);
+        g_pres.cu_fb_dptr = new_ptr;
+        g_pres.width = width;
+        g_pres.height = height;
+        g_pres.fb_bytes = new_bytes;
+        g_pres.did_resize = 1;
+        return 0;
+    }
+    if (!g_pres.device || !g_pres.surface) return -2;
+    int rc = gpupres_recreate_swapchain_internal(width, height);
+    if (rc == 0) g_pres.did_resize = 1;
+    return rc;
+}
+
 uint64_t gpupres_fb_dptr(void) { return (uint64_t)g_pres.cu_fb_dptr; }
 uint32_t gpupres_fb_width(void) { return g_pres.width; }
 uint32_t gpupres_fb_height(void) { return g_pres.height; }
+uint32_t gpupres_window_width(void) {
+    if (g_pres.headless || !g_pres.window) return g_pres.width;
+    int ww = 0, wh = 0;
+    glfwGetWindowSize(g_pres.window, &ww, &wh);
+    return (ww > 0) ? (uint32_t)ww : g_pres.width;
+}
+uint32_t gpupres_window_height(void) {
+    if (g_pres.headless || !g_pres.window) return g_pres.height;
+    int ww = 0, wh = 0;
+    glfwGetWindowSize(g_pres.window, &ww, &wh);
+    return (wh > 0) ? (uint32_t)wh : g_pres.height;
+}
 int32_t  gpupres_fb_is_bgra(void) { return g_pres.is_bgra; }
 uint64_t gpupres_compute_stream(void) { return (uint64_t)(uintptr_t)g_pres.compute_stream; }
 uint64_t gpupres_render_stream(void) { return (uint64_t)(uintptr_t)g_pres.render_stream; }
@@ -926,7 +989,47 @@ uint64_t gpupres_cu_get_func(uint64_t mod_h, const char* name) {
     return (uint64_t)(uintptr_t)fn;
 }
 
+// Double-buffered CUDA Graph cache for zero-bubble GPU-chained ping-pong batches!
+typedef struct GpuPresPingPongGraphCache {
+    CUgraph graph;
+    CUgraphExec exec;
+    CUgraphNode nodes[GPUPRES_GRAPH_MAX_NODES];
+    uint64_t func_h;
+    uint32_t gx, gy, gz;
+    uint32_t bx, by, bz;
+    uint32_t smem_bytes;
+    uint32_t n_launches;
+    uint32_t buf_a_param_idx;
+    uint32_t buf_b_param_idx;
+    int32_t  step_param_idx;
+    uint64_t step_stride;
+    uint64_t step_mask;
+    uint64_t odd_copyback_bytes;
+    uint32_t nparams;
+    uint64_t params[32];
+    int active;
+    int disabled;
+} GpuPresPingPongGraphCache;
+
+static GpuPresPingPongGraphCache g_pp_graphs[2];
+static uint32_t g_pp_graph_slot = 0u;
+
+static void gpupres_pingpong_graph_reset_slot(GpuPresPingPongGraphCache* gc) {
+    if (gc->exec)  { cuGraphExecDestroy(gc->exec); gc->exec = NULL; }
+    if (gc->graph) { cuGraphDestroy(gc->graph);    gc->graph = NULL; }
+    gc->active = 0;
+}
+
+void gpupres_cu_pingpong_graph_reset(void) {
+    gpupres_pingpong_graph_reset_slot(&g_pp_graphs[0]);
+    gpupres_pingpong_graph_reset_slot(&g_pp_graphs[1]);
+    g_pp_graphs[0].disabled = 0;
+    g_pp_graphs[1].disabled = 0;
+    g_pp_graph_slot = 0u;
+}
+
 void gpupres_cu_unload_module(uint64_t mod_h) {
+    gpupres_cu_pingpong_graph_reset();
     if (mod_h) cuModuleUnload((CUmodule)(uintptr_t)mod_h);
 }
 
@@ -951,7 +1054,7 @@ int32_t gpupres_cu_launch(
     return (rc == CUDA_SUCCESS) ? 0 : -(int32_t)rc;
 }
 
-int32_t gpupres_cu_launch_pingpong_batch(
+static int32_t gpupres_cu_launch_pingpong_batch_internal(
     uint64_t stream_h,
     uint64_t func_h,
     uint32_t gx, uint32_t gy, uint32_t gz,
@@ -962,6 +1065,7 @@ int32_t gpupres_cu_launch_pingpong_batch(
     uint32_t buf_b_param_idx,
     int32_t  step_param_idx,
     uint64_t step_stride,
+    uint64_t step_mask,
     uint64_t odd_copyback_bytes,
     uint64_t ev_start_h,
     uint64_t ev_end_h,
@@ -983,32 +1087,146 @@ int32_t gpupres_cu_launch_pingpong_batch(
 
     const uint64_t buf_a = base_params[buf_a_param_idx];
     const uint64_t buf_b = base_params[buf_b_param_idx];
-    const uint64_t step0 = (step_param_idx >= 0) ? base_params[(uint32_t)step_param_idx] : 0u;
+    const uint64_t step0 = (step_param_idx >= 0) ? base_params[(uint32_t)step_param_idx] : 0ull;
 
     if (ev_start_h) {
         CUresult rc = cuEventRecord((CUevent)(uintptr_t)ev_start_h, stream);
         if (rc != CUDA_SUCCESS) return -(int32_t)rc;
     }
 
-    for (uint32_t i = 0; i < n_launches; i++) {
-        if (buf_a_param_idx != buf_b_param_idx) {
-            p[buf_a_param_idx] = ((i & 1u) == 0u) ? buf_a : buf_b;
-            p[buf_b_param_idx] = ((i & 1u) == 0u) ? buf_b : buf_a;
+    // Double-buffered CUDA Graph chaining (safe for 2-deep async compute queues)
+    // for even ping-pong batches of 4..64 launches.
+    int launched_via_graph = 0;
+    GpuPresPingPongGraphCache* gc = &g_pp_graphs[g_pp_graph_slot & 1u];
+    g_pp_graph_slot ^= 1u;
+    if (!gc->disabled && n_launches >= 4u && n_launches <= GPUPRES_GRAPH_MAX_NODES && (n_launches & 1u) == 0u) {
+        int match = gc->active
+            && gc->func_h == func_h
+            && gc->gx == gx && gc->gy == gy && gc->gz == gz
+            && gc->bx == bx && gc->by == by && gc->bz == bz
+            && gc->smem_bytes == smem_bytes
+            && gc->n_launches == n_launches
+            && gc->buf_a_param_idx == buf_a_param_idx
+            && gc->buf_b_param_idx == buf_b_param_idx
+            && gc->step_param_idx == step_param_idx
+            && gc->step_stride == step_stride
+            && gc->step_mask == step_mask
+            && gc->odd_copyback_bytes == odd_copyback_bytes
+            && gc->nparams == nparams;
+        if (match) {
+            for (uint32_t i = 0; i < nparams; i++) {
+                if (step_param_idx >= 0 && i == (uint32_t)step_param_idx) continue;
+                if (gc->params[i] != p[i]) { match = 0; break; }
+            }
         }
-        if (step_param_idx >= 0) {
-            p[(uint32_t)step_param_idx] = step0 + (uint64_t)i * step_stride;
+
+        CUDA_KERNEL_NODE_PARAMS kparams;
+        memset(&kparams, 0, sizeof(kparams));
+        kparams.func = fn;
+        kparams.gridDimX = gx; kparams.gridDimY = gy; kparams.gridDimZ = gz;
+        kparams.blockDimX = bx; kparams.blockDimY = by; kparams.blockDimZ = bz;
+        kparams.sharedMemBytes = smem_bytes;
+        kparams.kernelParams = ptrs;
+        kparams.extra = NULL;
+
+        if (!match) {
+            gpupres_pingpong_graph_reset_slot(gc);
+            CUresult grc = cuGraphCreate(&gc->graph, 0u);
+            CUgraphNode prev = NULL;
+            for (uint32_t pi = 0; grc == CUDA_SUCCESS && pi < n_launches; pi++) {
+                if (buf_a_param_idx != buf_b_param_idx) {
+                    p[buf_a_param_idx] = ((pi & 1u) == 0u) ? buf_a : buf_b;
+                    p[buf_b_param_idx] = ((pi & 1u) == 0u) ? buf_b : buf_a;
+                }
+                if (step_param_idx >= 0) {
+                    uint64_t sv = step0 + (uint64_t)pi * step_stride;
+                    if (step_mask != 0ull) sv &= step_mask;
+                    p[(uint32_t)step_param_idx] = sv;
+                }
+                grc = cuGraphAddKernelNode(
+                    &gc->nodes[pi], gc->graph,
+                    prev ? &prev : NULL, prev ? 1u : 0u, &kparams
+                );
+                prev = gc->nodes[pi];
+            }
+            if (grc == CUDA_SUCCESS) {
+#if defined(CUDA_VERSION) && CUDA_VERSION < 12000
+                grc = cuGraphInstantiate(&gc->exec, gc->graph, NULL, NULL, 0);
+#else
+                grc = cuGraphInstantiate(&gc->exec, gc->graph, 0ull);
+#endif
+            }
+            if (grc == CUDA_SUCCESS) {
+                gc->func_h = func_h;
+                gc->gx = gx; gc->gy = gy; gc->gz = gz;
+                gc->bx = bx; gc->by = by; gc->bz = bz;
+                gc->smem_bytes = smem_bytes;
+                gc->n_launches = n_launches;
+                gc->buf_a_param_idx = buf_a_param_idx;
+                gc->buf_b_param_idx = buf_b_param_idx;
+                gc->step_param_idx = step_param_idx;
+                gc->step_stride = step_stride;
+                gc->step_mask = step_mask;
+                gc->odd_copyback_bytes = odd_copyback_bytes;
+                gc->nparams = nparams;
+                for (uint32_t i = 0; i < nparams; i++) gc->params[i] = base_params[i];
+                gc->active = 1;
+                if (cuGraphLaunch(gc->exec, stream) == CUDA_SUCCESS) {
+                    launched_via_graph = 1;
+                } else {
+                    gpupres_pingpong_graph_reset_slot(gc);
+                    gc->disabled = 1;
+                }
+            } else {
+                gpupres_pingpong_graph_reset_slot(gc);
+                gc->disabled = 1;
+            }
+        } else {
+            CUresult urc = CUDA_SUCCESS;
+            if (step_param_idx >= 0) {
+                for (uint32_t pi = 0; urc == CUDA_SUCCESS && pi < n_launches; pi++) {
+                    if (buf_a_param_idx != buf_b_param_idx) {
+                        p[buf_a_param_idx] = ((pi & 1u) == 0u) ? buf_a : buf_b;
+                        p[buf_b_param_idx] = ((pi & 1u) == 0u) ? buf_b : buf_a;
+                    }
+                    uint64_t sv = step0 + (uint64_t)pi * step_stride;
+                    if (step_mask != 0ull) sv &= step_mask;
+                    p[(uint32_t)step_param_idx] = sv;
+                    urc = cuGraphExecKernelNodeSetParams(gc->exec, gc->nodes[pi], &kparams);
+                }
+            }
+            if (urc == CUDA_SUCCESS && cuGraphLaunch(gc->exec, stream) == CUDA_SUCCESS) {
+                launched_via_graph = 1;
+            } else {
+                gpupres_pingpong_graph_reset_slot(gc);
+                gc->disabled = 1;
+            }
         }
-        CUresult rc = cuLaunchKernel(
-            fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, ptrs, NULL
-        );
-        if (rc != CUDA_SUCCESS) return -(int32_t)rc;
     }
 
-    if ((n_launches & 1u) != 0u && odd_copyback_bytes > 0u && buf_a != 0u && buf_b != 0u && buf_a != buf_b) {
-        CUresult rc = cuMemcpyDtoDAsync(
-            (CUdeviceptr)buf_a, (CUdeviceptr)buf_b, (size_t)odd_copyback_bytes, stream
-        );
-        if (rc != CUDA_SUCCESS) return -(int32_t)rc;
+    if (!launched_via_graph) {
+        for (uint32_t i = 0; i < n_launches; i++) {
+            if (buf_a_param_idx != buf_b_param_idx) {
+                p[buf_a_param_idx] = ((i & 1u) == 0u) ? buf_a : buf_b;
+                p[buf_b_param_idx] = ((i & 1u) == 0u) ? buf_b : buf_a;
+            }
+            if (step_param_idx >= 0) {
+                uint64_t sv = step0 + (uint64_t)i * step_stride;
+                if (step_mask != 0ull) sv &= step_mask;
+                p[(uint32_t)step_param_idx] = sv;
+            }
+            CUresult rc = cuLaunchKernel(
+                fn, gx, gy, gz, bx, by, bz, smem_bytes, stream, ptrs, NULL
+            );
+            if (rc != CUDA_SUCCESS) return -(int32_t)rc;
+        }
+
+        if ((n_launches & 1u) != 0u && odd_copyback_bytes > 0u && buf_a != 0u && buf_b != 0u && buf_a != buf_b) {
+            CUresult rc = cuMemcpyDtoDAsync(
+                (CUdeviceptr)buf_a, (CUdeviceptr)buf_b, (size_t)odd_copyback_bytes, stream
+            );
+            if (rc != CUDA_SUCCESS) return -(int32_t)rc;
+        }
     }
 
     if (ev_end_h) {
@@ -1016,7 +1234,75 @@ int32_t gpupres_cu_launch_pingpong_batch(
         if (rc != CUDA_SUCCESS) return -(int32_t)rc;
     }
 
+    static int lp_init = 0, lp_on = 0, lp_n = 0;
+    if (!lp_init) {
+        lp_init = 1;
+        lp_on = (getenv("GPU_PRESENT_PROF") != NULL || getenv("PELAGIC_PROF") != NULL);
+    }
+    if (lp_on && ((++lp_n) % 60) == 0) {
+        fprintf(stderr, "[prof] launch batch #%d: n_launches=%u step_stride=%llu gx=%u graph=%d\n",
+                lp_n, n_launches, (unsigned long long)step_stride, gx, launched_via_graph);
+    }
+
     return 0;
+}
+
+int32_t gpupres_cu_launch_pingpong_batch(
+    uint64_t stream_h,
+    uint64_t func_h,
+    uint32_t gx, uint32_t gy, uint32_t gz,
+    uint32_t bx, uint32_t by, uint32_t bz,
+    uint32_t smem_bytes,
+    uint32_t n_launches,
+    uint32_t buf_a_param_idx,
+    uint32_t buf_b_param_idx,
+    int32_t  step_param_idx,
+    uint64_t step_stride,
+    uint64_t odd_copyback_bytes,
+    uint64_t ev_start_h,
+    uint64_t ev_end_h,
+    const uint64_t* base_params,
+    uint32_t nparams
+) {
+    return gpupres_cu_launch_pingpong_batch_internal(
+        stream_h, func_h,
+        gx, gy, gz, bx, by, bz, smem_bytes,
+        n_launches, buf_a_param_idx, buf_b_param_idx,
+        step_param_idx, step_stride, 0ull,
+        odd_copyback_bytes, ev_start_h, ev_end_h,
+        base_params, nparams
+    );
+}
+
+int32_t gpupres_cu_launch_sim_batch(
+    uint64_t stream_h,
+    uint64_t func_h,
+    uint32_t num_basins,
+    uint32_t block_threads,
+    uint32_t n_launches,
+    uint32_t ticks_per_launch,
+    uint64_t fluid_bytes,
+    uint64_t ev_start_h,
+    uint64_t ev_end_h,
+    const uint64_t* base_params,
+    uint32_t nparams
+) {
+    if (!func_h || !base_params || nparams < 15u || nparams > 32u || n_launches == 0u) return -1;
+    uint64_t params_copy[32];
+    for (uint32_t i = 0; i < nparams; i++) params_copy[i] = base_params[i];
+    params_copy[13] = (uint64_t)ticks_per_launch;
+    int32_t rc = gpupres_cu_launch_pingpong_batch_internal(
+        stream_h, func_h,
+        num_basins, 1u, 1u,
+        block_threads, 1u, 1u,
+        0u, n_launches,
+        0u, 1u,
+        14, (uint64_t)ticks_per_launch, 0xFFFFFFFFull,
+        fluid_bytes, ev_start_h, ev_end_h,
+        params_copy, nparams
+    );
+    if (rc != 0) return rc;
+    return (int32_t)(n_launches * ticks_per_launch);
 }
 
 int32_t gpupres_cu_set_smem_carveout(uint64_t func_h, int32_t pct) {
@@ -1046,6 +1332,34 @@ int32_t gpupres_cu_max_active_blocks_per_sm(
         (size_t)dynamic_smem_bytes
     );
     return (rc == CUDA_SUCCESS) ? (int32_t)blocks : -(int32_t)rc;
+}
+
+int32_t gpupres_cu_tune_occupancy(
+    uint64_t func_h,
+    uint32_t block_threads,
+    uint32_t dynamic_smem_bytes,
+    int32_t  preferred_carveout_pct,
+    int32_t  target_blocks_per_sm
+) {
+    if (!func_h || block_threads == 0u) return -1;
+    CUfunction fn = (CUfunction)(uintptr_t)func_h;
+    int blocks = 0;
+    (void)gpupres_cu_set_smem_carveout(func_h, preferred_carveout_pct);
+    CUresult rc = cuOccupancyMaxActiveBlocksPerMultiprocessor(
+        &blocks, fn, (int)block_threads, (size_t)dynamic_smem_bytes
+    );
+    if (rc == CUDA_SUCCESS && target_blocks_per_sm > 0 && blocks < target_blocks_per_sm) {
+        (void)cuFuncSetAttribute(
+            fn, CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, CU_SHAREDMEM_CARVEOUT_MAX_SHARED
+        );
+        rc = cuOccupancyMaxActiveBlocksPerMultiprocessor(
+            &blocks, fn, (int)block_threads, (size_t)dynamic_smem_bytes
+        );
+    }
+    if (rc != CUDA_SUCCESS) return -(int32_t)rc;
+    fprintf(stderr, "[gpu-present] kernel occupancy: %d active blocks/SM (%d threads/SM)\n",
+            blocks, blocks * (int)block_threads);
+    return (int32_t)blocks;
 }
 
 int32_t gpupres_cu_stream_query(uint64_t stream_h) {
@@ -1126,6 +1440,7 @@ int32_t gpupres_cu_event_query(uint64_t ev_h) {
     CUresult rc = cuEventQuery((CUevent)(uintptr_t)ev_h);
     if (rc == CUDA_SUCCESS) return 1;
     if (rc == CUDA_ERROR_NOT_READY) return 0;
+    fprintf(stderr, "[gpu-present] CUDA event query error: %d\n", (int)rc);
     return -(int32_t)rc;
 }
 
@@ -1134,6 +1449,20 @@ float gpupres_cu_event_elapsed_ms(uint64_t start_ev, uint64_t end_ev) {
     float ms = 0.0f;
     if (cuEventElapsedTime(&ms, (CUevent)(uintptr_t)start_ev, (CUevent)(uintptr_t)end_ev) != CUDA_SUCCESS) {
         return 0.0f;
+    }
+    static int prof_init = 0, prof_on = 0, prof_n = 0;
+    static double prof_sum = 0.0;
+    if (!prof_init) {
+        prof_init = 1;
+        prof_on = (getenv("GPU_PRESENT_PROF") != NULL || getenv("PELAGIC_PROF") != NULL);
+    }
+    if (prof_on) {
+        prof_sum += (double)ms;
+        prof_n++;
+        if ((prof_n % 60) == 0) {
+            fprintf(stderr, "[prof] batch avg=%.3f ms (last=%.3f ms, n=%d)\n",
+                    prof_sum / (double)prof_n, ms, prof_n);
+        }
     }
     return ms;
 }
@@ -1206,6 +1535,8 @@ uint32_t gpupres_poll_events(void) {
     if (g_pres.headless) return 0;
     g_pres.key_edges = 0;
     g_pres.key_edges_ext = 0;
+    g_pres.key_queue_head = 0;
+    g_pres.key_queue_count = 0;
     g_pres.scroll_dy = 0.0;
     glfwPollEvents();
     g_pres.should_close = glfwWindowShouldClose(g_pres.window);
@@ -1255,6 +1586,18 @@ uint32_t gpupres_mouse_buttons(void) { return g_pres.mouse_buttons; }
 uint32_t gpupres_mouse_click_edges(void) { return g_pres.mouse_click_edges; }
 uint32_t gpupres_mouse_release_edges(void) { return g_pres.mouse_release_edges; }
 
+uint32_t gpupres_key_queue_len(void) { return g_pres.key_queue_count; }
+
+int32_t gpupres_pop_key_event(int32_t* out_key, int32_t* out_mods) {
+    if (g_pres.key_queue_count == 0u) return 0;
+    uint32_t idx = g_pres.key_queue_head;
+    if (out_key)  *out_key  = g_pres.key_queue_keys[idx];
+    if (out_mods) *out_mods = g_pres.key_queue_mods[idx];
+    g_pres.key_queue_head = (idx + 1u) % GPUPRES_KEY_QUEUE_CAP;
+    g_pres.key_queue_count--;
+    return 1;
+}
+
 void gpupres_set_title(const char* title) {
     if (!g_pres.headless && g_pres.window && title) {
         glfwSetWindowTitle(g_pres.window, title);
@@ -1301,9 +1644,28 @@ int32_t gpupres_dump_ppm(const char* path) {
     return 0;
 }
 
+int32_t gpupres_readback_rgba(uint8_t* out_rgba, size_t max_bytes) {
+    if (!out_rgba || !g_pres.cu_fb_dptr) return -1;
+    if (max_bytes < g_pres.fb_bytes) return -2;
+    if (g_pres.render_stream) cuStreamSynchronize(g_pres.render_stream);
+    if (cuMemcpyDtoH(out_rgba, g_pres.cu_fb_dptr, g_pres.fb_bytes) != CUDA_SUCCESS) {
+        return -3;
+    }
+    if (g_pres.is_bgra) {
+        size_t npix = (size_t)g_pres.width * (size_t)g_pres.height;
+        for (size_t i = 0; i < npix; i++) {
+            uint8_t tmp = out_rgba[i * 4 + 0];
+            out_rgba[i * 4 + 0] = out_rgba[i * 4 + 2];
+            out_rgba[i * 4 + 2] = tmp;
+        }
+    }
+    return 0;
+}
+
 void gpupres_shutdown(void) {
     if (g_pres.compute_stream) cuStreamSynchronize(g_pres.compute_stream);
     if (g_pres.render_stream) cuStreamSynchronize(g_pres.render_stream);
+    gpupres_cu_pingpong_graph_reset();
     if (!g_pres.headless && g_pres.device) {
         gpupres_destroy_swapchain_internal();
         if (g_pres.cmd_pool) vkDestroyCommandPool(g_pres.device, g_pres.cmd_pool, NULL);
@@ -1323,8 +1685,10 @@ void gpupres_shutdown(void) {
     }
     if (g_pres.compute_stream) cuStreamDestroy(g_pres.compute_stream);
     if (g_pres.render_stream) cuStreamDestroy(g_pres.render_stream);
+#if defined(CUDA_VERSION) && CUDA_VERSION >= 12040
     if (g_pres.compute_gctx) cuGreenCtxDestroy(g_pres.compute_gctx);
     if (g_pres.render_gctx) cuGreenCtxDestroy(g_pres.render_gctx);
+#endif
     if (g_pres.primary_ctx) cuDevicePrimaryCtxRelease(g_pres.cu_dev);
     memset(&g_pres, 0, sizeof(g_pres));
 }

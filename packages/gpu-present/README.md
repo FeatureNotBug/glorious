@@ -4,9 +4,10 @@ Reusable, domain-agnostic GPU presentation library for Glorious programs:
 
 - **Zero-Copy VRAM Swapchain**: Exports a device-local Vulkan buffer (`VK_KHR_external_memory_fd`) directly into CUDA (`cuImportExternalMemory`) so PTX render kernels write straight into the presentation framebuffer with zero host copies.
 - **GPU-to-GPU Synchronization**: Uses exported binary semaphores (`VK_KHR_external_semaphore_fd` <-> `cuImportExternalSemaphore`) so CUDA and Vulkan synchronize entirely on the GPU.
-- **CUDA Green Contexts**: Automatically partitions SMs (`cuDevSmResourceSplitByCount` + `cuGreenCtxCreate`) into a dedicated compute stream and a low-latency render stream (gracefully falling back to async CUDA streams on older drivers/GPUs).
-- **Linear Resource Safety**: `Presenter`, `FrameToken`, `CudaModule`, `CudaEvent`, and `DeviceBuf` are linear `Use<[1, 1]>` types in Glorious — forgetting to shut down, present a begun frame, or destroy a GPU resource is a compile-time error.
-- **Interactive Window + Headless Mode**: Live resize, fullscreen toggle, VSync modes (`Fifo`, `Mailbox`, `Immediate`), standard tool cursors, edge/hold keyboard & mouse polling, plus headless CUDA VRAM mode and `.ppm` screenshot dumps.
+- **CUDA Green Contexts**: Automatically partitions SMs (`cuDevSmResourceSplitByCount` + `cuGreenCtxCreate`) into a dedicated compute stream (e.g. 60 SMs on RTX 3080) and a low-latency render stream (8 SMs), gracefully falling back to async CUDA streams on older drivers/GPUs.
+- **Double-Buffered Hardware-Chained CUDA Graph Ping-Pong Batching**: `CudaStream::launch_pingpong_batch`, `CudaStream::launch_sim_batch`, and `gpu_present::cu_launch_sim_batch` automatically build, cache, and double-buffer (`g_pp_graphs[2]`) chained CUDA Graphs for even batches (`4..=64` launches), updating per-step parameters in place via `cuGraphExecKernelNodeSetParams`, rebuilding automatically when grid/block/launch-count/buffer/non-step parameters change, and falling back to direct `cuLaunchKernel` + odd-count `cuMemcpyDtoDAsync` copyback otherwise.
+- **Linear Resource Safety + Flat Procedural API**: `Presenter`, `FrameToken`, `CudaModule`, `CudaEvent`, and `DeviceBuf` are linear `Use<[1, 1]>` types in Glorious — forgetting to shut down, present a begun frame, or destroy a GPU resource is a compile-time error. Every capability is also exposed via flat procedural `gpu_present::*` functions for drop-in integration.
+- **Interactive Window + Headless Mode**: Live & explicit resize, fullscreen toggle, VSync modes (`Fifo`, `Mailbox`, `Immediate`), standard tool cursors, edge/hold keyboard & mouse polling, raw GLFW key-press queue, plus headless CUDA VRAM mode, raw RGBA8 readback, and `.ppm` screenshot dumps.
 
 ## 15-Line Zero-Copy GPU Kernel Window
 
@@ -43,18 +44,20 @@ fn run(ptx: &str) -> Result<(), i32> {
 
 ## Building & Linking
 
-Compile the native C backend (0 warnings with `-Wall -Wextra`):
+`Glorious.toml` declares `[native]` for `native/gpu_present.c` with `-lglfw -lvulkan -lcuda`, so adding `gpu_present` as a dependency in your project's `Glorious.toml` automatically compiles, caches, and links the native backend via `glorious-build`:
+
+```toml
+[dependencies]
+gpu_present = { path = "../grandiose-lower/packages/gpu-present" }
+```
+
+Or compile and link manually (0 warnings with `-Wall -Wextra`):
 
 ```bash
 CUDA_INC="${CUDA_INC:-/usr/local/cuda/include}"
-clang -O3 -Wall -Wextra -I"$CUDA_INC" \
+clang -O3 -Wall -Wextra -Ipackages/gpu-present/native -I"$CUDA_INC" \
     -c packages/gpu-present/native/gpu_present.c \
     -o target/gpu_present.o
-```
-
-Link into any Glorious native binary:
-
-```bash
 glorious2 native my_app.glorious -o target/my_app \
     --link-arg target/gpu_present.o \
     -l glfw -l vulkan -l cuda
@@ -63,4 +66,5 @@ glorious2 native my_app.glorious -o target/my_app \
 ### Environment Variables
 
 - `GLFW_PLATFORM`: Explicit GLFW backend override (`x11` or `wayland`).
-- `GPU_PRESENT_WAYLAND=1`: Opt into native Wayland when `GLFW_PLATFORM` is unset (defaults to X11/XWayland when `DISPLAY` is available for DPMS hotplug stability).
+- `GPU_PRESENT_WAYLAND=1` (or `PELAGIC_WAYLAND=1`): Opt into native Wayland when `GLFW_PLATFORM` is unset (defaults to X11/XWayland when `DISPLAY` is available for DPMS hotplug stability).
+- `GPU_PRESENT_PROF=1` (or `PELAGIC_PROF=1`): Enable periodic stderr profiling summaries (every 60 batches) for timed CUDA events and ping-pong / sim batch launches.

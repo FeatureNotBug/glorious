@@ -89,12 +89,15 @@ enum {
 // Lifecycle
 int32_t  gpupres_init(uint32_t width, uint32_t height, int32_t headless, const char* title);
 int32_t  gpupres_init_ex(uint32_t width, uint32_t height, int32_t headless, const char* title, uint32_t render_sms);
+int32_t  gpupres_resize(uint32_t width, uint32_t height);
 void     gpupres_shutdown(void);
 
 // Shared zero-copy framebuffer & CUDA Green Context streams
 uint64_t gpupres_fb_dptr(void);
 uint32_t gpupres_fb_width(void);
 uint32_t gpupres_fb_height(void);
+uint32_t gpupres_window_width(void);
+uint32_t gpupres_window_height(void);
 int32_t  gpupres_fb_is_bgra(void);
 uint64_t gpupres_compute_stream(void);
 uint64_t gpupres_render_stream(void);
@@ -102,10 +105,11 @@ int32_t  gpupres_green_ctx_active(void);
 uint32_t gpupres_compute_sms(void);
 uint32_t gpupres_render_sms(void);
 
-// Zero-copy frame pacing & GPU-to-GPU presentation
+// Zero-copy frame pacing, GPU-to-GPU presentation & readback
 int32_t  gpupres_begin_render(void);
 int32_t  gpupres_end_and_present(void);
 int32_t  gpupres_dump_ppm(const char* path);
+int32_t  gpupres_readback_rgba(uint8_t* out_rgba, size_t max_bytes);
 
 // CUDA Driver API helpers (PTX module loading, streams, async transfers, events, memory)
 uint64_t gpupres_cu_alloc(uint64_t bytes);
@@ -139,11 +143,32 @@ int32_t  gpupres_cu_launch_pingpong_batch(
     const uint64_t* base_params,
     uint32_t nparams
 );
+int32_t  gpupres_cu_launch_sim_batch(
+    uint64_t stream_h,
+    uint64_t func_h,
+    uint32_t num_basins,
+    uint32_t block_threads,
+    uint32_t n_launches,
+    uint32_t ticks_per_launch,
+    uint64_t fluid_bytes,
+    uint64_t ev_start_h,
+    uint64_t ev_end_h,
+    const uint64_t* base_params,
+    uint32_t nparams
+);
+void     gpupres_cu_pingpong_graph_reset(void);
 int32_t  gpupres_cu_set_smem_carveout(uint64_t func_h, int32_t pct);
 int32_t  gpupres_cu_max_active_blocks_per_sm(
     uint64_t func_h,
     uint32_t block_threads,
     uint32_t dynamic_smem_bytes
+);
+int32_t  gpupres_cu_tune_occupancy(
+    uint64_t func_h,
+    uint32_t block_threads,
+    uint32_t dynamic_smem_bytes,
+    int32_t  preferred_carveout_pct,
+    int32_t  target_blocks_per_sm
 );
 int32_t  gpupres_cu_stream_query(uint64_t stream_h);
 int32_t  gpupres_cu_stream_sync(uint64_t stream_h);
@@ -180,6 +205,8 @@ float    gpupres_scroll_dy(void);
 uint32_t gpupres_mouse_buttons(void);
 uint32_t gpupres_mouse_click_edges(void);
 uint32_t gpupres_mouse_release_edges(void);
+uint32_t gpupres_key_queue_len(void);
+int32_t  gpupres_pop_key_event(int32_t* out_key, int32_t* out_mods);
 
 #ifdef __cplusplus
 }

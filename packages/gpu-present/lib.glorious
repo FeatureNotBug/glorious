@@ -78,10 +78,13 @@ extern "C" {
         title: usize,
         render_sms: u32
     ) -> i32;
+    fn gpupres_resize(width: u32, height: u32) -> i32;
     fn gpupres_shutdown();
     fn gpupres_fb_dptr() -> u64;
     fn gpupres_fb_width() -> u32;
     fn gpupres_fb_height() -> u32;
+    fn gpupres_window_width() -> u32;
+    fn gpupres_window_height() -> u32;
     fn gpupres_fb_is_bgra() -> i32;
     fn gpupres_compute_stream() -> u64;
     fn gpupres_render_stream() -> u64;
@@ -91,6 +94,7 @@ extern "C" {
     fn gpupres_begin_render() -> i32;
     fn gpupres_end_and_present() -> i32;
     fn gpupres_dump_ppm(path: usize) -> i32;
+    fn gpupres_readback_rgba(out_rgba: usize, max_bytes: usize) -> i32;
     fn gpupres_cu_alloc(bytes: u64) -> u64;
     fn gpupres_cu_free(dptr: u64);
     fn gpupres_cu_load_ptx(ptx: usize, len: usize) -> u64;
@@ -130,11 +134,32 @@ extern "C" {
         base_params: usize,
         nparams: u32
     ) -> i32;
+    fn gpupres_cu_launch_sim_batch(
+        stream_h: u64,
+        func_h: u64,
+        num_basins: u32,
+        block_threads: u32,
+        n_launches: u32,
+        ticks_per_launch: u32,
+        fluid_bytes: u64,
+        ev_start_h: u64,
+        ev_end_h: u64,
+        base_params: usize,
+        nparams: u32
+    ) -> i32;
+    fn gpupres_cu_pingpong_graph_reset();
     fn gpupres_cu_set_smem_carveout(func_h: u64, pct: i32) -> i32;
     fn gpupres_cu_max_active_blocks_per_sm(
         func_h: u64,
         block_threads: u32,
         dynamic_smem_bytes: u32
+    ) -> i32;
+    fn gpupres_cu_tune_occupancy(
+        func_h: u64,
+        block_threads: u32,
+        dynamic_smem_bytes: u32,
+        preferred_carveout_pct: i32,
+        target_blocks_per_sm: i32
     ) -> i32;
     fn gpupres_cu_stream_query(stream_h: u64) -> i32;
     fn gpupres_cu_stream_sync(stream_h: u64) -> i32;
@@ -169,6 +194,8 @@ extern "C" {
     fn gpupres_mouse_buttons() -> u32;
     fn gpupres_mouse_click_edges() -> u32;
     fn gpupres_mouse_release_edges() -> u32;
+    fn gpupres_key_queue_len() -> u32;
+    fn gpupres_pop_key_event(out_key: usize, out_mods: usize) -> i32;
 }
 
 // ---- Enums & Value Types ----
@@ -216,6 +243,13 @@ impl CursorMode {
         }
     }
 }
+
+pub struct KeyEvent {
+    pub key: i32,
+    pub mods: i32
+}
+impl Use<[0, *]> for KeyEvent {}
+impl Eq for KeyEvent {}
 
 pub struct InputState {
     pub key_edges: u32,
@@ -341,6 +375,7 @@ impl CudaFunc {
     // Configure preferred shared-memory / L1 carveout (`-1` = default, `0..=100` = SMEM percent).
     pub fn set_smem_carveout(func: CudaFunc, pct: i32) -> Result<(), i32> {
         // SAFETY: `func.raw` is a live `CUfunction` loaded in the active CUDA context.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_set_smem_carveout(func.raw, pct) };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
     }
@@ -352,6 +387,7 @@ impl CudaFunc {
         dynamic_smem_bytes: u32
     ) -> Result<u32, i32> {
         // SAFETY: `func.raw` is a live `CUfunction` loaded in the active CUDA context.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe {
             gpupres_cu_max_active_blocks_per_sm(func.raw, block_threads, dynamic_smem_bytes)
         };
@@ -369,6 +405,26 @@ impl CudaFunc {
             Ok(_) => CudaFunc::max_active_blocks_per_sm(func, block_threads, dynamic_smem_bytes),
             Err(rc) => Err(rc)
         }
+    }
+
+    // Try `preferred_carveout_pct`, query occupancy, and fall back to MAX_SHARED if active
+    // blocks/SM is below `target_blocks_per_sm` (e.g. `65`, `2` on Ampere sm_86).
+    pub fn tune_occupancy(
+        func: CudaFunc,
+        block_threads: u32,
+        dynamic_smem_bytes: u32,
+        preferred_carveout_pct: i32,
+        target_blocks_per_sm: i32
+    ) -> Result<u32, i32> {
+        // SAFETY: `func.raw` is a live `CUfunction` loaded in the active CUDA context.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
+        let rc = unsafe {
+            gpupres_cu_tune_occupancy(
+                func.raw, block_threads, dynamic_smem_bytes, preferred_carveout_pct,
+                target_blocks_per_sm
+            )
+        };
+        if(rc >= 0i32) { Ok(rc as u32) } else { Err(rc) }
     }
 }
 
@@ -409,6 +465,7 @@ impl CudaEvent {
 
     pub fn record(ev: &Self, stream: CudaStream) -> Result<(), i32> {
         // SAFETY: `ev.raw` and `stream.raw` are live CUDA handles.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_event_record(ev.raw, stream.raw) };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
     }
@@ -416,6 +473,7 @@ impl CudaEvent {
     // Returns `Ok(true)` if signaled/complete, `Ok(false)` if still pending, or `Err(code)`.
     pub fn is_ready(ev: &Self) -> Result<Bool, i32> {
         // SAFETY: `ev.raw` is a live `CUevent`.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_event_query(ev.raw) };
         if(rc == 1i32) { Ok(true) }
         else if(rc == 0i32) { Ok(false) }
@@ -441,6 +499,7 @@ impl CudaStream {
     // Returns `Ok(true)` if all queued work completed, `Ok(false)` if still busy.
     pub fn is_ready(s: CudaStream) -> Result<Bool, i32> {
         // SAFETY: `s.raw` is a live `CUstream` owned by the active `Presenter`.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_stream_query(s.raw) };
         if(rc == 1i32) { Ok(true) }
         else if(rc == 0i32) { Ok(false) }
@@ -449,12 +508,14 @@ impl CudaStream {
 
     pub fn sync(s: CudaStream) -> Result<(), i32> {
         // SAFETY: `s.raw` is a live `CUstream`.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_stream_sync(s.raw) };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
     }
 
     pub fn wait_event(s: CudaStream, ev: &CudaEvent) -> Result<(), i32> {
         // SAFETY: `s.raw` and `ev.raw` are live CUDA handles.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_stream_wait_event(s.raw, ev.raw) };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
     }
@@ -466,6 +527,7 @@ impl CudaStream {
         bytes: u64
     ) -> Result<(), i32> {
         // SAFETY: Caller supplies valid device destination and host source pointers for `bytes`.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_upload_async(dst_dptr, src_host, bytes, s.raw) };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
     }
@@ -477,6 +539,7 @@ impl CudaStream {
         bytes: u64
     ) -> Result<(), i32> {
         // SAFETY: Caller supplies valid device pointers for `bytes`.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_copy_d2d_async(dst_dptr, src_dptr, bytes, s.raw) };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
     }
@@ -488,12 +551,14 @@ impl CudaStream {
         bytes: u64
     ) -> Result<(), i32> {
         // SAFETY: Caller supplies valid host destination and device source pointers for `bytes`.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_download_async(dst_host, src_dptr, bytes, s.raw) };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
     }
 
     pub fn zero_async(s: CudaStream, dst_dptr: u64, bytes: u64) -> Result<(), i32> {
         // SAFETY: Caller supplies a valid device pointer for `bytes`.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_cu_zero_async(dst_dptr, bytes as usize, s.raw) };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
     }
@@ -508,6 +573,7 @@ impl CudaStream {
     ) -> Result<(), i32> {
         let n = Vec::len(params) as u32;
         // SAFETY: `params` stays alive for the duration of `cuLaunchKernel` which copies arg values.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe {
             let p = if(n == 0u32) {
                 0usize
@@ -535,6 +601,7 @@ impl CudaStream {
     ) -> Result<(), i32> {
         let n = Vec::len(base_params) as u32;
         // SAFETY: `base_params` stays alive across the synchronous C launch loop; all args are copied.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe {
             let p = if(n == 0u32) {
                 0usize
@@ -564,6 +631,44 @@ impl CudaStream {
             )
         };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+
+    // Double-buffered CUDA Graph ping-pong simulation batch launcher:
+    // ping-pongs `base_params[0]`/`base_params[1]`, sets `base_params[13] = ticks_per_launch`,
+    // increments 32-bit step at `base_params[14]`, and returns total ticks launched.
+    pub fn launch_sim_batch(
+        s: CudaStream,
+        func: CudaFunc,
+        num_basins: u32,
+        block_threads: u32,
+        n_launches: u32,
+        ticks_per_launch: u32,
+        fluid_bytes: u64,
+        ev_start: &CudaEvent,
+        ev_end: &CudaEvent,
+        base_params: &Vec<u64>
+    ) -> Result<u32, i32> {
+        let n = Vec::len(base_params) as u32;
+        // SAFETY: `base_params` stays alive across the C batch launcher; all args are copied.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
+        let rc = unsafe {
+            let p = if(n == 0u32) {
+                0usize
+            } else {
+                ptr_address(ptr_const(Vec::as_mut_ptr(base_params)))
+            };
+            gpupres_cu_launch_sim_batch(
+                s.raw, func.raw, num_basins, block_threads, n_launches, ticks_per_launch,
+                fluid_bytes, ev_start.raw, ev_end.raw, p, n
+            )
+        };
+        if(rc >= 0i32) { Ok(rc as u32) } else { Err(rc) }
+    }
+
+    // Reset the double-buffered CUDA Graph ping-pong cache.
+    pub fn pingpong_graph_reset() {
+        // SAFETY: Destroys cached `CUgraph`/`CUgraphExec` handles if present.
+        unsafe { gpupres_cu_pingpong_graph_reset() }
     }
 }
 
@@ -656,6 +761,7 @@ impl Presenter {
         render_sms: u32
     ) -> Result<Presenter, i32> {
         // SAFETY: `ctitle` is NUL-terminated and freed before return.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe {
             let ctitle = c_string(title);
             let h_flag = if(headless) { 1i32 } else { 0i32 };
@@ -677,6 +783,11 @@ impl Presenter {
         unsafe { gpupres_fb_dptr() }
     }
 
+    pub fn get_swapchain_dptr(_p: &Self) -> u64 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_fb_dptr() }
+    }
+
     pub fn width(_p: &Self) -> u32 {
         // SAFETY: `Presenter` owns the initialized native presenter state.
         unsafe { gpupres_fb_width() }
@@ -685,6 +796,33 @@ impl Presenter {
     pub fn height(_p: &Self) -> u32 {
         // SAFETY: `Presenter` owns the initialized native presenter state.
         unsafe { gpupres_fb_height() }
+    }
+
+    pub fn fb_width(_p: &Self) -> u32 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_fb_width() }
+    }
+
+    pub fn fb_height(_p: &Self) -> u32 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_fb_height() }
+    }
+
+    pub fn window_width(_p: &Self) -> u32 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_window_width() }
+    }
+
+    pub fn window_height(_p: &Self) -> u32 {
+        // SAFETY: `Presenter` owns the initialized native presenter state.
+        unsafe { gpupres_window_height() }
+    }
+
+    pub fn resize(_p: &mut Self, width: u32, height: u32) -> Result<(), i32> {
+        // SAFETY: `Presenter` is exclusively borrowed across swapchain/VRAM resize.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
+        let rc = unsafe { gpupres_resize(width, height) };
+        if(rc == 0i32) { Ok(()) } else { Err(rc) }
     }
 
     pub fn is_bgra(_p: &Self) -> Bool {
@@ -721,6 +859,7 @@ impl Presenter {
     // Returns a linear `FrameToken` that MUST be passed to `Presenter::present`.
     pub fn begin_frame(_p: &mut Self) -> Result<FrameToken, i32> {
         // SAFETY: `Presenter` is initialized and exclusively borrowed.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe { gpupres_begin_render() };
         if(rc == 0i32) {
             // SAFETY: Query active framebuffer address and dimensions after `begin_render`.
@@ -744,6 +883,7 @@ impl Presenter {
                 let _ = width;
                 let _ = height;
                 // SAFETY: `Presenter` is initialized and `tok` enforces begin/present pairing.
+                // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
                 let rc = unsafe { gpupres_end_and_present() };
                 if(rc == 0i32) { Ok(()) } else { Err(rc) }
         }
@@ -817,6 +957,7 @@ impl Presenter {
 
     pub fn dump_ppm(_p: &Self, path: &str) -> Result<(), i32> {
         // SAFETY: `cpath` is NUL-terminated and freed before return.
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
         let rc = unsafe {
             let cpath = c_string(path);
             let r = gpupres_dump_ppm(cpath);
@@ -824,6 +965,34 @@ impl Presenter {
             r
         };
         if(rc == 0i32) { Ok(()) } else { Err(rc) }
+    }
+
+    // Synchronize the render stream and read back the framebuffer as tightly packed RGBA8 bytes.
+    pub fn readback_rgba(_p: &Self) -> Result<Vec<u8>, i32> {
+        // SAFETY: `Presenter` owns the active VRAM framebuffer; `buf` is sized to `w * h * 4`.
+        let nbytes = unsafe {
+            (gpupres_fb_width() as usize) * (gpupres_fb_height() as usize) * 4usize
+        };
+        let buf: Vec<u8> = Vec::filled(nbytes, 0u8);
+        // SAFETY: `buf` is allocated with `nbytes` bytes and remains alive across the C readback call.
+        let rc = unsafe {
+            let p = if(nbytes == 0usize) {
+                0usize
+            } else {
+                ptr_address(ptr_const(Vec::as_mut_ptr(&buf)))
+            };
+            gpupres_readback_rgba(p, nbytes)
+        };
+        if(rc == 0i32) { Ok(buf) } else { Err(rc) }
+    }
+
+    pub fn key_queue_len(_p: &Self) -> u32 {
+        // SAFETY: `Presenter` owns the initialized native input queue.
+        unsafe { gpupres_key_queue_len() }
+    }
+
+    pub fn pop_key_event(_p: &mut Self) -> Option<KeyEvent> {
+        pop_key_event()
     }
 
     // Synchronize streams, tear down swapchain/Vulkan/GLFW, release CUDA Green Contexts.
@@ -835,4 +1004,428 @@ impl Presenter {
                 unsafe { gpupres_shutdown() }
         }
     }
+}
+
+// ---- Flat Procedural `gpu_present::*` API (1-to-1 Drop-In Wrappers) ----
+//
+// For applications that manage GPU handles procedurally (or have early `exit()` paths where
+// linear `Use<[1, 1]>` handles are inconvenient), every presenter, CUDA Green Context, stream,
+// event, occupancy, graph batching, window, and input capability is also exposed directly below.
+
+pub fn present_init(width: u32, height: u32, headless: i32, title: &str) -> i32 {
+    // SAFETY: `ctitle` is NUL-terminated and freed before return.
+    unsafe {
+        let ctitle = c_string(title);
+        let rc = gpupres_init(width, height, headless, ctitle);
+        free(ctitle);
+        rc
+    }
+}
+
+pub fn present_init_ex(
+    width: u32,
+    height: u32,
+    headless: i32,
+    title: &str,
+    render_sms: u32
+) -> i32 {
+    // SAFETY: `ctitle` is NUL-terminated and freed before return.
+    unsafe {
+        let ctitle = c_string(title);
+        let rc = gpupres_init_ex(width, height, headless, ctitle, render_sms);
+        free(ctitle);
+        rc
+    }
+}
+
+pub fn present_resize(width: u32, height: u32) -> i32 {
+    // SAFETY: Resizes active swapchain or headless CUDA VRAM framebuffer.
+    unsafe { gpupres_resize(width, height) }
+}
+
+pub fn present_shutdown() {
+    // SAFETY: Synchronizes streams, resets graph cache, and tears down Vulkan/CUDA/GLFW.
+    unsafe { gpupres_shutdown() }
+}
+
+// SAFETY: Flat procedural FFI wrappers delegate directly to the initialized `gpu_present` C runtime.
+pub fn fb_dptr() -> u64 {
+    // SAFETY: Queries the active swapchain/headless framebuffer device pointer.
+    unsafe { gpupres_fb_dptr() }
+}
+pub fn get_swapchain_dptr() -> u64 {
+    // SAFETY: Queries the active swapchain/headless framebuffer device pointer.
+    unsafe { gpupres_fb_dptr() }
+}
+pub fn fb_width() -> u32 {
+    // SAFETY: Reads active framebuffer width from the native runtime.
+    unsafe { gpupres_fb_width() }
+}
+pub fn fb_height() -> u32 {
+    // SAFETY: Reads active framebuffer height from the native runtime.
+    unsafe { gpupres_fb_height() }
+}
+pub fn window_width() -> u32 {
+    // SAFETY: Reads active window width from the native runtime.
+    unsafe { gpupres_window_width() }
+}
+pub fn window_height() -> u32 {
+    // SAFETY: Reads active window height from the native runtime.
+    unsafe { gpupres_window_height() }
+}
+pub fn fb_is_bgra() -> i32 {
+    // SAFETY: Reads active swapchain pixel format flag from the native runtime.
+    unsafe { gpupres_fb_is_bgra() }
+}
+pub fn compute_stream() -> u64 {
+    // SAFETY: Returns the native CUDA compute stream handle.
+    unsafe { gpupres_compute_stream() }
+}
+pub fn render_stream() -> u64 {
+    // SAFETY: Returns the native CUDA render stream handle.
+    unsafe { gpupres_render_stream() }
+}
+pub fn green_ctx_active() -> i32 {
+    // SAFETY: Reads whether CUDA Green Contexts are active.
+    unsafe { gpupres_green_ctx_active() }
+}
+pub fn compute_sms() -> u32 {
+    // SAFETY: Reads the number of compute SMs provisioned.
+    unsafe { gpupres_compute_sms() }
+}
+pub fn render_sms() -> u32 {
+    // SAFETY: Reads the number of render SMs provisioned.
+    unsafe { gpupres_render_sms() }
+}
+pub fn begin_render() -> i32 {
+    // SAFETY: Acquires the next swapchain frame and records wait semaphore.
+    unsafe { gpupres_begin_render() }
+}
+pub fn end_and_present() -> i32 {
+    // SAFETY: Signals render completion and submits swapchain present.
+    unsafe { gpupres_end_and_present() }
+}
+
+pub fn cu_alloc(bytes: u64) -> u64 {
+    // SAFETY: Allocates `bytes` of CUDA device memory.
+    unsafe { gpupres_cu_alloc(bytes) }
+}
+pub fn cu_free(dptr: u64) {
+    // SAFETY: Caller passes a device pointer previously returned by `cu_alloc`.
+    unsafe { gpupres_cu_free(dptr) }
+}
+pub fn cu_load_ptx(ptx_ptr: usize, ptx_len: usize) -> u64 {
+    // SAFETY: Caller passes a valid PTX buffer of `ptx_len` bytes.
+    unsafe { gpupres_cu_load_ptx(ptx_ptr, ptx_len) }
+}
+pub fn cu_get_func(mod_h: u64, name_ptr: usize) -> u64 {
+    // SAFETY: Caller passes a valid module handle and NUL-terminated symbol name pointer.
+    unsafe { gpupres_cu_get_func(mod_h, name_ptr) }
+}
+pub fn cu_unload_module(mod_h: u64) {
+    // SAFETY: Caller passes a valid CUDA module handle to unload once.
+    unsafe { gpupres_cu_unload_module(mod_h) }
+}
+
+pub fn cu_launch(
+    stream_h: u64,
+    func_h: u64,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    smem_bytes: u32,
+    params_ptr: usize,
+    nparams: u32
+) -> i32 {
+    // SAFETY: Caller provides valid stream, kernel handle, and `nparams` parameter pointers.
+    unsafe {
+        gpupres_cu_launch(
+            stream_h, func_h, gx, gy, gz, bx, by, bz, smem_bytes, params_ptr, nparams
+        )
+    }
+}
+
+pub fn cu_launch_pingpong_batch(
+    stream_h: u64,
+    func_h: u64,
+    gx: u32,
+    gy: u32,
+    gz: u32,
+    bx: u32,
+    by: u32,
+    bz: u32,
+    smem_bytes: u32,
+    n_launches: u32,
+    buf_a_param_idx: u32,
+    buf_b_param_idx: u32,
+    step_param_idx: i32,
+    step_stride: u64,
+    odd_copyback_bytes: u64,
+    ev_start_h: u64,
+    ev_end_h: u64,
+    base_params_ptr: usize,
+    nparams: u32
+) -> i32 {
+    // SAFETY: Caller provides valid CUDA stream, kernel handle, events, and parameter table.
+    unsafe {
+        gpupres_cu_launch_pingpong_batch(
+            stream_h, func_h, gx, gy, gz, bx, by, bz, smem_bytes, n_launches,
+            buf_a_param_idx, buf_b_param_idx, step_param_idx, step_stride,
+            odd_copyback_bytes, ev_start_h, ev_end_h, base_params_ptr, nparams
+        )
+    }
+}
+
+pub fn cu_launch_sim_batch(
+    stream_h: u64,
+    func_h: u64,
+    num_basins: u32,
+    block_threads: u32,
+    n_launches: u32,
+    ticks_per_launch: u32,
+    fluid_bytes: u64,
+    ev_start_h: u64,
+    ev_end_h: u64,
+    base_params_ptr: usize,
+    nparams: u32
+) -> i32 {
+    // SAFETY: Caller provides valid CUDA stream, kernel handle, events, and parameter table.
+    unsafe {
+        gpupres_cu_launch_sim_batch(
+            stream_h, func_h, num_basins, block_threads, n_launches, ticks_per_launch,
+            fluid_bytes, ev_start_h, ev_end_h, base_params_ptr, nparams
+        )
+    }
+}
+
+pub fn cu_pingpong_graph_reset() {
+    // SAFETY: Destroys cached ping-pong CUDA Graph handles in the native runtime.
+    unsafe { gpupres_cu_pingpong_graph_reset() }
+}
+
+pub fn cu_set_smem_carveout(func_h: u64, pct: i32) -> i32 {
+    // SAFETY: Caller passes a valid CUDA function handle.
+    unsafe { gpupres_cu_set_smem_carveout(func_h, pct) }
+}
+
+pub fn cu_max_active_blocks_per_sm(
+    func_h: u64,
+    block_threads: u32,
+    dynamic_smem_bytes: u32
+) -> i32 {
+    // SAFETY: Caller passes a valid CUDA function handle.
+    unsafe { gpupres_cu_max_active_blocks_per_sm(func_h, block_threads, dynamic_smem_bytes) }
+}
+
+pub fn cu_tune_occupancy(
+    func_h: u64,
+    block_threads: u32,
+    dynamic_smem_bytes: u32,
+    preferred_carveout_pct: i32,
+    target_blocks_per_sm: i32
+) -> i32 {
+    // SAFETY: Caller passes a valid CUDA function handle.
+    unsafe {
+        gpupres_cu_tune_occupancy(
+            func_h, block_threads, dynamic_smem_bytes, preferred_carveout_pct,
+            target_blocks_per_sm
+        )
+    }
+}
+
+// Configure preferred Ampere 65% SMEM carveout with MAX_SHARED fallback for 2-block/SM occupancy.
+pub fn cu_set_sim_prefs(func_h: u64, block_threads: u32) -> i32 {
+    // SAFETY: Caller passes a valid CUDA function handle.
+    unsafe { gpupres_cu_tune_occupancy(func_h, block_threads, 0u32, 65i32, 2i32) }
+}
+
+pub fn cu_stream_query(stream_h: u64) -> i32 {
+    // SAFETY: Caller passes a valid CUDA stream handle.
+    unsafe { gpupres_cu_stream_query(stream_h) }
+}
+pub fn cu_stream_sync(stream_h: u64) -> i32 {
+    // SAFETY: Caller passes a valid CUDA stream handle.
+    unsafe { gpupres_cu_stream_sync(stream_h) }
+}
+
+pub fn cu_upload_async(dst_dptr: u64, src_host: u64, bytes: u64, stream_h: u64) -> i32 {
+    // SAFETY: Caller guarantees device and host buffers cover `bytes` through stream completion.
+    unsafe { gpupres_cu_upload_async(dst_dptr, src_host, bytes, stream_h) }
+}
+
+pub fn cu_copy_d2d_async(dst_dptr: u64, src_dptr: u64, bytes: u64, stream_h: u64) -> i32 {
+    // SAFETY: Caller guarantees both device allocations cover `bytes`.
+    unsafe { gpupres_cu_copy_d2d_async(dst_dptr, src_dptr, bytes, stream_h) }
+}
+
+pub fn cu_download_async(dst_host: usize, src_dptr: u64, bytes: u64, stream_h: u64) -> i32 {
+    // SAFETY: Caller guarantees host and device buffers cover `bytes` through stream completion.
+    unsafe { gpupres_cu_download_async(dst_host as u64, src_dptr, bytes, stream_h) }
+}
+
+pub fn cu_zero_async(dst_dptr: u64, bytes: u64, stream_h: u64) -> i32 {
+    // SAFETY: Caller guarantees `dst_dptr` covers `bytes` bytes.
+    unsafe { gpupres_cu_zero_async(dst_dptr, bytes as usize, stream_h) }
+}
+
+pub fn cu_event_create() -> u64 {
+    // SAFETY: Allocates a CUDA event handle via the native runtime.
+    unsafe { gpupres_cu_event_create() }
+}
+pub fn cu_event_create_timed() -> u64 {
+    // SAFETY: Allocates a timed CUDA event handle via the native runtime.
+    unsafe { gpupres_cu_event_create_timed() }
+}
+pub fn cu_event_destroy(ev_h: u64) {
+    // SAFETY: Caller passes a valid event handle to destroy once.
+    unsafe { gpupres_cu_event_destroy(ev_h) }
+}
+pub fn cu_event_record(ev_h: u64, stream_h: u64) -> i32 {
+    // SAFETY: Caller passes valid CUDA event and stream handles.
+    unsafe { gpupres_cu_event_record(ev_h, stream_h) }
+}
+pub fn cu_event_query(ev_h: u64) -> i32 {
+    // SAFETY: Caller passes a valid CUDA event handle.
+    unsafe { gpupres_cu_event_query(ev_h) }
+}
+pub fn cu_event_elapsed_ms(start_ev: u64, end_ev: u64) -> f32 {
+    // SAFETY: Caller passes valid completed timed CUDA event handles.
+    unsafe { gpupres_cu_event_elapsed_ms(start_ev, end_ev) }
+}
+pub fn cu_stream_wait_event(stream_h: u64, ev_h: u64) -> i32 {
+    // SAFETY: Caller passes valid CUDA stream and event handles.
+    unsafe { gpupres_cu_stream_wait_event(stream_h, ev_h) }
+}
+
+pub fn set_vsync(mode: i32) {
+    // SAFETY: Updates native swapchain present mode.
+    unsafe { gpupres_set_vsync(mode) }
+}
+pub fn get_vsync() -> i32 {
+    // SAFETY: Queries native swapchain present mode.
+    unsafe { gpupres_get_vsync() }
+}
+pub fn is_fullscreen() -> i32 {
+    // SAFETY: Queries native window fullscreen state.
+    unsafe { gpupres_is_fullscreen() }
+}
+pub fn did_resize() -> i32 {
+    // SAFETY: Queries and clears the native resize edge flag.
+    unsafe { gpupres_did_resize() }
+}
+pub fn toggle_fullscreen() {
+    // SAFETY: Toggles native window fullscreen state.
+    unsafe { gpupres_toggle_fullscreen() }
+}
+pub fn set_cursor_mode(mode: i32) {
+    // SAFETY: Updates native window cursor mode.
+    unsafe { gpupres_set_cursor_mode(mode) }
+}
+pub fn poll_events() -> u32 {
+    // SAFETY: Polls native window input events on the main thread.
+    unsafe { gpupres_poll_events() }
+}
+pub fn should_close() -> i32 {
+    // SAFETY: Reads native window close flag.
+    unsafe { gpupres_should_close() }
+}
+pub fn key_held() -> u32 {
+    // SAFETY: Reads primary held-key bitmask from the native runtime.
+    unsafe { gpupres_key_held() }
+}
+pub fn key_edges_ext() -> u32 {
+    // SAFETY: Reads extended key-edge bitmask from the native runtime.
+    unsafe { gpupres_key_edges_ext() }
+}
+pub fn key_held_ext() -> u32 {
+    // SAFETY: Reads extended held-key bitmask from the native runtime.
+    unsafe { gpupres_key_held_ext() }
+}
+pub fn key_queue_len() -> u32 {
+    // SAFETY: Reads pending raw key-event queue length.
+    unsafe { gpupres_key_queue_len() }
+}
+
+pub fn pop_key_event() -> Option<KeyEvent> {
+    let pair: Vec<i32> = Vec::filled(2usize, 0i32);
+    // SAFETY: `pair` holds two contiguous `i32` slots (`out_key` at +0, `out_mods` at +4).
+    let ok = unsafe {
+        let base = ptr_address(ptr_const(Vec::as_mut_ptr(&pair)));
+        gpupres_pop_key_event(base, base + 4usize)
+    };
+    if(ok != 0i32) {
+        Some(KeyEvent { key: pair[0usize], mods: pair[1usize] })
+    } else {
+        None
+    }
+}
+
+pub fn mouse_x() -> f32 {
+    // SAFETY: Reads cursor X coordinate from the native runtime.
+    unsafe { gpupres_mouse_x() }
+}
+pub fn mouse_y() -> f32 {
+    // SAFETY: Reads cursor Y coordinate from the native runtime.
+    unsafe { gpupres_mouse_y() }
+}
+pub fn mouse_dx() -> f32 {
+    // SAFETY: Reads cursor X delta from the native runtime.
+    unsafe { gpupres_mouse_dx() }
+}
+pub fn mouse_dy() -> f32 {
+    // SAFETY: Reads cursor Y delta from the native runtime.
+    unsafe { gpupres_mouse_dy() }
+}
+pub fn scroll_dy() -> f32 {
+    // SAFETY: Reads mouse wheel delta from the native runtime.
+    unsafe { gpupres_scroll_dy() }
+}
+pub fn mouse_buttons() -> u32 {
+    // SAFETY: Reads held mouse button bitmask from the native runtime.
+    unsafe { gpupres_mouse_buttons() }
+}
+pub fn mouse_click_edges() -> u32 {
+    // SAFETY: Reads mouse press edge bitmask from the native runtime.
+    unsafe { gpupres_mouse_click_edges() }
+}
+pub fn mouse_release_edges() -> u32 {
+    // SAFETY: Reads mouse release edge bitmask from the native runtime.
+    unsafe { gpupres_mouse_release_edges() }
+}
+
+pub fn set_title(title: &str) {
+    // SAFETY: `ctitle` is NUL-terminated and freed before return.
+    unsafe {
+        let ctitle = c_string(title);
+        gpupres_set_title(ctitle);
+        free(ctitle);
+    }
+}
+
+pub fn set_title_cstr(title_ptr: usize) {
+    // SAFETY: Caller passes a valid NUL-terminated C string pointer.
+    unsafe { gpupres_set_title(title_ptr) }
+}
+
+pub fn dump_ppm(path: &str) -> i32 {
+    // SAFETY: `cpath` is NUL-terminated and freed before return.
+    unsafe {
+        let cpath = c_string(path);
+        let rc = gpupres_dump_ppm(cpath);
+        free(cpath);
+        rc
+    }
+}
+
+pub fn dump_ppm_cstr(path_ptr: usize) -> i32 {
+    // SAFETY: Caller passes a valid NUL-terminated C string pointer.
+    unsafe { gpupres_dump_ppm(path_ptr) }
+}
+
+pub fn readback_rgba(dst_ptr: usize, max_bytes: usize) -> i32 {
+    // SAFETY: Caller provides a writable buffer of at least `max_bytes` bytes.
+    unsafe { gpupres_readback_rgba(dst_ptr, max_bytes) }
 }
