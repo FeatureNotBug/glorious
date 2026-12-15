@@ -289,7 +289,9 @@ pub struct WsGraphTileState {
     pub pos: Vec3,
     pub right: Vec3,
     pub up: Vec3,
-    pub pulse_until: f32
+    pub pulse_until: f32,
+    pub tile_status: String,
+    pub tile_status_err: Bool
 }
 
 pub struct WsRadialPetal {
@@ -328,12 +330,17 @@ pub struct WsSlotInfo {
 pub struct WsDashSnapshot {
     pub room: String,
     pub fps: f32,
+    pub frame_ms: f32,
+    pub draw_calls: usize,
     pub bodies: usize,
     pub scripts: usize,
+    pub total_vm_fuel: u32,
+    pub live_shader_count: usize,
     pub peers: usize,
     pub tod_id: u32,
     pub tool_id: u32,
     pub gizmo_mode: i32,
+    pub snap_enabled: Bool,
     pub first_person: Bool,
     pub mirror: Bool,
     pub bot_enabled: Bool,
@@ -347,8 +354,16 @@ pub struct WsDashSnapshot {
     pub db_auth_rejected: usize,
     pub selected_slot_id: u64,
     pub selected_slot_name: String,
+    pub selected_active: Bool,
+    pub selected_pos: Vec3,
+    pub selected_has_light: Bool,
+    pub selected_light_intensity: f32,
+    pub selected_components: String,
     pub selected_fuel: u32,
     pub selected_error: String,
+    pub inventory_count: usize,
+    pub last_nxslot_name: String,
+    pub last_nxslot_hex: String,
     pub active_world: String,
     pub islands: Vec<WsIslandInfo>,
     pub slots: Vec<WsSlotInfo>,
@@ -468,10 +483,14 @@ pub struct WorldspaceUi {
     pub laser_hit: Vec3,
     pub laser_color: Vec3,
     pub panel_transforms_dirty: Bool,
+    pub snap_enabled: Bool,
+    pub last_draw_calls: usize,
     pub host_actions: Vec<String>,
     pub last_host_action: String,
     pub host_action_seq: u64
 }
+
+pub const DEFAULT_GPU_SHADER_STARTER: &str = "#[gpu]\nlet p = uv - vec2(0.5, 0.5);\nlet r = length(p);\nlet wave = 0.5 + 0.5 * sin(r * 16.0 - time * 3.5);\nlet c1 = vec3(0.12, 0.78, 1.0);\nlet c2 = vec3(0.74, 0.36, 0.98);\nlet tint = mix(c1, c2, wave);\ncolor = tint;\nemissive = tint * (0.45 + 0.55 * wave);\nalpha = 1.0;\n";
 
 fn script_preset_name(idx: usize) -> &'static str {
     match(idx % 8usize) {
@@ -650,6 +669,19 @@ fn fmt_f2(v: f32) -> String {
     s
 }
 
+fn fmt_f1(v: f32) -> String {
+    let neg = v < 0.0f32;
+    let av = if(neg) { 0.0f32 - v } else { v };
+    let scaled = (av * 10.0f32 + 0.5f32) as i64;
+    let whole = scaled / 10i64;
+    let frac = scaled % 10i64;
+    let mut s = if(neg and { scaled > 0i64 }) { String::from("-") } else { String::new() };
+    s.push_str(whole.to_string().as_str());
+    s.push('.');
+    s.push_str(frac.to_string().as_str());
+    s
+}
+
 fn spawn_facing_pose(
     cam_eye: Vec3,
     cam_fwd: Vec3,
@@ -673,7 +705,13 @@ fn spawn_facing_pose(
     (pos, right, up, normal)
 }
 
-fn screen_to_world_ray(vp: Mat4, cam_eye: Vec3, cam_fwd: Vec3, nx: f32, ny: f32) -> (Vec3, Vec3) {
+pub fn screen_to_world_ray(
+    vp: Mat4,
+    cam_eye: Vec3,
+    cam_fwd: Vec3,
+    nx: f32,
+    ny: f32
+) -> (Vec3, Vec3) {
     let ndc_x = nx * 2.0f32 - 1.0f32;
     let ndc_y = 1.0f32 - ny * 2.0f32;
     match(vp.inverse()) {
@@ -1267,6 +1305,8 @@ impl WorldspaceUi {
             laser_hit: Vec3::ZERO,
             laser_color: Vec3::new(0.22f32, 0.78f32, 1.0f32),
             panel_transforms_dirty: false,
+            snap_enabled: false,
+            last_draw_calls: 0usize,
             host_actions: Vec::new(),
             last_host_action: String::new(),
             host_action_seq: 0u64
@@ -1551,6 +1591,11 @@ impl WorldspaceUi {
         let mut prev_float_pos: Vec<Vec3> = Vec::new();
         let mut prev_float_r: Vec<Vec3> = Vec::new();
         let mut prev_float_u: Vec<Vec3> = Vec::new();
+        let mut prev_shader_has = false;
+        let mut prev_shader_src = String::new();
+        let mut prev_shader_cur = 0usize;
+        let mut prev_shader_st = String::new();
+        let mut prev_shader_err = false;
         if(reset_float) {
             self.dragging = false;
             self.drag_tile_idx = -1i32;
@@ -1559,6 +1604,13 @@ impl WorldspaceUi {
         } else {
             for(0usize..self.graph_tiles.len()) {
                 i => {
+                    if(self.graph_tiles[i].kind.as_str() == "shader") {
+                        prev_shader_has = true;
+                        prev_shader_src = String::from(self.graph_tiles[i].source.as_str());
+                        prev_shader_cur = self.graph_tiles[i].cursor;
+                        prev_shader_st = String::from(self.graph_tiles[i].tile_status.as_str());
+                        prev_shader_err = self.graph_tiles[i].tile_status_err;
+                    };
                     if(self.graph_tiles[i].floating) {
                         Vec::push(
                             &mut prev_float_ids,
@@ -1611,7 +1663,9 @@ impl WorldspaceUi {
             pos: wp,
             right: wr,
             up: wu,
-            pulse_until: 0.0f32
+            pulse_until: 0.0f32,
+            tile_status: String::new(),
+            tile_status_err: false
         });
 
         let mut next_panel = WS_PANEL_GRAPH_FIRST + 1usize;
@@ -1648,11 +1702,47 @@ impl WorldspaceUi {
                         pos: fp,
                         right: fr,
                         up: fu,
-                        pulse_until: 0.0f32
+                        pulse_until: 0.0f32,
+                        tile_status: String::new(),
+                        tile_status_err: false
                     });
                     next_panel = next_panel + 1usize;
                 };
             }
+        };
+        if(prev_shader_has and { next_panel < 16usize }) {
+            let mut sfl = false;
+            let mut sfp = Vec3::ZERO;
+            let mut sfr = Vec3::X;
+            let mut sfu = Vec3::UP;
+            for(0usize..prev_float_ids.len()) {
+                fi => {
+                    if(prev_float_ids[fi].as_str() == "tile_gpu_shader") {
+                        sfl = true;
+                        sfp = prev_float_pos[fi];
+                        sfr = prev_float_r[fi];
+                        sfu = prev_float_u[fi];
+                    };
+                }
+            };
+            Vec::push(&mut self.graph_tiles, WsGraphTileState {
+                panel_idx: next_panel,
+                id: String::from("tile_gpu_shader"),
+                name: String::from("#[gpu] Surface"),
+                kind: String::from("shader"),
+                col: 3i64,
+                visual_col: 0usize,
+                source: prev_shader_src,
+                cursor: prev_shader_cur,
+                floating: sfl,
+                pos: sfp,
+                right: sfr,
+                up: sfu,
+                pulse_until: 0.0f32,
+                tile_status: prev_shader_st,
+                tile_status_err: prev_shader_err
+            });
+            next_panel = next_panel + 1usize;
         };
         for(next_panel..16usize) { i => self.hide_panel(i) };
 
@@ -1841,7 +1931,9 @@ impl WorldspaceUi {
             pos: Vec3::ZERO,
             right: Vec3::X,
             up: Vec3::UP,
-            pulse_until: self.sim_time + 0.9f32
+            pulse_until: self.sim_time + 0.9f32,
+            tile_status: String::new(),
+            tile_status_err: false
         });
         self.graph_status = String::from("Added 3D tile ") + fn_name.as_str()
             + "() - Ctrl+Enter to reload";
@@ -1854,8 +1946,112 @@ impl WorldspaceUi {
         true
     }
 
+    pub fn add_or_focus_shader_tile(self: &mut Self, initial_src: &str) -> Bool {
+        for(0usize..self.graph_tiles.len()) {
+            i => {
+                if(self.graph_tiles[i].kind.as_str() == "shader") {
+                    let tid = String::from(self.graph_tiles[i].id.as_str());
+                    self.focus_graph_tile(tid.as_str());
+                    self.redraw_graph_topbar();
+                    return(true, @add_or_focus_shader_tile)
+                };
+            }
+        };
+        if(self.graph_tiles.len() >= 12usize) { return(false, @add_or_focus_shader_tile) };
+        let mut free_idx = 0usize;
+        for(5usize..16usize) {
+            cand => {
+                if(free_idx == 0usize) {
+                    let mut used = false;
+                    for(0usize..self.graph_tiles.len()) {
+                        ti => {
+                            if(self.graph_tiles[ti].panel_idx == cand) { used = true };
+                        }
+                    };
+                    if(not(used)) { free_idx = cand };
+                };
+            }
+        };
+        if(free_idx == 0usize) { return(false, @add_or_focus_shader_tile) };
+        let src = if(initial_src.as_bytes().len() > 0usize) {
+            String::from(initial_src)
+        } else {
+            String::from(DEFAULT_GPU_SHADER_STARTER)
+        };
+        let slen = src.as_bytes().len();
+        Vec::push(&mut self.graph_tiles, WsGraphTileState {
+            panel_idx: free_idx,
+            id: String::from("tile_gpu_shader"),
+            name: String::from("#[gpu] Surface"),
+            kind: String::from("shader"),
+            col: 3i64,
+            visual_col: 0usize,
+            source: src,
+            cursor: slen,
+            floating: false,
+            pos: Vec3::ZERO,
+            right: Vec3::X,
+            up: Vec3::UP,
+            pulse_until: self.sim_time + 0.95f32,
+            tile_status: String::from("Ready - Ctrl+Enter or Compile to apply #[gpu]"),
+            tile_status_err: false
+        });
+        self.graph_status = String::from("Opened #[gpu] Shader tile - Ctrl+Enter to compile");
+        self.graph_status_err = false;
+        self.layout_graph_3d();
+        self.focus_graph_tile("tile_gpu_shader");
+        self.redraw_graph_topbar();
+        let last_i = self.graph_tiles.len() - 1usize;
+        self.redraw_graph_tile_idx(last_i);
+        true
+    }
+
+    pub fn focused_tile_is_shader(self: &Self) -> Bool {
+        if(self.focus_kind.as_str() != "tile") { return(false, @focused_tile_is_shader) };
+        for(0usize..self.graph_tiles.len()) {
+            i => {
+                if(self.graph_tiles[i].id.as_str() == self.focus_tile_id.as_str()) {
+                    return(
+                        self.graph_tiles[i].kind.as_str() == "shader",
+                        @focused_tile_is_shader
+                    )
+                };
+            }
+        };
+        false
+    }
+
+    pub fn shader_tile_source(self: &Self) -> Option<String> {
+        for(0usize..self.graph_tiles.len()) {
+            i => {
+                if(self.graph_tiles[i].kind.as_str() == "shader") {
+                    return(
+                        Some(String::from(self.graph_tiles[i].source.as_str())),
+                        @shader_tile_source
+                    )
+                };
+            }
+        };
+        None
+    }
+
+    pub fn set_shader_tile_status(self: &mut Self, msg: &str, is_err: Bool) {
+        self.graph_status = String::from(msg);
+        self.graph_status_err = is_err;
+        for(0usize..self.graph_tiles.len()) {
+            i => {
+                if(self.graph_tiles[i].kind.as_str() == "shader") {
+                    self.graph_tiles[i].tile_status = String::from(msg);
+                    self.graph_tiles[i].tile_status_err = is_err;
+                    self.redraw_graph_tile_idx(i);
+                };
+            }
+        };
+        self.redraw_graph_topbar();
+    }
+
     pub fn combined_graph_source(self: &Self) -> String {
-        // Order: state(0) -> type(1) -> entry(2) -> fn(3)
+        // Order: state(0) -> type(1) -> entry(2) -> fn(3); skip world & shader tiles
         let mut out = String::with_capacity(1024);
         for(0u32..4u32) {
             rank => {
@@ -1865,7 +2061,7 @@ impl WorldspaceUi {
                         let r = if(k == "state") { 0u32 }
                         else if(k == "type") { 1u32 }
                         else if(k == "entry") { 2u32 }
-                        else if(k == "world") { 99u32 }
+                        else if(k == "world" or { k == "shader" }) { 99u32 }
                         else { 3u32 };
                         if(r == rank and { self.graph_tiles[i].source.as_bytes().len() > 0usize }) {
                             if(out.as_bytes().len() > 0usize) { out.push_str("\n\n") };
@@ -2796,7 +2992,7 @@ impl WorldspaceUi {
             };
             ui_draw_text_clip(
                 &mut self.panels[WS_PANEL_DASH].canvas,
-                "LIVE @GPU SHADER PRESETS",
+                "LIVE #[gpu] SHADER PRESETS",
                 bx,
                 by + 166.0f32,
                 320.0f32,
@@ -2822,6 +3018,243 @@ impl WorldspaceUi {
                     );
                 }
             };
+
+            // Live NexusDb Field Inspector + .nxslot Inventory card (below existing hits!)
+            let db_card = Rect::new(bx, by + 224.0f32, bw, 132.0f32);
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                db_card,
+                ui_rgba(15u8, 23u8, 42u8, 175u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            Canvas::stroke_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                db_card,
+                BorderWidth::all(1u16),
+                ui_rgba(56u8, 189u8, 248u8, 110u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                "NEXUSDB FIELD INSPECTOR & .NXSLOT INVENTORY",
+                bx + 10.0f32,
+                by + 236.0f32,
+                420.0f32,
+                10.0f32,
+                ui_rgba(125u8, 211u8, 252u8, 255u8),
+                0u8
+            );
+            let inv_hdr = String::from(".nxslot Vault: ")
+                + (snap.inventory_count as i64).to_string().as_str() + " saved";
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                inv_hdr.as_str(),
+                bx + bw - 10.0f32,
+                by + 236.0f32,
+                220.0f32,
+                10.0f32,
+                ui_rgba(110u8, 231u8, 183u8, 255u8),
+                2u8
+            );
+
+            // Row A: Slots.active toggle + Transform.pos X/Y/Z +/- scrubbers
+            let act_lbl = if(snap.selected_active) { "Active: ON" } else { "Active: OFF" };
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 8.0f32,
+                by + 249.0f32,
+                106.0f32,
+                26.0f32,
+                act_lbl,
+                "db_toggle_active",
+                if(snap.selected_active) { 2u8 } else { 3u8 },
+                10.0f32
+            );
+            let pos_vals = [snap.selected_pos.x, snap.selected_pos.y, snap.selected_pos.z];
+            let pos_tags = ["X", "Y", "Z"];
+            let pos_keys = ["x", "y", "z"];
+            let pos_cols = [
+                ui_rgba(252u8, 165u8, 165u8, 255u8),
+                ui_rgba(134u8, 239u8, 172u8, 255u8),
+                ui_rgba(147u8, 197u8, 253u8, 255u8)
+            ];
+            for(0usize..3usize) {
+                ai => {
+                    let gx = bx + 122.0f32 + (ai as f32) * 202.0f32;
+                    let dec_a = String::from("db_pos:") + pos_keys[ai] + ":-1";
+                    let inc_a = String::from("db_pos:") + pos_keys[ai] + ":1";
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        gx,
+                        by + 249.0f32,
+                        26.0f32,
+                        26.0f32,
+                        "-",
+                        dec_a.as_str(),
+                        0u8,
+                        12.0f32
+                    );
+                    Canvas::fill_rounded_rect(
+                        &mut self.panels[WS_PANEL_DASH].canvas,
+                        Rect::new(gx + 30.0f32, by + 249.0f32, 134.0f32, 26.0f32),
+                        ui_rgba(6u8, 10u8, 18u8, 230u8),
+                        CornerRadius::all(6.0f32),
+                        clip
+                    );
+                    let ptxt = String::from(pos_tags[ai]) + ": " + fmt_f2(pos_vals[ai]).as_str()
+                        + "m";
+                    ui_draw_text_clip(
+                        &mut self.panels[WS_PANEL_DASH].canvas,
+                        ptxt.as_str(),
+                        gx + 97.0f32,
+                        by + 262.0f32,
+                        126.0f32,
+                        10.0f32,
+                        pos_cols[ai],
+                        1u8
+                    );
+                    self.add_btn(
+                        WS_PANEL_DASH,
+                        gx + 168.0f32,
+                        by + 249.0f32,
+                        26.0f32,
+                        26.0f32,
+                        "+",
+                        inc_a.as_str(),
+                        0u8,
+                        12.0f32
+                    );
+                }
+            };
+
+            // Row B: PointLight.intensity +/- scrubber + live NexusDb component list
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 8.0f32,
+                by + 281.0f32,
+                26.0f32,
+                26.0f32,
+                "-",
+                "db_light:-1",
+                0u8,
+                12.0f32
+            );
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(bx + 38.0f32, by + 281.0f32, 134.0f32, 26.0f32),
+                ui_rgba(6u8, 10u8, 18u8, 230u8),
+                CornerRadius::all(6.0f32),
+                clip
+            );
+            let lt_txt = if(snap.selected_has_light) {
+                String::from("Light: ") + fmt_f2(snap.selected_light_intensity).as_str()
+            } else {
+                String::from("Light: none (+)")
+            };
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                lt_txt.as_str(),
+                bx + 105.0f32,
+                by + 294.0f32,
+                126.0f32,
+                10.0f32,
+                ui_rgba(252u8, 211u8, 77u8, 255u8),
+                1u8
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 176.0f32,
+                by + 281.0f32,
+                26.0f32,
+                26.0f32,
+                "+",
+                "db_light:1",
+                0u8,
+                12.0f32
+            );
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(bx + 210.0f32, by + 281.0f32, bw - 218.0f32, 26.0f32),
+                ui_rgba(6u8, 10u8, 18u8, 210u8),
+                CornerRadius::all(6.0f32),
+                clip
+            );
+            let comp_txt = String::from("Comps: ") + snap.selected_components.as_str();
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                comp_txt.as_str(),
+                bx + 220.0f32,
+                by + 294.0f32,
+                bw - 236.0f32,
+                10.0f32,
+                ui_rgba(203u8, 213u8, 225u8, 255u8),
+                0u8
+            );
+
+            // Row C: [Duplicate] [Save .nxslot] [Spawn .nxslot] [Snap 0.25m/15d] + latest vault item
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 8.0f32,
+                by + 313.0f32,
+                96.0f32,
+                28.0f32,
+                "Duplicate",
+                "dup_slot_inspector",
+                0u8,
+                10.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 110.0f32,
+                by + 313.0f32,
+                114.0f32,
+                28.0f32,
+                "Save .nxslot",
+                "save_nxslot",
+                1u8,
+                10.0f32
+            );
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 230.0f32,
+                by + 313.0f32,
+                124.0f32,
+                28.0f32,
+                "Spawn .nxslot",
+                "spawn_nxslot",
+                if(snap.inventory_count > 0usize) { 2u8 } else { 0u8 },
+                10.0f32
+            );
+            let snap_lbl = if(snap.snap_enabled) { "Snap 0.25m: ON" } else { "Snap 0.25m: OFF" };
+            self.add_btn(
+                WS_PANEL_DASH,
+                bx + 360.0f32,
+                by + 313.0f32,
+                138.0f32,
+                28.0f32,
+                snap_lbl,
+                "toggle_snap",
+                if(snap.snap_enabled) { 2u8 } else { 0u8 },
+                10.0f32
+            );
+            let vault_info = if(snap.inventory_count > 0usize) {
+                String::from("Last: ") + snap.last_nxslot_name.as_str() + " ["
+                    + slice_bytes_str(snap.last_nxslot_hex.as_str(), 0usize, 8usize).as_str() + "]"
+            } else {
+                String::from("Save any slot to .nxslot vault")
+            };
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                vault_info.as_str(),
+                bx + 506.0f32,
+                by + 327.0f32,
+                bw - 514.0f32,
+                10.0f32,
+                ui_rgba(148u8, 163u8, 184u8, 255u8),
+                0u8
+            );
         } else if(self.dash_tab.as_str() == "avatar") {
             ui_draw_text_clip(
                 &mut self.panels[WS_PANEL_DASH].canvas,
@@ -3199,7 +3632,7 @@ impl WorldspaceUi {
 
             Canvas::fill_rounded_rect(
                 &mut self.panels[WS_PANEL_DASH].canvas,
-                Rect::new(bx, by + 132.0f32, bw, 178.0f32),
+                Rect::new(bx, by + 132.0f32, bw, 82.0f32),
                 ui_rgba(15u8, 23u8, 42u8, 155u8),
                 CornerRadius::all(9.0f32),
                 clip
@@ -3208,46 +3641,120 @@ impl WorldspaceUi {
                 &mut self.panels[WS_PANEL_DASH].canvas,
                 "WORLDSPACE CONTROLS (DESKTOP + WEB UNIFIED)",
                 bx + 14.0f32,
-                by + 150.0f32,
+                by + 146.0f32,
                 460.0f32,
-                11.0f32,
+                10.0f32,
                 ui_rgba(252u8, 211u8, 77u8, 255u8),
                 0u8
             );
             let clines = [
-                "Right-Click Tap / ~  ->  3D Circular Radial Context Menu",
-                "Tab                  ->  3D Worldspace Curved Dash (drag title to move!)",
-                "K                    ->  3D Niri-Tiled Script-Graph + 3D Bezier Wires",
-                "Enter                ->  3D Floating Worldspace Quick Chat",
-                "WASD / Space / C / F ->  Move / Jump / Crouch / Sit | 1-6 Tools | G/R/X"
+                "RMB Tap / ~ : 3D Radial  |  Tab : 3D Dash  |  K : 3D Script-Graph  |  Enter : Chat",
+                "WASD / Space / C / F : Move / Jump / Crouch / Sit  |  1-6 : Tools  |  P : Prop",
+                "G / R / X : 3D Move / Rotate / Scale Gizmo (drag RGB axes in 3D, Snap 0.25m/15d)"
             ];
-            for(0usize..5usize) {
+            for(0usize..3usize) {
                 i =>
                     ui_draw_text_clip(
                         &mut self.panels[WS_PANEL_DASH].canvas,
                         clines[i],
                         bx + 14.0f32,
-                        by + 174.0f32 + (i as f32) * 22.0f32,
+                        by + 165.0f32 + (i as f32) * 18.0f32,
                         bw - 28.0f32,
-                        11.0f32,
+                        10.0f32,
                         ui_rgba(203u8, 213u8, 225u8, 255u8),
                         0u8
                     )
             };
-            let live = String::from("LIVE: ") + ((snap.fps + 0.5f32) as i64).to_string().as_str()
-                + " FPS | Bodies " + (snap.bodies as i64).to_string().as_str() + " | Scripts "
-                + (snap.scripts as i64).to_string().as_str() + " | Peers "
-                + (snap.peers as i64).to_string().as_str() + " | NexusDb "
-                + (snap.db_tables as i64).to_string().as_str() + "t/"
-                + (snap.db_rows as i64).to_string().as_str() + "r";
+
+            // Live 3D Performance Profiler strip (zero overlap with Enter VR at by + 318!)
+            let prof_rect = Rect::new(bx, by + 220.0f32, bw, 90.0f32);
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                prof_rect,
+                ui_rgba(6u8, 12u8, 24u8, 220u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
+            Canvas::stroke_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                prof_rect,
+                BorderWidth::all(1u16),
+                ui_rgba(52u8, 211u8, 153u8, 130u8),
+                CornerRadius::all(9.0f32),
+                clip
+            );
             ui_draw_text_clip(
                 &mut self.panels[WS_PANEL_DASH].canvas,
-                live.as_str(),
+                "LIVE 3D PERFORMANCE PROFILER",
                 bx + 14.0f32,
-                by + 292.0f32,
+                by + 235.0f32,
+                320.0f32,
+                10.0f32,
+                ui_rgba(110u8, 231u8, 183u8, 255u8),
+                0u8
+            );
+            let fps_ratio = clamp_f32(snap.fps / 60.0f32, 0.05f32, 1.0f32);
+            let bar_col = if(snap.fps >= 50.0f32) { ui_rgba(52u8, 211u8, 153u8, 230u8) }
+            else if(snap.fps >= 30.0f32) { ui_rgba(251u8, 191u8, 36u8, 230u8) }
+            else { ui_rgba(248u8, 113u8, 113u8, 230u8) };
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(bx + bw - 194.0f32, by + 229.0f32, 180.0f32, 12.0f32),
+                ui_rgba(30u8, 41u8, 59u8, 220u8),
+                CornerRadius::all(4.0f32),
+                clip
+            );
+            Canvas::fill_rounded_rect(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                Rect::new(bx + bw - 194.0f32, by + 229.0f32, 180.0f32 * fps_ratio, 12.0f32),
+                bar_col,
+                CornerRadius::all(4.0f32),
+                clip
+            );
+            let prof_l1 = String::from("FPS: ") + fmt_f1(snap.fps).as_str() + " ("
+                + fmt_f1(snap.frame_ms).as_str() + " ms)  |  Draw Calls: "
+                + (snap.draw_calls as i64).to_string().as_str() + "  |  Bodies: "
+                + (snap.bodies as i64).to_string().as_str() + "  |  Peers: "
+                + (snap.peers as i64).to_string().as_str();
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                prof_l1.as_str(),
+                bx + 14.0f32,
+                by + 256.0f32,
                 bw - 28.0f32,
                 11.0f32,
-                ui_rgba(110u8, 231u8, 183u8, 255u8),
+                ui_rgba(241u8, 245u8, 249u8, 255u8),
+                0u8
+            );
+            let prof_l2 = String::from("NexusDb: ") + (snap.db_tables as i64).to_string().as_str()
+                + " tables / " + (snap.db_rows as i64).to_string().as_str() + " rows  |  Merkle: "
+                + slice_bytes_str(snap.db_merkle.as_str(), 0usize, 12usize).as_str()
+                + "  |  GbcVm: " + (snap.scripts as i64).to_string().as_str() + " scripts (fuel "
+                + (snap.selected_fuel as i64).to_string().as_str() + "/"
+                + (snap.total_vm_fuel as i64).to_string().as_str() + ")";
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                prof_l2.as_str(),
+                bx + 14.0f32,
+                by + 276.0f32,
+                bw - 28.0f32,
+                10.0f32,
+                ui_rgba(125u8, 211u8, 252u8, 255u8),
+                0u8
+            );
+            let snap_tag = if(snap.snap_enabled) { "ON (0.25m/15d)" } else { "OFF" };
+            let prof_l3 = String::from("Live #[gpu] Shaders: ")
+                + (snap.live_shader_count as i64).to_string().as_str() + "  |  .nxslot Vault: "
+                + (snap.inventory_count as i64).to_string().as_str() + "  |  Gizmo Snap: "
+                + snap_tag;
+            ui_draw_text_clip(
+                &mut self.panels[WS_PANEL_DASH].canvas,
+                prof_l3.as_str(),
+                bx + 14.0f32,
+                by + 296.0f32,
+                bw - 28.0f32,
+                10.0f32,
+                ui_rgba(192u8, 132u8, 252u8, 255u8),
                 0u8
             );
             self.add_btn(
@@ -3415,25 +3922,28 @@ impl WorldspaceUi {
             st_copy.as_str(),
             164.0f32,
             20.0f32,
-            370.0f32,
+            436.0f32,
             11.0f32,
             st_col,
             0u8
         );
-        ui_draw_text_clip(
-            &mut self.panels[WS_PANEL_GRAPH_BAR].canvas,
-            "Cyan=Call | Amber=State | Green=Obj",
-            w - 14.0f32,
-            20.0f32,
-            220.0f32,
-            9.0f32,
-            ui_rgba(148u8, 163u8, 184u8, 255u8),
-            2u8
+        let is_sh_foc = self.focused_tile_is_shader();
+        self.add_btn(
+            WS_PANEL_GRAPH_BAR,
+            w - 146.0f32,
+            6.0f32,
+            134.0f32,
+            26.0f32,
+            "+ #[gpu] Shader",
+            "sg_new_shader",
+            if(is_sh_foc) { 2u8 } else { 1u8 },
+            10.0f32
         );
 
         let y = 38.0f32;
         let sl_name = String::from(self.graph_slot_name.as_str());
         let p_lbl = String::from("Preset: ") + script_preset_name(self.graph_preset_idx);
+        let rel_lbl = if(is_sh_foc) { "Compile / Reload" } else { "Hot-Reload (Ctrl+Ret)" };
         self.add_btn(
             WS_PANEL_GRAPH_BAR,
             14.0f32,
@@ -3506,7 +4016,7 @@ impl WorldspaceUi {
             y,
             152.0f32,
             30.0f32,
-            "Hot-Reload (Ctrl+Ret)",
+            rel_lbl,
             "sg_reload",
             1u8,
             10.0f32
@@ -3564,9 +4074,13 @@ impl WorldspaceUi {
         let is_pulsing = self.graph_tiles[ti].pulse_until > self.sim_time;
 
         let border = if(is_foc or { is_pulsing }) {
-            ui_rgba(56u8, 189u8, 248u8, 255u8)
+            if(tkind.as_str() == "shader") { ui_rgba(192u8, 132u8, 252u8, 255u8) } else {
+                ui_rgba(56u8, 189u8, 248u8, 255u8)
+            }
         } else if(tkind.as_str() == "world") {
             ui_rgba(52u8, 211u8, 153u8, 200u8)
+        } else if(tkind.as_str() == "shader") {
+            ui_rgba(192u8, 132u8, 252u8, 210u8)
         } else if(tkind.as_str() == "state") {
             ui_rgba(251u8, 191u8, 36u8, 185u8)
         } else if(tkind.as_str() == "entry") {
@@ -3585,10 +4099,12 @@ impl WorldspaceUi {
             clip
         );
         let bcol = if(tkind.as_str() == "world") { ui_rgba(52u8, 211u8, 153u8, 255u8) }
+        else if(tkind.as_str() == "shader") { ui_rgba(192u8, 132u8, 252u8, 255u8) }
         else if(tkind.as_str() == "state") { ui_rgba(251u8, 191u8, 36u8, 255u8) }
         else if(tkind.as_str() == "entry") { ui_rgba(56u8, 189u8, 248u8, 255u8) }
         else { ui_rgba(167u8, 139u8, 250u8, 255u8) };
         let btxt = if(tkind.as_str() == "world") { "3D OBJ" }
+        else if(tkind.as_str() == "shader") { "#[gpu]" }
         else if(tkind.as_str() == "state") { "STATE" }
         else if(tkind.as_str() == "entry") { "ENTRY" }
         else { "FN" };
@@ -3799,6 +4315,14 @@ impl WorldspaceUi {
                         let col = if(str_starts_with(tr.as_str(), "//")) {
                             ui_rgba(100u8, 116u8, 139u8, 255u8)
                         }
+                        else if(str_starts_with(tr.as_str(), "#[gpu]")) {
+                            ui_rgba(192u8, 132u8, 252u8, 255u8)
+                        }
+                        else if(str_starts_with(tr.as_str(), "color")
+                            or { str_starts_with(tr.as_str(), "emissive") }
+                            or { str_starts_with(tr.as_str(), "alpha") }) {
+                            ui_rgba(110u8, 231u8, 183u8, 255u8)
+                        }
                         else if(str_starts_with(tr.as_str(), "fn ")
                             or { str_starts_with(tr.as_str(), "pub fn ") }) {
                             ui_rgba(125u8, 211u8, 252u8, 255u8)
@@ -3879,7 +4403,39 @@ impl WorldspaceUi {
                     };
                 }
             };
-            if(chip_cnt == 0usize) {
+            if(tkind.as_str() == "shader") {
+                let ts_msg = String::from(self.graph_tiles[ti].tile_status.as_str());
+                let ts_err = self.graph_tiles[ti].tile_status_err;
+                let ts_col = if(ts_err) { ui_rgba(252u8, 165u8, 165u8, 255u8) }
+                else if(ts_msg.as_bytes().len() > 0usize) { ui_rgba(110u8, 231u8, 183u8, 255u8) }
+                else { ui_rgba(148u8, 163u8, 184u8, 255u8) };
+                let show_st = if(ts_msg.as_bytes().len() > 0usize) {
+                    ts_msg
+                } else {
+                    String::from("Edit #[gpu] surface - Ctrl+Enter or Compile")
+                };
+                ui_draw_text_clip(
+                    &mut self.panels[p_idx].canvas,
+                    show_st.as_str(),
+                    14.0f32,
+                    chip_y + 13.0f32,
+                    w - 108.0f32,
+                    10.0f32,
+                    ts_col,
+                    0u8
+                );
+                self.add_btn(
+                    p_idx,
+                    w - 88.0f32,
+                    chip_y,
+                    78.0f32,
+                    26.0f32,
+                    "Compile",
+                    "sg_compile_shader",
+                    1u8,
+                    10.0f32
+                );
+            } else if(chip_cnt == 0usize) {
                 let hint = if(is_foc) { "Editing 3D tile - Ctrl+Enter to reload | Esc to exit" }
                 else { "Click code to edit in 3D | Drag header to Float" };
                 ui_draw_text_clip(
@@ -3892,7 +4448,7 @@ impl WorldspaceUi {
                     ui_rgba(148u8, 163u8, 184u8, 255u8),
                     0u8
                 );
-            };
+            } else {};
         };
 
         let hu = self.panels[p_idx].has_cursor;
@@ -4296,6 +4852,18 @@ impl WorldspaceUi {
             let _ = self.add_new_fn_tile();
             return(WsActionResult::ok(), @dispatch_hit_action)
         };
+        if(act == "sg_new_shader") {
+            return(WsActionResult::cmd("open_shader_tile", 0i64, ""), @dispatch_hit_action)
+        };
+        if(act == "sg_compile_shader") {
+            let sh_src = self.shader_tile_source() else {
+                String::from(DEFAULT_GPU_SHADER_STARTER)
+            };
+            return(
+                WsActionResult::cmd("compile_shader_tile", 0i64, sh_src.as_str()),
+                @dispatch_hit_action
+            )
+        };
         if(act == "sg_retile") {
             for(0usize..self.graph_tiles.len()) { i => self.graph_tiles[i].floating = false };
             self.graph_rail_target = 0.0f32;
@@ -4304,6 +4872,14 @@ impl WorldspaceUi {
             return(WsActionResult::ok(), @dispatch_hit_action)
         };
         if(act == "sg_reload") {
+            if(self.focused_tile_is_shader()) {
+                let sh_src = self.shader_tile_source()
+                else { String::from(DEFAULT_GPU_SHADER_STARTER) };
+                return(
+                    WsActionResult::cmd("compile_shader_tile", 0i64, sh_src.as_str()),
+                    @dispatch_hit_action
+                )
+            };
             let src = self.combined_graph_source();
             return(WsActionResult::cmd("reload_script", 0i64, src.as_str()), @dispatch_hit_action)
         };
@@ -4370,6 +4946,7 @@ impl WorldspaceUi {
                 for(0usize..click_l) { k => off = off + lines[k].as_bytes().len() + 1usize };
                 self.graph_tiles[ti].cursor = off + click_c;
                 self.redraw_graph_tile_idx(ti);
+                self.redraw_graph_topbar();
             };
             return(WsActionResult::ok(), @dispatch_hit_action)
         };
@@ -4455,6 +5032,45 @@ impl WorldspaceUi {
         if(str_starts_with(act, "shader_preset:")) {
             let sp = slice_bytes_str(act, 14usize, act.as_bytes().len());
             return(WsActionResult::cmd("shader_preset", 0i64, sp.as_str()), @dispatch_hit_action)
+        };
+        if(act == "db_toggle_active") {
+            return(WsActionResult::cmd("db_toggle_active", 0i64, ""), @dispatch_hit_action)
+        };
+        if(act == "db_pos:x:-1") {
+            return(WsActionResult::cmd("db_pos", -1i64, "x"), @dispatch_hit_action)
+        };
+        if(act == "db_pos:x:1") {
+            return(WsActionResult::cmd("db_pos", 1i64, "x"), @dispatch_hit_action)
+        };
+        if(act == "db_pos:y:-1") {
+            return(WsActionResult::cmd("db_pos", -1i64, "y"), @dispatch_hit_action)
+        };
+        if(act == "db_pos:y:1") {
+            return(WsActionResult::cmd("db_pos", 1i64, "y"), @dispatch_hit_action)
+        };
+        if(act == "db_pos:z:-1") {
+            return(WsActionResult::cmd("db_pos", -1i64, "z"), @dispatch_hit_action)
+        };
+        if(act == "db_pos:z:1") {
+            return(WsActionResult::cmd("db_pos", 1i64, "z"), @dispatch_hit_action)
+        };
+        if(act == "db_light:-1") {
+            return(WsActionResult::cmd("db_light", -1i64, ""), @dispatch_hit_action)
+        };
+        if(act == "db_light:1") {
+            return(WsActionResult::cmd("db_light", 1i64, ""), @dispatch_hit_action)
+        };
+        if(act == "dup_slot_inspector") {
+            return(WsActionResult::cmd("dup_slot", 0i64, ""), @dispatch_hit_action)
+        };
+        if(act == "save_nxslot") {
+            return(WsActionResult::cmd("save_nxslot", 0i64, ""), @dispatch_hit_action)
+        };
+        if(act == "spawn_nxslot") {
+            return(WsActionResult::cmd("spawn_nxslot", 0i64, ""), @dispatch_hit_action)
+        };
+        if(act == "toggle_snap") {
+            return(WsActionResult::cmd("toggle_snap", 0i64, ""), @dispatch_hit_action)
         };
         WsActionResult::cmd(act, 0i64, "")
     }
@@ -4580,6 +5196,14 @@ impl WorldspaceUi {
         };
 
         if(ctrl and { code == WS_KEY_ENTER } and { self.graph_open }) {
+            if(self.focused_tile_is_shader()) {
+                let sh_src = self.shader_tile_source()
+                else { String::from(DEFAULT_GPU_SHADER_STARTER) };
+                return(
+                    WsActionResult::cmd("compile_shader_tile", 0i64, sh_src.as_str()),
+                    @on_key_down
+                )
+            };
             let src = self.combined_graph_source();
             return(WsActionResult::cmd("reload_script", 0i64, src.as_str()), @on_key_down)
         };
