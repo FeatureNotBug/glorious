@@ -686,19 +686,21 @@ class TestDesktopWebCrossplayE2E(unittest.TestCase):
         )
         pkt_mark = self.relay.packet_count()
 
-        # 1) Lock Desktop cursor, aim in open courtyard, and spawn a physics prop dead-center on Desktop's
-        #    live camera ray so gravity never drifts it off-crosshair before grab!
+        # 1) Lock Desktop cursor, pitch slightly up into open courtyard air (well clear of lounge cushions),
+        #    and spawn a physics prop 2.0m dead-center on Desktop's live camera ray!
         if not self.desktop.state()["pointerLocked"]:
             self.desktop.click(0.5, 0.5, btn=0)
             self.desktop.step(2)
         self.assertTrue(self.desktop.state()["pointerLocked"], "Desktop must lock cursor before grab")
+        self.desktop.mouse_move(0.5, 0.5, dx=0.0, dy=-45.0)
+        self.desktop.step(2)
 
         cam = self.desktop.scene_summary()["camera"]
         eye = cam["eye"]
         fwd = cam["forward"]
-        spawn_x = eye[0] + fwd[0] * 3.2
-        spawn_y = max(1.0, eye[1] + fwd[1] * 3.2)
-        spawn_z = eye[2] + fwd[2] * 3.2
+        spawn_x = eye[0] + fwd[0] * 2.0
+        spawn_y = eye[1] + fwd[1] * 2.0
+        spawn_z = eye[2] + fwd[2] * 2.0
 
         is_err, sp_res = self.desktop.mcp_call(
             "nexus_spawn_prop", {"shape": 0, "x": spawn_x, "y": spawn_y, "z": spawn_z}

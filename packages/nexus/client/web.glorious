@@ -16,16 +16,16 @@
 use std::vec::{Vec};
 use std::intrinsics::{ptr_read, ptr_write, mem_alloc, mem_free, mem_copy, ptr_mut_at, ptr_ref,
     ptr_mut_ref, ptr_mut_address};
-use covey_math::{Vec3, Vec4, Quat, Mat4};
-use nexus_render::{GpuMeshBuffers, CameraUniforms, UNIFORM_STRIDE, BONE_MATRIX_SIZE,
-    POINT_LIGHT_SIZE, LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE,
-    SHADOW_UNIFORM_SIZE, pack_material, pack_draw, pack_mesh, pack_vertex, scene_lit_shadow_wgsl,
-    shadow_wgsl, bloom_wgsl, particle_wgsl};
-use nexus_render::webgpu::{put_mat4, put_vec3_w, put_vec4, put_uvec4, put_color, put_f32, put_u32};
+use covey_math::{Vec3, Quat, Mat4};
+use nexus_render::{GpuMeshBuffers, UNIFORM_STRIDE, BONE_MATRIX_SIZE, POINT_LIGHT_SIZE,
+    LINE_VERTEX_STRIDE, CAMERA_UNIFORM_SIZE, SKY_UNIFORM_SIZE, SHADOW_UNIFORM_SIZE, pack_material,
+    pack_mesh, scene_lit_shadow_wgsl, shadow_wgsl, bloom_wgsl, particle_wgsl};
 use nexus_net::{parse_join_params, parse_node_id_hex, room_pkarr_url};
 use nexus_tools::{GizmoMode};
 use nexus_creative::{shader_preset_by_name, XrHandState, XrFrameInput, xr_eye_pos_from_view};
-use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb};
+use nexus_client::{NexusApp, InputState, synthesize_default_vrm_glb, pack_cam_into, pack_sky_into,
+    pack_shadow_into, pack_mesh_into, pack_lights_into, pack_bones_into,
+    pack_draws_and_packets_into, pack_lines_into, sync_dirty_materials_into};
 use nexus_client::world::{bytes_to_hex, ground_material_id, LIVE_PEER_TIMEOUT_S};
 
 const STATE_SLOT: usize = 128usize;
@@ -199,64 +199,6 @@ fn fmt_f32_2(v: f32) -> String {
     if(frac < 10i64) { s.push('0') };
     s.push_str(frac.to_string().as_str());
     s
-}
-
-// =========================================================================
-// Zero-allocation in-place GPU Uniform Packers
-// =========================================================================
-
-fn pack_cam_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &nexus_render::SceneDrawList) {
-    Vec::truncate(out, 0usize);
-    put_mat4(out, cam.view_proj);
-    put_mat4(out, cam.view);
-    put_vec3_w(out, cam.eye, 1.0f32);
-    put_vec3_w(out, scene.sun.to_light_dir(), scene.sun.intensity);
-    put_color(out, scene.sun.color);
-    let amb = scene.sky.ambient_color;
-    put_vec4(out, Vec4::new(amb.r, amb.g, amb.b, scene.sky.ambient_intensity));
-    put_color(out, scene.sky.ground_color);
-    put_uvec4(out, Vec::len(&scene.point_lights) as u32, Vec::len(&scene.draws) as u32, 0u32, 0u32);
-    put_vec4(out, cam.clip_plane);
-    let fc = scene.sky.fog_color;
-    put_vec4(out, Vec4::new(fc.r, fc.g, fc.b, scene.sky.fog_density));
-    put_vec4(out, Vec4::new(scene.sky.fog_start, scene.sky.time_of_day, 1.0f32, 1.0f32))
-}
-
-fn pack_sky_into(out: &mut Vec<u8>, cam: CameraUniforms, scene: &nexus_render::SceneDrawList) {
-    Vec::truncate(out, 0usize);
-    let inv = cam.view_proj.inverse() else { Mat4::IDENTITY };
-    put_mat4(out, inv);
-    put_color(out, scene.sky.zenith_color);
-    put_color(out, scene.sky.horizon_color);
-    put_color(out, scene.sky.ground_color);
-    put_vec3_w(out, scene.sun.to_light_dir(), scene.sky.sun_size);
-    put_vec4(
-        out,
-        Vec4::new(scene.sun.color.r, scene.sun.color.g, scene.sun.color.b, scene.sky.time_of_day)
-    );
-    put_vec4(
-        out,
-        Vec4::new(
-            scene.sky.cloud_coverage,
-            scene.sky.cloud_time,
-            scene.sky.fog_density,
-            scene.sky.fog_start
-        )
-    )
-}
-
-fn pack_shadow_into(out: &mut Vec<u8>, shadow: nexus_render::ShadowUniforms) {
-    Vec::truncate(out, 0usize);
-    put_mat4(out, shadow.light_view_proj);
-    put_vec4(
-        out,
-        Vec4::new(
-            shadow.bias,
-            shadow.texel_size,
-            shadow.strength,
-            if(shadow.enabled) { 1.0f32 } else { 0.0f32 }
-        )
-    )
 }
 
 fn write_hud_json(st: &mut WebState) {
@@ -434,7 +376,7 @@ fn write_hud_json(st: &mut WebState) {
     j.push_str(",\"strokes\":");
     j.push_str((st.app.brush.stroke_count() as i64).to_string().as_str());
     j.push_str(",\"wires\":");
-    j.push_str((st.app.signal_graph.wire_count() as i64).to_string().as_str());
+    j.push_str((st.app.field_drive_wire_count as i64).to_string().as_str());
     j.push_str(",\"cinemaTex\":");
     j.push_str((st.app.cinema_tex_id as i64).to_string().as_str());
     j.push_str(",\"cinemaPlaying\":");
@@ -546,18 +488,6 @@ fn write_inspector_json(st: &mut WebState) {
     write_str_into(&mut st.inspector_json_bytes, j.as_str())
 }
 
-// Re-pack a mutated terrain chunk mesh into an existing `GpuMeshBuffers` slot in-place (ZERO alloc!).
-fn pack_mesh_into(dst: &mut GpuMeshBuffers, mesh: &nexus_render::MeshData) {
-    Vec::truncate(&mut dst.vertices, 0usize);
-    Vec::truncate(&mut dst.indices, 0usize);
-    let vc = Vec::len(&mesh.vertices);
-    let ic = Vec::len(&mesh.indices);
-    for(0..vc) { i => pack_vertex(&mut dst.vertices, mesh.vertices[i]) };
-    for(0..ic) { i => put_u32(&mut dst.indices, mesh.indices[i]) };
-    dst.vertex_count = vc as u32;
-    dst.index_count = ic as u32
-}
-
 // Incrementally pack newly added static meshes & materials (ONLY on init/VRM/GLB load/reset)
 // and update recycled terrain chunk mesh slots in-place via `dirty_meshes` (O(1), ZERO alloc!).
 fn sync_static_assets(st: &mut WebState) {
@@ -603,16 +533,16 @@ fn sync_static_assets(st: &mut WebState) {
 
 // Re-pack materials in-place when a live Glorious script mutates a slot's color/emissive.
 fn sync_dirty_materials(st: &mut WebState) {
-    st.materials_dirty_frame = st.app.materials_dirty;
-    if(st.app.materials_dirty) {
-        st.app.materials_dirty = false;
-        Vec::truncate(&mut st.packed_materials, 0usize);
-        let mc = st.app.scene.materials.len();
-        for(0..mc) { i => pack_material(&mut st.packed_materials, st.app.scene.materials[i]) };
-    };
+    let was_dirty = st.app.materials_dirty;
+    st.app.materials_dirty = false;
+    st.materials_dirty_frame = sync_dirty_materials_into(
+        &mut st.packed_materials,
+        was_dirty,
+        &st.app.scene
+    )
 }
 
-// Pack ONLY per-frame dynamic GPU data (zero heap reallocation!).
+// Pack ONLY per-frame dynamic GPU data via shared `gpu_pack` (zero heap reallocation!).
 fn pack_dynamic_gpu(st: &mut WebState) {
     sync_static_assets(st);
     sync_dirty_materials(st);
@@ -625,102 +555,24 @@ fn pack_dynamic_gpu(st: &mut WebState) {
     pack_cam_into(&mut st.mirror_camera_buf, st.app.mirror_camera, scene);
     pack_sky_into(&mut st.mirror_sky_buf, st.app.mirror_camera, scene);
 
-    // 2. Point lights storage buffer (32B each, minimum 32B)
-    Vec::truncate(&mut st.lights_buf, 0usize);
-    let pc = scene.point_lights.len();
-    for(0..pc) {
-        i =>
-            let pl = scene.point_lights[i];
-            put_vec3_w(&mut st.lights_buf, pl.position, pl.range);
-            put_vec4(
-                &mut st.lights_buf,
-                Vec4::new(pl.color.r, pl.color.g, pl.color.b, pl.intensity)
-            )
-    };
-    if(pc == 0usize) {
-        for(0..POINT_LIGHT_SIZE) { _ => Vec::push(&mut st.lights_buf, 0u8) }
-    };
+    // 2. Point lights & bone skinning storage buffers
+    pack_lights_into(&mut st.lights_buf, scene);
+    pack_bones_into(&mut st.bones_buf, scene);
 
-    // 3. Bone skinning palette storage buffer (64B each, minimum 64B)
-    Vec::truncate(&mut st.bones_buf, 0usize);
-    let bc = scene.skin_matrices.len();
-    for(0..bc) { i => put_mat4(&mut st.bones_buf, scene.skin_matrices[i]) };
-    if(bc == 0usize) { put_mat4(&mut st.bones_buf, Mat4::IDENTITY) };
-
-    // 4. Visible draws (256B-strided DrawUniforms) + flat packet array (11 u32s/draw)
-    Vec::truncate(&mut st.draws_buf, 0usize);
-    Vec::truncate(&mut st.packets_buf, 0usize);
-    let mesh_count = st.packed_meshes.len();
-    let mat_count = scene.materials.len();
-    let dc = scene.draws.len();
-    let mut vis_count = 0u32;
+    // 3. Visible draws (256B-strided DrawUniforms) + flat packet array (11 u32s/draw)
     let mirror_dist_sq = (st.app.character.position - st.app.homeworld.mirror.origin).length_sq();
     let mirror_on = st.app.homeworld.mirror.enabled and { mirror_dist_sq < 32.0f32 * 32.0f32 };
-    for(0..dc) {
-        d =>
-            let cmd = scene.draws[d];
-            if(cmd.mesh_id < mesh_count and { cmd.material_id < mat_count }) {
-                let (ss, sc) = match(cmd.skin_offset) {
-                    Some((s, c)) => (s as u32, c as u32),
-                    None => (0u32, 0u32)
-                };
-                let world_bounds = scene.meshes[cmd.mesh_id].bounds.transformed(cmd.model);
-                let visible = sc > 0u32 or { scene.camera.frustum.intersects_aabb(world_bounds) }
-                    or {
-                        mirror_on and { st.app.mirror_camera.frustum.intersects_aabb(world_bounds) }
-                    };
-                if(visible) {
-                    let mat = scene.materials[cmd.material_id];
-                    let draw_off = st.draws_buf.len() as u32;
-                    pack_draw(
-                        &mut st.draws_buf,
-                        cmd.model,
-                        ss,
-                        sc,
-                        cmd.material_id as u32,
-                        d as u32
-                    );
-                    let (has_tex, tex_id) = match(mat.texture_id) {
-                        Some(t) => (1u32, t as u32),
-                        None => (0u32, 0u32)
-                    };
-                    let idx_cnt = st.packed_meshes[cmd.mesh_id].index_count;
-                    Vec::push(&mut st.packets_buf, cmd.mesh_id as u32);
-                    Vec::push(&mut st.packets_buf, cmd.material_id as u32);
-                    Vec::push(&mut st.packets_buf, idx_cnt);
-                    Vec::push(&mut st.packets_buf, draw_off);
-                    Vec::push(&mut st.packets_buf, (cmd.material_id * UNIFORM_STRIDE) as u32);
-                    Vec::push(&mut st.packets_buf, ss);
-                    Vec::push(&mut st.packets_buf, sc);
-                    Vec::push(&mut st.packets_buf, has_tex);
-                    Vec::push(&mut st.packets_buf, tex_id);
-                    Vec::push(&mut st.packets_buf, if(mat.double_sided) { 1u32 } else { 0u32 });
-                    Vec::push(&mut st.packets_buf, mat.material_flags);
-                    vis_count = vis_count + 1u32
-                };
-            };
-    };
-    if(st.draws_buf.len() == 0usize) {
-        for(0..UNIFORM_STRIDE) { _ => Vec::push(&mut st.draws_buf, 0u8) }
-    };
-    st.packet_count = vis_count;
+    st.packet_count = pack_draws_and_packets_into(
+        &mut st.draws_buf,
+        &mut st.packets_buf,
+        &st.packed_meshes,
+        scene,
+        st.app.mirror_camera,
+        mirror_on
+    );
 
-    // 5. Debug & tool laser lines (28B per vertex, 2 vertices per line)
-    Vec::truncate(&mut st.lines_buf, 0usize);
-    let lc = scene.debug_lines.len();
-    for(0..lc) {
-        i =>
-            let l = scene.debug_lines[i];
-            put_f32(&mut st.lines_buf, l.start.x);
-            put_f32(&mut st.lines_buf, l.start.y);
-            put_f32(&mut st.lines_buf, l.start.z);
-            put_color(&mut st.lines_buf, l.color);
-            put_f32(&mut st.lines_buf, l.end.x);
-            put_f32(&mut st.lines_buf, l.end.y);
-            put_f32(&mut st.lines_buf, l.end.z);
-            put_color(&mut st.lines_buf, l.color)
-    };
-    st.line_vertex_count = (lc * 2usize) as u32
+    // 4. Debug & tool laser lines (28B per vertex, 2 vertices per line)
+    st.line_vertex_count = pack_lines_into(&mut st.lines_buf, scene)
 }
 
 fn rebuild_world_preserving_vrms(st: &mut WebState) {
