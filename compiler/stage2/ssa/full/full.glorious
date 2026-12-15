@@ -14,7 +14,7 @@ use std::vec::{Vec};
 use std::hash::{HashMap};
 use crate::stage2::core::{Program, Span, Atom, Rhs, Prim, IntOp, MemOp, Lay, Laid, Pat, Tm, Clause,
     Sig, CExport, Niche, niche_of_tagged, niche_unit_code, EXP_C, INLINE_DEFAULT, INLINE_ALWAYS,
-    INLINE_NEVER, empty, tm_next};
+    INLINE_NEVER, GPU_F32_SQRT, empty, tm_next};
 use crate::stage2::native::analysis::{NO, BitMap2, bm2_has, bm2_new, sig_of, arity, drop_of,
     clause_at, clause_binds, binds_count, tm_uses, Escapes, escaping_mh, make_has_drop,
     make_may_hold, escaping_params_with, escaping_params_with_pre, written_params_with, Effects,
@@ -28,8 +28,8 @@ use crate::stage2::native::analysis::{NO, BitMap2, bm2_has, bm2_new, sig_of, ari
 use crate::stage2::native::opt::{PreparedBase, join2};
 use crate::stage2::ssa::ir::{SNO, STy, SBin, SCmp, SCast, StructHint, SOp, STerm, SGlobal, SFn,
     SProg, SDbgVar, SDbgField, SDbgType, sty_eq, sty_bytes, new_sprog, new_sfn, sfn_block,
-    sfn_block_param, sfn_push_args, sfn_emit, sfn_emit_loc, sfn_emit_ranged, sfn_emit_aligned,
-    sfn_emit_void, sfn_emit_void_aligned, sfn_frame_buf};
+    sfn_block_param, sfn_push_args, sfn_emit, sfn_emit_fast, sfn_emit_loc, sfn_emit_ranged,
+    sfn_emit_aligned, sfn_emit_void, sfn_emit_void_aligned, sfn_frame_buf};
 
 effect FullErr { [0, 0] fail_full(msg: String) -> ! }
 
@@ -555,6 +555,10 @@ fn coerce(fc: &mut FnCtx, v: usize, dst: STy, signed: Bool) -> usize {
     let src = fc.f.val_tys[v];
     if(sty_eq(src, dst)) { return(v, @coerce) };
     match((src, dst)) {
+        (STy::F16, STy::I16) =>
+            sfn_emit(&mut fc.f, fc.cur_bb, STy::I16, SOp::Cast(SCast::Bitcast, v)),
+        (STy::I16, STy::F16) =>
+            sfn_emit(&mut fc.f, fc.cur_bb, STy::F16, SOp::Cast(SCast::Bitcast, v)),
         (STy::F32, STy::I32) =>
             sfn_emit(&mut fc.f, fc.cur_bb, STy::I32, SOp::Cast(SCast::Bitcast, v)),
         (STy::I32, STy::F32) =>
@@ -677,6 +681,9 @@ fn zero_mem(cx: &mut FullCtx, fc: &mut FnCtx, dst: usize, sz: usize) {
 }
 
 fn e_op(fc: &mut FnCtx, ty: STy, op: SOp) -> usize { sfn_emit(&mut fc.f, fc.cur_bb, ty, op) }
+fn e_op_fast(fc: &mut FnCtx, ty: STy, op: SOp) -> usize {
+    sfn_emit_fast(&mut fc.f, fc.cur_bb, ty, op)
+}
 fn e_void(fc: &mut FnCtx, op: SOp) { let _ = sfn_emit_void(&mut fc.f, fc.cur_bb, op); () }
 fn b_bin(fc: &mut FnCtx, ty: STy, op: SBin, a: usize, b: usize) -> usize {
     e_op(fc, ty, SOp::Bin(op, a, b))
@@ -2891,7 +2898,7 @@ fn emit_prim(
                     p,
                     dst,
                     dl.lay,
-                    coerce(fc, e_op(fc, STy::F32, SOp::Bin(op, a, b)), STy::I32, false),
+                    coerce(fc, e_op_fast(fc, STy::F32, SOp::Bin(op, a, b)), STy::I32, false),
                     false
                 )
             } else if(k == 4) {
@@ -2918,7 +2925,7 @@ fn emit_prim(
                     p,
                     dst,
                     dl.lay,
-                    coerce(fc, e_op(fc, STy::F32, SOp::Fma(a, b, c)), STy::I32, false),
+                    coerce(fc, e_op_fast(fc, STy::F32, SOp::Fma(a, b, c)), STy::I32, false),
                     false
                 )
             } else if(k == 5) {
@@ -2928,15 +2935,33 @@ fn emit_prim(
                     STy::F32,
                     false
                 );
-                let d = e_op(fc, STy::F64, SOp::Cast(SCast::FPExt, a));
-                let s = e_op(fc, STy::F64, SOp::F64Sqrt(d));
-                let fl = e_op(fc, STy::F32, SOp::Cast(SCast::FPTrunc, s));
+                let sp = sfn_push_args(&mut fc.f, &Vec::from_array([a]));
+                let fl = e_op_fast(fc, STy::F32, SOp::GpuPrim(GPU_F32_SQRT, sp));
                 store_int(fc, p, dst, dl.lay, coerce(fc, fl, STy::I32, false), false)
             } else if(k <= 9) {
+                let a = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start], 64, false),
+                    STy::F64,
+                    false
+                );
+                let b = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start + 1], 64, false),
+                    STy::F64,
+                    false
+                );
                 let op = if(k == 6) { SBin::FAdd }
                 else if(k == 7) { SBin::FSub } else if(k == 8) { SBin::FMul } else { SBin::FDiv };
-                emit_f64_bin(fc, p, fr, args, dst, dl, op)
-            } else {
+                store_int(
+                    fc,
+                    p,
+                    dst,
+                    dl.lay,
+                    coerce(fc, e_op_fast(fc, STy::F64, SOp::Bin(op, a, b)), STy::I64, false),
+                    false
+                )
+            } else if(k == 10) {
                 let a = coerce(
                     fc,
                     int_atom(fc, p, fr, p.atoms[args.start], 64, false),
@@ -2960,9 +2985,89 @@ fn emit_prim(
                     p,
                     dst,
                     dl.lay,
-                    coerce(fc, e_op(fc, STy::F64, SOp::Fma(a, b, c)), STy::I64, false),
+                    coerce(fc, e_op_fast(fc, STy::F64, SOp::Fma(a, b, c)), STy::I64, false),
                     false
                 )
+            } else if(k <= 14) {
+                let a = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start], 16, false),
+                    STy::F16,
+                    false
+                );
+                let b = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start + 1], 16, false),
+                    STy::F16,
+                    false
+                );
+                let op = if(k == 11) { SBin::FAdd }
+                else if(k == 12) { SBin::FSub } else if(k == 13) { SBin::FMul } else { SBin::FDiv };
+                store_int(
+                    fc,
+                    p,
+                    dst,
+                    dl.lay,
+                    coerce(fc, e_op_fast(fc, STy::F16, SOp::Bin(op, a, b)), STy::I16, false),
+                    false
+                )
+            } else if(k == 15) {
+                let a = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start], 16, false),
+                    STy::F16,
+                    false
+                );
+                let b = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start + 1], 16, false),
+                    STy::F16,
+                    false
+                );
+                let c = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start + 2], 16, false),
+                    STy::F16,
+                    false
+                );
+                store_int(
+                    fc,
+                    p,
+                    dst,
+                    dl.lay,
+                    coerce(fc, e_op_fast(fc, STy::F16, SOp::Fma(a, b, c)), STy::I16, false),
+                    false
+                )
+            } else if(k == 16) {
+                let a = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start], 16, false),
+                    STy::F16,
+                    false
+                );
+                let fl = e_op(fc, STy::F32, SOp::Cast(SCast::FPExt, a));
+                let sp = sfn_push_args(&mut fc.f, &Vec::from_array([fl]));
+                let sq = e_op_fast(fc, STy::F32, SOp::GpuPrim(GPU_F32_SQRT, sp));
+                let h = e_op(fc, STy::F16, SOp::Cast(SCast::FPTrunc, sq));
+                store_int(fc, p, dst, dl.lay, coerce(fc, h, STy::I16, false), false)
+            } else if(k == 17) {
+                let a = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start], 32, false),
+                    STy::F32,
+                    false
+                );
+                let h = e_op(fc, STy::F16, SOp::Cast(SCast::FPTrunc, a));
+                store_int(fc, p, dst, dl.lay, coerce(fc, h, STy::I16, false), false)
+            } else {
+                let a = coerce(
+                    fc,
+                    int_atom(fc, p, fr, p.atoms[args.start], 16, false),
+                    STy::F16,
+                    false
+                );
+                let fl = e_op(fc, STy::F32, SOp::Cast(SCast::FPExt, a));
+                store_int(fc, p, dst, dl.lay, coerce(fc, fl, STy::I32, false), false)
             }
     }
 }
