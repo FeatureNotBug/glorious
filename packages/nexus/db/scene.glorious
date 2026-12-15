@@ -1,0 +1,523 @@
+// `nexus_db::scene` — Unified SlotId, ComponentId, WorldTransform, typed ComponentKind
+// schema + compact binary codec stored directly inside `NexusDb` tables.
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Mat4, Transform, Color};
+use super::schema::{RefId, ColDef, TableSchema, TablePolicy, FieldVal, FT_BOOL, FT_STRING,
+    FT_REF_ID, FT_BYTES, push_u8, push_u32, push_u64, push_f32, push_str, read_u8, read_u32,
+    read_u64, read_f32, read_str};
+
+// =========================================================================
+// SlotId & ComponentId (Unified 64-bit RefId-compatible handles)
+// =========================================================================
+
+pub struct SlotId {
+    pub raw: u64
+}
+impl Use<[0, *]> for SlotId {}
+
+impl SlotId {
+    pub fn new(raw: u64) -> SlotId { SlotId { raw: raw } }
+    pub fn from_ref(r: RefId) -> SlotId { SlotId { raw: r.raw } }
+    pub fn to_ref(self: Self) -> RefId { RefId::new(self.raw) }
+    pub fn eq(self: Self, other: SlotId) -> Bool { self.raw == other.raw }
+}
+
+pub struct ComponentId {
+    pub raw: u64
+}
+impl Use<[0, *]> for ComponentId {}
+
+impl ComponentId {
+    pub fn new(raw: u64) -> ComponentId { ComponentId { raw: raw } }
+    pub fn from_ref(r: RefId) -> ComponentId { ComponentId { raw: r.raw } }
+    pub fn to_ref(self: Self) -> RefId { RefId::new(self.raw) }
+    pub fn eq(self: Self, other: ComponentId) -> Bool { self.raw == other.raw }
+}
+
+// Built-in `Slots` and `Components` table column indices.
+pub const COL_SLOT_NAME: u16 = 0u16;
+pub const COL_SLOT_ACTIVE: u16 = 1u16;
+pub const COL_SLOT_PERSISTENT: u16 = 2u16;
+
+pub const COL_COMP_SLOT: u16 = 0u16;
+pub const COL_COMP_ENABLED: u16 = 1u16;
+pub const COL_COMP_KIND: u16 = 2u16;
+pub const COL_COMP_PAYLOAD: u16 = 3u16;
+
+// =========================================================================
+// WorldTransform & Transform Composition Helpers
+// =========================================================================
+
+pub struct WorldTransform {
+    pub slot: SlotId,
+    pub position: Vec3,
+    pub rotation: Quat,
+    pub scale: Vec3,
+    pub active: Bool,
+    pub depth: u32
+}
+impl Use<[0, *]> for WorldTransform {}
+
+impl WorldTransform {
+    pub fn identity(slot: SlotId) -> WorldTransform {
+        WorldTransform {
+            slot: slot,
+            position: Vec3::ZERO,
+            rotation: Quat::IDENTITY,
+            scale: Vec3::ONE,
+            active: true,
+            depth: 0u32
+        }
+    }
+
+    pub fn to_transform(self: Self) -> Transform {
+        Transform { translation: self.position, rotation: self.rotation, scale: self.scale }
+    }
+
+    pub fn to_mat4(self: Self) -> Mat4 { self.to_transform().to_mat4() }
+}
+
+pub fn compose_world_transform(
+    parent_pos: Vec3,
+    parent_rot: Quat,
+    parent_scale: Vec3,
+    local_pos: Vec3,
+    local_rot: Quat,
+    local_scale: Vec3
+) -> (Vec3, Quat, Vec3) {
+    let scaled = Vec3::new(
+        local_pos.x * parent_scale.x,
+        local_pos.y * parent_scale.y,
+        local_pos.z * parent_scale.z
+    );
+    let w_pos = parent_pos + parent_rot.mul_vec3(scaled);
+    let w_rot = (parent_rot * local_rot).normalize();
+    let w_scale = Vec3::new(
+        parent_scale.x * local_scale.x,
+        parent_scale.y * local_scale.y,
+        parent_scale.z * local_scale.z
+    );
+    (w_pos, w_rot, w_scale)
+}
+
+fn safe_div(a: f32, b: f32) -> f32 {
+    if(b > 0.000001f32 or { b < -0.000001f32 }) { a / b } else { a }
+}
+
+// Compute local `(pos, rot, scale)` so that under `parent` the child keeps `world` unchanged.
+pub fn world_to_local_transform(
+    parent_pos: Vec3,
+    parent_rot: Quat,
+    parent_scale: Vec3,
+    world_pos: Vec3,
+    world_rot: Quat,
+    world_scale: Vec3
+) -> (Vec3, Quat, Vec3) {
+    let inv_rot = parent_rot.conjugate().normalize();
+    let delta = inv_rot.mul_vec3(world_pos - parent_pos);
+    let l_pos = Vec3::new(
+        safe_div(delta.x, parent_scale.x),
+        safe_div(delta.y, parent_scale.y),
+        safe_div(delta.z, parent_scale.z)
+    );
+    let l_rot = (inv_rot * world_rot).normalize();
+    let l_scale = Vec3::new(
+        safe_div(world_scale.x, parent_scale.x),
+        safe_div(world_scale.y, parent_scale.y),
+        safe_div(world_scale.z, parent_scale.z)
+    );
+    (l_pos, l_rot, l_scale)
+}
+
+// =========================================================================
+// Typed Components Stored Inside `NexusDb` (`Components` CRDT Table)
+// =========================================================================
+
+pub const COLLIDER_BOX: u8 = 0u8;
+pub const COLLIDER_SPHERE: u8 = 1u8;
+pub const COLLIDER_CAPSULE: u8 = 2u8;
+
+pub const JOINT_FIXED: u8 = 0u8;
+pub const JOINT_HINGE: u8 = 1u8;
+pub const JOINT_SPRING: u8 = 2u8;
+
+pub enum ComponentKind {
+    MeshRenderer(String, Color, f32, f32, Bool),
+    RigidBody(f32, Bool, Bool, f32, f32, u64),
+    Collider(u8, Vec3, Bool, f32, f32),
+    Joint(u8, Option<SlotId>, Vec3, Vec3, Vec3, f32, f32, f32),
+    PointLight(Color, f32, f32),
+    MirrorSurface(f32, f32, u32, f32),
+    AudioSource(String, f32, Bool, Bool, f32),
+    UiScreen(f32, f32, String, Bool),
+    ScriptRunner(String, String, Bool),
+    AvatarPedestal(String, String, f32),
+    ParticleEmitter(Color, f32, f32, f32, u32),
+    Grabbable(i32, Bool, u64),
+    SpawnPoint(f32, i32)
+}
+
+pub struct Component {
+    pub id: ComponentId,
+    pub slot: SlotId,
+    pub enabled: Bool,
+    pub version: u64,
+    pub kind: ComponentKind
+}
+
+impl Component {
+    pub fn new(id: ComponentId, slot: SlotId, kind: ComponentKind) -> Component {
+        Component { id: id, slot: slot, enabled: true, version: 1u64, kind: kind }
+    }
+
+    pub fn clone_for_slot(self: &Self, new_id: ComponentId, new_slot: SlotId) -> Component {
+        Component {
+            id: new_id,
+            slot: new_slot,
+            enabled: self.enabled,
+            version: 1u64,
+            kind: clone_component_kind(&self.kind)
+        }
+    }
+}
+
+pub fn clone_string(s: &String) -> String { String::from(String::as_str(s)) }
+
+pub fn clone_component_kind(k: &ComponentKind) -> ComponentKind {
+    match(k) {
+        ComponentKind::MeshRenderer(mesh, col, met, rough, cast) => {
+            ComponentKind::MeshRenderer(clone_string(mesh), *col, *met, *rough, *cast)
+        },
+        ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid) => {
+            ComponentKind::RigidBody(*mass, *kin, *grav, *ld, *ad, *bid)
+        },
+        ComponentKind::Collider(sh, ext, trig, fr, rest) => {
+            ComponentKind::Collider(*sh, *ext, *trig, *fr, *rest)
+        },
+        ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest) => {
+            ComponentKind::Joint(*jk, *tgt, *aa, *ab, *ax, *stiff, *damp, *rest)
+        },
+        ComponentKind::PointLight(col, inten, rng) => {
+            ComponentKind::PointLight(*col, *inten, *rng)
+        },
+        ComponentKind::MirrorSurface(w, h, res, refl) => {
+            ComponentKind::MirrorSurface(*w, *h, *res, *refl)
+        },
+        ComponentKind::AudioSource(hash, vol, sp, lp, maxd) => {
+            ComponentKind::AudioSource(clone_string(hash), *vol, *sp, *lp, *maxd)
+        },
+        ComponentKind::UiScreen(w, h, title, inter) => {
+            ComponentKind::UiScreen(*w, *h, clone_string(title), *inter)
+        },
+        ComponentKind::ScriptRunner(shash, entry, en) => {
+            ComponentKind::ScriptRunner(clone_string(shash), clone_string(entry), *en)
+        },
+        ComponentKind::AvatarPedestal(vrm, lbl, sc) => {
+            ComponentKind::AvatarPedestal(clone_string(vrm), clone_string(lbl), *sc)
+        },
+        ComponentKind::ParticleEmitter(col, rate, life, spd, maxp) => {
+            ComponentKind::ParticleEmitter(*col, *rate, *life, *spd, *maxp)
+        },
+        ComponentKind::Grabbable(prio, two_h, holder) => {
+            ComponentKind::Grabbable(*prio, *two_h, *holder)
+        },
+        ComponentKind::SpawnPoint(rad, prio) => ComponentKind::SpawnPoint(*rad, *prio)
+    }
+}
+
+pub fn component_kind_tag(k: &ComponentKind) -> u8 {
+    match(k) {
+        ComponentKind::MeshRenderer(_, _, _, _, _) => 1u8,
+        ComponentKind::RigidBody(_, _, _, _, _, _) => 2u8,
+        ComponentKind::Collider(_, _, _, _, _) => 3u8,
+        ComponentKind::Joint(_, _, _, _, _, _, _, _) => 4u8,
+        ComponentKind::PointLight(_, _, _) => 5u8,
+        ComponentKind::MirrorSurface(_, _, _, _) => 6u8,
+        ComponentKind::AudioSource(_, _, _, _, _) => 7u8,
+        ComponentKind::UiScreen(_, _, _, _) => 8u8,
+        ComponentKind::ScriptRunner(_, _, _) => 9u8,
+        ComponentKind::AvatarPedestal(_, _, _) => 10u8,
+        ComponentKind::ParticleEmitter(_, _, _, _, _) => 11u8,
+        ComponentKind::Grabbable(_, _, _) => 12u8,
+        ComponentKind::SpawnPoint(_, _) => 13u8
+    }
+}
+
+pub fn component_kind_name(k: &ComponentKind) -> &'static str {
+    match(k) {
+        ComponentKind::MeshRenderer(_, _, _, _, _) => "MeshRenderer",
+        ComponentKind::RigidBody(_, _, _, _, _, _) => "RigidBody",
+        ComponentKind::Collider(_, _, _, _, _) => "Collider",
+        ComponentKind::Joint(_, _, _, _, _, _, _, _) => "Joint",
+        ComponentKind::PointLight(_, _, _) => "PointLight",
+        ComponentKind::MirrorSurface(_, _, _, _) => "MirrorSurface",
+        ComponentKind::AudioSource(_, _, _, _, _) => "AudioSource",
+        ComponentKind::UiScreen(_, _, _, _) => "UiScreen",
+        ComponentKind::ScriptRunner(_, _, _) => "ScriptRunner",
+        ComponentKind::AvatarPedestal(_, _, _) => "AvatarPedestal",
+        ComponentKind::ParticleEmitter(_, _, _, _, _) => "ParticleEmitter",
+        ComponentKind::Grabbable(_, _, _) => "Grabbable",
+        ComponentKind::SpawnPoint(_, _) => "SpawnPoint"
+    }
+}
+
+pub fn schema_components() -> TableSchema {
+    let mut s = TableSchema::new("Components", TablePolicy::Standard);
+    let _ = s.add_col(ColDef::crdt("slot_ref", FT_REF_ID, FieldVal::RefId(RefId::zero())));
+    let _ = s.add_col(ColDef::crdt("enabled", FT_BOOL, FieldVal::Bool(true)));
+    let _ = s.add_col(ColDef::crdt("kind_name", FT_STRING, FieldVal::String(String::new())));
+    let _ = s.add_col(ColDef::crdt("payload", FT_BYTES, FieldVal::Bytes(Vec::new())));
+    s
+}
+
+// =========================================================================
+// Canonical Binary Codec for `ComponentKind` (Stored in `Components.payload`)
+// =========================================================================
+
+fn push_bool_u8(buf: &mut Vec<u8>, v: Bool) { push_u8(buf, if(v) { 1u8 } else { 0u8 }); }
+
+fn read_bool_u8(buf: &Vec<u8>, off: &mut usize) -> Option<Bool> {
+    let b = read_u8(buf, off) else { return(None, @read_bool_u8) };
+    Some(b != 0u8)
+}
+
+fn push_i32_be(buf: &mut Vec<u8>, v: i32) {
+    let u = if(v < 0i32) { ((v as i64) + 4294967296i64) as u32 } else { v as u32 };
+    push_u32(buf, u);
+}
+
+fn read_i32_be(buf: &Vec<u8>, off: &mut usize) -> Option<i32> {
+    let u = read_u32(buf, off) else { return(None, @read_i32_be) };
+    let signed = if(u >= 2147483648u32) { (u as i64) - 4294967296i64 } else { u as i64 };
+    Some(signed as i32)
+}
+
+fn push_vec3_be(buf: &mut Vec<u8>, v: Vec3) {
+    push_f32(buf, v.x);
+    push_f32(buf, v.y);
+    push_f32(buf, v.z);
+}
+
+fn read_vec3_be(buf: &Vec<u8>, off: &mut usize) -> Option<Vec3> {
+    let x = read_f32(buf, off) else { return(None, @read_vec3_be) };
+    let y = read_f32(buf, off) else { return(None, @read_vec3_be) };
+    let z = read_f32(buf, off) else { return(None, @read_vec3_be) };
+    Some(Vec3::new(x, y, z))
+}
+
+fn push_color_be(buf: &mut Vec<u8>, c: Color) {
+    push_f32(buf, c.r);
+    push_f32(buf, c.g);
+    push_f32(buf, c.b);
+    push_f32(buf, c.a);
+}
+
+fn read_color_be(buf: &Vec<u8>, off: &mut usize) -> Option<Color> {
+    let r = read_f32(buf, off) else { return(None, @read_color_be) };
+    let g = read_f32(buf, off) else { return(None, @read_color_be) };
+    let b = read_f32(buf, off) else { return(None, @read_color_be) };
+    let a = read_f32(buf, off) else { return(None, @read_color_be) };
+    Some(Color { r: r, g: g, b: b, a: a })
+}
+
+pub fn encode_component_kind(k: &ComponentKind) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(48usize);
+    push_u8(&mut out, component_kind_tag(k));
+    match(k) {
+        ComponentKind::MeshRenderer(mesh, col, met, rough, cast) => {
+            push_str(&mut out, mesh);
+            push_color_be(&mut out, *col);
+            push_f32(&mut out, *met);
+            push_f32(&mut out, *rough);
+            push_bool_u8(&mut out, *cast);
+        },
+        ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid) => {
+            push_f32(&mut out, *mass);
+            push_bool_u8(&mut out, *kin);
+            push_bool_u8(&mut out, *grav);
+            push_f32(&mut out, *ld);
+            push_f32(&mut out, *ad);
+            push_u64(&mut out, *bid);
+        },
+        ComponentKind::Collider(sh, ext, trig, fr, rest) => {
+            push_u8(&mut out, *sh);
+            push_vec3_be(&mut out, *ext);
+            push_bool_u8(&mut out, *trig);
+            push_f32(&mut out, *fr);
+            push_f32(&mut out, *rest);
+        },
+        ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest) => {
+            push_u8(&mut out, *jk);
+            match(*tgt) {
+                Some(t) => {
+                    push_u8(&mut out, 1u8);
+                    push_u64(&mut out, t.raw);
+                },
+                None => push_u8(&mut out, 0u8)
+            };
+            push_vec3_be(&mut out, *aa);
+            push_vec3_be(&mut out, *ab);
+            push_vec3_be(&mut out, *ax);
+            push_f32(&mut out, *stiff);
+            push_f32(&mut out, *damp);
+            push_f32(&mut out, *rest);
+        },
+        ComponentKind::PointLight(col, inten, rng) => {
+            push_color_be(&mut out, *col);
+            push_f32(&mut out, *inten);
+            push_f32(&mut out, *rng);
+        },
+        ComponentKind::MirrorSurface(w, h, res, refl) => {
+            push_f32(&mut out, *w);
+            push_f32(&mut out, *h);
+            push_u32(&mut out, *res);
+            push_f32(&mut out, *refl);
+        },
+        ComponentKind::AudioSource(hash, vol, sp, lp, maxd) => {
+            push_str(&mut out, hash);
+            push_f32(&mut out, *vol);
+            push_bool_u8(&mut out, *sp);
+            push_bool_u8(&mut out, *lp);
+            push_f32(&mut out, *maxd);
+        },
+        ComponentKind::UiScreen(w, h, title, inter) => {
+            push_f32(&mut out, *w);
+            push_f32(&mut out, *h);
+            push_str(&mut out, title);
+            push_bool_u8(&mut out, *inter);
+        },
+        ComponentKind::ScriptRunner(shash, entry, en) => {
+            push_str(&mut out, shash);
+            push_str(&mut out, entry);
+            push_bool_u8(&mut out, *en);
+        },
+        ComponentKind::AvatarPedestal(vrm, lbl, sc) => {
+            push_str(&mut out, vrm);
+            push_str(&mut out, lbl);
+            push_f32(&mut out, *sc);
+        },
+        ComponentKind::ParticleEmitter(col, rate, life, spd, maxp) => {
+            push_color_be(&mut out, *col);
+            push_f32(&mut out, *rate);
+            push_f32(&mut out, *life);
+            push_f32(&mut out, *spd);
+            push_u32(&mut out, *maxp);
+        },
+        ComponentKind::Grabbable(prio, two_h, holder) => {
+            push_i32_be(&mut out, *prio);
+            push_bool_u8(&mut out, *two_h);
+            push_u64(&mut out, *holder);
+        },
+        ComponentKind::SpawnPoint(rad, prio) => {
+            push_f32(&mut out, *rad);
+            push_i32_be(&mut out, *prio);
+        }
+    };
+    out
+}
+
+pub fn decode_component_kind(buf: &Vec<u8>) -> Option<ComponentKind> {
+    let mut off = 0usize;
+    let tag = read_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+    if(tag == 1u8) {
+        let mesh = read_str(buf, &mut off, 65536usize) else {
+            return(None, @decode_component_kind)
+        };
+        let col = read_color_be(buf, &mut off) else { return(None, @decode_component_kind) };
+        let met = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let rough = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let cast = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::MeshRenderer(mesh, col, met, rough, cast))
+    } else if(tag == 2u8) {
+        let mass = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let kin = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        let grav = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        let ld = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let ad = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let bid = read_u64(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::RigidBody(mass, kin, grav, ld, ad, bid))
+    } else if(tag == 3u8) {
+        let sh = read_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        let ext = read_vec3_be(buf, &mut off) else { return(None, @decode_component_kind) };
+        let trig = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        let fr = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let rest = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::Collider(sh, ext, trig, fr, rest))
+    } else if(tag == 4u8) {
+        let jk = read_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        let has_t = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        let tgt = if(has_t) {
+            let t = read_u64(buf, &mut off) else { return(None, @decode_component_kind) };
+            Some(SlotId::new(t))
+        } else { None };
+        let aa = read_vec3_be(buf, &mut off) else { return(None, @decode_component_kind) };
+        let ab = read_vec3_be(buf, &mut off) else { return(None, @decode_component_kind) };
+        let ax = read_vec3_be(buf, &mut off) else { return(None, @decode_component_kind) };
+        let stiff = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let damp = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let rest = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest))
+    } else if(tag == 5u8) {
+        let col = read_color_be(buf, &mut off) else { return(None, @decode_component_kind) };
+        let inten = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let rng = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::PointLight(col, inten, rng))
+    } else if(tag == 6u8) {
+        let w = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let h = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let res = read_u32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let refl = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::MirrorSurface(w, h, res, refl))
+    } else if(tag == 7u8) {
+        let hash = read_str(buf, &mut off, 65536usize) else {
+            return(None, @decode_component_kind)
+        };
+        let vol = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let sp = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        let lp = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        let maxd = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::AudioSource(hash, vol, sp, lp, maxd))
+    } else if(tag == 8u8) {
+        let w = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let h = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let title = read_str(buf, &mut off, 65536usize) else {
+            return(None, @decode_component_kind)
+        };
+        let inter = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::UiScreen(w, h, title, inter))
+    } else if(tag == 9u8) {
+        let shash = read_str(buf, &mut off, 65536usize) else {
+            return(None, @decode_component_kind)
+        };
+        let entry = read_str(buf, &mut off, 65536usize) else {
+            return(None, @decode_component_kind)
+        };
+        let en = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::ScriptRunner(shash, entry, en))
+    } else if(tag == 10u8) {
+        let vrm = read_str(buf, &mut off, 65536usize) else { return(None, @decode_component_kind) };
+        let lbl = read_str(buf, &mut off, 65536usize) else { return(None, @decode_component_kind) };
+        let sc = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::AvatarPedestal(vrm, lbl, sc))
+    } else if(tag == 11u8) {
+        let col = read_color_be(buf, &mut off) else { return(None, @decode_component_kind) };
+        let rate = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let life = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let spd = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let maxp = read_u32(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::ParticleEmitter(col, rate, life, spd, maxp))
+    } else if(tag == 12u8) {
+        let prio = read_i32_be(buf, &mut off) else { return(None, @decode_component_kind) };
+        let two_h = read_bool_u8(buf, &mut off) else { return(None, @decode_component_kind) };
+        let holder = read_u64(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::Grabbable(prio, two_h, holder))
+    } else if(tag == 13u8) {
+        let rad = read_f32(buf, &mut off) else { return(None, @decode_component_kind) };
+        let prio = read_i32_be(buf, &mut off) else { return(None, @decode_component_kind) };
+        Some(ComponentKind::SpawnPoint(rad, prio))
+    } else {
+        None
+    }
+}

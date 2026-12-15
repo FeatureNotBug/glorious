@@ -16,7 +16,7 @@ use std::reactor::{set_nonblocking};
 use std::host::{FileWrite, ProcessEnvironment, Console, write_file, env, println};
 use covey_math::{Vec3, Quat, Color};
 use nexus_homeworld::{TimeOfDay, time_of_day_label};
-use nexus_datamodel::{SlotId};
+use nexus_db::{SlotId};
 use nexus_creative::{compile_live_material_shader_str, shader_preset_by_name};
 use nexus_db::{RefId, TableId, LamportStamp, ColPolicy, TablePolicy, FieldVal, FT_BOOL, FT_I64,
     FT_F32, FT_VEC3, FT_QUAT, FT_COLOR, FT_STRING, FT_REF_ID, FT_ASSET_HASH, FT_BYTES,
@@ -679,30 +679,8 @@ fn mcp_text_result(id_raw: &str, text: &str, is_err: Bool) -> String {
 }
 
 // =========================================================================
-// NexusDb Helpers (Sync, Serialization, Parsing, Scene Mirroring)
+// NexusDb Helpers (Serialization, Parsing, Scene Sync)
 // =========================================================================
-
-fn sync_missing_slots_to_db(app: &mut NexusApp) {
-    let _ = app.nexus_db_stats_json();
-    let slots_tid = app.nexus_db.slots_tid;
-    let ti = app.nexus_db.db.table_index(slots_tid) else { return((), @sync_missing_slots_to_db) };
-    let n = app.datamodel.slots.len();
-    for(0usize..n) {
-        i => {
-            let sid = app.datamodel.slots[i].id.raw;
-            if(app.nexus_db.db.tables[ti].row_of(RefId::new(sid)).is_none()) {
-                let sl = &app.datamodel.slots[i];
-                let p_opt = match(sl.parent) { Some(pid) => Some(pid.raw), None => None };
-                let nm = String::from(sl.name.as_str());
-                let lp = sl.local_pos;
-                let lr = sl.local_rot;
-                let ls = sl.local_scale;
-                let act = sl.active;
-                app.nexus_db.register_slot(sid, p_opt, nm.as_str(), lp, lr, ls, act);
-            };
-        }
-    };
-}
 
 fn field_type_name(ty: u8) -> &'static str {
     if(ty == FT_BOOL) { "bool" }
@@ -913,49 +891,43 @@ fn mirror_db_mutation_to_scene(
     val: &FieldVal
 ) -> Bool {
     if(tid.raw == app.nexus_db.slots_tid.raw) {
-        let mut mirrored = false;
-        for(0usize..app.datamodel.slots.len()) {
-            i => if(app.datamodel.slots[i].id.raw == rref.raw) {
-                if(col_idx == 0u16) {
-                    match(val) {
-                        FieldVal::String(ns) => {
-                            app.datamodel.slots[i].name = String::from(ns.as_str());
-                            let lp = app.datamodel.slots[i].local_pos;
-                            let _ = app.script_engine.register_world_slot(
-                                rref.raw,
-                                ns.as_str(),
-                                lp
-                            );
-                            for(0usize..app.props.len()) {
-                                pi => if(app.props[pi].slot_id.raw == rref.raw) {
-                                    app.props[pi].name = String::from(ns.as_str());
-                                };
-                            };
-                            mirrored = true;
-                        },
-                        _ => {}
-                    };
-                } else if(col_idx == 1u16) {
-                    match(val) {
-                        FieldVal::Bool(act) => {
-                            app.datamodel.slots[i].active = *act;
-                            app.nexus_db.db.tree.set_local_active(rref, *act);
-                            mirrored = true;
-                        },
-                        _ => {}
-                    };
-                } else if(col_idx == 2u16) {
-                    match(val) {
-                        FieldVal::Bool(pers) => {
-                            app.datamodel.slots[i].persistent = *pers;
-                            mirrored = true;
-                        },
-                        _ => {}
-                    };
-                } else {};
-            };
+        let sid = SlotId::from_ref(rref);
+        if(not(app.nexus_db.db.slot_exists(sid))) {
+            return(false, @mirror_db_mutation_to_scene)
         };
-        return(mirrored, @mirror_db_mutation_to_scene)
+        if(col_idx == 0u16) {
+            match(val) {
+                FieldVal::String(ns) => {
+                    let lp = match(app.nexus_db.db.slot_local_transform(sid)) {
+                        Some(t) => t.0,
+                        None => Vec3::ZERO
+                    };
+                    let _ = app.script_engine.register_world_slot(rref.raw, ns.as_str(), lp);
+                    for(0usize..app.props.len()) {
+                        pi => if(app.props[pi].slot_id.raw == rref.raw) {
+                            app.props[pi].name = String::from(ns.as_str());
+                        };
+                    };
+                    return(true, @mirror_db_mutation_to_scene)
+                },
+                _ => return(false, @mirror_db_mutation_to_scene)
+            };
+        } else if(col_idx == 1u16) {
+            match(val) {
+                FieldVal::Bool(act) => {
+                    app.nexus_db.db.tree.set_local_active(rref, *act);
+                    return(true, @mirror_db_mutation_to_scene)
+                },
+                _ => return(false, @mirror_db_mutation_to_scene)
+            };
+        } else if(col_idx == 2u16) {
+            match(val) {
+                FieldVal::Bool(_) => return(true, @mirror_db_mutation_to_scene),
+                _ => return(false, @mirror_db_mutation_to_scene)
+            };
+        } else {
+            return(false, @mirror_db_mutation_to_scene)
+        };
     };
 
     if(tid.raw == app.nexus_db.bodies_tid.raw) {
@@ -966,24 +938,17 @@ fn mirror_db_mutation_to_scene(
         let bidx = app.props[pi].body_idx;
         let slot_raw = app.props[pi].slot_id.raw;
         if(bidx >= app.phys.bodies.len()) { return(false, @mirror_db_mutation_to_scene) };
+        let sc = match(app.nexus_db.db.slot_local_transform(SlotId::new(slot_raw))) {
+            Some(t) => t.2,
+            None => Vec3::ONE
+        };
         if(col_idx == 0u16) {
             match(val) {
                 FieldVal::Vec3(p) => {
                     app.phys.bodies[bidx].transform.translation = *p;
                     app.phys.bodies[bidx].sleeping = false;
                     let rot = app.phys.bodies[bidx].transform.rotation;
-                    for(0usize..app.datamodel.slots.len()) {
-                        si => if(app.datamodel.slots[si].id.raw == slot_raw) {
-                            app.datamodel.slots[si].local_pos = *p;
-                            let sc = app.datamodel.slots[si].local_scale;
-                            app.nexus_db.db.tree.set_local_transform(
-                                RefId::new(slot_raw),
-                                *p,
-                                rot,
-                                sc
-                            );
-                        };
-                    };
+                    app.nexus_db.db.tree.set_local_transform(RefId::new(slot_raw), *p, rot, sc);
                     if(app.nexus_db.db.table_index(tid)) {
                         ti => {
                             let tbl = &mut app.nexus_db.db.tables[ti];
@@ -1004,18 +969,7 @@ fn mirror_db_mutation_to_scene(
                 FieldVal::Quat(q) => {
                     app.phys.bodies[bidx].transform.rotation = *q;
                     let pos = app.phys.bodies[bidx].transform.translation;
-                    for(0usize..app.datamodel.slots.len()) {
-                        si => if(app.datamodel.slots[si].id.raw == slot_raw) {
-                            app.datamodel.slots[si].local_rot = *q;
-                            let sc = app.datamodel.slots[si].local_scale;
-                            app.nexus_db.db.tree.set_local_transform(
-                                RefId::new(slot_raw),
-                                pos,
-                                *q,
-                                sc
-                            );
-                        };
-                    };
+                    app.nexus_db.db.tree.set_local_transform(RefId::new(slot_raw), pos, *q, sc);
                     if(app.nexus_db.db.table_index(tid)) {
                         ti => {
                             let tbl = &mut app.nexus_db.db.tables[ti];
@@ -1106,7 +1060,7 @@ fn handle_get_component(app: &mut NexusApp, id_raw: &str, args: &str) -> String 
     let table_s = json_get_string(args, "table") else {
         return(mcp_text_result(id_raw, "missing `table`", true), @handle_get_component)
     };
-    sync_missing_slots_to_db(app);
+    let _ = app.nexus_db_stats_json();
     let tid = table_id_from_name(&table_s);
     let ti = app.nexus_db.db.table_index(tid) else {
         let msg = String::from("{\"ok\":false,\"error\":\"unknown table: ")
@@ -1191,7 +1145,7 @@ fn handle_set_component_field(app: &mut NexusApp, id_raw: &str, args: &str) -> S
     let val_pos = json_find_field_pos(args, "value") else {
         return(mcp_text_result(id_raw, "missing `value`", true), @handle_set_component_field)
     };
-    sync_missing_slots_to_db(app);
+    let _ = app.nexus_db_stats_json();
     let tid = table_id_from_name(&table_s);
     let ti = app.nexus_db.db.table_index(tid) else {
         let msg = String::from("{\"ok\":false,\"error\":\"unknown table: ")
@@ -1706,7 +1660,7 @@ fn handle_get_scene_summary(app: &mut NexusApp, id_raw: &str) -> String {
     s.push_str(",\"active_panel_count\":");
     s.push_str((active_panel_count as i64).to_string().as_str());
     s.push_str("},\"slot_count\":");
-    s.push_str((app.datamodel.slots.len() as i64).to_string().as_str());
+    s.push_str((app.nexus_db.db.slot_count() as i64).to_string().as_str());
     s.push_str(",\"prop_count\":");
     s.push_str((app.props.len() as i64).to_string().as_str());
     s.push_str(",\"script_count\":");
@@ -1921,12 +1875,9 @@ fn handle_eval_script_fn(app: &mut NexusApp, id_raw: &str, args: &str) -> String
     while({ gargs.len() < pcount }) { Vec::push(&mut gargs, 0u64); };
 
     // Build ScriptContext for this slot.
-    let mut slot_pos = Vec3::ZERO;
-    for(0usize..app.datamodel.slots.len()) {
-        si => if(app.datamodel.slots[si].id.raw == sid) {
-            slot_pos = app.datamodel.slots[si].local_pos;
-            break(())
-        };
+    let slot_pos = match(app.nexus_db.db.slot_local_transform(SlotId::new(sid))) {
+        Some(t) => t.0,
+        None => Vec3::ZERO
     };
     let pdist = (slot_pos - app.character.position).length();
     let ctx = ScriptContext::new(
@@ -2028,13 +1979,7 @@ fn handle_script_console(app: &mut NexusApp, id_raw: &str, args: &str) -> String
         i => {
             if(i > 0usize) { s.push(','); };
             let sl = &app.script_engine.slots[i];
-            let mut sname = String::new();
-            for(0usize..app.datamodel.slots.len()) {
-                di => if(app.datamodel.slots[di].id.raw == sl.slot_id) {
-                    sname = String::from(app.datamodel.slots[di].name.as_str());
-                    break(())
-                };
-            };
+            let sname = app.nexus_db.db.slot_name(SlotId::new(sl.slot_id)) else { String::new() };
             let err_s = match(&sl.last_error) {
                 Some(d) => String::from(d.message.as_str()),
                 None => String::new()
@@ -2122,20 +2067,24 @@ fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
     if(tname == "nexus_list_slots") {
         let _ = app.nexus_db.db.tree.propagate_transforms();
         let mut s = String::from("[");
-        let n = app.datamodel.slots.len();
-        for(0usize..n) {
+        let sids = app.nexus_db.db.slot_ids();
+        for(0usize..sids.len()) {
             i => {
                 if(i > 0usize) { s.push(','); };
-                let sl = &app.datamodel.slots[i];
-                let pid = match(sl.parent) { Some(p) => p.raw as i64, None => 0i64 };
-                let wp = match(app.nexus_db.db.tree.ref_to_node.get(sl.id.raw)) {
+                let sid = sids[i];
+                let nm = app.nexus_db.db.slot_name(sid) else { String::from("Slot") };
+                let pid = match(app.nexus_db.db.slot_parent(sid)) {
+                    Some(p) => p.raw as i64,
+                    None => 0i64
+                };
+                let wp = match(app.nexus_db.db.tree.ref_to_node.get(sid.raw)) {
                     Some(ni) => app.nexus_db.db.tree.nodes[ni].world_pos,
-                    None => sl.local_pos
+                    None => Vec3::ZERO
                 };
                 s.push_str("{\"id\":");
-                s.push_str((sl.id.raw as i64).to_string().as_str());
+                s.push_str((sid.raw as i64).to_string().as_str());
                 s.push_str(",\"name\":\"");
-                s.push_str(json_esc(sl.name.as_str()).as_str());
+                s.push_str(json_esc(nm.as_str()).as_str());
                 s.push_str("\",\"parent\":");
                 s.push_str(pid.to_string().as_str());
                 s.push_str(",\"pos\":[");
@@ -2162,7 +2111,6 @@ fn handle_tool_call(app: &mut NexusApp, id_raw: &str, body: &str) -> String {
             let sid = if(shape < 0i64) { 0u32 } else { shape as u32 };
             app.spawn_prop_at(Vec3::new(x, y, z), sid, false)
         };
-        if(ok) { sync_missing_slots_to_db(app); };
         let msg = if(ok) {
             String::from("{\"ok\":true,\"db\":") + app.nexus_db_stats_json().as_str() + "}"
         } else {

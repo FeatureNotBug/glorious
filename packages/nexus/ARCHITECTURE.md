@@ -17,4 +17,4 @@
 ## 3. Core Systems
 - **State & Sync:** `NexusDb` CRDT ECS (`packages/nexus/db/`) with BLAKE3 Merkle roots, `MoveTree`, `WorldAuthDag` Ed25519 role enforcement, binary `NXDB` persistence snapshots, and multi-world Archipelago LOD mounting (`packages/nexus/worlds/`).
 - **Scripting:** Unified ABI-3 `GbcVm` register SSA VM (`packages/nexus/script/`) with live spatial Niri-tiled Script-Graph and zero legacy stack VM.
-- **Safety:** Zero `unsafe` in pure `packages/nexus/{db,script,client,physics,terrain,worlds,social,tools,creative,homeworld,datamodel,vrm,net,portals}` library modules (`gpu_pack.glorious`, `world.glorious`, `worldspace_ui.glorious`, etc.).
+- **Safety:** Zero `unsafe` in pure `packages/nexus/{db,script,client,physics,terrain,worlds,social,tools,creative,homeworld,vrm,net,portals}` library modules (`gpu_pack.glorious`, `world.glorious`, `worldspace_ui.glorious`, etc.).

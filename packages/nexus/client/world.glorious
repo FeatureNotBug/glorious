@@ -4,7 +4,7 @@
 //
 // Full Resonite-style integrated runtime every frame:
 //   nexus_homeworld (4-zone sanctuary + mirror + 3 CC0 avatar pedestals + diegetic 3D UI screens + tools)
-//     + nexus_datamodel (live Slot + Component scene graph + LWW delta log + Inspector helpers)
+//     + nexus_db (unified CRDT Spatial ECS + MoveTree + Slot/Component store + Undo/Redo + Gadgets)
 //     + nexus_script (fuel-metered live Glorious script engine + 5 starter scripts + hot-reload)
 //     + nexus_physics (WorldBvh + PhysicsWorld + Fixed/Hinge/Spring joints + raycast_world + Character + Camera)
 //     + nexus_vrm (glTF/VRM 0.x & 1.0 + IK + SpringBones + 6 Emotes + Goertzel 5-viseme Lip-Sync + RightHand socket)
@@ -27,16 +27,16 @@ use nexus_physics::{PhysicsWorld, TerrainFloor, RigidBody, BodyKind, Shape, Char
     CharacterInput, CameraRig, CameraPose, JointKind, WORLD_BODY, raycast_world,
     ray_intersect_aabb_hit};
 use nexus_render::{RenderVertex, Texture2D, Material, MeshData, DirectionalLight, PointLight,
-    SkyConfig, CameraUniforms, ShadowUniforms, compute_mirror_camera, SceneDrawList,
-    SoftwareRenderer, RenderTarget, make_box, make_uv_sphere, ParticlePool,
-    pack_particle_billboards_into, gen_soft_particle, MAT_UNLIT, MAT_MIRROR, MAT_WATER, MAT_TERRAIN,
-    MAT_FOLIAGE, MAT_AVATAR_MTOON, MAT_DOUBLE_SIDED, MAT_ALPHA_MASK, MAT_ALPHA_BLEND};
+    SkyConfig, CameraUniforms, ShadowUniforms, compute_mirror_camera, SceneDrawList, make_box,
+    make_uv_sphere, ParticlePool, pack_particle_billboards_into, gen_soft_particle, MAT_UNLIT,
+    MAT_MIRROR, MAT_WATER, MAT_TERRAIN, MAT_FOLIAGE, MAT_AVATAR_MTOON, MAT_DOUBLE_SIDED,
+    MAT_ALPHA_MASK, MAT_ALPHA_BLEND};
 use nexus_terrain::{TerrainStreamer, NEAR_CHUNK_COUNT, HORIZON_RING_COUNT, prop_kind_index,
     build_all_prop_meshes};
 use nexus_net::{CellCoord, CellOpKind, NodeKeypair, MockRelayNet, NexusNetSession, NetTransport,
     world_to_cell, AssetStore, AssetHash, RoomConfig, DEFAULT_IROH_RELAY_URL, normalize_room_slug,
-    DataModelSync, JoinParams, PeerInfo, GossipMsg, is_gossip_msg, decode_gossip_msg,
-    RoomGossipState, parse_join_params, encode_join_url, parse_node_id_hex, room_pkarr_url,
+    JoinParams, PeerInfo, GossipMsg, is_gossip_msg, decode_gossip_msg, RoomGossipState,
+    parse_join_params, encode_join_url, parse_node_id_hex, room_pkarr_url,
     encode_room_pkarr_payload, encode_room_pkarr_payload_with_peers, verify_room_pkarr_payload,
     RoomPkarrRecord};
 use iroh::relay::{PublicRelayClient, PublicRelayEvent, new_public_relay_client_str,
@@ -54,14 +54,12 @@ use nexus_creative::{compile_live_material_shader_str, CompiledMaterialShader, S
     hit_test_media_controls, ray_hit_media_screen, build_cinema_frame_meshes, GroundMaterial,
     AmbientMix, AmbientTracker, DEFAULT_IPD_M, XrStereoFrame, XrFrameInput, xr_build_stereo_frame,
     xr_controller_ray, xr_to_avatar_pose, xr_locomotion_input};
-use nexus_db::{RefId, FieldDrive};
+use nexus_db::{RefId, FieldDrive, CellDelta, MoveOp, SlotId, ComponentKind, BuilderOp, COLLIDER_BOX,
+    COLLIDER_SPHERE, JOINT_FIXED, JOINT_HINGE, JOINT_SPRING, glue_slots, component_kind_name};
 use nexus_homeworld::{HomeWorldSpec, SceneUploadMap, TimeOfDay, time_of_day_label, ToolMode,
     UiAction, build_home_world, populate_scene, populate_physics, refresh_welcome_board,
     refresh_devtip_tablet, apply_time_of_day, apply_ui_action, ray_intersect_screen,
     hit_test_screen, tool_accent_color, tool_mode_from_id};
-use nexus_datamodel::{SlotId, DataModelWorld, ComponentKind, COLLIDER_BOX, COLLIDER_SPHERE,
-    JOINT_FIXED, JOINT_HINGE, JOINT_SPRING, DataModelSyncLog, glue_slots, encode_stamped_op,
-    decode_stamped_op, apply_op_local, DataModelOp, StampedOp, clone_op};
 use nexus_script::{ScriptEngine, ScriptContext, ScriptCommand, ScriptStatus, ScriptDiagnostic,
     SlotCommand, example_by_name, parse_script_graph, json_esc, DEFAULT_FUEL_LIMIT};
 use nexus_social::{PermissionAction, WorldRole};
@@ -200,7 +198,6 @@ const NX_MSG_WORLD_OP: u8 = 4u8;
 const NX_MSG_STATE_SYNC: u8 = 5u8;
 const NX_MSG_CHAT: u8 = 6u8;
 const NX_MSG_IDENTITY: u8 = 7u8;
-const NX_MSG_DM_OP: u8 = 8u8;
 const NX_MSG_MOD_EVENT: u8 = 9u8;
 
 const NX_OP_SPAWN_PROP: u8 = 1u8;
@@ -1507,9 +1504,6 @@ pub struct NexusApp {
     pub height: u32,
     pub homeworld: HomeWorldSpec,
     pub home_map: SceneUploadMap,
-    pub datamodel: DataModelWorld,
-    pub dm_sync_log: DataModelSyncLog,
-    pub dm_sync: DataModelSync,
     pub room: RoomConfig,
     pub assets: AssetStore,
     pub script_engine: ScriptEngine,
@@ -1524,7 +1518,6 @@ pub struct NexusApp {
     pub local_avatar: VrmAvatar,
     pub bot_avatar: VrmAvatar,
     pub scene: SceneDrawList,
-    pub renderer: SoftwareRenderer,
     pub particles: ParticlePool,
     pub particle_tex_id: usize,
     pub particle_verts: Vec<u8>,
@@ -1720,7 +1713,7 @@ impl NexusApp {
         bot_vrm_opt: Option<&Vec<u8>>,
         handshake_steps: usize
     ) -> NexusApp {
-        NexusApp::new_internal(width, height, local_vrm_opt, bot_vrm_opt, handshake_steps, false)
+        NexusApp::new_internal(width, height, local_vrm_opt, bot_vrm_opt, handshake_steps)
     }
 
     pub fn new_for_web(
@@ -1730,7 +1723,7 @@ impl NexusApp {
         bot_vrm_opt: Option<&Vec<u8>>,
         handshake_steps: usize
     ) -> NexusApp {
-        NexusApp::new_internal(width, height, local_vrm_opt, bot_vrm_opt, handshake_steps, true)
+        NexusApp::new_internal(width, height, local_vrm_opt, bot_vrm_opt, handshake_steps)
     }
 
     fn new_internal(
@@ -1738,8 +1731,7 @@ impl NexusApp {
         height: u32,
         local_vrm_opt: Option<&Vec<u8>>,
         bot_vrm_opt: Option<&Vec<u8>>,
-        handshake_steps: usize,
-        lazy_sw_target: Bool
+        handshake_steps: usize
     ) -> NexusApp {
         let w = if(width < 64u32) { 64u32 } else { width };
         let h = if(height < 48u32) { 48u32 } else { height };
@@ -1983,19 +1975,20 @@ impl NexusApp {
                 };
         };
 
-        // 4. Populate Resonite DataModelWorld (Root -> Zones -> Dynamic Props & Script Triggers)
-        let mut datamodel = DataModelWorld::new();
-        let root_slot = datamodel.create_slot("NexusHome", None, true, 1u64);
-        let props_slot = datamodel.create_slot("DynamicProps", Some(root_slot), true, 1u64);
-        let scripts_slot = datamodel.create_slot("ScriptedObjects", Some(root_slot), true, 1u64);
+        // 4. Populate Unified NexusDb (Root -> Zones -> Dynamic Props & Script Triggers)
+        let mut nexus_db = NexusDbBridge::new(1u64, [0u8; 32]);
+        nexus_db.db.local_peer = 0u32; // deterministic genesis peer tag for identical initial Merkle root
+        let root_slot = nexus_db.db.create_slot("NexusHome", None, true, 1u64);
+        let props_slot = nexus_db.db.create_slot("DynamicProps", Some(root_slot), true, 1u64);
+        let scripts_slot = nexus_db.db.create_slot("ScriptedObjects", Some(root_slot), true, 1u64);
 
         let mut props: Vec<PropVisual> = Vec::with_capacity(homeworld.dynamic_props.len() + 8);
         for(0..homeworld.dynamic_props.len()) {
             i =>
                 let dp = &homeworld.dynamic_props[i];
-                let sid = datamodel.create_slot(dp.name.as_str(), Some(props_slot), true, 1u64);
-                let _ = datamodel.set_transform(sid, dp.position, dp.rotation, Vec3::ONE);
-                let _ = datamodel.attach_component(
+                let sid = nexus_db.db.create_slot(dp.name.as_str(), Some(props_slot), true, 1u64);
+                let _ = nexus_db.db.set_slot_transform(sid, dp.position, dp.rotation, Vec3::ONE);
+                let _ = nexus_db.db.attach_component(
                     sid,
                     ComponentKind::RigidBody(
                         dp.mass,
@@ -2007,7 +2000,7 @@ impl NexusApp {
                     )
                 );
                 if(dp.grabbable) {
-                    let _ = datamodel.attach_component(
+                    let _ = nexus_db.db.attach_component(
                         sid,
                         ComponentKind::Grabbable(0i32, true, 0u64)
                     );
@@ -2049,19 +2042,19 @@ impl NexusApp {
                 let tr = &homeworld.script_triggers[ti];
                 if(example_by_name(tr.script_name.as_str())) {
                     ex =>
-                        let sid = datamodel.create_slot(
+                        let sid = nexus_db.db.create_slot(
                             tr.name.as_str(),
                             Some(scripts_slot),
                             true,
                             1u64
                         );
-                        let _ = datamodel.set_transform(
+                        let _ = nexus_db.db.set_slot_transform(
                             sid,
                             tr.position,
                             Quat::IDENTITY,
                             Vec3::ONE
                         );
-                        let _ = datamodel.attach_component(
+                        let _ = nexus_db.db.attach_component(
                             sid,
                             ComponentKind::ScriptRunner(
                                 String::from(ex.name),
@@ -2111,8 +2104,6 @@ impl NexusApp {
 
         // 7. Networking: `?room=` RoomConfig + BLAKE3 AssetStore + Iroh QUIC MockRelayNet + Public n0 Relay
         let room = RoomConfig::from_slug("lobby", DEFAULT_IROH_RELAY_URL);
-        let dm_sync = DataModelSync::new(clone_rgba_bytes(&room.topic_id));
-        let dm_sync_log = DataModelSyncLog::new(1u64);
         let assets = AssetStore::new(32usize * 1024usize * 1024usize);
 
         let wid = default_world_id();
@@ -2229,9 +2220,19 @@ impl NexusApp {
 
         // Register 2 Sunken Lounge cushion seats + 1 parked drivable Hovercraft near Maker Courtyard
         let mut seats: Vec<SeatSpot> = Vec::with_capacity(8);
-        let west_seat_sid = datamodel.create_slot("LoungeCushionWest", Some(root_slot), true, 1u64);
+        let west_seat_sid = nexus_db.db.create_slot(
+            "LoungeCushionWest",
+            Some(root_slot),
+            true,
+            1u64
+        );
         let west_seat_pos = Vec3::new(-1.75f32, 0.09f32, 0.0f32);
-        let _ = datamodel.set_transform(west_seat_sid, west_seat_pos, Quat::IDENTITY, Vec3::ONE);
+        let _ = nexus_db.db.set_slot_transform(
+            west_seat_sid,
+            west_seat_pos,
+            Quat::IDENTITY,
+            Vec3::ONE
+        );
         Vec::push(&mut seats, SeatSpot {
             anchor: SeatAnchor::lounge_cushion(
                 west_seat_sid,
@@ -2244,9 +2245,19 @@ impl NexusApp {
             bounds_half: Vec3::new(0.55f32, 0.45f32, 1.48f32),
             label: String::from("West Lounge Cushion")
         });
-        let east_seat_sid = datamodel.create_slot("LoungeCushionEast", Some(root_slot), true, 1u64);
+        let east_seat_sid = nexus_db.db.create_slot(
+            "LoungeCushionEast",
+            Some(root_slot),
+            true,
+            1u64
+        );
         let east_seat_pos = Vec3::new(1.75f32, 0.09f32, 0.0f32);
-        let _ = datamodel.set_transform(east_seat_sid, east_seat_pos, Quat::IDENTITY, Vec3::ONE);
+        let _ = nexus_db.db.set_slot_transform(
+            east_seat_sid,
+            east_seat_pos,
+            Quat::IDENTITY,
+            Vec3::ONE
+        );
         Vec::push(&mut seats, SeatSpot {
             anchor: SeatAnchor::lounge_cushion(
                 east_seat_sid,
@@ -2274,9 +2285,9 @@ impl NexusApp {
             .with_restitution(0.15f32)
             .with_entity(1900u64);
         let hc_bi = phys.add_body(hc_body);
-        let hc_sid = datamodel.create_slot("Hovercraft#1", Some(props_slot), true, 1u64);
-        let _ = datamodel.set_transform(hc_sid, hc_pos, Quat::IDENTITY, Vec3::ONE);
-        let _ = datamodel.attach_component(
+        let hc_sid = nexus_db.db.create_slot("Hovercraft#1", Some(props_slot), true, 1u64);
+        let _ = nexus_db.db.set_slot_transform(hc_sid, hc_pos, Quat::IDENTITY, Vec3::ONE);
+        let _ = nexus_db.db.attach_component(
             hc_sid,
             ComponentKind::RigidBody(12.0f32, false, true, 0.08f32, 0.12f32, 1900u64)
         );
@@ -2323,10 +2334,10 @@ impl NexusApp {
         });
 
         // Stage 3D: Sunken Lounge Cinema / Screen-Share Quad + Ambient Audio
-        let cinema_sid = datamodel.create_slot("LoungeCinemaScreen", Some(root_slot), true, 1u64);
+        let cinema_sid = nexus_db.db.create_slot("LoungeCinemaScreen", Some(root_slot), true, 1u64);
         let cinema_pos = Vec3::new(-4.65f32, 1.85f32, -4.35f32);
         let cinema_yaw = 0.58f32;
-        let _ = datamodel.set_transform(
+        let _ = nexus_db.db.set_slot_transform(
             cinema_sid,
             cinema_pos,
             Quat::from_rotation_y(cinema_yaw),
@@ -2434,9 +2445,6 @@ impl NexusApp {
         let camera_pose = camera.update(character.position, 0.0f32, &phys.statics);
         let mirror_cam = compute_mirror_camera(init_cam, mir_origin, mir_normal);
 
-        let sw_w = if(lazy_sw_target) { 64u32 } else { w };
-        let sw_h = if(lazy_sw_target) { 48u32 } else { h };
-        let renderer = SoftwareRenderer::new(sw_w, sw_h);
         let vrm_name = clone(&local_avatar.name);
         let vrm_tris = local_avatar.triangle_count;
         let vrm_springs = local_avatar.spring_joint_count;
@@ -2486,15 +2494,12 @@ impl NexusApp {
 
         let init_peer_id = peer_id_from_node(&public_relay.node_id);
         let init_pubkey = vec_to_bytes32(&public_relay.node_id);
-        let nexus_db = NexusDbBridge::new(init_peer_id, init_pubkey);
+        nexus_db.set_local_peer(init_peer_id, init_pubkey);
         let mut app = NexusApp {
             width: w,
             height: h,
             homeworld: homeworld,
             home_map: home_map,
-            datamodel: datamodel,
-            dm_sync_log: dm_sync_log,
-            dm_sync: dm_sync,
             room: room,
             assets: assets,
             script_engine: script_engine,
@@ -2509,7 +2514,6 @@ impl NexusApp {
             local_avatar: local_avatar,
             bot_avatar: bot_avatar,
             scene: scene,
-            renderer: renderer,
             particles: particles,
             particle_tex_id: particle_tex_id,
             particle_verts: Vec::with_capacity(16384),
@@ -2676,21 +2680,6 @@ impl NexusApp {
     }
 
     fn bootstrap_nexus_db(self: &mut Self) {
-        for(0usize..self.datamodel.slots.len()) {
-            i => {
-                let sl = &self.datamodel.slots[i];
-                let p_opt = match(sl.parent) { Some(pid) => Some(pid.raw), None => None };
-                self.nexus_db.register_slot(
-                    sl.id.raw,
-                    p_opt,
-                    sl.name.as_str(),
-                    sl.local_pos,
-                    sl.local_rot,
-                    sl.local_scale,
-                    sl.active
-                );
-            }
-        };
         self.sync_new_props_to_db();
         let _ = self.nexus_db.db.tree.propagate_transforms();
     }
@@ -2724,7 +2713,6 @@ impl NexusApp {
             self.width = w;
             self.height = h;
             self.camera.set_viewport(w as f32, h as f32);
-            self.renderer = SoftwareRenderer::new(w, h)
         };
     }
 
@@ -2860,7 +2848,6 @@ impl NexusApp {
     pub fn set_room_slug(self: &mut Self, slug: &str) {
         let norm = normalize_room_slug(slug);
         self.room = RoomConfig::from_slug(norm.as_str(), self.public_relay_url.as_str());
-        self.dm_sync = DataModelSync::new(clone_rgba_bytes(&self.room.topic_id));
         self.gossip.room_topic = clone_rgba_bytes(&self.room.topic_id);
         self.homeworld.welcome_state.room_code = clone(&self.room.slug);
         refresh_welcome_board(&mut self.homeworld);
@@ -3600,7 +3587,7 @@ impl NexusApp {
                 if(self.find_prop_by_id(prop_b)) {
                     pb_idx =>
                         let _ = glue_slots(
-                            &mut self.datamodel,
+                            &mut self.nexus_db.db,
                             self.props[pa_idx].slot_id,
                             self.props[pb_idx].slot_id
                         );
@@ -4126,24 +4113,6 @@ impl NexusApp {
                     now_ms
                 )
             };
-        } else if(msg_type == NX_MSG_DM_OP) {
-            if(payload.len() > 3usize
-                and {
-                    self.social.can_peer_perform(
-                        src_id,
-                        SlotId { raw: 0u64 },
-                        PermissionAction::EditSlot
-                    )
-                }) {
-                let mut op_bytes: Vec<u8> = Vec::with_capacity(payload.len() - 3usize);
-                for(3usize..payload.len()) { k => Vec::push(&mut op_bytes, payload[k]) };
-                if(decode_stamped_op(&op_bytes)) {
-                    sop => {
-                        let _ = apply_op_local(&mut self.datamodel, &sop.op);
-                        self.sync_datamodel_op_to_visuals(&sop.op)
-                    }
-                };
-            };
         } else if(msg_type == NX_MSG_MOD_EVENT) {
             if(payload.len() >= 37usize) {
                 let kind = payload[3];
@@ -4323,11 +4292,11 @@ impl NexusApp {
         let label = if(name_override.len() > 0usize) {
             String::from(name_override)
         } else {
-            self.datamodel.slot_name(SlotId::new(sid_raw)) else { String::from("SavedSlot") }
+            self.nexus_db.db.slot_name(SlotId::new(sid_raw)) else { String::from("SavedSlot") }
         };
         let now_ms = (self.sim_time * 1000.0f32) as u64;
         match(capture_slot_subtree_with_meta(
-            &self.datamodel,
+            &self.nexus_db.db,
             SlotId::new(sid_raw),
             clone(&label),
             String::from("Props"),
@@ -4368,7 +4337,7 @@ impl NexusApp {
                 self.character.position + self.camera.flat_forward().scale(2.4f32)
                     + Vec3::new(0.0f32, 0.9f32, 0.0f32)
         };
-        match(spawn_from_inventory(&mut self.datamodel, &item, spawn_pos, Quat::IDENTITY, 1u64)) {
+        match(spawn_from_inventory(&mut self.nexus_db.db, &item, spawn_pos, Quat::IDENTITY, 1u64)) {
             Some(new_sid) => {
                 let prop_id = self.next_prop_id;
                 self.next_prop_id = self.next_prop_id + 1u64;
@@ -4461,15 +4430,10 @@ impl NexusApp {
                     @slot_world_transform
                 )
         };
-        if(self.datamodel.slot_index(SlotId::new(slot_id))) {
-            idx =>
-                let s = &self.datamodel.slots[idx];
+        if(self.nexus_db.db.slot_local_transform(SlotId::new(slot_id))) {
+            t =>
                 return(
-                    Some(Transform {
-                        translation: s.local_pos,
-                        rotation: s.local_rot,
-                        scale: s.local_scale
-                    }),
+                    Some(Transform { translation: t.0, rotation: t.1, scale: t.2 }),
                     @slot_world_transform
                 )
         };
@@ -4477,7 +4441,7 @@ impl NexusApp {
     }
 
     fn apply_slot_transform(self: &mut Self, slot_id: u64, tf: Transform) {
-        let _ = self.datamodel.set_transform(
+        let _ = self.nexus_db.db.set_slot_transform(
             SlotId::new(slot_id),
             tf.translation,
             tf.rotation,
@@ -4648,8 +4612,8 @@ impl NexusApp {
             .with_entity(prop_id);
         let bi = self.phys.add_body(body);
         let hname = String::from("Hovercraft#") + prop_id.to_string().as_str();
-        let sid = self.datamodel.create_slot(hname.as_str(), None, true, 1u64);
-        let _ = self.datamodel.set_transform(sid, spawn_p, rot, Vec3::ONE);
+        let sid = self.nexus_db.db.create_slot(hname.as_str(), None, true, 1u64);
+        let _ = self.nexus_db.db.set_slot_transform(sid, spawn_p, rot, Vec3::ONE);
         let p_idx = self.props.len();
         Vec::push(&mut self.props, PropVisual {
             slot_id: sid,
@@ -5183,7 +5147,7 @@ impl NexusApp {
 
     pub fn selected_slot_name(self: &Self) -> String {
         if(self.selected_slot_id == 0u64) { return(String::from("None"), @selected_slot_name) };
-        self.datamodel.slot_name(SlotId::new(self.selected_slot_id))
+        self.nexus_db.db.slot_name(SlotId::new(self.selected_slot_id))
         else { String::from("Slot#") + self.selected_slot_id.to_string().as_str() }
     }
 
@@ -5475,7 +5439,7 @@ impl NexusApp {
             quality: self.quality_level,
             db_tables: self.nexus_db.db.tables.len(),
             db_rows: db_rows,
-            db_move_nodes: self.datamodel.slots.len(),
+            db_move_nodes: self.nexus_db.db.slot_count(),
             db_merkle: merkle_hex,
             db_auth_events: self.nexus_db.db.auth.events.len(),
             db_auth_rejected: self.nexus_db.auth_rejected as usize,
@@ -6094,7 +6058,7 @@ impl NexusApp {
             + "],\"statusMsg\":\"" + sm_esc.as_str() + "\",\"bodies\":"
             + (self.phys.bodies.len() as i64).to_string().as_str() + ",\"props\":"
             + (self.props.len() as i64).to_string().as_str() + ",\"slots\":"
-            + (self.datamodel.slots.len() as i64).to_string().as_str() + ",\"brushStrokes\":"
+            + (self.nexus_db.db.slot_count() as i64).to_string().as_str() + ",\"brushStrokes\":"
             + (self.brush.stroke_count() as i64).to_string().as_str() + ",\"tod\":"
             + (time_of_day_id(self.homeworld.time_of_day) as i64).to_string().as_str()
             + ",\"mirror\":" + (if(self.homeworld.mirror.enabled) { "true" } else { "false" })
@@ -6264,44 +6228,40 @@ impl NexusApp {
 
     pub fn select_slot(self: &mut Self, slot_id: u64) -> Bool {
         let sid = SlotId::new(slot_id);
-        match(self.datamodel.slot_index(sid)) {
-            None => false,
-            Some(idx) => {
-                self.selected_slot_id = slot_id;
-                let s = &self.datamodel.slots[idx];
-                self.homeworld.inspector_state.slot_name = clone(&s.name);
-                self.homeworld.inspector_state.position = s.local_pos;
-                self.homeworld.inspector_state.scale = s.local_scale;
-                let mut comps: Vec<String> = Vec::new();
-                for(0..self.datamodel.components.len()) {
-                    ci =>
-                        let c = &self.datamodel.components[ci];
-                        if(c.slot.raw == slot_id) {
-                            Vec::push(
-                                &mut comps,
-                                String::from(nexus_datamodel::component_kind_name(&c.kind))
-                            )
-                        };
-                };
-                if(comps.len() == 0usize) { Vec::push(&mut comps, String::from("Transform")) };
-                self.homeworld.inspector_state.components = comps;
-                if(self.find_script_binding_idx(slot_id)) {
-                    bi =>
-                        let sb_preset = clone(&self.script_bindings[bi].preset_name);
-                        let sb_run = self.script_bindings[bi].running;
-                        self.homeworld.inspector_state.active_script = sb_preset;
-                        self.homeworld.inspector_state.script_running = sb_run
-                } else {
-                    self.homeworld.inspector_state.active_script = String::from("(none)");
-                    self.homeworld.inspector_state.script_running = false
-                };
-                refresh_devtip_tablet(&mut self.homeworld);
-                self.sync_screen_texture_to_scene(1usize);
-                self.status_msg = String::from("Selected: ")
-                    + self.homeworld.inspector_state.slot_name.as_str();
-                true
+        if(not(self.nexus_db.db.slot_exists(sid))) { return(false, @select_slot) };
+        self.selected_slot_id = slot_id;
+        let sname = self.nexus_db.db.slot_name(sid) else { String::from("Slot") };
+        let (lpos, _, lscale) = self.nexus_db.db.slot_local_transform(sid) else {
+            (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
+        };
+        self.homeworld.inspector_state.slot_name = sname;
+        self.homeworld.inspector_state.position = lpos;
+        self.homeworld.inspector_state.scale = lscale;
+        let scomps = self.nexus_db.db.slot_components(sid);
+        let mut comps: Vec<String> = Vec::new();
+        for(0usize..scomps.len()) {
+            ci => {
+                let cname = String::from(component_kind_name(&scomps[ci].kind));
+                Vec::push(&mut comps, cname);
             }
-        }
+        };
+        if(comps.len() == 0usize) { Vec::push(&mut comps, String::from("Transform")) };
+        self.homeworld.inspector_state.components = comps;
+        if(self.find_script_binding_idx(slot_id)) {
+            bi =>
+                let sb_preset = clone(&self.script_bindings[bi].preset_name);
+                let sb_run = self.script_bindings[bi].running;
+                self.homeworld.inspector_state.active_script = sb_preset;
+                self.homeworld.inspector_state.script_running = sb_run
+        } else {
+            self.homeworld.inspector_state.active_script = String::from("(none)");
+            self.homeworld.inspector_state.script_running = false
+        };
+        refresh_devtip_tablet(&mut self.homeworld);
+        self.sync_screen_texture_to_scene(1usize);
+        self.status_msg = String::from("Selected: ")
+            + self.homeworld.inspector_state.slot_name.as_str();
+        true
     }
 
     // Hot-reload Glorious script source on the currently selected Slot (attaching one if needed!).
@@ -6373,9 +6333,9 @@ impl NexusApp {
                                     self.props[pi].material_id = mat_id
                                 };
                         };
-                        let sname = self.datamodel.slot_name(SlotId::new(sid))
+                        let sname = self.nexus_db.db.slot_name(SlotId::new(sid))
                         else { String::from("Slot#") + sid.to_string().as_str() };
-                        let _ = self.datamodel.attach_component(
+                        let _ = self.nexus_db.db.attach_component(
                             SlotId::new(sid),
                             ComponentKind::ScriptRunner(
                                 String::from("Custom"),
@@ -6594,9 +6554,9 @@ impl NexusApp {
         let prop_name = if(label.len() > 0) { String::from(label) } else {
             String::from("GLB_Prop")
         };
-        let sid = self.datamodel.create_slot(prop_name.as_str(), None, true, 1u64);
-        let _ = self.datamodel.set_transform(sid, pos, Quat::IDENTITY, Vec3::ONE);
-        let _ = self.datamodel.attach_component(sid, ComponentKind::Grabbable(0i32, true, 0u64));
+        let sid = self.nexus_db.db.create_slot(prop_name.as_str(), None, true, 1u64);
+        let _ = self.nexus_db.db.set_slot_transform(sid, pos, Quat::IDENTITY, Vec3::ONE);
+        let _ = self.nexus_db.db.attach_component(sid, ComponentKind::Grabbable(0i32, true, 0u64));
 
         let primary = parts[0];
         let mut extras: Vec<(usize, usize)> = Vec::new();
@@ -6791,15 +6751,15 @@ impl NexusApp {
             .with_entity(prop_id);
         let bi = self.phys.add_body(body);
         let full_name = pname + "#" + prop_id.to_string().as_str();
-        let sid = self.datamodel.create_slot(full_name.as_str(), None, true, 1u64);
-        let _ = self.datamodel.set_transform(sid, pos, rot, Vec3::ONE);
-        let _ = self.datamodel.attach_component(
+        let sid = self.nexus_db.db.create_slot(full_name.as_str(), None, true, 1u64);
+        let _ = self.nexus_db.db.set_slot_transform(sid, pos, rot, Vec3::ONE);
+        let _ = self.nexus_db.db.attach_component(
             sid,
             ComponentKind::RigidBody(3.2f32, false, true, 0.05f32, 0.08f32, prop_id)
         );
-        let _ = self.datamodel.attach_component(sid, ComponentKind::Grabbable(0i32, true, 0u64));
+        let _ = self.nexus_db.db.attach_component(sid, ComponentKind::Grabbable(0i32, true, 0u64));
         if(is_light) {
-            let _ = self.datamodel.attach_component(
+            let _ = self.nexus_db.db.attach_component(
                 sid,
                 ComponentKind::PointLight(Color::rgb(1.0f32, 0.86f32, 0.56f32), 2.4f32, 10.0f32)
             );
@@ -7297,7 +7257,7 @@ impl NexusApp {
                                                 if(self.find_prop_by_body(bb)) {
                                                     pb =>
                                                         let _ = glue_slots(
-                                                            &mut self.datamodel,
+                                                            &mut self.nexus_db.db,
                                                             sa,
                                                             self.props[pb].slot_id
                                                         );
@@ -9013,31 +8973,79 @@ impl NexusApp {
         pkt
     }
 
-    fn broadcast_dm_op(self: &mut Self, op: &DataModelOp) {
-        let sop = StampedOp {
-            stamp: self.dm_sync_log.next_stamp(),
-            op: clone_op(op)
+    fn broadcast_builder_ops(self: &mut Self, ops: &Vec<BuilderOp>) {
+        let mut all_deltas: Vec<CellDelta> = Vec::new();
+        let stid = self.nexus_db.slots_tid;
+        let ctid = self.nexus_db.components_tid;
+        for(0usize..ops.len()) {
+            i => match(&ops[i]) {
+                BuilderOp::CreateSlot(sid, _, parent_opt, _, _, _, _, _, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(stid, sid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                    if(*parent_opt) {
+                        pid => {
+                            let mop = MoveOp {
+                                stamp: self.nexus_db.db.next_stamp(),
+                                child: sid.to_ref(),
+                                new_parent: Some(pid.to_ref())
+                            };
+                            let mpkt = NexusDbBridge::encode_move_packet(&mop);
+                            self.broadcast_to_gossip_peers(&mpkt);
+                        }
+                    };
+                },
+                BuilderOp::SetName(sid, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(stid, sid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                },
+                BuilderOp::SetActive(sid, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(stid, sid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                },
+                BuilderOp::ReparentSlot(sid, np) => {
+                    let np_ref = match(*np) { Some(p) => Some(p.to_ref()), None => None };
+                    let mop = MoveOp {
+                        stamp: self.nexus_db.db.next_stamp(),
+                        child: sid.to_ref(),
+                        new_parent: np_ref
+                    };
+                    let mpkt = NexusDbBridge::encode_move_packet(&mop);
+                    self.broadcast_to_gossip_peers(&mpkt);
+                },
+                BuilderOp::AttachComponent(cid, _, _, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(ctid, cid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                },
+                BuilderOp::UpdateComponent(cid, _, _) => {
+                    let ds = self.nexus_db.db.export_row_deltas(ctid, cid.to_ref());
+                    for(0usize..ds.len()) {
+                        k => Vec::push(&mut all_deltas, nexus_db::clone_cell_delta(&ds[k]));
+                    };
+                },
+                _ => {}
+            }
         };
-        let enc = encode_stamped_op(&sop);
-        let mut pkt: Vec<u8> = Vec::with_capacity(3usize + enc.len());
-        Vec::push(&mut pkt, 78u8);
-        Vec::push(&mut pkt, 88u8);
-        Vec::push(&mut pkt, NX_MSG_DM_OP);
-        for(0usize..enc.len()) { i => Vec::push(&mut pkt, enc[i]) };
-        self.broadcast_to_gossip_peers(&pkt);
+        if(all_deltas.len() > 0usize) {
+            let pkts = NexusDbBridge::encode_delta_packets(&all_deltas);
+            for(0usize..pkts.len()) { pi => self.broadcast_to_gossip_peers(&pkts[pi]); };
+        };
         self.archipelago.mark_world_mutated()
     }
 
-    fn broadcast_dm_ops(self: &mut Self, ops: &Vec<DataModelOp>) {
-        for(0usize..ops.len()) { i => self.broadcast_dm_op(&ops[i]) };
-    }
-
-    fn sync_datamodel_op_to_visuals(self: &mut Self, op: &DataModelOp) {
+    fn sync_builder_op_to_visuals(self: &mut Self, op: &BuilderOp) {
         match(op) {
-            DataModelOp::CreateSlot(sid, _, _, _, _, _, _, _, _) => {
+            BuilderOp::CreateSlot(sid, _, _, _, _, _, _, _, _) => {
                 if(self.selected_slot_id == 0u64) { self.selected_slot_id = sid.raw };
             },
-            DataModelOp::DeleteSlot(sid) => {
+            BuilderOp::DeleteSlot(sid) => {
                 if(self.find_prop_by_slot(sid.raw)) {
                     pi => {
                         let bidx = self.props[pi].body_idx;
@@ -9054,7 +9062,7 @@ impl NexusApp {
                 };
                 if(self.selected_slot_id == sid.raw) { self.selected_slot_id = 0u64 };
             },
-            DataModelOp::SetTransform(sid, pos, rot, _) => {
+            BuilderOp::SetTransform(sid, pos, rot, _) => {
                 if(self.find_prop_by_slot(sid.raw)) {
                     pi => {
                         let bidx = self.props[pi].body_idx;
@@ -9067,7 +9075,7 @@ impl NexusApp {
                     }
                 };
             },
-            DataModelOp::AttachComponent(_, sid, _, kind) => {
+            BuilderOp::AttachComponent(_, sid, _, kind) => {
                 match(kind) {
                     ComponentKind::PointLight(col, inten, rng) => {
                         if(self.find_prop_by_slot(sid.raw)) {
@@ -9498,8 +9506,13 @@ impl NexusApp {
         let bidx = self.phys.add_body(body);
         self.phys.bodies[bidx].transform.rotation = Quat::from_rotation_y(yaw);
         let lpid = self.local_peer_id();
-        let sid = self.datamodel.create_slot("Poster", None, true, lpid);
-        let _ = self.datamodel.set_transform(sid, pos, Quat::from_rotation_y(yaw), Vec3::ONE);
+        let sid = self.nexus_db.db.create_slot("Poster", None, true, lpid);
+        let _ = self.nexus_db.db.set_slot_transform(
+            sid,
+            pos,
+            Quat::from_rotation_y(yaw),
+            Vec3::ONE
+        );
         let pid = self.alloc_network_prop_id();
         let poster_mid = self.social.poster_mesh_id;
         let sim_t = self.sim_time;
@@ -9544,17 +9557,17 @@ impl NexusApp {
     pub fn builder_components_json(self: &Self) -> String {
         let r_s = role_label(self.social.permissions.base_role(self.social.profile.root_pubkey));
         let can_e = self.builder_can_edit_selected();
-        self.builder.components_json(&self.datamodel, self.selected_slot_id, r_s, can_e)
+        self.builder.components_json(&self.nexus_db.db, self.selected_slot_id, r_s, can_e)
     }
 
     pub fn builder_add_component(self: &mut Self, kind_name: &str) -> Bool {
         if(self.selected_slot_id == 0u64 or { not(self.builder_can_edit_selected()) }) {
             return(false, @builder_add_component)
         };
-        match(self.builder.add_component(&mut self.datamodel, self.selected_slot_id, kind_name)) {
+        match(self.builder.add_component(&mut self.nexus_db.db, self.selected_slot_id, kind_name)) {
             Some(ops) => {
-                for(0usize..ops.len()) { i => self.sync_datamodel_op_to_visuals(&ops[i]) };
-                self.broadcast_dm_ops(&ops);
+                for(0usize..ops.len()) { i => self.sync_builder_op_to_visuals(&ops[i]) };
+                self.broadcast_builder_ops(&ops);
                 self.status_msg = String::from("Added component: ") + kind_name;
                 true
             },
@@ -9567,12 +9580,12 @@ impl NexusApp {
             return(false, @builder_remove_component)
         };
         match(self.builder.remove_component_by_slot_index(
-            &mut self.datamodel,
+            &mut self.nexus_db.db,
             self.selected_slot_id,
             local_idx
         )) {
             Some(ops) => {
-                self.broadcast_dm_ops(&ops);
+                self.broadcast_builder_ops(&ops);
                 self.status_msg = String::from("Removed component");
                 true
             },
@@ -9582,13 +9595,9 @@ impl NexusApp {
 
     pub fn builder_reparent(self: &mut Self, child_raw: u64, parent_raw: u64) -> Bool {
         if(not(self.builder_can_edit_selected())) { return(false, @builder_reparent) };
-        match(self.builder.reparent(&mut self.datamodel, child_raw, parent_raw)) {
+        match(self.builder.reparent(&mut self.nexus_db.db, child_raw, parent_raw)) {
             Some(ops) => {
-                self.broadcast_dm_ops(&ops);
-                let np_opt = if(parent_raw > 0u64) { Some(parent_raw) } else { None };
-                let mop = self.nexus_db.reparent_slot_local(child_raw, np_opt);
-                let mpkt = NexusDbBridge::encode_move_packet(&mop);
-                self.broadcast_to_gossip_peers(&mpkt);
+                self.broadcast_builder_ops(&ops);
                 self.status_msg = String::from("Reparented slot #")
                     + (child_raw as i64).to_string().as_str();
                 true
@@ -9603,11 +9612,11 @@ impl NexusApp {
         };
         let off = Vec3::new(0.85f32, 0.2f32, 0.0f32);
         let lpid = self.local_peer_id();
-        match(self.builder.duplicate(&mut self.datamodel, self.selected_slot_id, lpid)) {
+        match(self.builder.duplicate(&mut self.nexus_db.db, self.selected_slot_id, lpid)) {
             Some(dup_res) => {
                 let new_sid = dup_res.0;
                 let ops = dup_res.1;
-                self.broadcast_dm_ops(&ops);
+                self.broadcast_builder_ops(&ops);
                 // Also spawn a matching visual physics prop if duplicating a prop slot
                 let spawn_pos = match(self.slot_world_transform(self.selected_slot_id)) {
                     Some(tf) => tf.translation + off,
@@ -9630,10 +9639,10 @@ impl NexusApp {
             return(false, @builder_delete_selected)
         };
         let sid = self.selected_slot_id;
-        match(self.builder.delete(&mut self.datamodel, sid)) {
+        match(self.builder.delete(&mut self.nexus_db.db, sid)) {
             Some(ops) => {
-                for(0usize..ops.len()) { i => self.sync_datamodel_op_to_visuals(&ops[i]) };
-                self.broadcast_dm_ops(&ops);
+                for(0usize..ops.len()) { i => self.sync_builder_op_to_visuals(&ops[i]) };
+                self.broadcast_builder_ops(&ops);
                 self.status_msg = String::from("Deleted slot #")
                     + (sid as i64).to_string().as_str();
                 true
@@ -9644,10 +9653,10 @@ impl NexusApp {
 
     pub fn builder_undo(self: &mut Self) -> Bool {
         if(not(self.builder_can_edit_selected())) { return(false, @builder_undo) };
-        match(self.builder.undo(&mut self.datamodel)) {
+        match(self.builder.undo(&mut self.nexus_db.db)) {
             Some(ops) => {
-                for(0usize..ops.len()) { i => self.sync_datamodel_op_to_visuals(&ops[i]) };
-                self.broadcast_dm_ops(&ops);
+                for(0usize..ops.len()) { i => self.sync_builder_op_to_visuals(&ops[i]) };
+                self.broadcast_builder_ops(&ops);
                 self.status_msg = String::from("Undo");
                 true
             },
@@ -9657,10 +9666,10 @@ impl NexusApp {
 
     pub fn builder_redo(self: &mut Self) -> Bool {
         if(not(self.builder_can_edit_selected())) { return(false, @builder_redo) };
-        match(self.builder.redo(&mut self.datamodel)) {
+        match(self.builder.redo(&mut self.nexus_db.db)) {
             Some(ops) => {
-                for(0usize..ops.len()) { i => self.sync_datamodel_op_to_visuals(&ops[i]) };
-                self.broadcast_dm_ops(&ops);
+                for(0usize..ops.len()) { i => self.sync_builder_op_to_visuals(&ops[i]) };
+                self.broadcast_builder_ops(&ops);
                 self.status_msg = String::from("Redo");
                 true
             },
@@ -9675,9 +9684,9 @@ impl NexusApp {
         let pos = self.character.position + self.camera.flat_forward().scale(2.8f32)
             + Vec3::new(0.0f32, 0.9f32, 0.0f32);
         let lpid = self.local_peer_id();
-        let gs = self.builder.spawn_gadget(&mut self.datamodel, kind_id, pos, lpid)
+        let gs = self.builder.spawn_gadget(&mut self.nexus_db.db, kind_id, pos, lpid)
         else { return(false, @spawn_gadget) };
-        self.broadcast_dm_ops(&gs.ops);
+        self.broadcast_builder_ops(&gs.ops);
         let col = gadget_color(kind_id);
         let mat_id = SceneDrawList::add_material(
             &mut self.scene,
@@ -9739,13 +9748,13 @@ impl NexusApp {
         let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
         let rseed = self.social.profile.root_seed;
         let rpk = self.social.profile.root_pubkey;
-        self.archipelago.fork_saved_world(wid, &rseed, rpk, &self.datamodel, now_ms)
+        self.archipelago.fork_saved_world(wid, &rseed, rpk, &self.nexus_db.db, now_ms)
     }
 
     pub fn maybe_autosave_app(self: &mut Self) -> Option<String> {
         let now_ms = (self.sim_time * 1000.0f32) as u64 + 1u64;
         let rseed = self.social.profile.root_seed;
-        self.archipelago.maybe_autosave(&self.datamodel, &rseed, now_ms)
+        self.archipelago.maybe_autosave(&self.nexus_db.db, &rseed, now_ms)
     }
 
     pub fn set_quality(self: &mut Self, level: u32) {
@@ -9753,21 +9762,6 @@ impl NexusApp {
         self.quality_level = q;
         self.world_life.quality = q
     }
-
-    pub fn render_software(self: &mut Self) {
-        if(self.renderer.target.width != self.width
-            or { self.renderer.target.height != self.height }) {
-            self.renderer = SoftwareRenderer::new(self.width, self.height)
-        };
-        self.renderer.render(&self.scene);
-    }
-
-    pub fn step_and_render(self: &mut Self, input: &InputState, dt_raw: f32) {
-        self.step_scene(input, dt_raw);
-        self.render_software()
-    }
-
-    pub fn render_target(self: &Self) -> &RenderTarget { &self.renderer.target }
 }
 
 fn copy_verts(src: &Vec<RenderVertex>) -> Vec<RenderVertex> {

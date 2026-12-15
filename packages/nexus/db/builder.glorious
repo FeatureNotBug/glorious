@@ -1,0 +1,1236 @@
+// `nexus_db::builder` — Unified Live Scene Inspector, Builder Ops, Bounded
+// Undo/Redo Stack, and 6 Interactive Gadget Presets operating DIRECTLY on
+// `NexusDb` (`Slots` + `Components` + `MoveTree`).
+// Pure Glorious, zero `unsafe`, Native (LLVM) and WebAssembly compatible.
+
+use std::vec::{Vec};
+use covey_math::{Vec3, Quat, Color};
+use super::scene::{SlotId, ComponentId, ComponentKind, WorldTransform, COLLIDER_BOX,
+    COLLIDER_SPHERE, COLLIDER_CAPSULE, JOINT_HINGE, JOINT_SPRING, world_to_local_transform,
+    clone_string, clone_component_kind, component_kind_name};
+use super::store::{NexusDb};
+
+pub const MAX_UNDO: usize = 64usize;
+pub const GADGET_COUNT: usize = 6usize;
+
+pub const COMPONENT_KIND_NAMES: [&'static str; 13] = [
+    "MeshRenderer", "RigidBody", "Collider", "PointLight", "ScriptRunner", "AudioSource",
+    "UiScreen", "ParticleEmitter", "Grabbable", "Joint", "AvatarPedestal", "MirrorSurface",
+    "SpawnPoint"
+];
+
+// =========================================================================
+// BuilderOp (Undo/Redo & Visual Sync Action Descriptor)
+// =========================================================================
+
+pub enum BuilderOp {
+    CreateSlot(SlotId, String, Option<SlotId>, Vec3, Quat, Vec3, Bool, Bool, u64),
+    DeleteSlot(SlotId),
+    ReparentSlot(SlotId, Option<SlotId>),
+    SetTransform(SlotId, Vec3, Quat, Vec3),
+    SetActive(SlotId, Bool),
+    SetName(SlotId, String),
+    AttachComponent(ComponentId, SlotId, Bool, ComponentKind),
+    UpdateComponent(ComponentId, Bool, ComponentKind),
+    RemoveComponent(ComponentId)
+}
+
+pub fn clone_builder_op(op: &BuilderOp) -> BuilderOp {
+    match(op) {
+        BuilderOp::CreateSlot(id, name, parent, pos, rot, sc, act, pers, owner) => {
+            BuilderOp::CreateSlot(
+                *id,
+                clone_string(name),
+                *parent,
+                *pos,
+                *rot,
+                *sc,
+                *act,
+                *pers,
+                *owner
+            )
+        },
+        BuilderOp::DeleteSlot(id) => BuilderOp::DeleteSlot(*id),
+        BuilderOp::ReparentSlot(id, np) => BuilderOp::ReparentSlot(*id, *np),
+        BuilderOp::SetTransform(id, pos, rot, sc) => BuilderOp::SetTransform(*id, *pos, *rot, *sc),
+        BuilderOp::SetActive(id, act) => BuilderOp::SetActive(*id, *act),
+        BuilderOp::SetName(id, name) => BuilderOp::SetName(*id, clone_string(name)),
+        BuilderOp::AttachComponent(cid, sid, en, kind) => {
+            BuilderOp::AttachComponent(*cid, *sid, *en, clone_component_kind(kind))
+        },
+        BuilderOp::UpdateComponent(cid, en, kind) => {
+            BuilderOp::UpdateComponent(*cid, *en, clone_component_kind(kind))
+        },
+        BuilderOp::RemoveComponent(cid) => BuilderOp::RemoveComponent(*cid)
+    }
+}
+
+pub fn clone_builder_ops(ops: &Vec<BuilderOp>) -> Vec<BuilderOp> {
+    let mut out: Vec<BuilderOp> = Vec::with_capacity(ops.len());
+    for(0usize..ops.len()) { i => Vec::push(&mut out, clone_builder_op(&ops[i])); };
+    out
+}
+
+pub fn apply_builder_op(db: &mut NexusDb, op: &BuilderOp) -> Bool {
+    match(op) {
+        BuilderOp::CreateSlot(id, name, parent, pos, rot, sc, act, pers, owner) => {
+            db.create_slot_with_id(
+                *id,
+                clone_string(name),
+                *parent,
+                *pos,
+                *rot,
+                *sc,
+                *act,
+                *pers,
+                *owner
+            )
+        },
+        BuilderOp::DeleteSlot(id) => db.delete_slot(*id),
+        BuilderOp::ReparentSlot(id, np) => db.reparent_slot(*id, *np),
+        BuilderOp::SetTransform(id, pos, rot, sc) => db.set_slot_transform(*id, *pos, *rot, *sc),
+        BuilderOp::SetActive(id, act) => db.set_slot_active(*id, *act),
+        BuilderOp::SetName(id, name) => db.set_slot_name(*id, clone_string(name)),
+        BuilderOp::AttachComponent(cid, sid, en, kind) => {
+            db.attach_component_with_id(*cid, *sid, *en, clone_component_kind(kind))
+        },
+        BuilderOp::UpdateComponent(cid, en, kind) => {
+            db.update_component(*cid, *en, clone_component_kind(kind))
+        },
+        BuilderOp::RemoveComponent(cid) => db.remove_component(*cid)
+    }
+}
+
+pub fn apply_builder_ops(db: &mut NexusDb, ops: &Vec<BuilderOp>) -> usize {
+    let mut n = 0usize;
+    for(0usize..ops.len()) {
+        i => { if(apply_builder_op(db, &ops[i])) { n = n + 1usize; }; }
+    };
+    n
+}
+
+// =========================================================================
+// Inspector Queries Directly Over `NexusDb`
+// =========================================================================
+
+pub struct SlotInspection {
+    pub id: SlotId,
+    pub name: String,
+    pub parent: Option<SlotId>,
+    pub child_count: usize,
+    pub local_pos: Vec3,
+    pub local_rot: Quat,
+    pub local_scale: Vec3,
+    pub world_pos: Vec3,
+    pub world_rot: Quat,
+    pub world_scale: Vec3,
+    pub active: Bool,
+    pub world_active: Bool,
+    pub persistent: Bool,
+    pub owner_peer: u64,
+    pub component_names: Vec<String>
+}
+
+pub struct InspectorTreeRow {
+    pub id: SlotId,
+    pub name: String,
+    pub depth: u32,
+    pub active: Bool,
+    pub persistent: Bool,
+    pub child_count: usize,
+    pub component_count: usize
+}
+
+pub enum InspectorFieldEdit {
+    SetName(String),
+    SetActive(Bool),
+    SetPosition(Vec3),
+    SetRotation(Quat),
+    SetScale(Vec3),
+    Reparent(Option<SlotId>)
+}
+
+pub fn inspect_slot(db: &NexusDb, slot_id: SlotId) -> Option<SlotInspection> {
+    if(not(db.slot_exists(slot_id))) { return(None, @inspect_slot) };
+    let wt = db.compute_world_transform(slot_id) else { WorldTransform::identity(slot_id) };
+    let comps = db.slot_components(slot_id);
+    let mut comp_names: Vec<String> = Vec::with_capacity(comps.len());
+    for(0usize..comps.len()) {
+        k => {
+            let cname = String::from(component_kind_name(&comps[k].kind));
+            Vec::push(&mut comp_names, cname);
+        }
+    };
+    let sname = db.slot_name(slot_id) else { String::from("Slot") };
+    let (lpos, lrot, lsc) = db.slot_local_transform(slot_id) else {
+        (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
+    };
+    Some(SlotInspection {
+        id: slot_id,
+        name: sname,
+        parent: db.slot_parent(slot_id),
+        child_count: db.slot_children(slot_id).len(),
+        local_pos: lpos,
+        local_rot: lrot,
+        local_scale: lsc,
+        world_pos: wt.position,
+        world_rot: wt.rotation,
+        world_scale: wt.scale,
+        active: db.slot_active(slot_id),
+        world_active: wt.active,
+        persistent: db.slot_persistent(slot_id),
+        owner_peer: db.slot_owner_peer(slot_id),
+        component_names: comp_names
+    })
+}
+
+pub fn list_tree_rows(db: &NexusDb) -> Vec<InspectorTreeRow> {
+    let ids = db.slot_ids();
+    let mut rows: Vec<InspectorTreeRow> = Vec::with_capacity(ids.len());
+    let mut stack: Vec<(SlotId, u32)> = Vec::new();
+    let mut i = ids.len();
+    while({ i > 0usize }) {
+        i = i - 1usize;
+        if(db.slot_parent(ids[i]).is_none()) { Vec::push(&mut stack, (ids[i], 0u32)); };
+    };
+    let limit = ids.len() + 1usize;
+    while({ stack.len() > 0usize and { rows.len() < limit } }) {
+        let (sid, depth) = Vec::pop(&mut stack) else { (SlotId::new(0u64), 0u32) };
+        let rname = db.slot_name(sid) else { String::from("Slot") };
+        let kids = db.slot_children(sid);
+        let ccount = db.slot_component_ids(sid).len();
+        Vec::push(&mut rows, InspectorTreeRow {
+            id: sid,
+            name: rname,
+            depth: depth,
+            active: db.slot_active(sid),
+            persistent: db.slot_persistent(sid),
+            child_count: kids.len(),
+            component_count: ccount
+        });
+        let mut c = kids.len();
+        while({ c > 0usize }) {
+            c = c - 1usize;
+            Vec::push(&mut stack, (kids[c], depth + 1u32));
+        };
+    };
+    rows
+}
+
+fn push_u64_decimal(out: &mut String, val: u64) {
+    out.push_str((val as i64).to_string().as_str());
+}
+
+pub fn format_inspector_summary(db: &NexusDb, slot_id: SlotId) -> String {
+    match(inspect_slot(db, slot_id)) {
+        None => String::from("<missing slot>"),
+        Some(info) => {
+            let mut out = String::from("Slot #");
+            push_u64_decimal(&mut out, info.id.raw);
+            String::push_str(&mut out, " \"");
+            String::push_string(&mut out, &info.name);
+            String::push_str(&mut out, "\" [");
+            String::push_str(&mut out, if(info.active) { "active" } else { "inactive" });
+            String::push_str(&mut out, if(info.persistent) { ", T1" } else { ", T2" });
+            String::push_str(&mut out, "] children=");
+            push_u64_decimal(&mut out, info.child_count as u64);
+            String::push_str(&mut out, " comps=[");
+            for(0usize..info.component_names.len()) {
+                k => {
+                    if(k > 0usize) { String::push_str(&mut out, ", "); };
+                    String::push_string(&mut out, &info.component_names[k]);
+                }
+            };
+            String::push_str(&mut out, "]");
+            out
+        }
+    }
+}
+
+pub fn apply_field_edit(
+    db: &mut NexusDb,
+    slot_id: SlotId,
+    edit: InspectorFieldEdit
+) -> Option<BuilderOp> {
+    if(not(db.slot_exists(slot_id))) { return(None, @apply_field_edit) };
+    let (lpos, lrot, lsc) = db.slot_local_transform(slot_id) else {
+        (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
+    };
+    match(edit) {
+        InspectorFieldEdit::SetName(name) => {
+            let copy = clone_string(&name);
+            if(db.set_slot_name(slot_id, name)) {
+                Some(BuilderOp::SetName(slot_id, copy))
+            } else { None }
+        },
+        InspectorFieldEdit::SetActive(act) => {
+            if(db.set_slot_active(slot_id, act)) {
+                Some(BuilderOp::SetActive(slot_id, act))
+            } else { None }
+        },
+        InspectorFieldEdit::SetPosition(pos) => {
+            if(db.set_slot_transform(slot_id, pos, lrot, lsc)) {
+                Some(BuilderOp::SetTransform(slot_id, pos, lrot, lsc))
+            } else { None }
+        },
+        InspectorFieldEdit::SetRotation(rot) => {
+            if(db.set_slot_transform(slot_id, lpos, rot, lsc)) {
+                Some(BuilderOp::SetTransform(slot_id, lpos, rot.normalize(), lsc))
+            } else { None }
+        },
+        InspectorFieldEdit::SetScale(sc) => {
+            if(db.set_slot_transform(slot_id, lpos, lrot, sc)) {
+                Some(BuilderOp::SetTransform(slot_id, lpos, lrot, sc))
+            } else { None }
+        },
+        InspectorFieldEdit::Reparent(np) => {
+            if(db.reparent_slot(slot_id, np)) {
+                Some(BuilderOp::ReparentSlot(slot_id, np))
+            } else { None }
+        }
+    }
+}
+
+pub fn glue_slots(db: &mut NexusDb, child_slot: SlotId, parent_slot: SlotId) -> Bool {
+    let child_wt = db.compute_world_transform(child_slot) else { return(false, @glue_slots) };
+    let parent_wt = db.compute_world_transform(parent_slot) else { return(false, @glue_slots) };
+    if(not(db.reparent_slot(child_slot, Some(parent_slot)))) { return(false, @glue_slots) };
+    let (lpos, lrot, lsc) = world_to_local_transform(
+        parent_wt.position,
+        parent_wt.rotation,
+        parent_wt.scale,
+        child_wt.position,
+        child_wt.rotation,
+        child_wt.scale
+    );
+    db.set_slot_transform(child_slot, lpos, lrot, lsc)
+}
+
+// =========================================================================
+// Component Factory & Structural Subtree Ops
+// =========================================================================
+
+pub fn default_component_kind(kind_name: &str) -> Option<ComponentKind> {
+    let white = Color::WHITE;
+    if(kind_name == "MeshRenderer") {
+        Some(ComponentKind::MeshRenderer(String::from("prim:cube"), white, 0.0f32, 0.5f32, true))
+    } else if(kind_name == "RigidBody") {
+        Some(ComponentKind::RigidBody(1.0f32, false, true, 0.05f32, 0.05f32, 0u64))
+    } else if(kind_name == "Collider") {
+        Some(ComponentKind::Collider(COLLIDER_BOX, Vec3::splat(0.5f32), false, 0.6f32, 0.1f32))
+    } else if(kind_name == "PointLight") {
+        Some(ComponentKind::PointLight(white, 2.0f32, 8.0f32))
+    } else if(kind_name == "ScriptRunner") {
+        Some(ComponentKind::ScriptRunner(
+            String::from("builtin:spinner"),
+            String::from("on_update"),
+            true
+        ))
+    } else if(kind_name == "AudioSource") {
+        Some(ComponentKind::AudioSource(String::from("tone:440"), 0.8f32, true, false, 20.0f32))
+    } else if(kind_name == "UiScreen") {
+        Some(ComponentKind::UiScreen(1.6f32, 0.9f32, String::from("Panel"), true))
+    } else if(kind_name == "ParticleEmitter") {
+        Some(ComponentKind::ParticleEmitter(white, 20.0f32, 1.5f32, 1.0f32, 128u32))
+    } else if(kind_name == "Grabbable") {
+        Some(ComponentKind::Grabbable(0i32, false, 0u64))
+    } else if(kind_name == "Joint") {
+        Some(ComponentKind::Joint(
+            JOINT_HINGE,
+            None,
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::Y,
+            50.0f32,
+            2.0f32,
+            0.0f32
+        ))
+    } else if(kind_name == "AvatarPedestal") {
+        Some(ComponentKind::AvatarPedestal(String::from(""), String::from("Avatar"), 1.0f32))
+    } else if(kind_name == "MirrorSurface") {
+        Some(ComponentKind::MirrorSurface(2.0f32, 3.0f32, 1024u32, 0.95f32))
+    } else if(kind_name == "SpawnPoint") {
+        Some(ComponentKind::SpawnPoint(1.0f32, 0i32))
+    } else { None }
+}
+
+pub fn add_component_by_kind(
+    db: &mut NexusDb,
+    slot_id: SlotId,
+    kind_name: &str
+) -> Option<(ComponentId, BuilderOp)> {
+    if(not(db.slot_exists(slot_id))) { return(None, @add_component_by_kind) };
+    let kind = default_component_kind(kind_name) else { return(None, @add_component_by_kind) };
+    let cid = db.alloc_component_id();
+    let op = BuilderOp::AttachComponent(cid, slot_id, true, kind);
+    if(apply_builder_op(db, &op)) { Some((cid, op)) } else { None }
+}
+
+pub fn component_restore_op(db: &NexusDb, comp_id: ComponentId) -> Option<BuilderOp> {
+    let c = db.get_component(comp_id) else { return(None, @component_restore_op) };
+    Some(BuilderOp::AttachComponent(c.id, c.slot, c.enabled, c.kind))
+}
+
+pub fn remove_component_op(db: &mut NexusDb, comp_id: ComponentId) -> Option<BuilderOp> {
+    let op = BuilderOp::RemoveComponent(comp_id);
+    if(apply_builder_op(db, &op)) { Some(op) } else { None }
+}
+
+pub fn collect_subtree(db: &NexusDb, root: SlotId) -> Vec<SlotId> {
+    let mut out: Vec<SlotId> = Vec::new();
+    if(not(db.slot_exists(root))) { return(out, @collect_subtree) };
+    Vec::push(&mut out, root);
+    let mut head = 0usize;
+    let limit = db.slot_count() + 1usize;
+    while({ head < out.len() and { out.len() <= limit } }) {
+        let cur = out[head];
+        head = head + 1usize;
+        let kids = db.slot_children(cur);
+        for(0usize..kids.len()) { k => Vec::push(&mut out, kids[k]); };
+    };
+    out
+}
+
+pub fn snapshot_subtree_ops(db: &NexusDb, root: SlotId) -> Vec<BuilderOp> {
+    let ids = collect_subtree(db, root);
+    let mut ops: Vec<BuilderOp> = Vec::new();
+    for(0usize..ids.len()) {
+        i => {
+            let sid = ids[i];
+            if(db.slot_exists(sid)) {
+                let name = db.slot_name(sid) else { String::from("Slot") };
+                let par = db.slot_parent(sid);
+                let (lp, lr, ls) = db.slot_local_transform(sid) else {
+                    (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
+                };
+                Vec::push(&mut ops, BuilderOp::CreateSlot(
+                    sid,
+                    name,
+                    par,
+                    lp,
+                    lr,
+                    ls,
+                    db.slot_active(sid),
+                    db.slot_persistent(sid),
+                    db.slot_owner_peer(sid)
+                ));
+            };
+        }
+    };
+    for(0usize..ids.len()) {
+        i => {
+            let cids = db.slot_component_ids(ids[i]);
+            for(0usize..cids.len()) {
+                k => {
+                    if(component_restore_op(db, cids[k])) { op => Vec::push(&mut ops, op); };
+                }
+            };
+        }
+    };
+    ops
+}
+
+fn remap_slot(src: &Vec<SlotId>, dst: &Vec<SlotId>, id: SlotId) -> SlotId {
+    for(0usize..src.len()) { i => if(src[i].raw == id.raw) { return(dst[i], @remap_slot) }; };
+    id
+}
+
+fn remap_joint_target(src: &Vec<SlotId>, dst: &Vec<SlotId>, kind: &ComponentKind) -> ComponentKind {
+    match(kind) {
+        ComponentKind::Joint(jk, tgt, aa, ab, ax, stiff, damp, rest) => {
+            let nt = match(*tgt) { Some(t) => Some(remap_slot(src, dst, t)), None => None };
+            ComponentKind::Joint(*jk, nt, *aa, *ab, *ax, *stiff, *damp, *rest)
+        },
+        _ => clone_component_kind(kind)
+    }
+}
+
+pub fn duplicate_slot_op(
+    db: &mut NexusDb,
+    slot: SlotId,
+    owner_peer: u64
+) -> Option<(SlotId, Vec<BuilderOp>)> {
+    if(not(db.slot_exists(slot))) { return(None, @duplicate_slot_op) };
+    let src = snapshot_subtree_ops(db, slot);
+    let src_ids = collect_subtree(db, slot);
+    let mut dst_ids: Vec<SlotId> = Vec::with_capacity(src_ids.len());
+    for(0usize..src_ids.len()) { _ => Vec::push(&mut dst_ids, db.alloc_slot_id()); };
+    let mut ops: Vec<BuilderOp> = Vec::with_capacity(src.len());
+    for(0usize..src.len()) {
+        i => {
+            match(&src[i]) {
+                BuilderOp::CreateSlot(id, name, parent, pos, rot, sc, act, pers, _) => {
+                    let nid = remap_slot(&src_ids, &dst_ids, *id);
+                    let np = if(id.raw == slot.raw) { *parent } else {
+                        match(*parent) {
+                            Some(p) => Some(remap_slot(&src_ids, &dst_ids, p)),
+                            None => None
+                        }
+                    };
+                    let mut nname = clone_string(name);
+                    if(id.raw == slot.raw) { String::push_str(&mut nname, " (Copy)"); };
+                    Vec::push(&mut ops, BuilderOp::CreateSlot(
+                        nid,
+                        nname,
+                        np,
+                        *pos,
+                        *rot,
+                        *sc,
+                        *act,
+                        *pers,
+                        owner_peer
+                    ));
+                },
+                BuilderOp::AttachComponent(_, sid, en, kind) => {
+                    let ncid = db.alloc_component_id();
+                    let nsid = remap_slot(&src_ids, &dst_ids, *sid);
+                    let nkind = remap_joint_target(&src_ids, &dst_ids, kind);
+                    Vec::push(&mut ops, BuilderOp::AttachComponent(ncid, nsid, *en, nkind));
+                },
+                _ => ()
+            };
+        }
+    };
+    let _ = apply_builder_ops(db, &ops);
+    Some((dst_ids[0], ops))
+}
+
+pub fn duplicate_slot_subtree(
+    db: &mut NexusDb,
+    root_slot: SlotId,
+    owner_peer: u64
+) -> Option<SlotId> {
+    match(duplicate_slot_op(db, root_slot, owner_peer)) {
+        Some(pair) => Some(pair.0),
+        None => None
+    }
+}
+
+pub fn delete_slot_recursive_op(db: &mut NexusDb, slot: SlotId) -> Option<BuilderOp> {
+    let op = BuilderOp::DeleteSlot(slot);
+    if(apply_builder_op(db, &op)) { Some(op) } else { None }
+}
+
+pub fn reparent_slot_op(
+    db: &mut NexusDb,
+    slot: SlotId,
+    new_parent: Option<SlotId>
+) -> Option<Vec<BuilderOp>> {
+    if(not(db.slot_exists(slot))) { return(None, @reparent_slot_op) };
+    let wt = db.compute_world_transform(slot) else { return(None, @reparent_slot_op) };
+    let (ppos, prot, psc) = match(new_parent) {
+        Some(np) => {
+            if(not(db.slot_exists(np))) { return(None, @reparent_slot_op) };
+            if(db.is_ancestor_or_self(slot, np)) { return(None, @reparent_slot_op) };
+            match(db.compute_world_transform(np)) {
+                Some(pwt) => (pwt.position, pwt.rotation, pwt.scale),
+                None => return(None, @reparent_slot_op)
+            }
+        },
+        None => (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
+    };
+    let (lpos, lrot, lsc) = world_to_local_transform(
+        ppos,
+        prot,
+        psc,
+        wt.position,
+        wt.rotation,
+        wt.scale
+    );
+    let mut ops: Vec<BuilderOp> = Vec::new();
+    Vec::push(&mut ops, BuilderOp::ReparentSlot(slot, new_parent));
+    Vec::push(&mut ops, BuilderOp::SetTransform(slot, lpos, lrot, lsc));
+    if(apply_builder_ops(db, &ops) != 2usize) { return(None, @reparent_slot_op) };
+    Some(ops)
+}
+
+// =========================================================================
+// Bounded Undo / Redo Stack Operating Directly on `NexusDb`
+// =========================================================================
+
+pub struct UndoableEdit {
+    pub label: String,
+    pub forward: Vec<BuilderOp>,
+    pub inverse: Vec<BuilderOp>
+}
+
+impl UndoableEdit {
+    pub fn new(label: &str, forward: Vec<BuilderOp>, inverse: Vec<BuilderOp>) -> UndoableEdit {
+        UndoableEdit { label: String::from(label), forward: forward, inverse: inverse }
+    }
+}
+
+pub struct UndoStack {
+    pub undo_edits: Vec<UndoableEdit>,
+    pub redo_edits: Vec<UndoableEdit>,
+    pub max_edits: usize
+}
+
+impl UndoStack {
+    pub fn new() -> UndoStack {
+        UndoStack { undo_edits: Vec::new(), redo_edits: Vec::new(), max_edits: MAX_UNDO }
+    }
+
+    pub fn undo_len(self: &Self) -> usize { self.undo_edits.len() }
+    pub fn redo_len(self: &Self) -> usize { self.redo_edits.len() }
+    pub fn can_undo(self: &Self) -> Bool { self.undo_edits.len() > 0usize }
+    pub fn can_redo(self: &Self) -> Bool { self.redo_edits.len() > 0usize }
+
+    pub fn clear(self: &mut Self) {
+        self.undo_edits = Vec::new();
+        self.redo_edits = Vec::new();
+    }
+
+    pub fn record(self: &mut Self, edit: UndoableEdit) {
+        if(self.max_edits == 0usize) { return((), @record) };
+        while({ self.undo_edits.len() >= self.max_edits }) {
+            evict_oldest_edit(&mut self.undo_edits);
+        };
+        Vec::push(&mut self.undo_edits, edit);
+        self.redo_edits = Vec::new();
+    }
+
+    pub fn undo(self: &mut Self, db: &mut NexusDb) -> Option<Vec<BuilderOp>> {
+        let edit = Vec::pop(&mut self.undo_edits) else { return(None, @undo) };
+        let _ = apply_builder_ops(db, &edit.inverse);
+        let out = clone_builder_ops(&edit.inverse);
+        Vec::push(&mut self.redo_edits, edit);
+        Some(out)
+    }
+
+    pub fn redo(self: &mut Self, db: &mut NexusDb) -> Option<Vec<BuilderOp>> {
+        let edit = Vec::pop(&mut self.redo_edits) else { return(None, @redo) };
+        let _ = apply_builder_ops(db, &edit.forward);
+        let out = clone_builder_ops(&edit.forward);
+        Vec::push(&mut self.undo_edits, edit);
+        Some(out)
+    }
+
+    pub fn peek_undo_label(self: &Self) -> Option<String> {
+        let n = self.undo_edits.len();
+        if(n == 0usize) { None } else { Some(clone_string(&self.undo_edits[n - 1usize].label)) }
+    }
+
+    pub fn add_component(
+        self: &mut Self,
+        db: &mut NexusDb,
+        slot_id: SlotId,
+        kind_name: &str
+    ) -> Option<(ComponentId, Vec<BuilderOp>)> {
+        let (cid, op) = add_component_by_kind(db, slot_id, kind_name) else {
+            return(None, @add_component)
+        };
+        let mut fwd: Vec<BuilderOp> = Vec::new();
+        Vec::push(&mut fwd, op);
+        let mut inv: Vec<BuilderOp> = Vec::new();
+        Vec::push(&mut inv, BuilderOp::RemoveComponent(cid));
+        let out = clone_builder_ops(&fwd);
+        self.record(UndoableEdit::new("Add Component", fwd, inv));
+        Some((cid, out))
+    }
+
+    pub fn remove_component(
+        self: &mut Self,
+        db: &mut NexusDb,
+        comp_id: ComponentId
+    ) -> Option<Vec<BuilderOp>> {
+        let restore = component_restore_op(db, comp_id) else { return(None, @remove_component) };
+        let op = remove_component_op(db, comp_id) else { return(None, @remove_component) };
+        let mut fwd: Vec<BuilderOp> = Vec::new();
+        Vec::push(&mut fwd, op);
+        let mut inv: Vec<BuilderOp> = Vec::new();
+        Vec::push(&mut inv, restore);
+        let out = clone_builder_ops(&fwd);
+        self.record(UndoableEdit::new("Remove Component", fwd, inv));
+        Some(out)
+    }
+
+    pub fn duplicate_slot(
+        self: &mut Self,
+        db: &mut NexusDb,
+        slot: SlotId,
+        owner_peer: u64
+    ) -> Option<(SlotId, Vec<BuilderOp>)> {
+        let (new_root, fwd) = duplicate_slot_op(db, slot, owner_peer) else {
+            return(None, @duplicate_slot)
+        };
+        let mut inv: Vec<BuilderOp> = Vec::new();
+        Vec::push(&mut inv, BuilderOp::DeleteSlot(new_root));
+        let out = clone_builder_ops(&fwd);
+        self.record(UndoableEdit::new("Duplicate Slot", fwd, inv));
+        Some((new_root, out))
+    }
+
+    pub fn delete_slot(self: &mut Self, db: &mut NexusDb, slot: SlotId) -> Option<Vec<BuilderOp>> {
+        if(not(db.slot_exists(slot))) { return(None, @delete_slot) };
+        let inv = snapshot_subtree_ops(db, slot);
+        let op = delete_slot_recursive_op(db, slot) else { return(None, @delete_slot) };
+        let mut fwd: Vec<BuilderOp> = Vec::new();
+        Vec::push(&mut fwd, op);
+        let out = clone_builder_ops(&fwd);
+        self.record(UndoableEdit::new("Delete Slot", fwd, inv));
+        Some(out)
+    }
+
+    pub fn reparent_slot(
+        self: &mut Self,
+        db: &mut NexusDb,
+        slot: SlotId,
+        new_parent: Option<SlotId>
+    ) -> Option<Vec<BuilderOp>> {
+        if(not(db.slot_exists(slot))) { return(None, @reparent_slot) };
+        let old_parent = db.slot_parent(slot);
+        let (opos, orot, osc) = db.slot_local_transform(slot) else {
+            (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE)
+        };
+        let fwd = reparent_slot_op(db, slot, new_parent) else { return(None, @reparent_slot) };
+        let mut inv: Vec<BuilderOp> = Vec::new();
+        Vec::push(&mut inv, BuilderOp::ReparentSlot(slot, old_parent));
+        Vec::push(&mut inv, BuilderOp::SetTransform(slot, opos, orot, osc));
+        let out = clone_builder_ops(&fwd);
+        self.record(UndoableEdit::new("Reparent Slot", fwd, inv));
+        Some(out)
+    }
+
+    pub fn record_spawn(self: &mut Self, label: &str, root: SlotId, forward: &Vec<BuilderOp>) {
+        let mut inv: Vec<BuilderOp> = Vec::new();
+        Vec::push(&mut inv, BuilderOp::DeleteSlot(root));
+        self.record(UndoableEdit::new(label, clone_builder_ops(forward), inv));
+    }
+}
+
+fn evict_oldest_edit(v: &mut Vec<UndoableEdit>) {
+    if(v.len() == 0usize) { return((), @evict_oldest_edit) };
+    let mut rev: Vec<UndoableEdit> = Vec::with_capacity(v.len());
+    while({ v.len() > 0usize }) {
+        if(Vec::pop(v)) { e => Vec::push(&mut rev, e); };
+    };
+    let _ = Vec::pop(&mut rev);
+    while({ rev.len() > 0usize }) {
+        if(Vec::pop(&mut rev)) { e => Vec::push(v, e); };
+    };
+}
+
+// =========================================================================
+// 6 Interactive Gadget Presets Spawning Directly Into `NexusDb`
+// =========================================================================
+
+pub struct GadgetSpawn {
+    pub root: SlotId,
+    pub ops: Vec<BuilderOp>
+}
+
+fn rgb(r: f32, g: f32, b: f32) -> Color { Color { r: r, g: g, b: b, a: 1.0f32 } }
+
+fn g_slot(
+    db: &mut NexusDb,
+    ops: &mut Vec<BuilderOp>,
+    name: &str,
+    parent: Option<SlotId>,
+    pos: Vec3,
+    scale: Vec3,
+    owner: u64
+) -> SlotId {
+    let id = db.alloc_slot_id();
+    let op = BuilderOp::CreateSlot(
+        id,
+        String::from(name),
+        parent,
+        pos,
+        Quat::IDENTITY,
+        scale,
+        true,
+        true,
+        owner
+    );
+    let _ = apply_builder_op(db, &op);
+    Vec::push(ops, op);
+    id
+}
+
+fn g_comp(
+    db: &mut NexusDb,
+    ops: &mut Vec<BuilderOp>,
+    slot: SlotId,
+    kind: ComponentKind
+) -> ComponentId {
+    let cid = db.alloc_component_id();
+    let op = BuilderOp::AttachComponent(cid, slot, true, kind);
+    let _ = apply_builder_op(db, &op);
+    Vec::push(ops, op);
+    cid
+}
+
+fn mesh_c(prim: &str, c: Color, metal: f32, rough: f32) -> ComponentKind {
+    ComponentKind::MeshRenderer(String::from(prim), c, metal, rough, true)
+}
+
+fn script_c(id: &str, entry: &str) -> ComponentKind {
+    ComponentKind::ScriptRunner(String::from(id), String::from(entry), true)
+}
+
+pub fn spawn_button_gadget(
+    db: &mut NexusDb,
+    parent: Option<SlotId>,
+    pos: Vec3,
+    owner: u64
+) -> GadgetSpawn {
+    let mut ops: Vec<BuilderOp> = Vec::new();
+    let root = g_slot(db, &mut ops, "Button Gadget", parent, pos, Vec3::ONE, owner);
+    let base = g_slot(
+        db,
+        &mut ops,
+        "Base",
+        Some(root),
+        Vec3::ZERO,
+        Vec3::new(0.3f32, 0.06f32, 0.3f32),
+        owner
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        base,
+        mesh_c("prim:cylinder", rgb(0.18f32, 0.19f32, 0.22f32), 0.6f32, 0.4f32)
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        base,
+        ComponentKind::Collider(
+            COLLIDER_BOX,
+            Vec3::new(0.15f32, 0.03f32, 0.15f32),
+            false,
+            0.6f32,
+            0.1f32
+        )
+    );
+    let cap = g_slot(
+        db,
+        &mut ops,
+        "Cap",
+        Some(root),
+        Vec3::new(0.0f32, 0.06f32, 0.0f32),
+        Vec3::new(0.2f32, 0.04f32, 0.2f32),
+        owner
+    );
+    let glow = rgb(1.0f32, 0.25f32, 0.3f32);
+    let _ = g_comp(db, &mut ops, cap, mesh_c("prim:cylinder", glow, 0.0f32, 0.2f32));
+    let _ = g_comp(
+        db,
+        &mut ops,
+        cap,
+        ComponentKind::Collider(
+            COLLIDER_BOX,
+            Vec3::new(0.1f32, 0.02f32, 0.1f32),
+            true,
+            0.5f32,
+            0.0f32
+        )
+    );
+    let _ = g_comp(db, &mut ops, cap, ComponentKind::PointLight(glow, 1.5f32, 3.0f32));
+    let _ = g_comp(
+        db,
+        &mut ops,
+        cap,
+        ComponentKind::AudioSource(String::from("tone:880"), 0.6f32, true, false, 8.0f32)
+    );
+    let _ = g_comp(db, &mut ops, cap, script_c("builtin:interactive_lamp", "on_interact"));
+    GadgetSpawn { root: root, ops: ops }
+}
+
+pub fn spawn_slider_gadget(
+    db: &mut NexusDb,
+    parent: Option<SlotId>,
+    pos: Vec3,
+    owner: u64
+) -> GadgetSpawn {
+    let mut ops: Vec<BuilderOp> = Vec::new();
+    let root = g_slot(db, &mut ops, "Slider Gadget", parent, pos, Vec3::ONE, owner);
+    let rail = g_slot(
+        db,
+        &mut ops,
+        "Rail",
+        Some(root),
+        Vec3::ZERO,
+        Vec3::new(1.0f32, 0.04f32, 0.06f32),
+        owner
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        rail,
+        mesh_c("prim:cube", rgb(0.3f32, 0.32f32, 0.36f32), 0.8f32, 0.3f32)
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        rail,
+        ComponentKind::Collider(
+            COLLIDER_BOX,
+            Vec3::new(0.5f32, 0.02f32, 0.03f32),
+            false,
+            0.2f32,
+            0.0f32
+        )
+    );
+    let knob = g_slot(
+        db,
+        &mut ops,
+        "Knob",
+        Some(root),
+        Vec3::new(0.0f32, 0.05f32, 0.0f32),
+        Vec3::splat(0.09f32),
+        owner
+    );
+    let accent = rgb(0.2f32, 0.85f32, 1.0f32);
+    let _ = g_comp(db, &mut ops, knob, mesh_c("prim:sphere", accent, 0.1f32, 0.25f32));
+    let _ = g_comp(
+        db,
+        &mut ops,
+        knob,
+        ComponentKind::Collider(COLLIDER_SPHERE, Vec3::splat(0.045f32), false, 0.4f32, 0.0f32)
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        knob,
+        ComponentKind::RigidBody(0.2f32, true, false, 4.0f32, 4.0f32, 0u64)
+    );
+    let _ = g_comp(db, &mut ops, knob, ComponentKind::Grabbable(2i32, false, 0u64));
+    let _ = g_comp(
+        db,
+        &mut ops,
+        knob,
+        ComponentKind::Joint(
+            JOINT_SPRING,
+            Some(rail),
+            Vec3::ZERO,
+            Vec3::ZERO,
+            Vec3::X,
+            30.0f32,
+            4.0f32,
+            0.0f32
+        )
+    );
+    let _ = g_comp(db, &mut ops, knob, ComponentKind::PointLight(accent, 0.8f32, 2.0f32));
+    GadgetSpawn { root: root, ops: ops }
+}
+
+pub fn spawn_door_gadget(
+    db: &mut NexusDb,
+    parent: Option<SlotId>,
+    pos: Vec3,
+    owner: u64
+) -> GadgetSpawn {
+    let mut ops: Vec<BuilderOp> = Vec::new();
+    let root = g_slot(db, &mut ops, "Door Gadget", parent, pos, Vec3::ONE, owner);
+    let frame = g_slot(
+        db,
+        &mut ops,
+        "Frame",
+        Some(root),
+        Vec3::new(0.0f32, 1.1f32, 0.0f32),
+        Vec3::new(1.1f32, 2.2f32, 0.12f32),
+        owner
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        frame,
+        mesh_c("prim:frame", rgb(0.36f32, 0.25f32, 0.16f32), 0.0f32, 0.8f32)
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        frame,
+        ComponentKind::Collider(
+            COLLIDER_BOX,
+            Vec3::new(0.55f32, 1.1f32, 0.06f32),
+            false,
+            0.7f32,
+            0.0f32
+        )
+    );
+    let panel = g_slot(
+        db,
+        &mut ops,
+        "Panel",
+        Some(root),
+        Vec3::new(0.0f32, 1.05f32, 0.0f32),
+        Vec3::new(0.95f32, 2.05f32, 0.05f32),
+        owner
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        panel,
+        mesh_c("prim:cube", rgb(0.62f32, 0.45f32, 0.3f32), 0.0f32, 0.7f32)
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        panel,
+        ComponentKind::Collider(
+            COLLIDER_BOX,
+            Vec3::new(0.475f32, 1.025f32, 0.025f32),
+            false,
+            0.6f32,
+            0.0f32
+        )
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        panel,
+        ComponentKind::RigidBody(12.0f32, false, false, 0.5f32, 2.0f32, 0u64)
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        panel,
+        ComponentKind::Joint(
+            JOINT_HINGE,
+            Some(frame),
+            Vec3::new(-0.475f32, 0.0f32, 0.0f32),
+            Vec3::new(-0.5f32, 0.0f32, 0.0f32),
+            Vec3::Y,
+            0.0f32,
+            3.0f32,
+            0.0f32
+        )
+    );
+    let _ = g_comp(db, &mut ops, panel, ComponentKind::Grabbable(1i32, false, 0u64));
+    let knob_slot = g_slot(
+        db,
+        &mut ops,
+        "Handle",
+        Some(panel),
+        Vec3::new(0.4f32, 0.0f32, 0.6f32),
+        Vec3::new(0.04f32, 0.04f32, 0.3f32),
+        owner
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        knob_slot,
+        mesh_c("prim:cylinder", rgb(0.85f32, 0.75f32, 0.4f32), 1.0f32, 0.2f32)
+    );
+    GadgetSpawn { root: root, ops: ops }
+}
+
+pub fn spawn_jump_pad_gadget(
+    db: &mut NexusDb,
+    parent: Option<SlotId>,
+    pos: Vec3,
+    owner: u64
+) -> GadgetSpawn {
+    let mut ops: Vec<BuilderOp> = Vec::new();
+    let root = g_slot(db, &mut ops, "Jump Pad Gadget", parent, pos, Vec3::ONE, owner);
+    let pad = g_slot(
+        db,
+        &mut ops,
+        "Pad",
+        Some(root),
+        Vec3::ZERO,
+        Vec3::new(1.2f32, 0.08f32, 1.2f32),
+        owner
+    );
+    let green = rgb(0.15f32, 1.0f32, 0.5f32);
+    let _ = g_comp(db, &mut ops, pad, mesh_c("prim:cylinder", green, 0.2f32, 0.3f32));
+    let _ = g_comp(
+        db,
+        &mut ops,
+        pad,
+        ComponentKind::Collider(
+            COLLIDER_BOX,
+            Vec3::new(0.6f32, 0.25f32, 0.6f32),
+            true,
+            0.0f32,
+            0.9f32
+        )
+    );
+    let _ = g_comp(db, &mut ops, pad, ComponentKind::PointLight(green, 3.0f32, 5.0f32));
+    let _ = g_comp(
+        db,
+        &mut ops,
+        pad,
+        ComponentKind::ParticleEmitter(green, 24.0f32, 0.8f32, 3.0f32, 96u32)
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        pad,
+        ComponentKind::AudioSource(String::from("tone:440"), 0.7f32, true, false, 15.0f32)
+    );
+    let _ = g_comp(db, &mut ops, pad, script_c("builtin:bounce_pad", "on_update"));
+    GadgetSpawn { root: root, ops: ops }
+}
+
+pub fn spawn_neon_sign_gadget(
+    db: &mut NexusDb,
+    parent: Option<SlotId>,
+    pos: Vec3,
+    text: &str,
+    owner: u64
+) -> GadgetSpawn {
+    let mut ops: Vec<BuilderOp> = Vec::new();
+    let root = g_slot(db, &mut ops, "Neon Sign Gadget", parent, pos, Vec3::ONE, owner);
+    let back = g_slot(
+        db,
+        &mut ops,
+        "Backplate",
+        Some(root),
+        Vec3::ZERO,
+        Vec3::new(2.0f32, 0.6f32, 0.05f32),
+        owner
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        back,
+        mesh_c("prim:cube", rgb(0.05f32, 0.05f32, 0.08f32), 0.3f32, 0.6f32)
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        back,
+        ComponentKind::Collider(
+            COLLIDER_BOX,
+            Vec3::new(1.0f32, 0.3f32, 0.025f32),
+            false,
+            0.5f32,
+            0.0f32
+        )
+    );
+    let _ = g_comp(db, &mut ops, back, ComponentKind::Grabbable(0i32, true, 0u64));
+    let label = g_slot(
+        db,
+        &mut ops,
+        "NeonText",
+        Some(root),
+        Vec3::new(0.0f32, 0.0f32, 0.04f32),
+        Vec3::ONE,
+        owner
+    );
+    let pink = rgb(1.0f32, 0.2f32, 0.85f32);
+    let _ = g_comp(
+        db,
+        &mut ops,
+        label,
+        ComponentKind::UiScreen(1.8f32, 0.45f32, String::from(text), true)
+    );
+    let _ = g_comp(db, &mut ops, label, ComponentKind::PointLight(pink, 2.5f32, 4.0f32));
+    let _ = g_comp(db, &mut ops, label, script_c("builtin:rainbow_beacon", "on_update"));
+    GadgetSpawn { root: root, ops: ops }
+}
+
+pub fn spawn_synth_pad_gadget(
+    db: &mut NexusDb,
+    parent: Option<SlotId>,
+    pos: Vec3,
+    owner: u64
+) -> GadgetSpawn {
+    let mut ops: Vec<BuilderOp> = Vec::new();
+    let root = g_slot(db, &mut ops, "Synth Pad Gadget", parent, pos, Vec3::ONE, owner);
+    let deck = g_slot(
+        db,
+        &mut ops,
+        "Deck",
+        Some(root),
+        Vec3::ZERO,
+        Vec3::new(0.9f32, 0.05f32, 0.5f32),
+        owner
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        deck,
+        mesh_c("prim:cube", rgb(0.1f32, 0.1f32, 0.14f32), 0.5f32, 0.4f32)
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        deck,
+        ComponentKind::Collider(
+            COLLIDER_BOX,
+            Vec3::new(0.45f32, 0.025f32, 0.25f32),
+            false,
+            0.5f32,
+            0.0f32
+        )
+    );
+    let _ = g_comp(
+        db,
+        &mut ops,
+        deck,
+        ComponentKind::AudioSource(String::from("synth:pad"), 0.8f32, true, false, 12.0f32)
+    );
+    let _ = g_comp(db, &mut ops, deck, script_c("builtin:musical_synth_pad", "on_interact"));
+    let light = g_slot(
+        db,
+        &mut ops,
+        "SynthLight",
+        Some(root),
+        Vec3::new(0.0f32, 0.3f32, 0.0f32),
+        Vec3::ONE,
+        owner
+    );
+    let violet = rgb(0.6f32, 0.3f32, 1.0f32);
+    let _ = g_comp(db, &mut ops, light, ComponentKind::PointLight(violet, 2.0f32, 4.0f32));
+    let _ = g_comp(
+        db,
+        &mut ops,
+        light,
+        ComponentKind::ParticleEmitter(violet, 12.0f32, 1.2f32, 0.6f32, 64u32)
+    );
+    for(0usize..4usize) {
+        k => {
+            let x = -0.3f32 + (k as f32) * 0.2f32;
+            let key = g_slot(
+                db,
+                &mut ops,
+                "Key",
+                Some(deck),
+                Vec3::new(x, 0.6f32, 0.0f32),
+                Vec3::new(0.16f32, 0.5f32, 0.6f32),
+                owner
+            );
+            let hue = 0.4f32 + (k as f32) * 0.15f32;
+            let _ = g_comp(
+                db,
+                &mut ops,
+                key,
+                mesh_c("prim:capsule", rgb(hue, 0.5f32, 1.0f32 - hue * 0.5f32), 0.0f32, 0.3f32)
+            );
+            let _ = g_comp(
+                db,
+                &mut ops,
+                key,
+                ComponentKind::Collider(
+                    COLLIDER_CAPSULE,
+                    Vec3::new(0.08f32, 0.25f32, 0.3f32),
+                    true,
+                    0.0f32,
+                    0.0f32
+                )
+            );
+        }
+    };
+    GadgetSpawn { root: root, ops: ops }
+}
+
+pub fn spawn_gadget_by_name(
+    db: &mut NexusDb,
+    name: &str,
+    parent: Option<SlotId>,
+    pos: Vec3,
+    owner: u64
+) -> Option<GadgetSpawn> {
+    if(name == "button") { Some(spawn_button_gadget(db, parent, pos, owner)) }
+    else if(name == "slider") { Some(spawn_slider_gadget(db, parent, pos, owner)) }
+    else if(name == "door") { Some(spawn_door_gadget(db, parent, pos, owner)) }
+    else if(name == "jump_pad") { Some(spawn_jump_pad_gadget(db, parent, pos, owner)) }
+    else if(name == "neon_sign") { Some(spawn_neon_sign_gadget(db, parent, pos, "NEXUS", owner)) }
+    else if(name == "synth_pad") { Some(spawn_synth_pad_gadget(db, parent, pos, owner)) }
+    else { None }
+}
