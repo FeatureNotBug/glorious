@@ -2,8 +2,8 @@
 // Social/Chat/WebRTC & Archipelago Sync (`nexus_client::world_net`), 100% safe (zero `unsafe`).
 
 use std::vec::{Vec};
-use covey_math::{TAU, Vec3, Color, Quat, Transform, sin, cos, atan2, max_f32, clamp_f32};
-use nexus_vrm::{Locomotion, EmoteState};
+use covey_math::{TAU, Vec3, Color, Quat, Transform, sin, cos, atan2, max_f32, clamp_f32, sqrt_f32};
+use nexus_vrm::{Locomotion, EmoteState, VisemeWeights};
 use nexus_physics::{BodyKind, JointKind, WORLD_BODY};
 
 use nexus_net::{NetTransport, RoomConfig, normalize_room_slug, GossipMsg, is_gossip_msg,
@@ -29,6 +29,198 @@ use super::world_types::{NX_MSG_POSE, NX_MSG_PROP_STATE, NX_MSG_PROP_BATCH, NX_M
     sanitize_f32, clone_rgba_bytes, tool_mode_id, vec_to_bytes32, bytes_to_hex, emote_kind_from_u32,
     emote_kind_id, time_of_day_id, time_of_day_from_u32};
 use super::world::{NexusApp};
+
+// =========================================================================
+// Compact 16kHz IMA-ADPCM Spatial Voice Framing over Iroh Relays (`NX_MSG_VOICE_PCM`)
+// Wire format: ['N','X', NX_MSG_VOICE_PCM:1B][seq:u16 LE][rms_u8:1B][pred:i16 LE][step_idx:u8][adpcm...]
+// 20ms frame = 320 samples @ 16kHz mono -> 160B ADPCM -> 167B payload (~8.4 KB/s, 4:1 compression).
+// =========================================================================
+
+pub const NX_MSG_VOICE_PCM: u8 = 15u8;
+pub const VOICE_SAMPLE_RATE: u32 = 16000u32;
+pub const VOICE_FRAME_SAMPLES: usize = 320usize;
+const MAX_VOICE_SAMPLES: usize = 640usize;
+const MAX_VOICE_RX_PER_PEER: usize = 6usize;
+const MAX_VOICE_RX_TOTAL: usize = 24usize;
+
+// Internal sentinel tags for bounded incoming voice ring + sequence counter inside `pending_relay_tx`
+const VOICE_TAG_0: u8 = 255u8;
+const VOICE_TAG_1: u8 = 86u8; // 'V'
+const VOICE_TAG_2: u8 = 79u8; // 'O'
+const VOICE_TAG_RX: u8 = 73u8; // 'I'
+const VOICE_TAG_SEQ: u8 = 83u8; // 'S'
+
+const IMA_INDEX_TABLE: [i32; 16] = [
+    -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32,
+    -1i32, -1i32, -1i32, -1i32, 2i32, 4i32, 6i32, 8i32
+];
+
+const IMA_STEP_TABLE: [i32; 89] = [
+    7i32, 8i32, 9i32, 10i32, 11i32, 12i32, 13i32, 14i32, 16i32, 17i32,
+    19i32, 21i32, 23i32, 25i32, 28i32, 31i32, 34i32, 37i32, 41i32, 45i32,
+    50i32, 55i32, 60i32, 66i32, 73i32, 80i32, 88i32, 97i32, 107i32, 118i32,
+    130i32, 143i32, 157i32, 173i32, 190i32, 209i32, 230i32, 253i32, 279i32, 307i32,
+    337i32, 371i32, 408i32, 449i32, 494i32, 544i32, 598i32, 658i32, 724i32, 796i32,
+    876i32, 963i32, 1060i32, 1166i32, 1282i32, 1411i32, 1552i32, 1707i32, 1878i32, 2066i32,
+    2272i32, 2499i32, 2749i32, 3024i32, 3327i32, 3660i32, 4026i32, 4428i32, 4871i32, 5358i32,
+    5894i32, 6484i32, 7132i32, 7845i32, 8630i32, 9493i32, 10442i32, 11487i32, 12635i32, 13899i32,
+    15289i32, 16818i32, 18500i32, 20350i32, 22385i32, 24623i32, 27086i32, 29794i32, 32767i32
+];
+
+fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if(v < lo) { lo } else if(v > hi) { hi } else { v }
+}
+
+fn read_i16_le_as_i32(buf: &Vec<u8>, off: usize) -> i32 {
+    let u = read_u16_le_buf(buf, off) as i32;
+    if(u >= 32768i32) { u - 65536i32 } else { u }
+}
+
+fn push_i16_le_from_i32(out: &mut Vec<u8>, v: i32) {
+    let c = clamp_i32(v, -32768i32, 32767i32);
+    let u = if(c < 0i32) { (c + 65536i32) as u16 } else { c as u16 };
+    push_u16_le(out, u)
+}
+
+fn ima_encode_nibble(sample: i32, pred: &mut i32, step_idx: &mut i32) -> i32 {
+    let idx = clamp_i32(*step_idx, 0i32, 88i32);
+    let step = IMA_STEP_TABLE[idx as usize];
+    let mut diff = sample - *pred;
+    let mut code = 0i32;
+    if(diff < 0i32) {
+        code = 8i32;
+        diff = 0i32 - diff
+    };
+    let mut vpdiff = step >> 3i32;
+    if(diff >= step) {
+        code = code | 4i32;
+        diff = diff - step;
+        vpdiff = vpdiff + step
+    };
+    let step2 = step >> 1i32;
+    if(diff >= step2) {
+        code = code | 2i32;
+        diff = diff - step2;
+        vpdiff = vpdiff + step2
+    };
+    let step4 = step >> 2i32;
+    if(diff >= step4) {
+        code = code | 1i32;
+        vpdiff = vpdiff + step4
+    };
+    if((code & 8i32) != 0i32) {
+        *pred = clamp_i32(*pred - vpdiff, -32768i32, 32767i32)
+    } else {
+        *pred = clamp_i32(*pred + vpdiff, -32768i32, 32767i32)
+    };
+    *step_idx = clamp_i32(idx + IMA_INDEX_TABLE[(code & 15i32) as usize], 0i32, 88i32);
+    code
+}
+
+fn ima_decode_nibble(nibble: i32, pred: &mut i32, step_idx: &mut i32) -> i32 {
+    let code = nibble & 15i32;
+    let idx = clamp_i32(*step_idx, 0i32, 88i32);
+    let step = IMA_STEP_TABLE[idx as usize];
+    let mut vpdiff = step >> 3i32;
+    if((code & 4i32) != 0i32) { vpdiff = vpdiff + step };
+    if((code & 2i32) != 0i32) { vpdiff = vpdiff + (step >> 1i32) };
+    if((code & 1i32) != 0i32) { vpdiff = vpdiff + (step >> 2i32) };
+    if((code & 8i32) != 0i32) {
+        *pred = clamp_i32(*pred - vpdiff, -32768i32, 32767i32)
+    } else {
+        *pred = clamp_i32(*pred + vpdiff, -32768i32, 32767i32)
+    };
+    *step_idx = clamp_i32(idx + IMA_INDEX_TABLE[code as usize], 0i32, 88i32);
+    *pred
+}
+
+pub fn ima_adpcm_encode_i16_le(pcm_i16_bytes: &Vec<u8>) -> (i32, u8, Vec<u8>) {
+    let total = pcm_i16_bytes.len() / 2usize;
+    let capped = if(total > MAX_VOICE_SAMPLES) { MAX_VOICE_SAMPLES } else { total };
+    let n = (capped / 2usize) * 2usize;
+    if(n == 0usize) { return((0i32, 0u8, Vec::new()), @ima_adpcm_encode_i16_le) };
+    let init_pred = read_i16_le_as_i32(pcm_i16_bytes, 0usize);
+    let mut init_delta = 0i32;
+    let probe = if(n < 8usize) { n } else { 8usize };
+    for(1usize..probe) {
+        k =>
+            let a = read_i16_le_as_i32(pcm_i16_bytes, (k - 1usize) * 2usize);
+            let b = read_i16_le_as_i32(pcm_i16_bytes, k * 2usize);
+            let d = if(b >= a) { b - a } else { a - b };
+            if(d > init_delta) { init_delta = d };
+    };
+    let mut step_idx = 0i32;
+    while({ step_idx < 88i32 and { IMA_STEP_TABLE[step_idx as usize] < (init_delta >> 1i32) } }) {
+        step_idx = step_idx + 1i32
+    };
+    let init_step = step_idx as u8;
+    let mut pred = init_pred;
+    let pairs = n / 2usize;
+    let mut out: Vec<u8> = Vec::with_capacity(pairs);
+    for(0usize..pairs) {
+        p =>
+            let s0 = read_i16_le_as_i32(pcm_i16_bytes, p * 4usize);
+            let s1 = read_i16_le_as_i32(pcm_i16_bytes, p * 4usize + 2usize);
+            let lo = ima_encode_nibble(s0, &mut pred, &mut step_idx);
+            let hi = ima_encode_nibble(s1, &mut pred, &mut step_idx);
+            Vec::push(&mut out, ((lo & 15i32) | ((hi & 15i32) << 4i32)) as u8)
+    };
+    (init_pred, init_step, out)
+}
+
+pub fn ima_adpcm_decode_i16_le(
+    init_pred: i32,
+    init_step_idx: u8,
+    adpcm: &Vec<u8>,
+    off: usize,
+    byte_len: usize
+) -> Vec<u8> {
+    if(off >= adpcm.len() or { byte_len == 0usize }) {
+        return(Vec::new(), @ima_adpcm_decode_i16_le)
+    };
+    let avail = adpcm.len() - off;
+    let max_b = MAX_VOICE_SAMPLES / 2usize;
+    let nb0 = if(byte_len < avail) { byte_len } else { avail };
+    let nb = if(nb0 > max_b) { max_b } else { nb0 };
+    let mut pred = clamp_i32(init_pred, -32768i32, 32767i32);
+    let mut step_idx = clamp_i32(init_step_idx as i32, 0i32, 88i32);
+    let mut out: Vec<u8> = Vec::with_capacity(nb * 4usize);
+    for(0usize..nb) {
+        i =>
+            let b = adpcm[off + i] as i32;
+            let s0 = ima_decode_nibble(b & 15i32, &mut pred, &mut step_idx);
+            push_i16_le_from_i32(&mut out, s0);
+            let s1 = ima_decode_nibble((b >> 4i32) & 15i32, &mut pred, &mut step_idx);
+            push_i16_le_from_i32(&mut out, s1)
+    };
+    out
+}
+
+fn pcm_i16_rms(pcm_i16_bytes: &Vec<u8>) -> f32 {
+    let n = pcm_i16_bytes.len() / 2usize;
+    if(n == 0usize) { return(0.0f32, @pcm_i16_rms) };
+    let mut sum_sq = 0.0f32;
+    for(0usize..n) {
+        i =>
+            let s = (read_i16_le_as_i32(pcm_i16_bytes, i * 2usize) as f32) / 32768.0f32;
+            sum_sq = sum_sq + s * s
+    };
+    clamp_f32(sqrt_f32(sum_sq / (n as f32)), 0.0f32, 1.0f32)
+}
+
+fn is_voice_rx_entry(buf: &Vec<u8>) -> Bool {
+    buf.len() >= 28usize and { buf[0] == VOICE_TAG_0 } and { buf[1] == VOICE_TAG_1 }
+        and { buf[2] == VOICE_TAG_2 } and { buf[3] == VOICE_TAG_RX }
+}
+
+fn is_voice_seq_entry(buf: &Vec<u8>) -> Bool {
+    buf.len() == 6usize and { buf[0] == VOICE_TAG_0 } and { buf[1] == VOICE_TAG_1 }
+        and { buf[2] == VOICE_TAG_2 } and { buf[3] == VOICE_TAG_SEQ }
+}
+
+fn is_voice_internal_entry(buf: &Vec<u8>) -> Bool {
+    is_voice_rx_entry(buf) or { is_voice_seq_entry(buf) }
+}
 
 fn push_u16_le(out: &mut Vec<u8>, v: u16) {
     Vec::push(out, (v & 255u16) as u8);
@@ -1465,7 +1657,175 @@ impl NexusApp {
                     };
                 };
             };
+        } else if(msg_type == NX_MSG_VOICE_PCM) {
+            let _ = self.on_voice_pcm_packet(src_id, payload);
         } else {};
+    }
+
+    fn next_voice_seq(self: &mut Self) -> u16 {
+        for(0usize..self.pending_relay_tx.len()) {
+            i =>
+                if(is_voice_seq_entry(&self.pending_relay_tx[i])) {
+                    let cur = read_u16_le_buf(&self.pending_relay_tx[i], 4usize);
+                    let next = if(cur == 65535u16) { 0u16 } else { cur + 1u16 };
+                    self.pending_relay_tx[i][4] = (next & 255u16) as u8;
+                    self.pending_relay_tx[i][5] = ((next >> 8u16) & 255u16) as u8;
+                    return(next, @next_voice_seq)
+                };
+        };
+        let mut entry: Vec<u8> = Vec::with_capacity(6);
+        Vec::push(&mut entry, VOICE_TAG_0);
+        Vec::push(&mut entry, VOICE_TAG_1);
+        Vec::push(&mut entry, VOICE_TAG_2);
+        Vec::push(&mut entry, VOICE_TAG_SEQ);
+        push_u16_le(&mut entry, 1u16);
+        Vec::push(&mut self.pending_relay_tx, entry);
+        1u16
+    }
+
+    pub fn queue_local_voice_frame(self: &mut Self, pcm_i16_bytes: &Vec<u8>) -> Vec<u8> {
+        let total = pcm_i16_bytes.len() / 2usize;
+        if(total < 2usize) { return(Vec::new(), @queue_local_voice_frame) };
+        let capped = if(total > MAX_VOICE_SAMPLES) { MAX_VOICE_SAMPLES } else { total };
+        let rms = pcm_i16_rms(pcm_i16_bytes);
+        let mut f32_samples: Vec<f32> = Vec::with_capacity(capped);
+        for(0usize..capped) {
+            i => Vec::push(
+                &mut f32_samples,
+                (read_i16_le_as_i32(pcm_i16_bytes, i * 2usize) as f32) / 32768.0f32
+            )
+        };
+        self.push_mic_pcm(&f32_samples, VOICE_SAMPLE_RATE);
+        let boosted = clamp_f32(rms * 3.2f32, 0.0f32, 1.0f32);
+        if(boosted > 0.02f32 and { not(self.latest_visemes.speaking) }) {
+            let v_aa = clamp_f32(boosted * 1.4f32, 0.0f32, 1.0f32);
+            let v_oh = clamp_f32(boosted * 0.6f32, 0.0f32, 0.7f32);
+            self.latest_visemes = VisemeWeights {
+                aa: v_aa,
+                ih: v_aa * 0.35f32,
+                ou: v_oh * 0.5f32,
+                ee: v_aa * 0.25f32,
+                oh: v_oh,
+                rms: boosted,
+                speaking: true
+            };
+            self.mic_hold_timer = 0.25f32
+        };
+        let (init_pred, init_step, adpcm) = ima_adpcm_encode_i16_le(pcm_i16_bytes);
+        if(adpcm.len() == 0usize) { return(Vec::new(), @queue_local_voice_frame) };
+        let seq = self.next_voice_seq();
+        let rms_u8 = clamp_i32((boosted * 255.0f32 + 0.5f32) as i32, 0i32, 255i32) as u8;
+        let mut pkt: Vec<u8> = Vec::with_capacity(9usize + adpcm.len());
+        Vec::push(&mut pkt, 78u8); // 'N'
+        Vec::push(&mut pkt, 88u8); // 'X'
+        Vec::push(&mut pkt, NX_MSG_VOICE_PCM);
+        push_u16_le(&mut pkt, seq);
+        Vec::push(&mut pkt, rms_u8);
+        push_i16_le_from_i32(&mut pkt, init_pred);
+        Vec::push(&mut pkt, init_step);
+        for(0usize..adpcm.len()) { i => Vec::push(&mut pkt, adpcm[i]) };
+        self.broadcast_to_gossip_peers(&pkt);
+        pkt
+    }
+
+    pub fn on_voice_pcm_packet(self: &mut Self, src_id: &Vec<u8>, payload: &Vec<u8>) -> Bool {
+        if(self.social.is_peer_banned(src_id)) { return(false, @on_voice_pcm_packet) };
+        let off = if(payload.len() >= 3usize and { payload[0] == 78u8 } and { payload[1] == 88u8 }
+            and { payload[2] == NX_MSG_VOICE_PCM }) {
+            2usize
+        } else {
+            0usize
+        };
+        if(payload.len() < off + 8usize or { payload[off] != NX_MSG_VOICE_PCM }) {
+            return(false, @on_voice_pcm_packet)
+        };
+        let _seq = read_u16_le_buf(payload, off + 1usize);
+        let rms_u8 = payload[off + 3usize];
+        let init_pred = read_i16_le_as_i32(payload, off + 4usize);
+        let init_step = payload[off + 6usize];
+        let adpcm_off = off + 7usize;
+        let adpcm_len = payload.len() - adpcm_off;
+        if(adpcm_len == 0usize) { return(false, @on_voice_pcm_packet) };
+        let pcm = ima_adpcm_decode_i16_le(init_pred, init_step, payload, adpcm_off, adpcm_len);
+        if(pcm.len() < 2usize) { return(false, @on_voice_pcm_packet) };
+
+        let mut rms = (rms_u8 as f32) / 255.0f32;
+        if(rms <= 0.001f32) {
+            rms = clamp_f32(pcm_i16_rms(&pcm) * 3.2f32, 0.0f32, 1.0f32)
+        };
+        let pidx = self.social.ensure_peer(&mut self.scene, src_id, "");
+        if(pidx < self.social.peers.len()) {
+            self.social.peers[pidx].voice_level = rms;
+            if(rms > 0.02f32) {
+                self.social.peers[pidx].speaking = true;
+                self.social.peers[pidx].voice_hold_s = 0.45f32
+            };
+        };
+
+        let pos = match(self.find_live_peer_idx(src_id)) {
+            Some(lpi) => self.live_peers[lpi].render_pos + Vec3::new(0.0f32, 1.55f32, 0.0f32),
+            None => self.character.position + Vec3::new(0.0f32, 1.55f32, -2.0f32)
+        };
+        let pid = peer_id_from_node(src_id);
+
+        // Enforce bounded per-peer and global incoming voice ring buffer caps
+        let mut peer_frames = 0usize;
+        let mut oldest_peer_idx: Option<usize> = None;
+        let mut total_frames = 0usize;
+        let mut oldest_any_idx: Option<usize> = None;
+        for(0usize..self.pending_relay_tx.len()) {
+            i =>
+                if(is_voice_rx_entry(&self.pending_relay_tx[i])) {
+                    total_frames = total_frames + 1usize;
+                    if(oldest_any_idx.is_none()) { oldest_any_idx = Some(i) };
+                    if(read_u64_le_buf(&self.pending_relay_tx[i], 4usize) == pid) {
+                        peer_frames = peer_frames + 1usize;
+                        if(oldest_peer_idx.is_none()) { oldest_peer_idx = Some(i) };
+                    };
+                };
+        };
+        if(peer_frames >= MAX_VOICE_RX_PER_PEER) {
+            if(oldest_peer_idx) { idx => let _ = Vec::remove(&mut self.pending_relay_tx, idx); };
+        } else if(total_frames >= MAX_VOICE_RX_TOTAL) {
+            if(oldest_any_idx) { idx => let _ = Vec::remove(&mut self.pending_relay_tx, idx); };
+        } else {};
+
+        let mut rec: Vec<u8> = Vec::with_capacity(28usize + pcm.len());
+        Vec::push(&mut rec, VOICE_TAG_0);
+        Vec::push(&mut rec, VOICE_TAG_1);
+        Vec::push(&mut rec, VOICE_TAG_2);
+        Vec::push(&mut rec, VOICE_TAG_RX);
+        push_u64_le(&mut rec, pid);
+        push_f32_le(&mut rec, pos.x);
+        push_f32_le(&mut rec, pos.y);
+        push_f32_le(&mut rec, pos.z);
+        push_f32_le(&mut rec, rms);
+        for(0usize..pcm.len()) { i => Vec::push(&mut rec, pcm[i]) };
+        Vec::push(&mut self.pending_relay_tx, rec);
+        true
+    }
+
+    pub fn take_remote_voice_frame(self: &mut Self) -> Option<(f32, f32, f32, f32, Vec<u8>)> {
+        let mut found_idx: Option<usize> = None;
+        for(0usize..self.pending_relay_tx.len()) {
+            i =>
+                if(found_idx.is_none() and { is_voice_rx_entry(&self.pending_relay_tx[i]) }) {
+                    found_idx = Some(i)
+                };
+        };
+        let idx = found_idx else { return(None, @take_remote_voice_frame) };
+        let rec = Vec::remove(&mut self.pending_relay_tx, idx) else {
+            return(None, @take_remote_voice_frame)
+        };
+        if(rec.len() < 30usize) { return(None, @take_remote_voice_frame) };
+        let px = sanitize_f32(read_f32_le_buf(&rec, 12usize), 0.0f32);
+        let py = sanitize_f32(read_f32_le_buf(&rec, 16usize), 1.55f32);
+        let pz = sanitize_f32(read_f32_le_buf(&rec, 20usize), 0.0f32);
+        let rms = clamp_f32(sanitize_f32(read_f32_le_buf(&rec, 24usize), 0.0f32), 0.0f32, 1.0f32);
+        let pcm_len = rec.len() - 28usize;
+        let mut pcm: Vec<u8> = Vec::with_capacity(pcm_len);
+        for(28usize..rec.len()) { i => Vec::push(&mut pcm, rec[i]) };
+        Some((px, py, pz, rms, pcm))
     }
 
     pub fn share_join_url(self: &Self, base_url: &str) -> String {
@@ -1568,7 +1928,13 @@ impl NexusApp {
                         i => if(src[i] != local_id_copy[i]) { is_local = false };
                     }
                 };
-                if(is_local and { tx_out.len() < 16usize }) {
+                let mut non_voice_cnt = 0usize;
+                for(0usize..tx_out.len()) {
+                    ti => if(not(is_voice_internal_entry(&tx_out[ti]))) {
+                        non_voice_cnt = non_voice_cnt + 1usize
+                    };
+                };
+                if(is_local and { non_voice_cnt < 16usize }) {
                     let mut dup: Vec<u8> = Vec::with_capacity(frame.len());
                     for(0..frame.len()) { i => Vec::push(&mut dup, frame[i]) };
                     Vec::push(tx_out, dup)
@@ -1587,12 +1953,18 @@ impl NexusApp {
         for(0..frames.len()) {
             i =>
                 let f = &frames[i];
-                let flen = f.len() as u32;
-                Vec::push(&mut out, (flen & 255u32) as u8);
-                Vec::push(&mut out, ((flen >> 8u32) & 255u32) as u8);
-                Vec::push(&mut out, ((flen >> 16u32) & 255u32) as u8);
-                Vec::push(&mut out, ((flen >> 24u32) & 255u32) as u8);
-                for(0..f.len()) { k => Vec::push(&mut out, f[k]) }
+                if(is_voice_internal_entry(f)) {
+                    let mut keep: Vec<u8> = Vec::with_capacity(f.len());
+                    for(0..f.len()) { k => Vec::push(&mut keep, f[k]) };
+                    Vec::push(&mut self.pending_relay_tx, keep)
+                } else {
+                    let flen = f.len() as u32;
+                    Vec::push(&mut out, (flen & 255u32) as u8);
+                    Vec::push(&mut out, ((flen >> 8u32) & 255u32) as u8);
+                    Vec::push(&mut out, ((flen >> 16u32) & 255u32) as u8);
+                    Vec::push(&mut out, ((flen >> 24u32) & 255u32) as u8);
+                    for(0..f.len()) { k => Vec::push(&mut out, f[k]) }
+                }
         };
         out
     }

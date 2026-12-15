@@ -75,6 +75,7 @@ struct NativeState {
     offline_mode: Bool,
     last_shader_mat_id: i32,
     last_shader_has_alpha: Bool,
+    last_voice_meta: [f32; 4],
     saved_local_vrm: Option<Vec<u8>>,
     saved_bot_vrm: Option<Vec<u8>>
 }
@@ -385,6 +386,7 @@ pub extern "C" fn nexus_native_init(
         offline_mode: is_offline,
         last_shader_mat_id: -1i32,
         last_shader_has_alpha: false,
+        last_voice_meta: [0.0f32; 4],
         saved_local_vrm: local_vrm,
         saved_bot_vrm: bot_vrm
     };
@@ -1784,6 +1786,9 @@ pub extern "C" fn nexus_native_audio_ambient(ctx: usize, field: u32) -> f32 {
             else if(field == 3u32) { if(amb.footstep_trigger) { 1.0f32 } else { 0.0f32 } }
             else if(field == 4u32) { ground_material_id(amb.footstep_mat) as f32 }
             else if(field == 5u32) { amb.footstep_gain }
+            else if(field == 6u32) { st.app.character.position.x }
+            else if(field == 7u32) { st.app.character.position.y }
+            else if(field == 8u32) { st.app.character.position.z }
             else { 0.0f32 }
         }
     } else { 0.0f32 }
@@ -1792,6 +1797,24 @@ pub extern "C" fn nexus_native_audio_ambient(ctx: usize, field: u32) -> f32 {
 #[export_name = "nexus_native_audio_tone_count"]
 pub extern "C" fn nexus_native_audio_tone_count(ctx: usize) -> u32 {
     if(state_ref(ctx)) { st => st.app.pending_tones.len() as u32 } else { 0u32 }
+}
+
+#[export_name = "nexus_native_audio_listener_field"]
+pub extern "C" fn nexus_native_audio_listener_field(ctx: usize, field: u32) -> f32 {
+    if(state_ref(ctx)) {
+        st => {
+            if(field == 0u32) { st.app.camera_pose.eye.x }
+            else if(field == 1u32) { st.app.camera_pose.eye.y }
+            else if(field == 2u32) { st.app.camera_pose.eye.z }
+            else {
+                let right = st.app.camera_pose.forward.cross(Vec3::UP).normalize_or(Vec3::X);
+                if(field == 3u32) { right.x }
+                else if(field == 4u32) { right.y }
+                else if(field == 5u32) { right.z }
+                else { 0.0f32 }
+            }
+        }
+    } else { 0.0f32 }
 }
 
 #[export_name = "nexus_native_audio_tone_field"]
@@ -1805,7 +1828,7 @@ pub extern "C" fn nexus_native_audio_tone_field(ctx: usize, idx: u32, field: u32
             else if(field == 1u32) { tn.duration }
             else if(field == 2u32) {
                 let d = (tn.position - st.app.camera_pose.eye).length();
-                let att = if(d < 1.5f32) { 1.0f32 } else { 1.5f32 / d };
+                let att = 1.0f32 / (1.0f32 + d * 0.22f32);
                 clamp_f32(tn.volume * att, 0.0f32, 1.0f32)
             } else if(field == 3u32) {
                 let delta = tn.position - st.app.camera_pose.eye;
@@ -1813,10 +1836,14 @@ pub extern "C" fn nexus_native_audio_tone_field(ctx: usize, idx: u32, field: u32
                 if(dlen < 0.05f32) {
                     0.0f32
                 } else {
-                    let right = st.app.camera_pose.forward.cross(Vec3::UP).normalize();
+                    let right = st.app.camera_pose.forward.cross(Vec3::UP).normalize_or(Vec3::X);
                     clamp_f32(delta.dot(right) / dlen, -1.0f32, 1.0f32)
                 }
-            } else { 0.0f32 }
+            } else if(field == 4u32) { tn.position.x }
+            else if(field == 5u32) { tn.position.y }
+            else if(field == 6u32) { tn.position.z }
+            else if(field == 7u32) { tn.volume }
+            else { 0.0f32 }
         }
     } else { 0.0f32 }
 }
@@ -1862,6 +1889,75 @@ pub extern "C" fn nexus_native_synth_chime_pcm(
 #[export_name = "nexus_native_audio_buf_ptr"]
 pub extern "C" fn nexus_native_audio_buf_ptr(ctx: usize) -> usize {
     if(state_ref(ctx)) { st => vec_f32_addr(&st.audio_buf) } else { 0usize }
+}
+
+// =========================================================================
+// Spatial Voice over Iroh Relays (`NX_MSG_VOICE_PCM`, 16kHz IMA-ADPCM)
+// =========================================================================
+
+#[export_name = "nexus_native_push_voice_pcm"]
+pub extern "C" fn nexus_native_push_voice_pcm(ctx: usize, ptr: usize, len: usize) -> usize {
+    if(ptr == 0usize or { len < 4usize }) { return(0usize, @nexus_native_push_voice_pcm) };
+    if(state_mut(ctx)) {
+        st => {
+            let pcm = copy_c_bytes(ptr, len);
+            let pkt = st.app.queue_local_voice_frame(&pcm);
+            Vec::truncate(&mut st.out_buf, 0usize);
+            for(0usize..pkt.len()) { i => Vec::push(&mut st.out_buf, pkt[i]) };
+            st.out_buf.len()
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_inject_voice_packet"]
+pub extern "C" fn nexus_native_inject_voice_packet(
+    ctx: usize,
+    peer_hex_ptr: usize,
+    peer_hex_len: usize,
+    pkt_ptr: usize,
+    pkt_len: usize
+) -> i32 {
+    if(peer_hex_ptr == 0usize or { peer_hex_len == 0usize } or { pkt_ptr == 0usize }
+        or { pkt_len < 8usize }) {
+        return(0i32, @nexus_native_inject_voice_packet)
+    };
+    if(state_mut(ctx)) {
+        st => {
+            let hx = copy_c_utf8(peer_hex_ptr, peer_hex_len);
+            let src_id = parse_node_id_hex(hx.as_str()) else {
+                return(0i32, @nexus_native_inject_voice_packet)
+            };
+            let pkt = copy_c_bytes(pkt_ptr, pkt_len);
+            if(st.app.on_voice_pcm_packet(&src_id, &pkt)) { 1i32 } else { 0i32 }
+        }
+    } else { 0i32 }
+}
+
+#[export_name = "nexus_native_poll_remote_voice"]
+pub extern "C" fn nexus_native_poll_remote_voice(ctx: usize) -> usize {
+    if(state_mut(ctx)) {
+        st => {
+            match(st.app.take_remote_voice_frame()) {
+                Some((px, py, pz, rms, pcm)) => {
+                    st.last_voice_meta = [px, py, pz, rms];
+                    Vec::truncate(&mut st.out_buf, 0usize);
+                    for(0usize..pcm.len()) { i => Vec::push(&mut st.out_buf, pcm[i]) };
+                    st.out_buf.len()
+                },
+                None => 0usize
+            }
+        }
+    } else { 0usize }
+}
+
+#[export_name = "nexus_native_remote_voice_meta"]
+pub extern "C" fn nexus_native_remote_voice_meta(ctx: usize, field: u32) -> f32 {
+    if(state_ref(ctx)) {
+        st => {
+            let idx = field as usize;
+            if(idx < 4usize) { st.last_voice_meta[idx] } else { 0.0f32 }
+        }
+    } else { 0.0f32 }
 }
 
 extern "C" {

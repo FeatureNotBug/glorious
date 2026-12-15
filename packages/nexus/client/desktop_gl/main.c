@@ -169,8 +169,9 @@ extern int32_t   nexus_native_poll_remote_shader(uintptr_t ctx);
 extern int32_t   nexus_native_last_shader_mat_id(uintptr_t ctx);
 extern int32_t   nexus_native_last_shader_has_alpha(uintptr_t ctx);
 
-// Procedural Ambient, Spatial Audio & Mic Capture
+// Procedural Ambient, Spatial Audio, Mic Capture & Iroh Relay Spatial Voice
 extern float     nexus_native_audio_ambient(uintptr_t ctx, uint32_t field);
+extern float     nexus_native_audio_listener_field(uintptr_t ctx, uint32_t field);
 extern uint32_t  nexus_native_audio_tone_count(uintptr_t ctx);
 extern float     nexus_native_audio_tone_field(uintptr_t ctx, uint32_t idx, uint32_t field);
 extern void      nexus_native_audio_clear_tones(uintptr_t ctx);
@@ -178,6 +179,12 @@ extern size_t    nexus_native_synth_footstep_pcm(uintptr_t ctx, uint32_t mat_id,
 extern size_t    nexus_native_synth_chime_pcm(uintptr_t ctx, float freq_hz, uint32_t sr);
 extern uintptr_t nexus_native_audio_buf_ptr(uintptr_t ctx);
 extern void      nexus_native_set_mic_level(uintptr_t ctx, float rms);
+extern size_t    nexus_native_push_voice_pcm(uintptr_t ctx, uintptr_t ptr, size_t len);
+extern int32_t   nexus_native_inject_voice_packet(uintptr_t ctx, uintptr_t peer_hex_ptr,
+                                                  size_t peer_hex_len, uintptr_t pkt_ptr,
+                                                  size_t pkt_len);
+extern size_t    nexus_native_poll_remote_voice(uintptr_t ctx);
+extern float     nexus_native_remote_voice_meta(uintptr_t ctx, uint32_t field);
 
 // OpenXR Stereo & 6DoF Hand Laser C-ABI
 extern void      nexus_native_xr_set_active(uintptr_t ctx, int32_t active);
@@ -2476,7 +2483,7 @@ static void drain_host_actions(NexusHostState *h) {
             } else {
                 int st = nexus_audio_toggle_mic(&h->audio);
                 if (st > 0) {
-                    host_set_status(h, "Mic ON (live lip-sync)");
+                    host_set_status(h, "Mic ON (spatial voice + lip-sync)");
                 } else if (st == 0) {
                     nexus_native_set_mic_level(ctx, 0.0f);
                     host_set_status(h, "Mic OFF");
@@ -2528,6 +2535,13 @@ static void host_tick_after_step(NexusHostState *h) {
     host_poll_file_picker(h);
     host_poll_remote_shaders(h);
     host_pump_network(h);
+    nexus_audio_set_listener(&h->audio,
+                             nexus_native_audio_listener_field(h->ctx, 0u),
+                             nexus_native_audio_listener_field(h->ctx, 1u),
+                             nexus_native_audio_listener_field(h->ctx, 2u),
+                             nexus_native_audio_listener_field(h->ctx, 3u),
+                             nexus_native_audio_listener_field(h->ctx, 4u),
+                             nexus_native_audio_listener_field(h->ctx, 5u));
     nexus_audio_update(&h->audio, h->ctx,
                        nexus_native_audio_ambient,
                        nexus_native_audio_tone_count,
@@ -2536,7 +2550,34 @@ static void host_tick_after_step(NexusHostState *h) {
                        nexus_native_synth_chime_pcm,
                        nexus_native_audio_buf_ptr);
     if (h->audio.mic_enabled && !h->audio.muted) {
-        nexus_native_set_mic_level(h->ctx, nexus_audio_get_mic_level(&h->audio));
+        int16_t mic_pcm[NEXUS_AUDIO_MIC_FRAME_SAMPLES];
+        int pushed_any = 0;
+        for (int k = 0; k < 4; k++) {
+            uint32_t got = nexus_audio_pop_mic_pcm(&h->audio, mic_pcm, NEXUS_AUDIO_MIC_FRAME_SAMPLES);
+            if (got < NEXUS_AUDIO_MIC_FRAME_SAMPLES) break;
+            (void)nexus_native_push_voice_pcm(h->ctx, (uintptr_t)mic_pcm,
+                                              (size_t)got * sizeof(int16_t));
+            pushed_any = 1;
+        }
+        if (pushed_any) {
+            host_flush_relay_tx(h);
+        } else {
+            nexus_native_set_mic_level(h->ctx, nexus_audio_get_mic_level(&h->audio));
+        }
+    }
+    for (int k = 0; k < 6; k++) {
+        size_t vlen = nexus_native_poll_remote_voice(h->ctx);
+        if (vlen < 2) break;
+        if (!h->audio.muted && h->audio.enabled) {
+            const int16_t *vpcm = (const int16_t *)nexus_native_out_buf_ptr(h->ctx);
+            if (vpcm) {
+                float px = nexus_native_remote_voice_meta(h->ctx, 0u);
+                float py = nexus_native_remote_voice_meta(h->ctx, 1u);
+                float pz = nexus_native_remote_voice_meta(h->ctx, 2u);
+                nexus_audio_push_remote_voice_pcm(&h->audio, px, py, pz, vpcm,
+                                                  (uint32_t)(vlen / 2));
+            }
+        }
     }
     host_check_room_switch(h);
 
@@ -3150,8 +3191,37 @@ static void run_stdin_drive_loop(SDL_Window *win, NexusHostState *host,
             for (int m = 0; m < NEXUS_FOOTSTEP_MATS; m++) {
                 if (host->audio.footstep_len[m] > 0) mats_ready++;
             }
-            printf("AUDIO {\"enabled\":%d,\"muted\":%d,\"dev\":%u,\"footstep_mats\":%d}\n",
-                   host->audio.enabled, host->audio.muted, (unsigned)host->audio.dev, mats_ready);
+            printf("AUDIO {\"enabled\":%d,\"muted\":%d,\"dev\":%u,\"mic_dev\":%u,\"footstep_mats\":%d}\n",
+                   host->audio.enabled, host->audio.muted, (unsigned)host->audio.dev,
+                   (unsigned)host->audio.mic_dev, mats_ready);
+            fflush(stdout);
+        } else if (strcmp(line, "TEST_VOICE") == 0) {
+            // Silent programmatic loopback verification of 16kHz IMA-ADPCM framing + spatial panning
+            int16_t synth_pcm[NEXUS_AUDIO_MIC_FRAME_SAMPLES];
+            for (int si = 0; si < NEXUS_AUDIO_MIC_FRAME_SAMPLES; si++) {
+                float t = (float)si / (float)NEXUS_MIC_SR;
+                synth_pcm[si] = (int16_t)(sinf(6.2831853f * 440.0f * t) * 14000.0f);
+            }
+            size_t enc_len = nexus_native_push_voice_pcm(ctx, (uintptr_t)synth_pcm, sizeof(synth_pcm));
+            uint8_t pkt_copy[512];
+            size_t copy_len = enc_len < sizeof(pkt_copy) ? enc_len : sizeof(pkt_copy);
+            const uint8_t *enc_ptr = (const uint8_t *)nexus_native_out_buf_ptr(ctx);
+            if (enc_ptr && copy_len > 0) memcpy(pkt_copy, enc_ptr, copy_len);
+            const char *peer_hex = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+            int inj_ok = nexus_native_inject_voice_packet(ctx, (uintptr_t)peer_hex, 64,
+                                                          (uintptr_t)pkt_copy, copy_len);
+            size_t dec_len = nexus_native_poll_remote_voice(ctx);
+            float v_rms = nexus_native_remote_voice_meta(ctx, 3u);
+            float gl_r = 0.0f, gr_r = 0.0f, gl_far = 0.0f, gr_far = 0.0f;
+            nexus_audio_set_listener(&host->audio, 0.0f, 1.5f, 0.0f, 1.0f, 0.0f, 0.0f);
+            nexus_audio_spatial_gains(&host->audio, 4.0f, 1.5f, 0.0f, 1.0f, &gl_r, &gr_r);
+            nexus_audio_spatial_gains(&host->audio, 0.0f, 1.5f, -20.0f, 1.0f, &gl_far, &gr_far);
+            printf("VOICE {\"encoded_bytes\":%zu,\"injected\":%d,\"decoded_bytes\":%zu,"
+                   "\"rms\":%.3f,\"muted\":%d,\"dev\":%u,\"mic_dev\":%u,"
+                   "\"gain_l_right\":%.3f,\"gain_r_right\":%.3f,\"gain_far\":%.3f}\n",
+                   enc_len, inj_ok, dec_len, v_rms, host->audio.muted,
+                   (unsigned)host->audio.dev, (unsigned)host->audio.mic_dev,
+                   gl_r, gr_r, gl_far);
             fflush(stdout);
         } else if (strncmp(line, "SHOT ", 5) == 0) {
             char sname[128] = {0};

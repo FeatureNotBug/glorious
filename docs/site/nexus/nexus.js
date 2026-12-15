@@ -136,6 +136,8 @@ export class NexusWasmHost {
     this.memory = this.ex.memory;
     this.micPtr = 0;
     this.micCapFloats = 0;
+    this.voiceTxPtr = 0;
+    this.voiceTxCap = 0;
   }
 
   static async instantiate(wasmBytes, options = {}) {
@@ -228,6 +230,37 @@ export class NexusWasmHost {
       floatSamples.subarray(0, count)
     );
     this.ex.nexus_push_mic_pcm(this.micPtr, count | 0, sampleRate | 0);
+  }
+
+  // Zero-allocation 16kHz i16 PCM voice frame push -> IMA-ADPCM over Iroh Relay
+  pushVoicePcm(pcmInt16OrBytes) {
+    if (typeof this.ex.nexus_push_voice_pcm !== "function" || !pcmInt16OrBytes) return 0;
+    const bytes = pcmInt16OrBytes instanceof Uint8Array
+      ? pcmInt16OrBytes
+      : new Uint8Array(pcmInt16OrBytes.buffer, pcmInt16OrBytes.byteOffset, pcmInt16OrBytes.byteLength);
+    const len = Math.min(bytes.byteLength, 1280);
+    if (len < 4) return 0;
+    if (len > this.voiceTxCap) {
+      if (this.voiceTxPtr) this.ex.nexus_free(this.voiceTxPtr, this.voiceTxCap);
+      this.voiceTxPtr = this.ex.nexus_alloc(len);
+      this.voiceTxCap = len;
+    }
+    new Uint8Array(this.memory.buffer, this.voiceTxPtr >>> 0, len).set(bytes.subarray(0, len));
+    return this.ex.nexus_push_voice_pcm(this.voiceTxPtr, len | 0) | 0;
+  }
+
+  pollRemoteVoice() {
+    if (typeof this.ex.nexus_poll_remote_voice !== "function") return null;
+    const n = this.ex.nexus_poll_remote_voice() | 0;
+    if (n < 2) return null;
+    const raw = this.readOutBytes();
+    if (raw.byteLength < 2) return null;
+    const x = typeof this.ex.nexus_remote_voice_meta === "function" ? this.ex.nexus_remote_voice_meta(0) : 0;
+    const y = typeof this.ex.nexus_remote_voice_meta === "function" ? this.ex.nexus_remote_voice_meta(1) : 1.55;
+    const z = typeof this.ex.nexus_remote_voice_meta === "function" ? this.ex.nexus_remote_voice_meta(2) : 0;
+    const rms = typeof this.ex.nexus_remote_voice_meta === "function" ? this.ex.nexus_remote_voice_meta(3) : 0;
+    const pcm = new Int16Array(raw.buffer, raw.byteOffset, raw.byteLength >> 1);
+    return { x, y, z, rms, pcm };
   }
 
   step(dt, keys, dx, dy, wheel, actions) {
@@ -3358,9 +3391,19 @@ class NexusAudio {
   constructor() {
     this.ctx = null;
     this.micStream = null;
+    this.micSource = null;
+    this.micProcessor = null;
+    this.micSinkGain = null;
+    this.micVoiceQueue = [];
+    this.micResampAcc = [];
+    this.micResampPhase = 0;
     this.analyser = null;
     this.pcmBuf = new Float32Array(512);
     this.micActive = false;
+    this.muted = false;
+    this.voicePanner = null;
+    this.voiceGain = null;
+    this.voicePlayheadTime = 0;
     this.ambientReady = false;
     this.surfGain = null;
     this.windGain = null;
@@ -3494,12 +3537,31 @@ class NexusAudio {
 
   async toggleMic() {
     if (this.micActive) {
+      if (this.micProcessor) {
+        this.micProcessor.onaudioprocess = null;
+        try { this.micProcessor.disconnect(); } catch (_err) {}
+        this.micProcessor = null;
+      }
+      if (this.micSinkGain) {
+        try { this.micSinkGain.disconnect(); } catch (_err) {}
+        this.micSinkGain = null;
+      }
+      if (this.micSource) {
+        try { this.micSource.disconnect(); } catch (_err) {}
+        this.micSource = null;
+      }
       if (this.micStream) {
         for (const t of this.micStream.getTracks()) t.stop();
         this.micStream = null;
       }
+      this.micVoiceQueue.length = 0;
+      this.micResampAcc.length = 0;
+      this.micResampPhase = 0;
       this.analyser = null;
       this.micActive = false;
+      return false;
+    }
+    if (this.muted) {
       return false;
     }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -3511,16 +3573,106 @@ class NexusAudio {
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 1024;
     src.connect(analyser);
+    this.micSource = src;
     this.micStream = stream;
     this.analyser = analyser;
+    this.micVoiceQueue.length = 0;
+    this.micResampAcc.length = 0;
+    this.micResampPhase = 0;
+    if (typeof ctx.createScriptProcessor === "function") {
+      const proc = ctx.createScriptProcessor(1024, 1, 1);
+      const sink = ctx.createGain();
+      sink.gain.value = 0.0;
+      const inRate = ctx.sampleRate || 48000;
+      const step = inRate / 16000;
+      proc.onaudioprocess = (ev) => {
+        if (!this.micActive || this.muted) return;
+        const input = ev.inputBuffer.getChannelData(0);
+        const len = input.length;
+        let pos = this.micResampPhase;
+        while (pos < len) {
+          const i0 = Math.floor(pos);
+          const i1 = Math.min(len - 1, i0 + 1);
+          const frac = pos - i0;
+          const s = input[i0] + (input[i1] - input[i0]) * frac;
+          const clamped = Math.max(-1, Math.min(1, s));
+          this.micResampAcc.push((clamped * 32767) | 0);
+          pos += step;
+        }
+        this.micResampPhase = pos - len;
+        while (this.micResampAcc.length >= 320) {
+          const frame = new Int16Array(320);
+          for (let i = 0; i < 320; i++) frame[i] = this.micResampAcc[i];
+          this.micResampAcc.splice(0, 320);
+          if (this.micVoiceQueue.length >= 8) this.micVoiceQueue.shift();
+          this.micVoiceQueue.push(frame);
+        }
+      };
+      src.connect(proc);
+      proc.connect(sink);
+      sink.connect(ctx.destination);
+      this.micProcessor = proc;
+      this.micSinkGain = sink;
+    }
     this.micActive = true;
     return true;
   }
 
   sampleIntoWasm(wasm) {
-    if (!this.micActive || !this.analyser || !this.ctx) return;
+    if (!this.micActive || !this.analyser || !this.ctx || this.muted) return;
     this.analyser.getFloatTimeDomainData(this.pcmBuf);
     wasm.pushMicPcm(this.pcmBuf, this.ctx.sampleRate);
+  }
+
+  drainMicVoiceFrames(wasm) {
+    if (!this.micActive || this.muted || !wasm || this.micVoiceQueue.length === 0) return 0;
+    let sent = 0;
+    while (sent < 4 && this.micVoiceQueue.length > 0) {
+      const frame = this.micVoiceQueue.shift();
+      if (wasm.pushVoicePcm(frame) > 0) sent++;
+    }
+    return sent;
+  }
+
+  playRemoteVoiceFrame(frame) {
+    if (!frame || !frame.pcm || frame.pcm.length === 0 || this.muted) return;
+    if (!this.ctx || this.ctx.state !== "running") return;
+    const ctx = this.ctx;
+    if (!this.voicePanner) {
+      const panner = ctx.createPanner();
+      panner.panningModel = "HRTF";
+      panner.distanceModel = "inverse";
+      panner.refDistance = 1.5;
+      panner.maxDistance = 32;
+      panner.rolloffFactor = 1.0;
+      const gain = ctx.createGain();
+      gain.gain.value = 0.92;
+      gain.connect(panner);
+      panner.connect(ctx.destination);
+      this.voicePanner = panner;
+      this.voiceGain = gain;
+      this.voicePlayheadTime = ctx.currentTime + 0.02;
+    }
+    if (this.voicePanner.positionX) {
+      this.voicePanner.positionX.value = Number.isFinite(frame.x) ? frame.x : 0;
+      this.voicePanner.positionY.value = Number.isFinite(frame.y) ? frame.y : 1.55;
+      this.voicePanner.positionZ.value = Number.isFinite(frame.z) ? frame.z : 0;
+    }
+    const pcm = frame.pcm;
+    const buf = ctx.createBuffer(1, pcm.length, 16000);
+    const ch = buf.getChannelData(0);
+    for (let i = 0; i < pcm.length; i++) {
+      ch[i] = pcm[i] / 32768.0;
+    }
+    const now = ctx.currentTime;
+    if (this.voicePlayheadTime < now + 0.008 || this.voicePlayheadTime > now + 0.18) {
+      this.voicePlayheadTime = now + 0.02;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(this.voiceGain);
+    src.start(this.voicePlayheadTime);
+    this.voicePlayheadTime += buf.duration;
   }
 
   updateListenerPose(listener) {
@@ -5400,7 +5552,9 @@ async function bootBrowserApp() {
   });
 
   // Auto-connect to live public n0 Iroh Relay unless `?offline=1`
-  if (urlParams.get("offline") !== "1") {
+  const isOfflineMode = urlParams.get("offline") === "1";
+  audio.muted = isOfflineMode;
+  if (!isOfflineMode) {
     connectPublicRelay(initialRelayUrl, joinParams.hostNodeId || "", activeRoomSlug);
   } else {
     relayStatusText = "Offline / Local P2P";
@@ -5446,6 +5600,9 @@ async function bootBrowserApp() {
     lastTs = now;
 
     audio.sampleIntoWasm(wasm);
+    if (!isOfflineMode && audio.micActive) {
+      if (audio.drainMicVoiceFrames(wasm) > 0) flushRelayTxQueue();
+    }
 
     const wsOpen = wsUi.hasAnyOpen();
     const inputBlocked = isTextInputFocused();
@@ -5470,10 +5627,17 @@ async function bootBrowserApp() {
 
     renderer.render(wasm, currentEpoch);
 
-    // Cheap per-frame drains (WebRTC signaling + completed P2P assets + relay TX)
+    // Cheap per-frame drains (WebRTC signaling + completed P2P assets + relay TX + spatial voice RX)
     rtc.pollSignals();
     pollIncomingAssets();
     flushRelayTxQueue();
+    if (!isOfflineMode && !audio.muted) {
+      for (let vi = 0; vi < 4; vi++) {
+        const vf = wasm.pollRemoteVoice();
+        if (!vf) break;
+        audio.playRemoteVoiceFrame(vf);
+      }
+    }
 
     const remShader = wasm.pollRemoteLiveShader();
     if (remShader && remShader.ok && typeof renderer.setLiveMaterialShader === "function") {
@@ -5597,6 +5761,9 @@ async function bootBrowserApp() {
         }
         if (hud.ambient) {
           audio.updateAmbient(hud.ambient);
+        }
+        if (hud.pos && audio.ctx && audio.ctx.state === "running") {
+          audio.updateListener(hud.pos);
         }
         if (hud.tones && hud.tones.length > 0) {
           audio.updateListener(hud.pos);
