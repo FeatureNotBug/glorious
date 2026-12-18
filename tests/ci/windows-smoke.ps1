@@ -359,7 +359,19 @@ use std::reactor::{
 use std::time::{Sleep, Clock};
 use std::net::{Net, TcpListener, TcpStream, SocketAddr, IpAddr, Ipv4Addr, Shutdown};
 use std::task::{Task, spawn_task, join2};
+use std::thread::{spawn_os, join_os};
+use std::c::{malloc, free};
+use std::intrinsics::{ptr_read, ptr_write};
 use std::vec::{Vec};
+
+extern "C" {
+    fn glo_abi_epoll_create() -> i32;
+    fn glo_abi_epoll_wait(epfd: i32, evs: usize, toks: usize, maxevents: i32, timeout_ms: i32) -> i32;
+    fn glo_abi_reactor_write(fd: i32, buf: usize, n: usize) -> isize;
+    fn glo_abi_close(fd: i32) -> i32;
+    fn glo_abi_sleep_ns(secs: i64, nanos: i64);
+    fn __errno_location() -> usize;
+}
 
 fn main() {
     // 1. Direct Epoll + EventFd + TimerFd + EBADF validation
@@ -434,15 +446,79 @@ fn main() {
     while({ j < Vec::len(&pres) }) { psum = psum + *Vec::index(&pres, j); j = j + 1usize };
     assert(psum == 360);
 
-    println((String::from("win-reactor-ok echoed=") + echoed + " pool=" + psum).as_str())
+    // 4. Regression: closing EventFd before Epoll::delete detaches it so reused FD slots cannot be hijacked
+    let ep2 = match(Epoll::new()) { Ok(e) => e, Err(_) => abort("ep2") };
+    let efd1 = match(EventFd::new(0u32, true)) { Ok(e) => e, Err(_) => abort("efd1") };
+    assert(match(Epoll::add(&ep2, EventFd::as_raw_fd(&efd1), EPOLLIN, 111u64)) { Ok(_) => true, Err(_) => false });
+    discard(efd1);
+    let efd2 = match(EventFd::new(0u32, true)) { Ok(e) => e, Err(_) => abort("efd2") };
+    assert(match(EventFd::notify(&efd2, 1u64)) { Ok(_) => true, Err(_) => false });
+    let stale_evs = match(Epoll::wait(&ep2, 4usize, 0i32)) { Ok(v) => v, Err(_) => abort("stale_wait") };
+    assert(Vec::len(&stale_evs) == 0);
+    assert(match(Epoll::add(&ep2, EventFd::as_raw_fd(&efd2), EPOLLIN, 222u64)) { Ok(_) => true, Err(_) => false });
+    let new_evs = match(Epoll::wait(&ep2, 4usize, 500i32)) { Ok(v) => v, Err(_) => abort("new_wait") };
+    assert(Vec::len(&new_evs) == 1 and { (*Vec::index(&new_evs, 0)).token == 222u64 });
+    discard(EventFd::drain(&efd2));
+
+    // 5. Regression: cross-thread wakeup stress (no wake_pending wedge)
+    let ep3 = match(Epoll::new()) { Ok(e) => e, Err(_) => abort("ep3") };
+    let efd3 = match(EventFd::new(0u32, true)) { Ok(e) => e, Err(_) => abort("efd3") };
+    let efd3_raw = EventFd::as_raw_fd(&efd3);
+    assert(match(Epoll::add(&ep3, efd3_raw, EPOLLIN, 333u64)) { Ok(_) => true, Err(_) => false });
+    let notifier = spawn_os(fn() -> i64 {
+        let mut n = 0;
+        unsafe {
+            let buf = malloc(8usize);
+            ptr_write(buf, 32, 1);
+            ptr_write(buf + 4usize, 32, 0);
+            while({ n < 64 }) {
+                let w = glo_abi_reactor_write(efd3_raw, buf, 8usize);
+                assert(w == 8isize);
+                if(n % 4 == 0) { glo_abi_sleep_ns(0, 1000000) };
+                n = n + 1
+            };
+            free(buf)
+        };
+        n
+    });
+    let mut got_wakes = 0u64;
+    while({ got_wakes < 64u64 }) {
+        let wevs = match(Epoll::wait(&ep3, 4usize, 2000i32)) { Ok(v) => v, Err(_) => abort("xthread_wait") };
+        assert(Vec::len(&wevs) >= 1 and { (*Vec::index(&wevs, 0)).token == 333u64 });
+        let d = match(EventFd::drain(&efd3)) { Ok(v) => v, Err(_) => abort("xthread_drain") };
+        got_wakes = got_wakes + d
+    };
+    assert(join_os(notifier) == 64);
+
+    // 6. Regression: closing epfd from another thread wakes blocked epoll_wait(..., -1) with EBADF
+    let ep4 = unsafe { glo_abi_epoll_create() };
+    assert(ep4 >= 0i32);
+    let waiter = spawn_os(fn() -> i64 {
+        unsafe {
+            let evb = malloc(16usize);
+            let tkb = malloc(32usize);
+            let rc = glo_abi_epoll_wait(ep4, evb, tkb, 4i32, 0i32 - 1i32);
+            let err = ptr_read<i64>(__errno_location(), 32);
+            free(evb);
+            free(tkb);
+            if(rc < 0i32) { err } else { 0 }
+        }
+    });
+    unsafe {
+        glo_abi_sleep_ns(0, 25000000);
+        assert(glo_abi_close(ep4) == 0i32)
+    };
+    assert(join_os(waiter) == EBADF);
+
+    println((String::from("win-reactor-ok echoed=") + echoed + " pool=" + psum + " wakes=" + (got_wakes as i64)).as_str())
 }
 "@ | Set-Content -Encoding UTF8 $src
         & $Glorious native $src -o $exe --library $LibDir --stats
         if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "reactor native compile failed (exit=$LASTEXITCODE)" }
         $out = (& $exe | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) { throw "reactor exe exited with $LASTEXITCODE" }
-        if ($out -ne "win-reactor-ok echoed=16 pool=360") { throw "unexpected reactor stdout: '$out'" }
-        Pass "native exe std::reactor (Epoll/EventFd/TimerFd/TCP/.await/pool) -> $out"
+        if ($out -ne "win-reactor-ok echoed=16 pool=360 wakes=64") { throw "unexpected reactor stdout: '$out'" }
+        Pass "native exe std::reactor (Epoll/EventFd/TimerFd/TCP/.await/pool/regressions) -> $out"
     }
 
     Write-Host "`n--- [3] End-to-end glorious-build.exe package (native C + embed + for + Debug + +=) ---"
